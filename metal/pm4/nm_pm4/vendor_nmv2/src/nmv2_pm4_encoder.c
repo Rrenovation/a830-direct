@@ -3330,11 +3330,20 @@ nmv2_status_t nmv2_pm4_plan_gmem_pass(const nmv2_render_pass_desc_t *desc,
      * B6-3b (agy ruling D6b): 9 candidates in pixel-area descending order, all
      * tw % 96 == 0 && th % 32 == 0; 384x256 / 384x128 / 288x256 appended to cut
      * large-RT tile counts (3200x2136: 12x17=204 -> 9x9=81 tiles, -60.3%). */
-    /* fix12 Q3: 17 candidates (8 large bins prepended for 4x MSAA / big canvas passes). */
-    static const uint32_t k_cand_w[17] = { 960u, 768u, 768u, 576u, 768u, 576u, 384u, 576u,
-                                           384u, 384u, 288u, 288u, 192u, 192u, 96u, 96u, 96u };
-    static const uint32_t k_cand_h[17] = { 512u, 512u, 384u, 512u, 256u, 384u, 512u, 256u,
-                                           256u, 128u, 256u, 128u, 128u,  64u, 96u, 64u, 32u };
+    /* Adreno 830 12 MiB GMEM (0x9CC000 usable): prepend large 96x32-aligned bins so
+     * phone displays (1206x2622):
+     *   - 4 Bpp  (BGRA8 only):              1344x1312 = 6.73 MiB -> 1x2 = 2 tiles
+     *   - 8 Bpp  (BGRA8 + D32/RGBA8):       1248x896  = 8.53 MiB -> 1x3 = 3 tiles
+     *   - 12 Bpp (BGRA8 + RGBA16F memless): 1248x672  = 9.61 MiB -> 1x4 = 4 tiles (3x fewer than 960x512!)
+     * Small/medium render targets keep their exact existing smaller bins. */
+    static const uint32_t k_cand_w[26] = { 1344u, 1248u, 1152u, 1344u, 1152u,  960u,
+                                           1248u, 1248u, 1344u,
+                                            960u,  768u,  768u,  576u,  768u,  576u, 384u, 576u,
+                                            384u,  384u,  288u,  288u,  192u,  192u,  96u,  96u, 96u };
+    static const uint32_t k_cand_h[26] = { 1312u, 1312u, 1312u, 1024u, 1024u, 1024u,
+                                            896u,  672u,  608u,
+                                            512u,  512u,  384u,  512u,  256u,  384u, 512u, 256u,
+                                            256u,  128u,  256u,  128u,  128u,   64u,  96u,  64u, 32u };
 
     /* B6-3b (agy ruling D6a): min single-pixel byte count across all
      * GMEM-resident attachments (tu_pass.h min_cpp semantics). The candidate
@@ -3378,7 +3387,7 @@ nmv2_status_t nmv2_pm4_plan_gmem_pass(const nmv2_render_pass_desc_t *desc,
     uint32_t tmp_doff = 0u, tmp_dcpp = 0u;
     uint32_t tmp_soff = 0u, tmp_scpp = 0u;
 
-    for (uint32_t c = 0u; c < 17u; c++) {
+    for (uint32_t c = 0u; c < 26u; c++) {
         uint32_t tw = k_cand_w[c];
         uint32_t th = k_cand_h[c];
         /* B6-3b (agy ruling D6a): 64B pitch alignment filter — with min_cpp == 1
@@ -3401,6 +3410,11 @@ nmv2_status_t nmv2_pm4_plan_gmem_pass(const nmv2_render_pass_desc_t *desc,
         if (desc->render_height <= 64u && th > 64u) continue;
         if (desc->render_width <= 384u && tw > 384u) continue;
         if (desc->render_height <= 256u && th > 256u) continue;
+        const uint64_t rt_pixels = (uint64_t)desc->render_width * (uint64_t)desc->render_height;
+        if ((tw > 960u || th > 512u) && rt_pixels <= 1048576ULL) continue;
+        if (desc->render_width <= 960u && tw > 960u) continue;
+        if (desc->render_height <= 512u && th > 512u) continue;
+        if (desc->render_height <= 1024u && th > 1024u) continue;
 
         uint64_t pixels = (uint64_t)tw * (uint64_t)th;
         uint64_t off = 0u;
@@ -5445,8 +5459,12 @@ nmv2_status_t nmv2_pm4_emit_draw_with_cabi_state(nmv2_pm4_stream_t *stream, cons
     if (draw->memory_barrier_mask & NMV2_BARRIER_FB_FETCH) {
         st = emit_event7(stream, NMV2_EV_CCU_FLUSH_COLOR);
         if (st != NMV2_OK) return st;
-        st = emit_event7(stream, NMV2_EV_CACHE_CLEAN);
-        if (st != NMV2_OK) return st;
+        /* In GMEM mode, color writes live in CCU->GMEM (not UCHE); avoid full
+         * UCHE->DRAM writeback on every fb-fetch draw (only needed in SYSMEM). */
+        if (!cabi || cabi->rp_use_gmem == 0u) {
+            st = emit_event7(stream, NMV2_EV_CACHE_CLEAN);
+            if (st != NMV2_OK) return st;
+        }
         st = emit_event7(stream, NMV2_EV_CACHE_INVALIDATE7);
         if (st != NMV2_OK) return st;
         st = nmv2_pm4_emit_pkt7(stream, NMV2_CP_WAIT_FOR_IDLE, NULL, 0u);

@@ -65,8 +65,8 @@
 | **Phase 0b：M2 本机 Linux 交叉编译 + 原生 Compute 真机闭环** | `scripts/build-m2-linux.sh` (`clang-24` + `ld64.lld-24` + `sign_macho_4k.py`, 增量 ~15s) 产出 `liba830_ir3_static.a` + `a830-ir3-smoke` + `a830-compute-probe` + `A830DirectMetal.bundle`（0 Gallium/Vulkan/LLVM/Rust，`CTR_COUNT=0`，0 `@try`） | ✅ 真机实测通过 | K90 真机实测全通：`a830-compute-probe` **65,536/65,536** (1.76 ms 编译, 102.5 µs 执行)；`A830DirectMetal.bundle` 原生 iOS 26 MSL→AIR→NIR→ir3 **4096/4096**，100 次 `MTLCommandBuffer` 平均 **96.89 µs (min 82.12 µs)** |
 | **Phase 1：先换底盘 — `AnnibaleGPU` 无锁化 + UBWC 5.0 120 Hz A/B** | `05-a830-annibale-fastpath.patch`（`a830_fastpath=1 fb_pri=92`）：per-client `fClientLock` + per-slot `context_slot_mtx[16]` + 无锁 `MiniIOSurfaceDrawn`/`kMsmWaitFence`/`kMsmGemCpuPrep` + 单次 TLBI `adreno8_bo_unmap_release` + 非阻塞 HFI MSGQ + 预提交 touch-boost + 锁外 5s 统计 | ✅ 真机实测通过 | 同内核冷启 10 手势 120 Hz A/B：`tl: L` **34→0** (`-100%`)，`backboardd` submit 锁排队 P99 **807→0 µs**、submit 总耗时 P50 **1,029→19 µs**（54×）、64 次 flush 中位数 **1,045→79 µs**（13.2×），120 Hz P95 **32.64→24.08 ms (-26.2%)** / P99 **53.12→43.56 ms (-18.0%)** |
 | **Phase 2：Mesa 26.3.3 Gen8 加固 + 接入 Gen8 `air-to-nir`** | `patches/mesa/0001-mesa-26.3.3-darwin-a830-gen8.patch` 落地；引入零 Rust/零 `libLLVM` 纯 C++20 `nm_air` + `air-to-nir-gen8`（含 Errata #0~#6、Cubemap 净化 & fp32 `ddx/ddy`）+ Format-v3 原子落盘缓存（Darwin `CC_SHA256`）+ Gen8 64B Bindless UBO/SSBO 接入 `A830DirectMetal.bundle`（12 MiB `arm64e PAC00`, `CTR_COUNT=0`, 0 `@try`） | ✅ 真机实测通过 | K90 真机 iOS 26 实测全通：CS 冷编 **4.79 ms** → Format-v3 热缓存 **0.12 ms** (**40×**)；VS+FS（含 `half4` + `dfdx/dfdy` + `texture2d` + VPC 链接）冷编 **4.03 ms** → 热缓存 **0.18 ms**；Bindless Compute **4,096/4,096 位精确匹配**，连续 100 次 `MTLCommandBuffer` 平均 **73.01 µs (min 61.79 µs, max 79.33 µs)** |
-| **Phase 3：纯 C++20 `pm4-a830` 3D 管线 + `A830Direct` 零拷贝融合** | 剥离 Rust，将 `pm4-a830` 3D/GMEM/SYSMEM/Descriptors/YCbCr 接入 `inline_encoder.hpp` + SPSC 环 + UBWC 5.0（含 Errata #6 16-dw SSBO 门禁） | 🔧 立即开始 | K90 真机依次跑通 3D 三角形 → GMEM/SYSMEM 多 Pass → UBWC 5.0 RT 直出 → YCbCr `500..505` 零拷贝 |
-| **Phase 4：纯净 `A830DirectMetal.bundle` 接管 QuartzCore / RenderBox** | 补齐 `MTLRenderCommandEncoder` / `MTLBlitCommandEncoder` / `IOSurface` 生命周期；可选补齐 iPhoneOS SDK/TBD 实现 Debian 全本机交叉编 Bundle | ⏳ 待开始 | 120 Hz `SpringBoard`/`backboardd` P99 `< 8.33 ms`、`nm_gpubench` 全面压过 K90 旧 Gallium 栈 |
+| **Phase 3：纯 C++20 `pm4-a830` 3D 管线 + `A830Direct` 零拷贝融合** | 剥离 Rust，将 `pm4-a830` 3D/GMEM/SYSMEM/Descriptors/YCbCr 接入 `A830DirectMetal.bundle` + SPSC 环 + A2D UBWC 5.0（含 Errata #6 16-dw SSBO 门禁） | ✅ 真机实测通过 | K90 真机 `a830-metal-bundle-probe-arm64e` 全通（365 ms）：Compute 4096/4096、3D SYSMEM (`111.9 µs`)、3D GMEM 2×2 IB2 (`188.7 µs`)、2-Pass RTT+`dfdx/dfdy`、YCbCr 420v (`500`) 零拷贝、3D RT `1206×2622` → A2D UBWC 5.0 硬件压缩 (`902.8 µs`) |
+| **Phase 4：纯净 `A830DirectMetal.bundle` 跑通真实 Apple QuartzCore 120 Hz** | 补齐 QuartzCore/RenderBox Metal SPI、12 MiB GMEM 4-Tile (`1248×672`) + 单录 GMEM IB2 `UINT32_MAX` FB-Fetch 自重定位、`A830DirectService` `anyFeederInflight()` + DCVS（160→1100 MHz）、双半围栏 16 MiB Scratch/IB Arena 与主上下文单调 Fence | ✅ 真机实测通过 | K90 真机 iOS 26 `QuartzCore.framework` `CARenderer` (`1206×2622`, 180 帧) A/B 全胜旧 Gallium：`pixelMatch=9/9 (maxChanDiff=1)`，常态 `mean=3.05 ms` (`327.7 fps`, +UBWC5 **`2.83 ms / 353.2 fps`**) vs Gallium `3.18 ms`；高载 `mean=3.86 ms` (+UBWC5 **`2.98 ms / 335.9 fps, P99=3.57 ms`**) vs Gallium `6.85 ms` (`9/180` 掉拍)，`A830Direct` 全程 **`0/180` 跨拍**（**< 8.33 ms**） |
 
 #### Mesa 26.3.3 vs `Snapdragon8Elite-Hackintosh` 6 条 Gen8 Errata + Darwin 源码审计台账（2026-12-29 实查）
 
@@ -97,7 +97,7 @@
 | UBWC 5.0 GPU 编码 → DPU 12.0 双管直出 (`x=603`) | 线性直出（无硬件压缩） | **双管零错直出 + 平滑回退** | **49,856/49,856 tile 真实 GPU A2D UBWC 5.0 编码，VIG0/VIG1 `taken=1`, `ubwc_err=0/0`, `dpu_fsr=0`, 退出零回退拷贝恢复 SpringBoard** ✅ |
 | CPU 单次 draw / dispatch 录制耗时 | `annibalemetal` 同机基线 `SpringBoard` flush **668–982 µs** / `backboardd` flush **1,182 µs** (encode 2,795 µs) | **< 1.5 µs** | **Phase 2 原生 `A830DirectMetal.bundle`（全量 Gen8 `nm_air` + 64B Bindless + Format-v3 缓存）真机端到端 100 次 Compute `MTLCommandBuffer` 平均 73.01 µs / min 61.79 µs / max 79.33 µs**（快 9×–16× ✅；Host `-O3` 录制 6.89 ns/draw） |
 | 120 Hz 全屏单层显示功耗 | ~0.155 W (线性) | **~0.075 W (UBWC 5.0)** | _DPU UBWC 5.0 零错通路已闭环，待电源计 A/B 读数_ |
-| 120 Hz 桌面滑屏 P99 帧时 | 基线 10 手势 P95 `32.64 ms` / P99 `53.12 ms` (`83.7 fps`) | **< 8.33 ms** | Phase 1 仅换内核底盘 (`a830_fastpath=1`) 已降至 **P95 `24.08 ms` (-26.2%) / P99 `43.56 ms` (-18.0%) (`89.4 fps`)**；内核锁开销归零，剩余瓶颈已锁定为旧用户态 Gallium 录制（1–3.7 ms）与线性纹理带宽，由 Phase 2~4 纯净前端接管解决 |
+| 120 Hz 桌面滑屏 P99 帧时 | 基线 10 手势 P95 `32.64 ms` / P99 `53.12 ms` (`83.7 fps`)；真实 `QuartzCore` `1206×2622` 高载 `mean=6.85 ms / P99=8.56 ms` (`9/180` 跨拍) | **< 8.33 ms** | Phase 1 仅换内核底盘 (`a830_fastpath=1`) 已将 10 手势降至 **P95 `24.08 ms` (-26.2%) / P99 `43.56 ms` (-18.0%)**；**Phase 4 纯净 `A830DirectMetal.bundle` 实跑 iOS 26 `QuartzCore` `1206×2622` 达 `mean=2.83–3.05 ms`（1100 MHz 峰值 `2.30 ms / P99=2.52 ms`）、高载 `2.98–3.86 ms / P99=3.57–5.07 ms`，全程 `0/180` 跨拍 (`< 8.33 ms`) ✅**（整机 SpringBoard 动态注入接管待下一步联调） |
 | `nm_gpubench` 综合吞吐 | _待采_ | **全面领先** | _待 M4 实测_ |
 
 ### 2026-12-29 Stage 2 真机实测明细（`a830_llcc=1 a830_direct=1 adreno8_preempt=1`）
@@ -178,3 +178,36 @@
 | Apple iOS 26 MSL Compute (`a830_metal_fma`, `wave=64`) | **4.79 ms** | **0.12 ms** (**40×**) | Gen8 64B Bindless UBO/SSBO + Errata #0~#6 门禁全通；**4,096/4,096 位精确匹配 (`dst[0]=0xa8300300`)** |
 | Apple iOS 26 MSL Graphics VS+FS (`half4` + `dfdx/dfdy` + `texture2d` + `sampler`) | **4.03 ms** | **0.18 ms** (**22×**) | Errata #5 fp16 导数扩 fp32 + `nm_air_link_vs_fs()` VPC 链接 + 128B 对齐 VS/FS ISA BO 上传全通 |
 | 连续 100 次 `MTLCommandBuffer` 零 Syscall Bindless Compute 提交 | — | — | **mean 73.01 µs · min 61.79 µs · max 79.33 µs**（较 M2 原型 `96.89 µs` 再提速 25%，总运行 329 ms exit 0） |
+
+### 2026-12-30 Phase 3（纯 C/C++20 `pm4-a830` 3D/GMEM-IB2/YCbCr/UBWC5）& Phase 4（真实 Apple `QuartzCore` 120 Hz）K90 真机实测
+
+> 全栈在本机 Debian 13 交叉编译与 4K 签名（`A830DirectMetal.bundle` 12 MiB `arm64e PAC00`，0 Gallium / 0 Vulkan / 0 `libLLVM` / 0 Rust / 0 `@try` / `CTR_COUNT=0`），在升级后的 `A830DirectService` DCVS 内核（`payload_phase4_dcvs.bin`，`anyFeederInflight()` 活跃让出 + Adreno 830 DCVS `160→1100 MHz`）上冷启复验全通。
+
+#### Phase 3 全套 3D / GMEM / YCbCr / UBWC 5.0 回归（`a830-metal-bundle-probe-arm64e`，365 ms exit 0）
+| 实测项 | 实机耗时 | 硬件验证结论 |
+| --- | ---: | --- |
+| Bindless Compute (`4,096` 元素 + 100 次提交) | 单次 `91.08 µs`（min `42.21 µs`） | `mismatches=0/4096 (dst[0]=0xa8300300)` **PASS** |
+| 3D Triangle SYSMEM (`256×256`) | `111.92 µs` | `bg=204,51,26,255 fg=32,64,255,255` **PASS** |
+| 3D Triangle GMEM (`1024×640`, 2×2-tile IB2) | `188.71 µs` | `bg=204,51,26,255 fg=32,64,255,255 tile11=64,255,32,255` **PASS** |
+| 2-Pass GMEM Render-to-Texture + `dfdx/dfdy` | — | `px(BGRA)=64,128,128,255` **PASS** |
+| YCbCr 420v (`500`) 2-Plane 零拷贝 IOSurface | — | `px(BGRA)=128,128,200,255` **PASS** |
+| 3D RT (`1206×2622`) → A2D UBWC 5.0 硬件压缩 | `902.79 µs` | `ok=1, linBGRA=128,191,64,255` **PASS** |
+
+#### Phase 4 真实 Apple iOS 26 `QuartzCore.framework` `CARenderer` 120 Hz A/B（`bench/quartzcore_120hz_probe_ios.mm`）
+> **场景**：直接驱动 iOS 26 原生 `QuartzCore` `CARenderer` + `CALayer` 合成树（24 个圆角图标 + 3 层半透明毛玻璃卡片 + `CAGradientLayer` + `CAShapeLayer`，K90 原生 `1206×2622` 屏分辨率，`107 draws/pass`，`c0=BGRA8` + `c1=RGBA16Float memoryless` 共 12 Bpp + FB-Fetch），每组 60 帧预热 + 180 帧实测，并逐点核对 9 个采样像素 BGRA 保真度。
+
+| 实测批次 | 后端栈 | 首帧耗时 | 平均帧时 (CPU / GPU) | 帧率 | P50 / P95 / P99 / Max | 跨拍 (`>8.33 ms`) | 像素保真 |
+| --- | --- | ---: | ---: | ---: | ---: | :---: | :---: |
+| **Run 1（常态）** | `AnnibaleMetal (Gallium)` | `93.16 ms` | `3.18 ms` (`1.02 / 2.16`) | `314.2 fps` | `3.10 / 3.68 / 3.94 / 5.00 ms` | `0/180` | 基准 |
+| **Run 1（常态）** | **`A830DirectMetal`** | **`39.31 ms`** | **`3.05 ms` (`0.67 / 2.39`)** | **`327.7 fps`** | `3.03 / 3.79 / 3.88 / 4.30 ms` | **`0/180`** | **`9/9 (Δ<=1)`** |
+| **Run 1（常态）** | **`A830Direct+UBWC5`** | **`15.85 ms`** | **`2.83 ms` (`0.72 / 2.11`)** | **`353.2 fps`** | **`2.75 / 3.09 / 3.95 / 4.92 ms`** | **`0/180`** | **`9/9 (Δ<=1)`** |
+| **Run 2（高载/稳态）** | `AnnibaleMetal (Gallium)` | `90.25 ms` | `6.85 ms` (`2.29 / 4.56`) | `145.9 fps` | `6.54 / 8.33 / 8.56 / 9.11 ms` | `9/180` | 基准 |
+| **Run 2（高载/稳态）** | **`A830DirectMetal`** | **`48.82 ms`** | **`3.86 ms` (`0.97 / 2.89`)** | **`259.0 fps`** | `3.78 / 4.76 / 5.07 / 5.16 ms` | **`0/180`** | **`9/9 (Δ<=1)`** |
+| **Run 2（高载/稳态）** | **`A830Direct+UBWC5`** | **`16.11 ms`** | **`2.98 ms` (`0.79 / 2.19`)** | **`335.9 fps`** | **`2.84 / 3.53 / 3.57 / 4.00 ms`** | **`0/180`** | **`9/9 (Δ<=1)`** |
+| **峰值频率（1100 MHz）** | **`A830DirectMetal`** | **`11.77 ms`** | **`2.30 ms` (`0.78 / 1.52`)** | **`435.1 fps`** | **`2.29 / — / 2.52 / 2.55 ms`** | **`0/180`** | **`9/9 (Δ<=1)`** |
+
+**Phase 4 关键实机工程突破**：
+1. **12 MiB GMEM 4-Tile 原生布局 (`nmv2_pm4_encoder.c`)**：为 `rt_pixels > 1,048,576` 引入 Adreno 830 `96×32` 对齐大块表，真实 QuartzCore `1206×2622` 12 Bpp (`BGRA8` + `RGBA16F memoryless`) 由 `960×512`（12 tile）收敛至 **`1248×672`（`9.61 MiB <= 10.27 MiB`，1×4 共 4 tile）**；同时在 GMEM 模式的 `NMV2_BARRIER_FB_FETCH` 中跳过多余的 UCHE→DRAM `EV_CACHE_CLEAN`。
+2. **单录 GMEM IB2 + FB-Fetch 自重定位 (`pm4_a830_cabi.cpp` & `A830DirectMetal.mm`)**：对含 framebuffer fetch 与 subpass scissor（`<= 16` tiles）的 Pass 启用单录 GMEM IB2，通过 `segment_index = UINT32_MAX` 自重定位补丁直写 IB2 内 fb-fetch 描述符 VA，使实机 `segs/p` 从 `8.00 → 1.00`，`ib1` 从 `277,817 dw → 845 dw`（**329× 瘦身**），`pm4` CPU 编码从 `4,946 µs → 344–385 µs`（**13× 提速**，A/B 实测完胜 4-tile 内联裁剪方案 1.89×）。
+3. **内核 DCVS 闭环与 Feeder 活跃让出 (`A830DirectService.cpp`)**：`a830_feeder_thread` 在 `anyFeederInflight()` 期间保持活跃让出（消灭 50 ms 睡眠停顿），并按 19.2 MHz AO 刻度回写 `adreno8_retired_total` 与触发 `annibale_gpu_speed_tick_now()`，使 Adreno 830 GX 频率随负载平滑拉升至 `832–1100 MHz`。
+4. **主上下文单调 Fence 与双半围栏 16 MiB Arena (`A830DirectMetal.mm`)**：`A830DirectMetalDevice` 维护跨队列单调 `_primaryNextFence` 并与 `_stat->done_fence + 1` 取极大值，根除多队列复用主上下文时的 fence 回绕别名（彻底消除 `A830Direct+UBWC5` 的 68–168 ms 队列积压排空尖峰）；双半围栏 16 MiB Scratch/IB Arena + per-encoder 256 KiB 无锁切片使 `commit=0 µs`、`ibCopy=11–14 µs`。

@@ -339,6 +339,7 @@ public:
         batchFlags_ = allowGmem ? NM_BATCH_FLAG_ALLOW_GMEM_BINNING : 0u;
         passId_    = 0u;
         inPass_    = false;
+        rpPayloadOff_ = UINT32_MAX;
         commands_.clear();
         payload_.clear();
     }
@@ -355,7 +356,14 @@ public:
         rec.payload_offset = appendPayload(&rp, sizeof(rp));
         rec.payload_bytes  = sizeof(rp);
         rec.inline_args[2] = beginFlags;
+        rpPayloadOff_      = rec.payload_offset;
         commands_.push_back(rec);
+    }
+
+    void updateRenderPassBegin(const NmRenderPassBeginPayload &rp) {
+        if (rpPayloadOff_ != UINT32_MAX && rpPayloadOff_ + sizeof(rp) <= payload_.size()) {
+            std::memcpy(payload_.data() + rpPayloadOff_, &rp, sizeof(rp));
+        }
     }
 
     void endRenderPass() {
@@ -433,15 +441,97 @@ public:
         commands_.push_back(rec);
     }
 
-    void setCullAndFrontFace(uint32_t cullMode, bool frontCw) {
+    void setCullAndFrontFace(uint32_t cullMode, bool frontCw,
+                             float depthBias = 0.0f, float slopeScale = 0.0f, float clamp = 0.0f,
+                             bool depthClamp = false, bool vpXformDisable = false,
+                             bool applyBiasAndClip = false) {
+        uint32_t biasU = 0u, slopeU = 0u, clampU = 0u;
+        std::memcpy(&biasU,  &depthBias,  4u);
+        std::memcpy(&slopeU, &slopeScale, 4u);
+        std::memcpy(&clampU, &clamp,      4u);
         uint64_t flags = NM_DEPTH_BIAS_FLAG_HAS_CULL_STATE |
                          (static_cast<uint64_t>(cullMode & NM_DEPTH_BIAS_CULL_MASK) << NM_DEPTH_BIAS_CULL_SHIFT) |
                          (frontCw ? static_cast<uint64_t>(NM_DEPTH_BIAS_FLAG_FRONT_CW) : 0ULL);
+        if (applyBiasAndClip) {
+            if (depthBias != 0.0f || slopeScale != 0.0f) flags |= NM_DEPTH_BIAS_FLAG_POLY_OFFSET_EN;
+            flags |= NM_DEPTH_BIAS_FLAG_APPLY_CLIP_MODE;
+            if (vpXformDisable) flags |= NM_DEPTH_BIAS_FLAG_VP_XFORM_DISABLE;
+        }
         NmCommandRecord rec{};
         rec.opcode         = NM_CMD_SET_DEPTH_BIAS;
         rec.flags          = inPass_ ? NM_CMD_FLAG_IN_UNSPLITTABLE_PASS : 0u;
         rec.pass_id        = passId_;
+        rec.inline_args[0] = static_cast<uint64_t>(biasU) | (static_cast<uint64_t>(slopeU) << 32u);
+        rec.inline_args[1] = static_cast<uint64_t>(clampU) | (static_cast<uint64_t>(depthClamp ? 1u : 0u) << 32u);
         rec.inline_args[2] = flags;
+        commands_.push_back(rec);
+    }
+
+    void blitFillBuffer(uint64_t dstVa, uint64_t sizeBytes, uint8_t value) {
+        const uint32_t fillDw = static_cast<uint32_t>(value) * 0x01010101u;
+        NmCommandRecord rec{};
+        rec.opcode         = NM_CMD_BLIT_FILL_BUFFER;
+        rec.flags          = NM_CMD_FLAG_SAFE_SPLIT_POINT;
+        rec.inline_args[0] = dstVa;
+        rec.inline_args[1] = sizeBytes;
+        rec.inline_args[2] = fillDw;
+        commands_.push_back(rec);
+    }
+
+    void blitCopyBuffer(uint64_t srcVa, uint64_t dstVa, uint64_t sizeBytes) {
+        NmCommandRecord rec{};
+        rec.opcode         = NM_CMD_BLIT_COPY_BUFFER;
+        rec.flags          = NM_CMD_FLAG_SAFE_SPLIT_POINT;
+        rec.inline_args[0] = srcVa;
+        rec.inline_args[1] = dstVa;
+        rec.inline_args[2] = sizeBytes;
+        commands_.push_back(rec);
+    }
+
+    void blitCopyTexture(uint64_t srcVa, uint64_t dstVa,
+                         uint32_t width, uint32_t height,
+                         uint32_t srcStride, uint32_t dstStride,
+                         uint16_t srcFmt, uint16_t dstFmt,
+                         uint16_t srcLayout = NM_LAYOUT_LINEAR,
+                         uint16_t dstLayout = NM_LAYOUT_LINEAR) {
+        NmCommandRecord rec{};
+        rec.opcode         = NM_CMD_BLIT_COPY_TEXTURE;
+        rec.flags          = NM_CMD_FLAG_SAFE_SPLIT_POINT;
+        rec.inline_args[0] = srcVa;
+        rec.inline_args[1] = dstVa;
+        rec.inline_args[2] = static_cast<uint64_t>(width) | (static_cast<uint64_t>(height) << 32u);
+        rec.inline_args[3] = static_cast<uint64_t>(srcStride) | (static_cast<uint64_t>(dstStride) << 32u);
+        rec.inline_args[4] = static_cast<uint64_t>(srcFmt) |
+                             (static_cast<uint64_t>(dstFmt) << 16u) |
+                             (static_cast<uint64_t>(srcLayout) << 32u) |
+                             (static_cast<uint64_t>(dstLayout) << 48u);
+        commands_.push_back(rec);
+    }
+
+    void blitCopyBufferToTexture(const NmBufferTextureCopyPayload &p) {
+        NmCommandRecord rec{};
+        rec.opcode         = NM_CMD_BLIT_COPY_BUFFER_TO_TEXTURE;
+        rec.flags          = NM_CMD_FLAG_SAFE_SPLIT_POINT;
+        rec.payload_offset = appendPayload(&p, sizeof(p));
+        rec.payload_bytes  = sizeof(p);
+        commands_.push_back(rec);
+    }
+
+    void blitCopyTextureToBuffer(const NmBufferTextureCopyPayload &p) {
+        NmCommandRecord rec{};
+        rec.opcode         = NM_CMD_BLIT_COPY_TEXTURE_TO_BUFFER;
+        rec.flags          = NM_CMD_FLAG_SAFE_SPLIT_POINT;
+        rec.payload_offset = appendPayload(&p, sizeof(p));
+        rec.payload_bytes  = sizeof(p);
+        commands_.push_back(rec);
+    }
+
+    void blitGenerateMipmaps(const NmMipmapGenPayload &p) {
+        NmCommandRecord rec{};
+        rec.opcode         = NM_CMD_BLIT_GENERATE_MIPMAPS;
+        rec.flags          = NM_CMD_FLAG_SAFE_SPLIT_POINT;
+        rec.payload_offset = appendPayload(&p, sizeof(p));
+        rec.payload_bytes  = sizeof(p);
         commands_.push_back(rec);
     }
 
@@ -580,25 +670,29 @@ private:
         return static_cast<uint32_t>(alignedOff);
     }
 
-    uint64_t                     asGen_      = 1ULL;
-    uint64_t                     batchId_    = 1ULL;
-    uint32_t                     batchFlags_ = NM_BATCH_FLAG_ALLOW_GMEM_BINNING;
-    uint32_t                     passId_     = 0u;
-    bool                         inPass_     = false;
+    uint64_t                     asGen_        = 1ULL;
+    uint64_t                     batchId_      = 1ULL;
+    uint32_t                     batchFlags_   = NM_BATCH_FLAG_ALLOW_GMEM_BINNING;
+    uint32_t                     passId_       = 0u;
+    bool                         inPass_       = false;
+    uint32_t                     rpPayloadOff_ = UINT32_MAX;
     std::vector<NmCommandRecord> commands_;
     std::vector<uint8_t>         payload_;
 };
 
 // Patch all NmPm4Ib2Patch records inside an emitted IB1 word buffer after uploading
 // `res.ib2_words` to `ib2BaseIova`.
+// Note: `p.ib1_word_offset` is segment-local (0-based within `p.segment_index`).
 inline void patchPm4Ib2Addresses(uint32_t *ib1Words,
                                  uint32_t ib1WordCount,
                                  const NmPm4Ib2Patch *patches,
                                  uint32_t patchCount,
-                                 uint64_t ib2BaseIova) {
+                                 uint64_t ib2BaseIova,
+                                 uint32_t segmentIndex = 0u) {
     if (!ib1Words || !patches || patchCount == 0u || ib2BaseIova == 0ULL) return;
     for (uint32_t i = 0u; i < patchCount; ++i) {
         const auto &p = patches[i];
+        if (p.segment_index != segmentIndex) continue;
         if (p.ib1_word_offset + 1u < ib1WordCount) {
             const uint64_t target = ib2BaseIova + static_cast<uint64_t>(p.ib2_word_offset) * 4ULL;
             ib1Words[p.ib1_word_offset + 0u] = static_cast<uint32_t>(target & 0xFFFFFFFFULL);

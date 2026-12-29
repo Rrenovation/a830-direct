@@ -61,10 +61,13 @@ bool     annibale_gpu_mapped(void);
 bool     annibale_gpu_unmap(uint64_t address, uint64_t size);
 void     annibale_gpu_to_memory(void *start, uint64_t size);
 void     annibale_gpu_speed(uint32_t *mhz, uint32_t *changes);
+bool     annibale_gpu_speed_needs_work(void);
+void     annibale_gpu_speed_tick_now(void);
 void     AnnibaleGPULock(void);
 void     AnnibaleGPUUnlock(void);
 extern bool adreno8_gpu8_preempt;
 extern bool adreno8_gpu_coherent;
+extern uint64_t adreno8_retired_total;
 
 vm_map_address_t phystokv_range(uint64_t pa, vm_size_t *max_len);
 
@@ -165,6 +168,7 @@ struct FeederSlot {
     bool                        isCompositor  = false;
     bool                        hasStashed    = false;
     uint32_t                    lastHwTs      = 0u;
+    uint64_t                    busySinceNs   = 0ULL;
     A830SubmitRing             *submitRing    = nullptr;
     volatile A830HwTimestamps  *hwTs          = nullptr;
     A830StatPage               *statPage      = nullptr;
@@ -202,6 +206,16 @@ static bool anyFeederWorkPending() {
     return false;
 }
 
+static bool anyFeederInflight() {
+    for (uint32_t i = 0; i < kMaxFeederSlots; ++i) {
+        if (__atomic_load_n(&gFeederSlots[i].active, __ATOMIC_ACQUIRE) == 0u) continue;
+        for (uint32_t k = 0; k < 16u; ++k) {
+            if (gFeederSlots[i].inflight[k].active) return true;
+        }
+    }
+    return false;
+}
+
 static void broadcastFeederState(uint32_t state) {
     for (uint32_t i = 0; i < kMaxFeederSlots; ++i) {
         if (__atomic_load_n(&gFeederSlots[i].active, __ATOMIC_ACQUIRE) == 0u) continue;
@@ -211,22 +225,34 @@ static void broadcastFeederState(uint32_t state) {
     }
 }
 
-static bool retireFeederSlot(FeederSlot &st, uint64_t aoTs, uint32_t freqMhz, bool updateAo) {
+static bool retireFeederSlot(FeederSlot &st, uint64_t curNs, uint64_t aoTs, uint32_t freqMhz, bool updateAo) {
     if (!st.hwTs || !st.statPage) return false;
     const uint32_t eop = __atomic_load_n(&st.hwTs->eop_ts, __ATOMIC_ACQUIRE);
     uint64_t best = st.statPage->done_fence;
+    bool stillInflight = false;
     for (uint32_t k = 0; k < 16u; ++k) {
-        if (st.inflight[k].active && !k90TsBefore(eop, st.inflight[k].hwTs)) {
+        if (!st.inflight[k].active) continue;
+        if (!k90TsBefore(eop, st.inflight[k].hwTs)) {
             if (st.inflight[k].fenceSeq > best) {
                 best = st.inflight[k].fenceSeq;
             }
             st.inflight[k].active = false;
+        } else {
+            stillInflight = true;
         }
     }
     bool retired = false;
     if (best != st.statPage->done_fence) {
         __atomic_store_n(&st.statPage->done_fence, best, __ATOMIC_RELEASE);
         retired = true;
+    }
+    if (st.busySinceNs != 0ULL && (!stillInflight || retired || (curNs > st.busySinceNs && (curNs - st.busySinceNs) >= 1000000ULL))) {
+        if (curNs > st.busySinceNs) {
+            uint64_t deltaNs = curNs - st.busySinceNs;
+            if (deltaNs > 100000000ULL) deltaNs = 100000000ULL;
+            __atomic_fetch_add(&adreno8_retired_total, (deltaNs * 192ULL) / 10000ULL, __ATOMIC_RELAXED);
+        }
+        st.busySinceNs = stillInflight ? curNs : 0ULL;
     }
     if (updateAo || retired) {
         __atomic_store_n(&st.statPage->gpu_ao_ts, aoTs, __ATOMIC_RELAXED);
@@ -296,6 +322,9 @@ static void drainFeederSlot(uint32_t slotIdx, uint32_t &doorbellMask, uint32_t &
 
         st.hasStashed = false;
         st.lastHwTs   = hwTs;
+        if (st.busySinceNs == 0ULL) {
+            st.busySinceNs = nowNs();
+        }
         InflightPair &rec = st.inflight[hwTs & 15u];
         rec.hwTs     = hwTs;
         rec.fenceSeq = s.fence_seq;
@@ -316,6 +345,7 @@ static void a830_feeder_thread(void *, wait_result_t) {
     bool sleeping = false;
     uint32_t freqCache = 0u;
     uint64_t lastFreqReadNs = 0ULL;
+    uint64_t lastSpeedTickNs = 0ULL;
     uint64_t aoCache = 0ULL;
     uint64_t lastAoReadNs = 0ULL;
 
@@ -351,8 +381,19 @@ static void a830_feeder_thread(void *, wait_result_t) {
             }
             for (uint32_t i = 0; i < kMaxFeederSlots; ++i) {
                 if (__atomic_load_n(&gFeederSlots[i].active, __ATOMIC_ACQUIRE) != 0u) {
-                    (void)retireFeederSlot(gFeederSlots[i], aoCache, freqCache, refreshAo);
+                    (void)retireFeederSlot(gFeederSlots[i], curNs, aoCache, freqCache, refreshAo);
                 }
+            }
+            // Drive K90 Adreno 830 DCVS when A830DirectService is actively busy and drained between frames
+            if (!anyFeederInflight() && (curNs >= lastActivityNs && (curNs - lastActivityNs) < 250000000ULL) &&
+                (curNs - lastSpeedTickNs >= 20000000ULL) && annibale_gpu_speed_needs_work()) {
+                AnnibaleGPULock();
+                annibale_gpu_speed_tick_now();
+                AnnibaleGPUUnlock();
+                lastSpeedTickNs = curNs;
+                uint32_t changes = 0u;
+                annibale_gpu_speed(&freqCache, &changes);
+                lastFreqReadNs = curNs;
             }
         }
 
@@ -382,8 +423,10 @@ static void a830_feeder_thread(void *, wait_result_t) {
             continue;
         }
 
-        if (anyActive && (deferred != 0u || (curNs >= lastActivityNs && (curNs - lastActivityNs) < gAdaptivePollNs))) {
-            // Inside active zero-syscall window: ultra-low-latency yield (~sub-microsecond pickup)
+        if (anyActive && (deferred != 0u || anyFeederInflight() ||
+                          (curNs >= lastActivityNs && (curNs - lastActivityNs) < gAdaptivePollNs))) {
+            // Inside active zero-syscall window or while GPU fences are still retiring:
+            // ultra-low-latency yield (~sub-microsecond pickup & retirement, never 50ms sleep!)
             __asm__ volatile("yield" ::: "memory");
             continue;
         }

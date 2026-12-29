@@ -352,6 +352,16 @@ cp metal/bundle/Info.plist "$OUT_DIR/A830DirectMetal.bundle/Info.plist"
   -framework Foundation -framework CoreFoundation -framework Metal -framework IOSurface \
   -o "$OUT_DIR/a830-metal-bundle-probe-arm64e"
 
+# 5) Phase 4 Real Apple QuartzCore 120Hz A/B Probe (arm64e)
+"$IOS_CXX" "${IOS_BASE_FLAGS[@]}" \
+  -x objective-c++ -fobjc-arc -std=c++20 -O2 -Wall -Wextra -Werror \
+  -c bench/quartzcore_120hz_probe_ios.mm -o "$OUT_DIR/quartzcore_120hz_probe_ios.o"
+"$IOS_CXX" "${IOS_LINK_FLAGS[@]}" \
+  -fobjc-arc \
+  "$OUT_DIR/quartzcore_120hz_probe_ios.o" \
+  -framework Foundation -framework CoreFoundation -framework CoreGraphics -framework QuartzCore -framework Metal -framework IOSurface \
+  -o "$OUT_DIR/a830-quartzcore-120hz-probe-arm64e"
+
 rm -f "$OUT_DIR"/*.o
 
 echo "==> [4/5] Applying 4 KiB ad-hoc Mach-O code signatures & GPU-002 hard gates..."
@@ -364,7 +374,8 @@ for BIN in \
   "$OUT_DIR/a830-ir3-smoke-arm64e" \
   "$OUT_DIR/a830-compute-probe-arm64e" \
   "$OUT_DIR/A830DirectMetal.bundle/A830DirectMetal" \
-  "$OUT_DIR/a830-metal-bundle-probe-arm64e"; do
+  "$OUT_DIR/a830-metal-bundle-probe-arm64e" \
+  "$OUT_DIR/a830-quartzcore-120hz-probe-arm64e"; do
   if [ "$BIN" = "$OUT_DIR/A830DirectMetal.bundle/A830DirectMetal" ]; then
     python3 "$SIGN" --cdhash --identifier "com.a830direct.metal" \
       --info-plist "$OUT_DIR/A830DirectMetal.bundle/Info.plist" "$BIN"

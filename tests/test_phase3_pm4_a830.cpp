@@ -230,6 +230,106 @@ void test_a2d_linear_to_ubwc5_emitter() {
     std::printf("  [PASS] test_a2d_linear_to_ubwc5_emitter (exact 55 dw silicon-verified A2D UBWC5)\n");
 }
 
+void test_k90_1206x2622_4tile_gmem_ib2_fbfetch() {
+    // Regression test for REDMI K90 1206x2622 QuartzCore render pass:
+    //   - c0: BGRA8 (4 Bpp, Shared) + c1: RGBA16F (8 Bpp, Memoryless) = 12 Bpp -> 1248x672 (1x4 = 4 tiles)
+    //   - Subpass scissor + GMEM framebuffer fetch -> single-record IB2 + UINT32_MAX IB2 self-patches!
+    nm_pm4_a830_reset_pass_emit_stats();
+    const uint32_t rtW = 1206u, rtH = 2622u, stride = 4864u;
+    a830::pm4::A830Pm4BatchBuilder b;
+    b.reset(1ULL, 300ULL, true);
+
+    NmRenderPassBeginPayload rp{};
+    rp.color_count            = 2u;
+    rp.render_width           = rtW;
+    rp.render_height          = rtH;
+    rp.sample_count           = 1u;
+    rp.render_mode            = NM_RENDER_MODE_GMEM;
+    rp.colors[0].va           = 0x83000000ULL;
+    rp.colors[0].size_bytes   = static_cast<uint64_t>(stride) * ((rtH + 3u) & ~3u);
+    rp.colors[0].width        = rtW;
+    rp.colors[0].height       = rtH;
+    rp.colors[0].stride_bytes = stride;
+    rp.colors[0].pixel_format = NM_FMT_BGRA8_UNORM;
+    rp.colors[0].layout       = NM_LAYOUT_LINEAR;
+    rp.colors[0].load_action  = NM_LOAD_ACTION_LOAD;
+    rp.colors[0].store_action = NM_STORE_ACTION_STORE;
+    rp.colors[0].sample_count = 1u;
+    rp.colors[1].va           = 0ULL;
+    rp.colors[1].width        = rtW;
+    rp.colors[1].height       = rtH;
+    rp.colors[1].pixel_format = NM_FMT_RGBA16_FLOAT;
+    rp.colors[1].layout       = NM_LAYOUT_LINEAR;
+    rp.colors[1].load_action  = NM_LOAD_ACTION_DONT_CARE;
+    rp.colors[1].store_action = NM_STORE_ACTION_DONT_CARE;
+    rp.colors[1].sample_count = 1u;
+    rp.colors[1].flags        = NM_ATT_FLAG_MEMORYLESS;
+
+    NmAirReflection vs{}, fs{};
+    vs.instrlen_blocks = 1u; vs.constlen_vec4s = 4u; vs.full_reg_footprint = 4u; vs.branchstack = 2u;
+    vs.vs_vertex_id_regid = 0u; vs.vs_instance_id_regid = NM_AIR_INVALID_REGID; vs.vs_pos_regid = 0u;
+    fs.instrlen_blocks = 1u; fs.constlen_vec4s = 4u; fs.full_reg_footprint = 4u; fs.branchstack = 2u;
+    fs.fs_mrt_regid[0] = 0u; fs.fs_mrt_regid[1] = 4u;
+    fs.fs_mrt_written_mask = 3u; fs.fb_fetch_mask = 1u;
+    fs.fs_depth_regid = NM_AIR_INVALID_REGID; fs.fs_smask_out_regid = NM_AIR_INVALID_REGID;
+    fs.fs_face_regid = NM_AIR_INVALID_REGID; fs.fs_sample_id_regid = NM_AIR_INVALID_REGID;
+    fs.fs_sample_mask_in_regid = NM_AIR_INVALID_REGID; fs.fs_coord_xy_regid = NM_AIR_INVALID_REGID;
+    fs.fs_coord_zw_regid = NM_AIR_INVALID_REGID; fs.fs_stencilref_regid = NM_AIR_INVALID_REGID;
+    for (int i = 0; i < 7; ++i) fs.fs_ij_regid[i] = NM_AIR_INVALID_REGID;
+
+    NmAirVsFsLinkage link{};
+    link.stride_in_vpc = 4u; link.pos_loc = 0u;
+    link.psize_loc = link.layer_loc = link.viewport_loc = link.primid_loc = link.viewid_loc = 0xFFu;
+    link.clip_dist_03_loc = link.clip_dist_47_loc = 0xFFu;
+    link.vs_out_count = link.sp_out_reg_count = link.sp_vpc_dst_count = 1u;
+    link.vs_out_reg[0] = (0u) | (0xFu << 8); link.vs_vpc_dst[0] = 0u;
+
+    NmRenderPipelineMrtState mrts[2]{};
+    mrts[0].pixel_format = NM_FMT_BGRA8_UNORM; mrts[0].color_write_mask = 0xFu; mrts[0].ps_output_regid = 0u;
+    mrts[1].pixel_format = NM_FMT_RGBA16_FLOAT; mrts[1].color_write_mask = 0xFu; mrts[1].ps_output_regid = 4u;
+    auto pipe = a830::pm4::buildNmRenderPipelineBundle(
+        0x84000000ULL, vs, 0x84001000ULL, &fs, &link, 1u, 2u, mrts);
+
+    NmViewportScissorPayload vp{};
+    vp.width = static_cast<float>(rtW); vp.height = static_cast<float>(rtH);
+    vp.znear = 0.0f; vp.zfar = 1.0f;
+    vp.scissor_x = 100u; vp.scissor_y = 200u; vp.scissor_w = 230u; vp.scissor_h = 230u;
+    vp.viewport_count = 1u;
+
+    b.beginRenderPass(rp);
+    b.bindRenderPipeline(pipe);
+    b.setViewportScissor(vp);
+    b.drawPrimitives(NM_PRIM_TRIANGLE_LIST, 0u, 3u, 1u, 0u);
+    b.drawPrimitives(NM_PRIM_TRIANGLE_LIST, 0u, 3u, 1u, 0u);
+    b.endRenderPass();
+
+    std::vector<uint8_t> batchBytes;
+    b.build(batchBytes, false);
+
+    NmPm4EmitConfig cfg{};
+    cfg.max_dwords_per_ib  = 262144u;
+    cfg.max_bo_refs_per_ib = 512u;
+    cfg.max_relocs_per_ib  = 512u;
+    cfg.max_segments       = 16u;
+    cfg.chip_id            = NM_ADRENO830_CHIP_ID;
+    cfg.flags              = NM_PM4_EMIT_FLAG_GMEM_IB2 | NM_PM4_EMIT_FLAG_NO_RELOC_TABLES;
+
+    NmPm4SegmentedResult res{};
+    assert(nm_pm4_a830_emit_batch_inprocess_borrowed(batchBytes.data(), batchBytes.size(), 1ULL, &cfg, &res) == NM_EMIT_OK);
+    assert(res.segment_count == 1u);
+    assert(res.ib2_word_count > 128u);
+    uint32_t ib1TilePatches = 0u, ib2SelfPatches = 0u;
+    for (uint32_t i = 0u; i < res.ib2_patch_count; ++i) {
+        if (res.ib2_patches[i].segment_index == UINT32_MAX) ib2SelfPatches++;
+        else ib1TilePatches++;
+    }
+    assert(ib1TilePatches == 4u);  // 1248x672 -> 1x4 = 4 tiles on 1206x2622!
+    assert(ib2SelfPatches == 4u);  // 2 draws x (base + load) fb-fetch self-patches in IB2!
+    nm_pm4_a830_release_borrowed();
+    std::printf("  [PASS] test_k90_1206x2622_4tile_gmem_ib2_fbfetch (1 seg, ib1=%u dw, ib2=%u dw, tilePatches=%u, fbSelfPatches=%u)\n",
+                res.word_count, res.ib2_word_count, ib1TilePatches, ib2SelfPatches);
+}
+
 } // namespace
 
 int main() {
@@ -237,6 +337,7 @@ int main() {
     test_descriptors_ssbo_ubo_ycbcr();
     test_3d_sysmem_and_gmem_batch_emit();
     test_a2d_linear_to_ubwc5_emitter();
+    test_k90_1206x2622_4tile_gmem_ib2_fbfetch();
     std::printf("ALL PHASE 3 PM4-A830 HOST TESTS PASSED!\n");
     return 0;
 }
