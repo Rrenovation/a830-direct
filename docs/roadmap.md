@@ -29,7 +29,7 @@
 | Gen8 专用 PM4 编码 / 12MiB GMEM 分块 / CCHE / UBWC 5.0 | `metal/pm4/pm4_a830.hpp` | ✅ 宿主通过 | `test_m2_pm4_and_epoch` (奇偶校验、CCHE 屏障、K90 1×2 分块、UBWC 5.0、PSO 勘误) |
 | Epoch 批量延迟回收池（零热路径 ARC） | `metal/runtime/epoch_pool.hpp` | ✅ 宿主通过 | `test_epoch_reclaim_pool` (ASan/UBSan 回绕与批量回收) |
 | Inline Render / Compute Encoder & Zero-Syscall Queue | `metal/runtime/inline_encoder.hpp` | ✅ 宿主通过 | `test_m2_inline_encoder` (K90 1×2 GMEM、CCHE 自动屏障、端到端 SPSC→HWSCHED 闭环) & `bench/draw_overhead_bench` |
-| 纯静态 Mesa `ir3` 编译库（零 Gallium） | `compiler/mesa-ir3/` | ⏳ 待开始 | 静态链接校验 (`otool -L` 零 Gallium/Vulkan/LLVM 依赖) |
+| 纯静态 Mesa `ir3` 后端接口与裁剪规范（零 Gallium/Vulkan/LLVM） | `compiler/mesa-ir3/a830_ir3_backend.{h,hpp}` | ✅ 宿主通过 | `test_m2_ir3_backend` (C11 ABI + A830 勘误/spill 门禁 + `isam` 遥测；arm64e 静态库构建见 `README.md`) |
 | 沙箱安全 PSO 预烘焙缓存（零 `mmap` + `flock` + SHA-256） | `compiler/pso-baker/a830_pso_pack_cache.hpp` | ✅ 宿主通过 | `test_m2_pso_baker` (跨进程 `functions0.{data,list}`、截断崩溃恢复、篡改拦截、热启动 0 编译) |
 | 零 `libLLVM` AIR→NIR 前端骨架（`.metallib` + LLVM Bitstream VBR6 + `isam`/勘误桥接） | `compiler/air2nir/a830_air_frontend.hpp` | ✅ 宿主通过 | `test_m2_air_frontend` (`MTLB` 解析 + `BC\xC0\xDE` 扫描 + `PsoBakerSession` 0 编译热启动) |
 
@@ -39,7 +39,7 @@
 | 模块 | 路径 | 状态 | 验证方式 |
 | --- | --- | :---: | --- |
 | SM8750 UBWC 5.0 几何校验、Sidecar 表与 K90 `x=603` 双管切缝规划 | `kernel/scanout/a830_scanout_ubwc5.hpp` | ✅ 宿主通过 | `test_m3_scanout_ubwc5` (VIG0/VIG1 同基址规则、`x=603`→`tileStart=592, skip=11`、`l10r` DX 位、64 槽 LRU) |
-| K90 `1206×2622` 单 DSI `x=603` 切缝校准 | `bench/ubwc5_seam_probe` | ⏳ 待真机 | 实机测试图零裂纹、零色偏、功耗实测对照 |
+| K90 `1206×2622` 单 DSI `x=603` 切缝测试图生成器与软件仿真验证 | `bench/ubwc5_seam_probe.{hpp,cpp}` | ✅ 宿主通过 / ⏳ 待真机 | `test_m3_ubwc5_seam_probe` + `ubwc5_seam_probe` CLI（`602|603` 品红/青色中线 + 1px 偏移拦截；待真机实拍与功耗对照） |
 
 ### M4：整机合成接管与极限调优
 > **目标**：120 Hz 桌面 P99 `< 8.33 ms`（0% 跨拍），单任务挂起秒级无感恢复。
