@@ -31,9 +31,13 @@
 #include "a830_iokit_loader.hpp"
 #include "a830_air_to_nir.h"
 #include "a830_pso_pack_cache.hpp"
+#include "air_to_nir/air_to_nir_cabi.h"
+#include "air_to_nir/air_cache_cabi.h"
+#include "air_to_nir_gen8_errata.h"
 
 #include <atomic>
 #include <cstdint>
+#include <cstdlib>
 #include <cstring>
 #include <mutex>
 #include <string>
@@ -323,7 +327,7 @@ uint32_t pixelFormatBytesPerPixel(MTLPixelFormat fmt) {
 @end
 
 // =========================================================================
-// 7. A830DirectMetalComputePipeline (Static Mesa ir3 Gen8 ISA + Baked PM4)
+// 7. A830DirectMetalComputePipeline (Full Gen8 nm_air + Format-v3 Cache + PM4)
 // =========================================================================
 @interface A830DirectMetalComputePipeline : _MTLComputePipelineState {
 @public
@@ -337,6 +341,17 @@ uint32_t pixelFormatBytesPerPixel(MTLPixelFormat fmt) {
     uint32_t                      _bufSlotMask;
     uint32_t                      _maxBufSlot;
     uint32_t                      _sharedBytes;
+    uint32_t                      _csNumWorkgroupsConstId;
+    uint32_t                      _csWgSizeConstId;
+    int32_t                       _constsUboIdx;
+    uint32_t                      _constantDataOffset;
+    uint32_t                      _constantDataSize;
+    uint32_t                      _immConstOffsetVec4;
+    std::vector<uint32_t>         _immWords;
+    std::vector<NmAirBinding>     _bindings;
+    uint32_t                      _maxDescSlot;
+    BOOL                          _usesBindless;
+    BOOL                          _cacheHit;
     NSString                     *_kernelName;
 }
 @end
@@ -350,6 +365,11 @@ uint32_t pixelFormatBytesPerPixel(MTLPixelFormat fmt) {
     A830BoAllocation              _fsBo;
     A830BoAllocation              _pm4Bo;
     a830::pm4::PrebakedPsoHeader  _psoHeader;
+    NmAirVsFsLinkage              _linkage;
+    uint32_t                      _vsIr3Bytes;
+    uint32_t                      _fsIr3Bytes;
+    BOOL                          _vsCacheHit;
+    BOOL                          _fsCacheHit;
 }
 @end
 
@@ -383,6 +403,7 @@ uint32_t pixelFormatBytesPerPixel(MTLPixelFormat fmt) {
                         descriptor:(MTLCommandQueueDescriptor *)desc;
 - (a830::runtime::IbSlice)allocIbSlice:(uint32_t)dwords;
 - (uint64_t)stageInlineBytes:(const void *)bytes length:(NSUInteger)length;
+- (uint64_t)allocScratchSlab:(uint32_t)bytes outCpuPtr:(void **)outCpu;
 - (a830::runtime::CommitResult)submitIb1:(uint64_t)ib1Iova
                                   dwords:(uint32_t)ib1Dwords
                                  ib2Iova:(uint64_t)ib2Iova
@@ -430,6 +451,7 @@ struct A830RecordedIb {
     a830::runtime::IbSlice          _ibSlice;
     a830::pm4::Pm4Writer            _writer;
     uint64_t                        _bufferIovas[32];
+    uint64_t                        _bufferSizes[32];
     uint32_t                        _boundBufMask;
     uint32_t                        _dispatchCount;
     BOOL                            _ctxInited;
@@ -474,7 +496,8 @@ struct A830RecordedIb {
     io_connect_t                     _boConn;    // Single process A830DirectUserClient
     uint32_t                         _boCtxHandle;
     uint64_t                         _registryID;
-    A830MesaIr3Context              *_ir3Ctx;    // Static Mesa 26.3.3 Adreno 830v2 compiler
+    NmAirCompiler                   *_nmAirCompiler; // Full C++20 Gen8 AIR->NIR->ir3 + Format-v3 cache
+    std::string                      _airCacheDir;
     std::mutex                       _ir3Lock;   // Serializes cold shader compilation only
     std::atomic<uint64_t>            _allocatedBytes;
     A830TargetDeviceArch             _targetArch;
@@ -483,7 +506,6 @@ struct A830RecordedIb {
 - (instancetype)initWithAcceleratorPort:(io_service_t)port;
 - (io_connect_t)boConnection;
 - (uint32_t)boContextHandle;
-- (A830MesaIr3Context *)ir3Context;
 @end
 
 // =========================================================================
@@ -906,9 +928,9 @@ struct A830RecordedIb {
     _hwTs = reinterpret_cast<const A830HwTimestamps *>(tsVa);
     _stat = reinterpret_cast<const A830StatPage *>(statVa);
 
-    // 1 MiB pinned IB1 ring BO + 256 KiB inline setBytes staging BO
+    // 1 MiB pinned IB1 ring BO + 1 MiB inline setBytes / bindless descriptor staging BO
     if (!a830AllocBo(_conn, _ctxHandle, 1024ULL * 1024ULL, A830_BO_CPU_MAP | A830_BO_IB1, _ibArenaBo) ||
-        !a830AllocBo(_conn, _ctxHandle, 256ULL * 1024ULL, A830_BO_CPU_MAP, _scratchBo)) {
+        !a830AllocBo(_conn, _ctxHandle, 1024ULL * 1024ULL, A830_BO_CPU_MAP, _scratchBo)) {
         fprintf(stderr, "[A830DirectMetal] CommandQueue IB/scratch BO alloc failed\n");
         a830FreeBo(_conn, _ctxHandle, _ibArenaBo);
         a830FreeBo(_conn, _ctxHandle, _scratchBo);
@@ -955,9 +977,10 @@ struct A830RecordedIb {
     return _ibArena.allocate(dwords);
 }
 
-- (uint64_t)stageInlineBytes:(const void *)bytes length:(NSUInteger)length {
-    if (!bytes || length == 0 || !_scratchBo.cpuPtr) return 0ULL;
-    const uint32_t aligned = static_cast<uint32_t>((length + 63u) & ~63u);
+- (uint64_t)allocScratchSlab:(uint32_t)bytes outCpuPtr:(void **)outCpu {
+    if (outCpu) *outCpu = nullptr;
+    if (bytes == 0u || !_scratchBo.cpuPtr) return 0ULL;
+    const uint32_t aligned = (bytes + 63u) & ~63u;
     if (aligned > _scratchBo.sizeBytes) return 0ULL;
     std::lock_guard<std::mutex> g(_arenaLock);
     if (_scratchCursor + aligned > _scratchBo.sizeBytes) {
@@ -965,8 +988,19 @@ struct A830RecordedIb {
     }
     const uint32_t off = _scratchCursor;
     _scratchCursor += aligned;
-    std::memcpy(reinterpret_cast<uint8_t *>(_scratchBo.cpuPtr) + off, bytes, length);
+    void *ptr = reinterpret_cast<uint8_t *>(_scratchBo.cpuPtr) + off;
+    std::memset(ptr, 0, aligned);
+    if (outCpu) *outCpu = ptr;
     return _scratchBo.iova + off;
+}
+
+- (uint64_t)stageInlineBytes:(const void *)bytes length:(NSUInteger)length {
+    if (!bytes || length == 0 || !_scratchBo.cpuPtr) return 0ULL;
+    void *dst = nullptr;
+    const uint64_t iova = [self allocScratchSlab:static_cast<uint32_t>(length) outCpuPtr:&dst];
+    if (!iova || !dst) return 0ULL;
+    std::memcpy(dst, bytes, length);
+    return iova;
 }
 
 - (a830::runtime::CommitResult)submitIb1:(uint64_t)ib1Iova
@@ -1171,6 +1205,7 @@ struct A830RecordedIb {
     _ibSlice = [cmdBuf->_queue allocIbSlice:1024u];
     _writer.reset(_ibSlice.cpuPtr, _ibSlice.capacityDwords);
     std::memset(_bufferIovas, 0, sizeof(_bufferIovas));
+    std::memset(_bufferSizes, 0, sizeof(_bufferSizes));
     _boundBufMask = 0u;
     return self;
 }
@@ -1190,6 +1225,7 @@ struct A830RecordedIb {
     if (_ended || index >= 32) return;
     A830DirectMetalBuffer *b = reinterpret_cast<A830DirectMetalBuffer *>(buffer);
     _bufferIovas[index] = b ? ([b a830Iova] + offset) : 0ULL;
+    _bufferSizes[index] = (b && b->_length > offset) ? (b->_length - offset) : 0ULL;
     _boundBufMask |= (1u << index);
     [_cmdBuf retainResourceIfNeeded:b];
 }
@@ -1208,6 +1244,7 @@ struct A830RecordedIb {
     if (_ended || index >= 32 || !bytes || length == 0) return;
     const uint64_t iova = [_cmdBuf->_queue stageInlineBytes:bytes length:length];
     _bufferIovas[index] = iova;
+    _bufferSizes[index] = length;
     _boundBufMask |= (1u << index);
 }
 
@@ -1238,18 +1275,22 @@ struct A830RecordedIb {
         } else {
             a830::gen8::emitA830ComputePipeline(_writer, _pipeline->_hwDesc);
         }
+        if (_pipeline->_constsUboIdx >= 0 && _pipeline->_constantDataSize > 0u) {
+            a830::gen8::emitA830ComputeUboDesc(
+                _writer,
+                static_cast<uint32_t>(_pipeline->_constsUboIdx),
+                _pipeline->_shaderBo.iova + _pipeline->_constantDataOffset,
+                _pipeline->_constantDataSize);
+        }
+        if (!_pipeline->_immWords.empty()) {
+            a830::gen8::emitA830ComputePushConstants(
+                _writer,
+                _pipeline->_immConstOffsetVec4,
+                _pipeline->_immWords.data(),
+                static_cast<uint32_t>(_pipeline->_immWords.size()));
+        }
         _pipeEmitted = YES;
     }
-
-    // Upload bound 64-bit Metal buffer GPU IOVAs directly into SP_CS constant RAM c0..cN
-    const uint32_t maxSlot = _pipeline->_maxBufSlot ? _pipeline->_maxBufSlot : 4u;
-    const uint32_t numDwords = (maxSlot <= 32u ? maxSlot : 32u) * 2u;
-    uint32_t pushConsts[64]{};
-    for (uint32_t s = 0; s < maxSlot && s < 32u; ++s) {
-        pushConsts[s * 2u + 0u] = static_cast<uint32_t>(_bufferIovas[s] & 0xFFFFFFFFULL);
-        pushConsts[s * 2u + 1u] = static_cast<uint32_t>(_bufferIovas[s] >> 32);
-    }
-    a830::gen8::emitA830ComputePushConstants(_writer, 0u, pushConsts, numDwords);
 
     const uint32_t gx = threadgroupsPerGrid.width  ? static_cast<uint32_t>(threadgroupsPerGrid.width)  : 1u;
     const uint32_t gy = threadgroupsPerGrid.height ? static_cast<uint32_t>(threadgroupsPerGrid.height) : 1u;
@@ -1257,6 +1298,42 @@ struct A830RecordedIb {
     const uint32_t lx = threadsPerThreadgroup.width  ? static_cast<uint32_t>(threadsPerThreadgroup.width)  : 1u;
     const uint32_t ly = threadsPerThreadgroup.height ? static_cast<uint32_t>(threadsPerThreadgroup.height) : 1u;
     const uint32_t lz = threadsPerThreadgroup.depth  ? static_cast<uint32_t>(threadsPerThreadgroup.depth)  : 1u;
+
+    // Upload ir3_driver_params_cs if the shader reads num_workgroups / local_group_size
+    if (_pipeline->_csNumWorkgroupsConstId != a830::gen8::kInvalidRegId) {
+        const uint32_t dp[12] = {
+            gx, gy, gz, 3u,
+            0u, 0u, 0u, 64u,
+            lx, ly, lz, 6u,
+        };
+        a830::gen8::emitA830ComputePushConstants(
+            _writer, _pipeline->_csNumWorkgroupsConstId / 4u, dp, 12u);
+    }
+
+    // Pack Adreno 830 Gen8 64B bindless descriptors for all active buffer bindings!
+    if (_pipeline->_usesBindless && !_pipeline->_bindings.empty()) {
+        const uint32_t numSlots = (_pipeline->_maxDescSlot + 1u) < 32u ? 32u : (_pipeline->_maxDescSlot + 1u);
+        void *slabCpu = nullptr;
+        const uint64_t slabIova = [_cmdBuf->_queue allocScratchSlab:(numSlots * 64u) outCpuPtr:&slabCpu];
+        if (slabIova && slabCpu) {
+            auto *slots = reinterpret_cast<uint32_t *>(slabCpu);
+            for (const auto &b : _pipeline->_bindings) {
+                if (b.desc_set != 0u || b.desc_slot >= numSlots || b.metal_index >= 32u) continue;
+                const uint64_t va = _bufferIovas[b.metal_index];
+                uint64_t sz = _bufferSizes[b.metal_index];
+                if (va == 0ULL) continue;
+                if (sz == 0ULL) sz = b.buffer_size ? b.buffer_size : 16ULL;
+                uint32_t *dstDw = slots + b.desc_slot * 16u;
+                if (b.kind == NM_AIR_BIND_BUFFER_CONSTANT) {
+                    a830::gen8::packA830UboDescriptor(va, sz, dstDw);
+                } else if (b.kind == NM_AIR_BIND_BUFFER_DEVICE) {
+                    a830::gen8::packA830SsboDescriptor(va, sz, dstDw);
+                }
+            }
+            __atomic_thread_fence(__ATOMIC_SEQ_CST);
+            a830::gen8::emitA830ComputeBindlessBase(_writer, 0u, slabIova);
+        }
+    }
 
     a830::gen8::emitA830ComputeDispatch(_writer, gx, gy, gz, lx, ly, lz);
     _dispatchCount++;
@@ -1489,17 +1566,28 @@ struct A830RecordedIb {
         }
     }
 
-    // Initialize pure static Mesa 26.3.3 ir3 compiler targeting Adreno 830v2 (0x44050001)
-    A830Ir3CompilerConfig cfg = a830_ir3_default_config();
-    _ir3Ctx = a830_mesa_ir3_create(&cfg);
+    // Initialize pure C++20 Gen8 AIR -> NIR -> static Mesa 26.3.3 ir3 compiler (0x44050001)
+    _nmAirCompiler = nullptr;
+    (void)nm_air_compiler_create(NM_AIR_CHIP_ADRENO_830, &_nmAirCompiler);
+    const char *envCache = std::getenv("A830_AIR_CACHE_DIR");
+    if (envCache && envCache[0] != '\0') {
+        _airCacheDir = envCache;
+    } else {
+        NSString *tmpDir = NSTemporaryDirectory();
+        if (tmpDir && tmpDir.length > 0) {
+            _airCacheDir = std::string([tmpDir UTF8String]) + "/a830_air_cache";
+        } else {
+            _airCacheDir = "/private/var/tmp/a830_air_cache";
+        }
+    }
     return self;
 }
 
 - (void)dealloc {
     auto &io = a830::iokit::api();
-    if (_ir3Ctx) {
-        a830_mesa_ir3_destroy(_ir3Ctx);
-        _ir3Ctx = nullptr;
+    if (_nmAirCompiler) {
+        nm_air_compiler_destroy(_nmAirCompiler);
+        _nmAirCompiler = nullptr;
     }
     if (_boConn && io.loaded()) {
         if (_boCtxHandle) {
@@ -1518,7 +1606,6 @@ struct A830RecordedIb {
 
 - (io_connect_t)boConnection        { return _boConn; }
 - (uint32_t)boContextHandle         { return _boCtxHandle; }
-- (A830MesaIr3Context *)ir3Context  { return _ir3Ctx; }
 
 // ---- Mandatory iOS 26 Metal.framework SPI & Identity ----
 - (NSString *)name                  { return @"Adreno 830v2 (A830Direct Native)"; }
@@ -1614,17 +1701,17 @@ struct A830RecordedIb {
     return reinterpret_cast<id<MTLDepthStencilState>>(ds);
 }
 
-// ---- Compute Pipeline State (Zero-libLLVM AIR -> NIR -> Static Mesa ir3 -> Pre-Baked PM4) ----
+// ---- Compute Pipeline State (Full C++20 Gen8 nm_air + Format-v3 Cache + Pre-Baked PM4) ----
 - (id<MTLComputePipelineState>)newComputePipelineStateWithFunction:(id<MTLFunction>)computeFunction
                                                            options:(MTLPipelineOption)options
                                                         reflection:(MTLAutoreleasedComputePipelineReflection *)reflection
                                                              error:(NSError **)error {
     (void)options;
     if (reflection) *reflection = nil;
-    if (!computeFunction || !_ir3Ctx || !_boConn) {
+    if (!computeFunction || !_nmAirCompiler || !_boConn) {
         if (error) {
             *error = [NSError errorWithDomain:@"A830DirectMetal" code:1
-                                     userInfo:@{NSLocalizedDescriptionKey: @"Missing computeFunction, static ir3 context, or A830DirectService"}];
+                                     userInfo:@{NSLocalizedDescriptionKey: @"Missing computeFunction, Gen8 nm_air compiler, or A830DirectService"}];
         }
         return nil;
     }
@@ -1640,23 +1727,59 @@ struct A830RecordedIb {
         return nil;
     }
 
-    A830AirCompileResult compiled{};
+    NmAirCompiledShader compiled{};
+    int cacheHit = 0;
     {
         std::lock_guard<std::mutex> g(_ir3Lock);
-        const char *fnName = computeFunction.name ? [computeFunction.name UTF8String] : nullptr;
-        const int32_t rc = a830_air_compile_to_ir3(
-            _ir3Ctx,
-            reinterpret_cast<const uint8_t *>(bc.bytes),
-            bc.length,
-            fnName,
-            64u, 1u, 1u,
-            false,
-            &compiled);
-        if (rc != A830_IR3_OK || !compiled.prog.base.isa_code || compiled.prog.base.isa_bytes == 0u) {
-            a830_air_free_result(&compiled);
+        NmAirCompileRequest req{};
+        req.bitcode_bytes = reinterpret_cast<const uint8_t *>(bc.bytes);
+        req.bitcode_size  = bc.length;
+        req.function_name = computeFunction.name ? [computeFunction.name UTF8String] : nullptr;
+        req.flags         = NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS;
+
+        const char *cacheDir = _airCacheDir.empty() ? nullptr : _airCacheDir.c_str();
+        const NmAirStatus st = nm_air_compile_cached(_nmAirCompiler, cacheDir, &req, &compiled, &cacheHit);
+        if (st != NM_AIR_OK || !compiled.ir3_bytes || compiled.ir3_byte_count == 0u) {
+            NSString *detail = compiled.error_detail_utf8
+                ? [NSString stringWithUTF8String:compiled.error_detail_utf8]
+                : @"nm_air_compile_cached failed";
+            nm_air_shader_free(&compiled);
             if (error) {
-                *error = [NSError errorWithDomain:@"A830DirectMetal" code:rc
-                                         userInfo:@{NSLocalizedDescriptionKey: @"a830_air_compile_to_ir3 failed"}];
+                *error = [NSError errorWithDomain:@"A830DirectMetal" code:static_cast<NSInteger>(st)
+                                         userInfo:@{NSLocalizedDescriptionKey: detail}];
+            }
+            return nil;
+        }
+    }
+
+    // Gen8 errata verification gate (single wave64, <= 32 KiB SLM, <= 511 constlen)
+    {
+        NmAirGen8ShaderDesc edesc{};
+        edesc.chip_id                       = NM_AIR_CHIP_ADRENO_830;
+        edesc.double_threadsize             = (compiled.reflection.flags & NM_AIR_REFL_DOUBLE_THREADSIZE) ? 1u : 0u;
+        edesc.wave_size                     = compiled.reflection.subgroup_size ? compiled.reflection.subgroup_size : 64u;
+        edesc.shared_size_bytes             = compiled.reflection.shared_size_bytes;
+        edesc.addr_delay_slots              = NM_AIR_GEN8_MIN_ADDR_DELAY_SLOTS;
+        edesc.dpacc_delay_slots             = NM_AIR_GEN8_MIN_DPACC_DELAY_SLOTS;
+        edesc.delay_alu_to_alu              = NM_AIR_GEN8_ALU_TO_ALU_DELAY;
+        edesc.delay_non_alu                 = NM_AIR_GEN8_NON_ALU_DELAY;
+        edesc.delay_cat3_src2_read          = NM_AIR_GEN8_CAT3_SRC2_READ;
+        edesc.has_cat4_rpt                  = 0u;
+        edesc.has_efu_ops                   = 0u;
+        edesc.uses_gen8_efu                 = 1u;
+        edesc.uses_non_bindless_ldc         = 0u;
+        edesc.constlen_vec4s                = compiled.reflection.constlen_vec4s;
+        edesc.uses_cubemap                  = 0u;
+        edesc.cube_coord_sanitized          = 1u;
+        edesc.has_fp16_deriv                = 0u;
+        edesc.ssbo_max_bytes                = 0ULL;
+        edesc.ssbo_desc_dw4_to_15_zero      = 1u;
+        char errBuf[256]{};
+        if (nm_air_gen8_verify_shader_errata(&edesc, errBuf, sizeof(errBuf)) != 0) {
+            nm_air_shader_free(&compiled);
+            if (error) {
+                *error = [NSError errorWithDomain:@"A830DirectMetal" code:3
+                                         userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithUTF8String:errBuf]}];
             }
             return nil;
         }
@@ -1668,38 +1791,71 @@ struct A830RecordedIb {
         [[A830DirectMetalComputePipeline alloc] initWithDevice:reinterpret_cast<id<MTLDevice>>(self)
                                        pipelineStateDescriptor:desc];
     if (!pso) {
-        a830_air_free_result(&compiled);
+        nm_air_shader_free(&compiled);
         return nil;
     }
-    pso->_device      = self;
-    pso->_conn        = _boConn;
-    pso->_ctxHandle   = _boCtxHandle;
-    pso->_kernelName  = computeFunction.name;
-    pso->_bufSlotMask = compiled.buffer_slot_mask;
-    pso->_maxBufSlot  = compiled.max_buffer_slot;
-    pso->_sharedBytes = compiled.prog.shared_size;
+    const NmAirReflection &r = compiled.reflection;
+    pso->_device                 = self;
+    pso->_conn                   = _boConn;
+    pso->_ctxHandle              = _boCtxHandle;
+    pso->_kernelName             = computeFunction.name;
+    pso->_sharedBytes            = r.shared_size_bytes;
+    pso->_csNumWorkgroupsConstId = r.cs_num_workgroups_constid;
+    pso->_csWgSizeConstId        = r.cs_wgsize_constid;
+    pso->_constsUboIdx           = r.consts_ubo_idx;
+    pso->_constantDataOffset     = r.constant_data_offset;
+    pso->_constantDataSize       = r.constant_data_size;
+    pso->_immConstOffsetVec4     = r.imm_const_offset_vec4;
+    pso->_usesBindless           = (r.flags & NM_AIR_REFL_USES_BINDLESS) ? YES : NO;
+    pso->_cacheHit               = (cacheHit != 0) ? YES : NO;
+    if (r.imm_words && r.imm_word_count > 0u) {
+        pso->_immWords.assign(r.imm_words, r.imm_words + r.imm_word_count);
+    }
+    pso->_bufSlotMask = 0u;
+    pso->_maxBufSlot  = 0u;
+    pso->_maxDescSlot = 0u;
+    if (r.bindings && r.binding_count > 0u) {
+        pso->_bindings.assign(r.bindings, r.bindings + r.binding_count);
+        for (const auto &b : pso->_bindings) {
+            if (b.metal_index < 32u) {
+                pso->_bufSlotMask |= (1u << b.metal_index);
+                if (b.metal_index + 1u > pso->_maxBufSlot) pso->_maxBufSlot = b.metal_index + 1u;
+            }
+            if (b.desc_set == 0u && b.desc_slot > pso->_maxDescSlot) {
+                pso->_maxDescSlot = b.desc_slot;
+            }
+        }
+    }
 
     // Upload 128B-aligned Adreno 830v2 Gen8 ISA into GPU BO
-    if (!a830AllocBo(_boConn, _boCtxHandle, compiled.prog.base.isa_bytes, A830_BO_CPU_MAP, pso->_shaderBo) ||
+    if (!a830AllocBo(_boConn, _boCtxHandle, compiled.ir3_byte_count, A830_BO_CPU_MAP, pso->_shaderBo) ||
         !a830AllocBo(_boConn, _boCtxHandle, 4096ULL, A830_BO_CPU_MAP | A830_BO_IB1, pso->_pm4Bo)) {
-        a830_air_free_result(&compiled);
+        nm_air_shader_free(&compiled);
         return nil;
     }
-    std::memcpy(pso->_shaderBo.cpuPtr, compiled.prog.base.isa_code, compiled.prog.base.isa_bytes);
+    std::memcpy(pso->_shaderBo.cpuPtr, compiled.ir3_bytes, compiled.ir3_byte_count);
 
     a830::gen8::ComputePipelineHwDesc hw{};
     hw.shaderIova         = pso->_shaderBo.iova;
-    hw.instrlenBlocks     = compiled.prog.base.instrlen_blocks;
-    hw.constlenVec4s      = compiled.prog.base.constlen_vec4s;
-    hw.maxFullReg         = compiled.prog.base.max_full_reg;
-    hw.maxHalfReg         = compiled.prog.base.max_half_reg;
-    hw.branchstack        = compiled.prog.branchstack;
-    hw.sharedBytes        = compiled.prog.shared_size;
-    hw.localIdRegId       = compiled.prog.local_id_regid;
-    hw.wgIdRegId          = compiled.prog.wg_id_regid;
-    hw.linearLocalIdRegId = compiled.prog.linear_local_id_regid;
-    hw.earlyPreamble      = (compiled.prog.early_preamble != 0u);
-    hw.mergedRegs         = (compiled.prog.mergedregs != 0u);
+    hw.instrlenBlocks     = r.instrlen_blocks;
+    hw.constlenVec4s      = r.constlen_vec4s;
+    hw.maxFullReg         = static_cast<uint32_t>(r.max_full_reg);
+    hw.maxHalfReg         = static_cast<uint32_t>(r.max_half_reg);
+    hw.branchstack        = r.branchstack;
+    hw.sharedBytes        = r.shared_size_bytes;
+    hw.localIdRegId       = r.cs_local_id_regid;
+    hw.wgIdRegId          = r.cs_wgid_constid;
+    hw.wgSizeConstId      = a830::gen8::kInvalidRegId; // Driver params uploaded to ST6_CONSTANTS
+    hw.wgOffsetConstId    = a830::gen8::kInvalidRegId;
+    hw.linearLocalIdRegId = a830::gen8::kInvalidRegId;
+    hw.bindlessMask       = pso->_usesBindless ? 1u : 0u;
+    hw.nSamp              = r.num_samp;
+    hw.nUav               = r.num_uavs;
+    hw.earlyPreamble      = (r.flags & NM_AIR_REFL_EARLY_PREAMBLE) != 0u;
+    hw.mergedRegs         = (r.flags & NM_AIR_REFL_MERGED_REGS) != 0u;
+    hw.pvtMemPerWave      = (r.flags & NM_AIR_REFL_PVTMEM_PER_WAVE) != 0u;
+    hw.forceLinearDisp    = (r.flags & NM_AIR_REFL_CS_FORCE_LINEAR) != 0u;
+    hw.roundRobinMode     = (r.flags & NM_AIR_REFL_CS_ROUND_ROBIN) != 0u;
     pso->_hwDesc = hw;
 
     // Pre-bake SP_CS_* static PM4 state block once into pso->_pm4Bo!
@@ -1708,7 +1864,7 @@ struct A830RecordedIb {
     pso->_pm4Dwords = pw.dwordsWritten();
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
 
-    a830_air_free_result(&compiled);
+    nm_air_shader_free(&compiled);
     return reinterpret_cast<id<MTLComputePipelineState>>(pso);
 }
 
@@ -1743,7 +1899,7 @@ struct A830RecordedIb {
     if (handler) handler(pso, refl, err);
 }
 
-// ---- Render Pipeline State (Enforces A830 kDgenRastLines Erratum) ----
+// ---- Render Pipeline State (Real Gen8 VS+FS nm_air + VPC Linkage + Format-v3 Cache) ----
 - (id<MTLRenderPipelineState>)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)desc
                                                            options:(MTLPipelineOption)options
                                                         reflection:(MTLAutoreleasedRenderPipelineReflection *)reflection
@@ -1751,26 +1907,127 @@ struct A830RecordedIb {
     (void)options;
     if (reflection) *reflection = nil;
     if (!desc) return nil;
+
+    NmAirCompiledShader vsShader{};
+    NmAirCompiledShader fsShader{};
+    int vsCacheHit = 0;
+    int fsCacheHit = 0;
+    bool hasVs = false;
+    bool hasFs = false;
+    NmAirVsFsLinkage linkage{};
+
+    id<MTLFunction> vsFn = desc.vertexFunction;
+    id<MTLFunction> fsFn = desc.fragmentFunction;
+    NSData *vsBc = (vsFn && [vsFn respondsToSelector:@selector(bitcodeData)])
+                       ? [static_cast<id>(vsFn) bitcodeData] : nil;
+    NSData *fsBc = (fsFn && [fsFn respondsToSelector:@selector(bitcodeData)])
+                       ? [static_cast<id>(fsFn) bitcodeData] : nil;
+
+    if ((vsBc && vsBc.length >= 4) || (fsBc && fsBc.length >= 4)) {
+        if (!_nmAirCompiler) {
+            if (error) {
+                *error = [NSError errorWithDomain:@"A830DirectMetal" code:1
+                                         userInfo:@{NSLocalizedDescriptionKey: @"Gen8 nm_air compiler unavailable"}];
+            }
+            return nil;
+        }
+        std::lock_guard<std::mutex> g(_ir3Lock);
+        const char *cacheDir = _airCacheDir.empty() ? nullptr : _airCacheDir.c_str();
+        if (vsBc && vsBc.length >= 4) {
+            NmAirCompileRequest req{};
+            req.bitcode_bytes = reinterpret_cast<const uint8_t *>(vsBc.bytes);
+            req.bitcode_size  = vsBc.length;
+            req.function_name = vsFn.name ? [vsFn.name UTF8String] : nullptr;
+            req.flags         = NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS;
+            const NmAirStatus st = nm_air_compile_cached(_nmAirCompiler, cacheDir, &req, &vsShader, &vsCacheHit);
+            if (st != NM_AIR_OK || !vsShader.ir3_bytes || vsShader.ir3_byte_count == 0u) {
+                NSString *detail = vsShader.error_detail_utf8
+                    ? [NSString stringWithUTF8String:vsShader.error_detail_utf8]
+                    : @"VS nm_air_compile_cached failed";
+                nm_air_shader_free(&vsShader);
+                if (error) {
+                    *error = [NSError errorWithDomain:@"A830DirectMetal" code:static_cast<NSInteger>(st)
+                                             userInfo:@{NSLocalizedDescriptionKey: detail}];
+                }
+                return nil;
+            }
+            hasVs = true;
+        }
+        if (fsBc && fsBc.length >= 4) {
+            NmAirCompileRequest req{};
+            req.bitcode_bytes = reinterpret_cast<const uint8_t *>(fsBc.bytes);
+            req.bitcode_size  = fsBc.length;
+            req.function_name = fsFn.name ? [fsFn.name UTF8String] : nullptr;
+            req.flags         = NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS | NM_AIR_FLAG_FS_DESC_SET_1;
+            const NmAirStatus st = nm_air_compile_cached(_nmAirCompiler, cacheDir, &req, &fsShader, &fsCacheHit);
+            if (st != NM_AIR_OK || !fsShader.ir3_bytes || fsShader.ir3_byte_count == 0u) {
+                NSString *detail = fsShader.error_detail_utf8
+                    ? [NSString stringWithUTF8String:fsShader.error_detail_utf8]
+                    : @"FS nm_air_compile_cached failed";
+                nm_air_shader_free(&vsShader);
+                nm_air_shader_free(&fsShader);
+                if (error) {
+                    *error = [NSError errorWithDomain:@"A830DirectMetal" code:static_cast<NSInteger>(st)
+                                             userInfo:@{NSLocalizedDescriptionKey: detail}];
+                }
+                return nil;
+            }
+            hasFs = true;
+        }
+        if (hasVs && hasFs) {
+            const NmAirStatus lst = nm_air_link_vs_fs(&vsShader.reflection, &fsShader.reflection, &linkage);
+            if (lst != NM_AIR_OK) {
+                nm_air_shader_free(&vsShader);
+                nm_air_shader_free(&fsShader);
+                if (error) {
+                    *error = [NSError errorWithDomain:@"A830DirectMetal" code:static_cast<NSInteger>(lst)
+                                             userInfo:@{NSLocalizedDescriptionKey: @"nm_air_link_vs_fs failed"}];
+                }
+                return nil;
+            }
+        }
+    }
+
     A830DirectMetalRenderPipeline *pso =
         [[A830DirectMetalRenderPipeline alloc] initWithDevice:reinterpret_cast<id<MTLDevice>>(self)
                                       pipelineStateDescriptor:desc];
-    if (!pso) return nil;
-    pso->_device    = self;
-    pso->_conn      = _boConn;
-    pso->_ctxHandle = _boCtxHandle;
-    if (_boConn && _boCtxHandle && a830AllocBo(_boConn, _boCtxHandle, 4096ULL, A830_BO_CPU_MAP | A830_BO_IB1, pso->_pm4Bo)) {
-        a830::pm4::Pm4Writer pw(reinterpret_cast<uint32_t *>(pso->_pm4Bo.cpuPtr), 1024u);
-        // Bake mandatory A830 32768 degenerate triangle erratum (`PC_DGEN_RAST_CNTL = 1`)
-        pw.emitReg(a830::gen8::reg::kPcDgenRastCntl, a830::pm4::kDgenRastLines);
-        pso->_psoHeader.magic        = a830::pm4::kPrebakedPsoMagic;
-        pso->_psoHeader.chipId       = a830::pm4::kChipIdA830v2;
-        pso->_psoHeader.pm4Dwords    = pw.dwordsWritten();
-        pso->_psoHeader.flags        = a830::pm4::kPsoFlagTrianglePipeline;
-        pso->_psoHeader.pm4BlockIova = pso->_pm4Bo.iova;
-        pso->_psoHeader.dgenRastMode = a830::pm4::kDgenRastLines;
-        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    if (!pso) {
+        nm_air_shader_free(&vsShader);
+        nm_air_shader_free(&fsShader);
+        return nil;
     }
-    (void)error;
+    pso->_device     = self;
+    pso->_conn       = _boConn;
+    pso->_ctxHandle  = _boCtxHandle;
+    pso->_linkage    = linkage;
+    pso->_vsCacheHit = vsCacheHit ? YES : NO;
+    pso->_fsCacheHit = fsCacheHit ? YES : NO;
+
+    if (_boConn && _boCtxHandle) {
+        if (hasVs && a830AllocBo(_boConn, _boCtxHandle, vsShader.ir3_byte_count, A830_BO_CPU_MAP, pso->_vsBo)) {
+            std::memcpy(pso->_vsBo.cpuPtr, vsShader.ir3_bytes, vsShader.ir3_byte_count);
+            pso->_vsIr3Bytes = static_cast<uint32_t>(vsShader.ir3_byte_count);
+        }
+        if (hasFs && a830AllocBo(_boConn, _boCtxHandle, fsShader.ir3_byte_count, A830_BO_CPU_MAP, pso->_fsBo)) {
+            std::memcpy(pso->_fsBo.cpuPtr, fsShader.ir3_bytes, fsShader.ir3_byte_count);
+            pso->_fsIr3Bytes = static_cast<uint32_t>(fsShader.ir3_byte_count);
+        }
+        if (a830AllocBo(_boConn, _boCtxHandle, 4096ULL, A830_BO_CPU_MAP | A830_BO_IB1, pso->_pm4Bo)) {
+            a830::pm4::Pm4Writer pw(reinterpret_cast<uint32_t *>(pso->_pm4Bo.cpuPtr), 1024u);
+            // Bake mandatory A830 32768 degenerate triangle erratum (`PC_DGEN_RAST_CNTL = 1`)
+            pw.emitReg(a830::gen8::reg::kPcDgenRastCntl, a830::pm4::kDgenRastLines);
+            pso->_psoHeader.magic        = a830::pm4::kPrebakedPsoMagic;
+            pso->_psoHeader.chipId       = a830::pm4::kChipIdA830v2;
+            pso->_psoHeader.pm4Dwords    = pw.dwordsWritten();
+            pso->_psoHeader.flags        = a830::pm4::kPsoFlagTrianglePipeline;
+            pso->_psoHeader.pm4BlockIova = pso->_pm4Bo.iova;
+            pso->_psoHeader.dgenRastMode = a830::pm4::kDgenRastLines;
+            __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        }
+    }
+
+    nm_air_shader_free(&vsShader);
+    nm_air_shader_free(&fsShader);
     return reinterpret_cast<id<MTLRenderPipelineState>>(pso);
 }
 

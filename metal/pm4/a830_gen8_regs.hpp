@@ -148,6 +148,45 @@ enum A8Event : uint32_t {
 // Invalid ir3 regid sentinel: regid(63, 0) = 252 (0xFC)
 inline constexpr uint32_t kInvalidRegId = (63u << 2);
 
+// Adreno 830 Gen8 bindless descriptor size encoding (a6xx.xml:4213-4220: NEVER 2 for 64B!)
+inline constexpr uint32_t kBindlessDesc16B = 1u;
+inline constexpr uint32_t kBindlessDesc64B = 3u;
+inline constexpr uint64_t kGen8MaxSsboBytes = 2147483648ULL; // 2 GiB (Errata #6)
+
+// Pack A8XX 16-dword UBO descriptor (DW0..1 = A6XX_UBO, DW2..15 = 0).
+inline bool packA830UboDescriptor(uint64_t gpuIova, uint64_t sizeBytes, uint32_t outDw[16]) {
+    if (!outDw || gpuIova == 0ULL || (gpuIova & 0xFULL) != 0ULL || sizeBytes == 0ULL) {
+        return false;
+    }
+    for (uint32_t i = 0; i < 16u; ++i) outDw[i] = 0u;
+    const uint64_t vec4s64 = (sizeBytes + 15ULL) / 16ULL;
+    const uint32_t vec4s   = (vec4s64 > 0x7FFFULL) ? 0x7FFFu : static_cast<uint32_t>(vec4s64);
+    outDw[0] = static_cast<uint32_t>(gpuIova & 0xFFFFFFFFULL);
+    outDw[1] = (static_cast<uint32_t>(gpuIova >> 32) & 0x1FFFFu) | (vec4s << 17);
+    return true;
+}
+
+// Pack A8XX 16-dword SSBO descriptor (Gen8 Errata #6: FMT6_16_UINT = 0x18, <= 2 GiB, DW4..15 = 0).
+inline bool packA830SsboDescriptor(uint64_t gpuIova, uint64_t sizeBytes, uint32_t outDw[16]) {
+    if (!outDw || gpuIova == 0ULL || sizeBytes == 0ULL ||
+        sizeBytes > kGen8MaxSsboBytes || (gpuIova & 3ULL) != 0ULL) {
+        return false;
+    }
+    for (uint32_t i = 0; i < 16u; ++i) outDw[i] = 0u;
+    const uint64_t numElems = (sizeBytes + 1ULL) / 2ULL; // 16-bit elements
+    outDw[0] = static_cast<uint32_t>(gpuIova & 0xFFFFFFFFULL);
+    outDw[1] = (static_cast<uint32_t>(gpuIova >> 32) & 0x1FFFFu) |
+               (4u << 17) | // A6XX_TEX_BUFFER
+               (1u << 20);  // STRUCTSIZETEXELS = 1
+    outDw[2] = static_cast<uint32_t>(numElems);
+    outDw[3] = (0x18u) |    // FMT6_16_UINT
+               (3u << 10) | // A8XX_SWIZ_X
+               (4u << 13) | // A8XX_SWIZ_Y
+               (5u << 16) | // A8XX_SWIZ_Z
+               (6u << 19);  // A8XX_SWIZ_W
+    return true;
+}
+
 // =========================================================================
 // 3. Real Adreno 830v2 Gen8 Compute Pipeline & Dispatch Emitters
 // =========================================================================
@@ -161,14 +200,21 @@ struct ComputePipelineHwDesc {
     uint32_t sharedBytes        = 0u;   // v->shared_size
     uint32_t localIdRegId       = kInvalidRegId;
     uint32_t wgIdRegId          = kInvalidRegId;
+    uint32_t wgSizeConstId      = kInvalidRegId;
+    uint32_t wgOffsetConstId    = kInvalidRegId;
     uint32_t linearLocalIdRegId = kInvalidRegId;
     uint64_t pvtMemIova         = 0ULL; // 32-byte aligned (0 if no spill)
     uint32_t pvtMemPerFiber     = 0u;   // bytes/512
     uint32_t pvtMemPerSp        = 0u;   // bytes/4096
+    uint32_t bindlessMask       = 0u;   // bitmask of SP_CS_BINDLESS_BASE[0..3] used
+    uint32_t nTex               = 0u;
+    uint32_t nSamp              = 0u;
+    uint32_t nUav               = 0u;
     bool     earlyPreamble      = false;
     bool     mergedRegs         = true;
     bool     pvtMemPerWave      = false;
     bool     forceLinearDisp    = false;
+    bool     roundRobinMode     = false;
 };
 
 // Encode A8XX SP_CS_CNTL_0 (0xa9b0):
@@ -182,8 +228,9 @@ inline constexpr uint32_t packSpCsCntl0(const ComputePipelineHwDesc &d) {
            (fullFoot << 7) |
            (brStack  << 13) |
            (1u       << 20) | // THREAD128 (mandatory on A830 where supports_double_threadsize=false)
-           (d.earlyPreamble ? (1u << 23) : 0u) |
-           (d.mergedRegs    ? (1u << 31) : 0u);
+           (d.roundRobinMode ? (1u << 22) : 0u) |
+           (d.earlyPreamble  ? (1u << 23) : 0u) |
+           (d.mergedRegs     ? (1u << 31) : 0u);
 }
 
 inline constexpr uint32_t packSpCsCntl1(uint32_t sharedBytes, uint32_t constlenVec4s) {
@@ -196,13 +243,64 @@ inline constexpr uint32_t packSpCsCntl1(uint32_t sharedBytes, uint32_t constlenV
 }
 
 inline constexpr uint32_t packSpCsConstConfig(uint32_t constlenVec4s, bool enabled) {
-    return (constlenVec4s & 0xFFu) | (enabled ? (1u << 8) : 0u);
+    const uint32_t aligned = (constlenVec4s + 3u) & ~3u;
+    return (((aligned >> 2) & 0xFFu) << 0) |
+           (enabled ? ((1u << 8) | (1u << 9)) : 0u); // ENABLED | READ_IMM_SHARED_CONSTS
+}
+
+inline constexpr uint32_t packSpCsConfig(bool enabled,
+                                         uint32_t nTex,
+                                         uint32_t nSamp,
+                                         uint32_t nUav,
+                                         uint32_t bindlessMask) {
+    return (bindlessMask & 0xFu) |
+           (enabled ? (1u << 8) : 0u) |
+           ((nTex  & 0xFFu) << 9) |
+           ((nSamp & 0x1Fu) << 17) |
+           ((nUav  & 0x7Fu) << 22);
 }
 
 // Emit one-time minimal A8XX compute context preamble (safe to run at top of IB1).
 inline void emitA830ComputeContextInit(pm4::Pm4Writer &w) {
-    w.emitReg(reg::kSpModeCntl, 0x00000000u); // ISAMMODE=0, SHARED_CONSTS_ENABLE=0
+    w.emitReg(reg::kSpModeCntl, 0x00000005u); // GL_DEMOTE=0x5 (Mesa A8xx default)
     w.emitReg(reg::kSpUpdateCntl, (1u << 5)); // CS_STATE dirty
+}
+
+// Bind a 64B-stride bindless descriptor table to SP_CS_BINDLESS_BASE[slot] and invalidate.
+// NOTE (Gen8): NEVER write SP_UPDATE_CNTL here; doing so wipes pending CP_LOAD_STATE6 loads!
+inline bool emitA830ComputeBindlessBase(pm4::Pm4Writer &w, uint32_t slot, uint64_t descTableIova) {
+    if (slot >= 8u || (descTableIova != 0ULL && (descTableIova & 0x3FULL) != 0ULL)) {
+        return false;
+    }
+    const uint64_t encoded = (descTableIova != 0ULL)
+        ? ((descTableIova & ~3ULL) | static_cast<uint64_t>(kBindlessDesc64B))
+        : 0ULL;
+    w.emitReg64(reg::kSpCsBindlessBase0 + 2u * slot, encoded);
+    w.emitReg(reg::kSpCsBindlessInvalidate, 1u);
+    return !w.overflowed();
+}
+
+// Bind a direct ST6_UBO descriptor (e.g. ir3 embedded constant_data_offset UBO) to CS stage.
+inline bool emitA830ComputeUboDesc(pm4::Pm4Writer &w,
+                                   uint32_t uboIdx,
+                                   uint64_t uboIova,
+                                   uint64_t sizeBytes) {
+    if (uboIova == 0ULL || (uboIova & 0xFULL) != 0ULL || sizeBytes == 0ULL) return false;
+    uint32_t uboDw[16]{};
+    if (!packA830UboDescriptor(uboIova, sizeBytes, uboDw)) return false;
+    if (!w.reserve(6u)) return false;
+    const uint32_t dw0 = (uboIdx & 0x3FFFu) |
+                         (static_cast<uint32_t>(kStUbo)      << 14) |
+                         (static_cast<uint32_t>(kSsDirect)   << 16) |
+                         (static_cast<uint32_t>(kSbCsShader) << 18) |
+                         (1u                                 << 22);
+    w.emitRaw(pm4::pkt7Header(pm4::kCpLoadState6Frag, 5u));
+    w.emitRaw(dw0);
+    w.emitRaw(0u);
+    w.emitRaw(0u);
+    w.emitRaw(uboDw[0]);
+    w.emitRaw(uboDw[1]);
+    return !w.overflowed();
 }
 
 // Emit full Adreno 830v2 Gen8 compute pipeline state into IB1 (or pre-baked PSO BO).
@@ -213,8 +311,8 @@ inline bool emitA830ComputePipeline(pm4::Pm4Writer &w, const ComputePipelineHwDe
 
     // 1. Mark CS state update & enable compute shader stage
     w.emitReg(reg::kSpUpdateCntl, (1u << 5)); // CS_STATE = 1
-    w.emitReg(reg::kSpCsConfig, (1u << 8));   // ENABLED = 1 (direct 64-bit global pointers, no bindless needed)
     w.emitReg(reg::kSpCsConstConfig, packSpCsConstConfig(d.constlenVec4s, true));
+    w.emitReg(reg::kSpCsConfig, packSpCsConfig(true, d.nTex, d.nSamp, d.nUav, d.bindlessMask));
 
     // 2. Program SP_CS_CNTL_0..SP_CS_HYSTERESIS
     w.emitReg(reg::kSpCsCntl0, packSpCsCntl0(d));
@@ -233,8 +331,8 @@ inline bool emitA830ComputePipeline(pm4::Pm4Writer &w, const ComputePipelineHwDe
 
     // 4. Workgroup / local invocation sysval register mapping (A8XX WIE + WGE)
     const uint32_t wie0 = (d.wgIdRegId & 0xFFu) |
-                          ((kInvalidRegId & 0xFFu) << 8) |
-                          ((kInvalidRegId & 0xFFu) << 16) |
+                          ((d.wgSizeConstId & 0xFFu) << 8) |
+                          ((d.wgOffsetConstId & 0xFFu) << 16) |
                           ((d.localIdRegId & 0xFFu) << 24);
     const uint32_t wie1 = (d.linearLocalIdRegId & 0xFFu) |
                           (1u << 8) | // THREAD128 on A830

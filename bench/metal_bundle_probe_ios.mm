@@ -122,8 +122,82 @@ int main(int argc, char **argv) {
                     err ? [[err description] UTF8String] : "nil");
             return 7;
         }
-        printf("[a830-metal-probe] compiled Metal AIR -> NIR -> static ir3 PSO in %.2f ms (wave=%lu)\n",
+        printf("[a830-metal-probe] CS cold compile (Gen8 nm_air -> static ir3): %.2f ms (wave=%lu)\n",
                ticksToUs(tPso1 - tPso0) / 1000.0, (unsigned long)pso.threadExecutionWidth);
+
+        // Phase 2 Format-v3 atomic disk cache warm-hit check (same CS function)
+        const uint64_t tWarm0 = mach_absolute_time();
+        id<MTLComputePipelineState> psoWarm = [dev newComputePipelineStateWithFunction:fn error:&err];
+        const uint64_t tWarm1 = mach_absolute_time();
+        if (!psoWarm) {
+            fprintf(stderr, "FAIL: warm CS newComputePipelineStateWithFunction: %s\n",
+                    err ? [[err description] UTF8String] : "nil");
+            return 7;
+        }
+        printf("[a830-metal-probe] CS warm Format-v3 cache hit: %.2f ms\n",
+               ticksToUs(tWarm1 - tWarm0) / 1000.0);
+
+        // Phase 2 VS + FS Render Pipeline compilation (with half4 + dfdx/dfdy Gen8 Errata #5 + texture2d)
+        {
+            NSString *gfxMsl =
+                @"#include <metal_stdlib>\n"
+                 "using namespace metal;\n"
+                 "struct VSOut { float4 pos [[position]]; float2 uv; half4 tint; };\n"
+                 "vertex VSOut a830_vs_quad(uint vid [[vertex_id]],\n"
+                 "                          constant float4 *verts [[buffer(0)]]) {\n"
+                 "  VSOut o;\n"
+                 "  float4 v = verts[vid];\n"
+                 "  o.pos = float4(v.xy, 0.0f, 1.0f);\n"
+                 "  o.uv  = v.zw;\n"
+                 "  o.tint = half4(half2(v.zw), 0.5h, 1.0h);\n"
+                 "  return o;\n"
+                 "}\n"
+                 "fragment half4 a830_fs_glass(VSOut in [[stage_in]],\n"
+                 "                             texture2d<half> tex [[texture(0)]],\n"
+                 "                             sampler smp [[sampler(0)]]) {\n"
+                 "  half4 c = tex.sample(smp, in.uv);\n"
+                 "  half dx = dfdx(in.tint.x);\n"
+                 "  half dy = dfdy(in.tint.y);\n"
+                 "  half edge = clamp(abs(dx) + abs(dy), 0.0h, 1.0h);\n"
+                 "  return c * in.tint + half4(edge, edge, edge, 0.0h);\n"
+                 "}\n";
+            NSError *gerr = nil;
+            id<MTLLibrary> glib = [dev newLibraryWithSource:gfxMsl options:nil error:&gerr];
+            if (!glib) {
+                fprintf(stderr, "FAIL: gfx newLibraryWithSource: %s\n",
+                        gerr ? [[gerr description] UTF8String] : "nil");
+                return 11;
+            }
+            id<MTLFunction> vsFn = [glib newFunctionWithName:@"a830_vs_quad"];
+            id<MTLFunction> fsFn = [glib newFunctionWithName:@"a830_fs_glass"];
+            if (!vsFn || !fsFn) {
+                fprintf(stderr, "FAIL: missing a830_vs_quad or a830_fs_glass\n");
+                return 12;
+            }
+            MTLRenderPipelineDescriptor *rdesc = [MTLRenderPipelineDescriptor new];
+            rdesc.vertexFunction = vsFn;
+            rdesc.fragmentFunction = fsFn;
+            rdesc.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+
+            const uint64_t tg0 = mach_absolute_time();
+            id<MTLRenderPipelineState> rpso = [dev newRenderPipelineStateWithDescriptor:rdesc error:&gerr];
+            const uint64_t tg1 = mach_absolute_time();
+            if (!rpso) {
+                fprintf(stderr, "FAIL: VS+FS newRenderPipelineStateWithDescriptor: %s\n",
+                        gerr ? [[gerr description] UTF8String] : "nil");
+                return 13;
+            }
+            const uint64_t tgw0 = mach_absolute_time();
+            id<MTLRenderPipelineState> rpsoWarm = [dev newRenderPipelineStateWithDescriptor:rdesc error:&gerr];
+            const uint64_t tgw1 = mach_absolute_time();
+            if (!rpsoWarm) {
+                fprintf(stderr, "FAIL: warm VS+FS newRenderPipelineStateWithDescriptor: %s\n",
+                        gerr ? [[gerr description] UTF8String] : "nil");
+                return 14;
+            }
+            printf("[a830-metal-probe] VS+FS (half4+dfdx/dfdy+tex2d) Gen8 nm_air+VPC link PASS: cold=%.2f ms, warm=%.2f ms\n",
+                   ticksToUs(tg1 - tg0) / 1000.0, ticksToUs(tgw1 - tgw0) / 1000.0);
+        }
 
         id<MTLCommandQueue> q = [dev newCommandQueue];
         if (!q) {
