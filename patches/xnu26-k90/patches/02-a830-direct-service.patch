@@ -1,8 +1,8 @@
 diff --git a/xnu/files/bsd/dev/adreno8/adreno8_context.c b/xnu/files/bsd/dev/adreno8/adreno8_context.c
-index 4f17091..8395a94 100644
+index 4f17091..4c0aa35 100644
 --- a/xnu/files/bsd/dev/adreno8/adreno8_context.c
 +++ b/xnu/files/bsd/dev/adreno8/adreno8_context.c
-@@ -1116,3 +1116,110 @@ adreno8_context_rebind_for_recovery(void)
+@@ -1116,3 +1116,123 @@ adreno8_context_rebind_for_recovery(void)
  	}
  	return true;
  }
@@ -38,8 +38,21 @@ index 4f17091..8395a94 100644
 +void
 +a830_k90_slot_release(uint32_t slot)
 +{
-+	if (slot >= 2u)
-+		adreno8_context_release(slot);
++	if (!adreno8_gpu8_preempt || slot < 2u || slot >= context_slot_count())
++		return;
++	struct adreno8_context_slot *s = &context_slots[slot];
++	if (s->state == CONTEXT_REGISTERED && context_health()) {
++		/* Wait for any pending work on this slot, then release ownership while
++		 * keeping the HFI context registered for instant reuse (avoids GMU
++		 * EcpUpdateCtxInfo fault when unregistering a zero-submit re-registered slot). */
++		if (s->last)
++			(void)context_wait_slot(slot, s->last);
++		(void)adreno8_gpu_wait_idle("a830 slot release idle");
++		s->in_use = false;
++		s->owner_pid = 0;
++		return;
++	}
++	adreno8_context_release(slot);
 +}
 +
 +uint32_t

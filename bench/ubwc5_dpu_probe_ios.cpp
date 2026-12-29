@@ -669,7 +669,7 @@ int main(int argc, char **argv) {
             const uint64_t srcBytes = static_cast<uint64_t>(kLinearPitch) * kH;
             A830BoAllocReq srcReq{};
             srcReq.ctx_handle = crep.ctx_handle;
-            srcReq.flags      = A830_BO_CPU_MAP | A830_BO_READ_ONLY;
+            srcReq.flags      = A830_BO_CPU_MAP;
             srcReq.bytes      = srcBytes;
             size_t srcRepSz = sizeof(srcRep);
             kr = io.callStruct(a830Conn, A830_METHOD_BO_ALLOC, &srcReq, sizeof(srcReq), &srcRep, &srcRepSz);
