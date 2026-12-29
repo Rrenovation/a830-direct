@@ -1,0 +1,22 @@
+# Build artifacts
+build/
+out/
+dist/
+*.o
+*.a
+*.dylib
+*.bundle/
+*.dSYM/
+*.bin
+*.img
+*.img.gz
+*.map
+
+# Local caches & toolchains
+.cache/
+.venv/
+__pycache__/
+*.pyc
+.DS_Store
+*.swp
+*.swo
