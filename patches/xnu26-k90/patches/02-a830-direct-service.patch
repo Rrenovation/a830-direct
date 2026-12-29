@@ -168,6 +168,29 @@ index 3d7deed..5ee179e 100644
  	adreno8_memory_set_recover_armed(adreno8_gpu_recover_enabled);
  	if (adreno8_gpu8_ifpc) {
  		adreno8_gpu_oob_release();
+diff --git a/xnu/files/iokit/Kernel/AnnibaleGPU.cpp b/xnu/files/iokit/Kernel/AnnibaleGPU.cpp
+--- a/xnu/files/iokit/Kernel/AnnibaleGPU.cpp
++++ b/xnu/files/iokit/Kernel/AnnibaleGPU.cpp
+@@ -1197,3 +1197,17 @@
+ 	}
+ 	return ret;
+ }
++
++extern "C" void
++AnnibaleGPULock(void)
++{
++	if (gGPULock != NULL) {
++		IOLockLock(gGPULock);
++	}
++}
++
++extern "C" void
++AnnibaleGPUUnlock(void)
++{
++	if (gGPULock != NULL) {
++		IOLockUnlock(gGPULock);
++	}
++}
 diff --git a/xnu26/patches/30-iokit%conf%files.patch b/xnu26/patches/30-iokit%conf%files.patch
 index 74825f2..9be71ba 100644
 --- a/xnu26/patches/30-iokit%conf%files.patch

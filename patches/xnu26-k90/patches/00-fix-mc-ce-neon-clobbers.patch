@@ -1,0 +1,85 @@
+diff --git a/xnu/files/osfmk/minicrypto/mc_ce_arm64.c b/xnu/files/osfmk/minicrypto/mc_ce_arm64.c
+index 692208b..929ef5d 100644
+--- a/xnu/files/osfmk/minicrypto/mc_ce_arm64.c
++++ b/xnu/files/osfmk/minicrypto/mc_ce_arm64.c
+@@ -162,7 +162,7 @@ mc_ce_aes_encrypt_block(const struct mc_aes_key *k, const uint8_t *in, uint8_t *
+ 		"str q0, [%3]\n\t"
+ 		: "+r"(key_ptr), "+r"(rounds)
+ 		: "r"(in), "r"(out)
+-#ifdef KERNEL
++#if defined(KERNEL) && !defined(__ARM_NEON)
+ 		: "cc", "memory"
+ #else
+ 		: "v0", "v1", "cc", "memory"
+@@ -199,7 +199,7 @@ mc_ce_aes_decrypt_block(const struct mc_aes_key *k, const uint8_t *in, uint8_t *
+ 		"str q0, [%3]\n\t"
+ 		: "+r"(key_ptr), "+r"(rounds)
+ 		: "r"(in), "r"(out)
+-#ifdef KERNEL
++#if defined(KERNEL) && !defined(__ARM_NEON)
+ 		: "x4", "cc", "memory"
+ #else
+ 		: "x4", "v0", "v1", "cc", "memory"
+@@ -236,7 +236,7 @@ mc_ce_aes_ecb_encrypt(const struct mc_aes_key *k, size_t nblocks, const uint8_t
+ 		"b 1b\n\t"
+ 		"3:\n\t"
+ 		: "+r"(key_ptr), "+r"(rounds), "+r"(nblocks), "+r"(in), "+r"(out)
+-#ifdef KERNEL
++#if defined(KERNEL) && !defined(__ARM_NEON)
+ 		:: "x6", "x7", "cc", "memory"
+ #else
+ 		:: "x6", "x7", "v0", "v1", "cc", "memory"
+@@ -277,7 +277,7 @@ mc_ce_aes_ecb_decrypt(const struct mc_aes_key *k, size_t nblocks, const uint8_t
+ 		"b 1b\n\t"
+ 		"3:\n\t"
+ 		: "+r"(key_ptr), "+r"(rounds), "+r"(nblocks), "+r"(in), "+r"(out)
+-#ifdef KERNEL
++#if defined(KERNEL) && !defined(__ARM_NEON)
+ 		:: "x6", "x7", "cc", "memory"
+ #else
+ 		:: "x6", "x7", "v0", "v1", "cc", "memory"
+@@ -321,7 +321,7 @@ mc_ce_aes_cbc_encrypt(const struct mc_aes_key *k, uint8_t *iv, size_t nblocks, c
+ 		"3:\n\t"
+ 		"str q0, [%2]\n\t"
+ 		: "+r"(key_ptr), "+r"(rounds), "+r"(iv), "+r"(nblocks), "+r"(in), "+r"(out)
+-#ifdef KERNEL
++#if defined(KERNEL) && !defined(__ARM_NEON)
+ 		:: "x6", "x7", "cc", "memory"
+ #else
+ 		:: "x6", "x7", "v0", "v1", "v2", "cc", "memory"
+@@ -372,7 +372,7 @@ mc_ce_aes_cbc_decrypt(const struct mc_aes_key *k, uint8_t *iv, size_t nblocks, c
+ 		"3:\n\t"
+ 		"str q0, [%2]\n\t"
+ 		: "+r"(key_ptr), "+r"(rounds), "+r"(iv), "+r"(nblocks), "+r"(in), "+r"(out)
+-#ifdef KERNEL
++#if defined(KERNEL) && !defined(__ARM_NEON)
+ 		:: "x6", "x7", "cc", "memory"
+ #else
+ 		:: "x6", "x7", "v0", "v1", "v2", "v3", "cc", "memory"
+@@ -426,7 +426,7 @@ mc_ce_pmull64(uint64_t a, uint64_t b, uint64_t *hi, uint64_t *lo)
+ 		"mov %1, v2.d[1]\n\t"
+ 		: "=r"(l), "=r"(h)
+ 		: "r"(a), "r"(b)
+-#ifdef KERNEL
++#if defined(KERNEL) && !defined(__ARM_NEON)
+ 		: "memory"
+ #else
+ 		: "v0", "v1", "v2", "memory"
+@@ -562,7 +562,7 @@ mc_ce_sha256_compress(uint32_t state[8], size_t nblocks, const void *in)
+ 		"stp q0, q1, [%0]\n\t"
+ 		: "+r"(state), "+r"(ptr), "+r"(nblocks)
+ 		: "r"(k_table)
+-#ifdef KERNEL
++#if defined(KERNEL) && !defined(__ARM_NEON)
+ 		: "x6", "x7", "cc", "memory"
+ #else
+ 		: "x6", "x7", "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v16", "v17", "v18", "cc", "memory"
+@@ -655,7 +655,7 @@ mc_ce_sha512_compress(uint64_t state[8], size_t nblocks, const void *in)
+ 				"sha512h2 q2, q3, v4.2d\n\t"
+ 				"str q2, [%3]\n\t"
+ 				:: "r"(w_in), "r"(xy), "r"(t1), "r"(a_new)
+-#ifdef KERNEL
++#if defined(KERNEL) && !defined(__ARM_NEON)
+ 				: "memory"
+ #else
+ 				: "v0", "v1", "v2", "v3", "v4", "memory"

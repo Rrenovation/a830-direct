@@ -40,6 +40,7 @@ if [[ ! -d "$TARGET/xnu/files" || ! -d "$TARGET/xnu26/patches" ]]; then
 fi
 
 PATCHES=(
+  "$PACK/patches/00-fix-mc-ce-neon-clobbers.patch"
   "$PACK/patches/01-a830-llcc-mair3.patch"
   "$PACK/patches/02-a830-direct-service.patch"
   "$PACK/patches/03-a830-split-ttbr.patch"

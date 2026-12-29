@@ -55,6 +55,8 @@ bool     annibale_gpu_mapped(void);
 bool     annibale_gpu_unmap(uint64_t address, uint64_t size);
 void     annibale_gpu_to_memory(void *start, uint64_t size);
 void     annibale_gpu_speed(uint32_t *mhz, uint32_t *changes);
+void     AnnibaleGPULock(void);
+void     AnnibaleGPUUnlock(void);
 extern bool adreno8_gpu8_preempt;
 extern bool adreno8_gpu_coherent;
 
@@ -203,8 +205,8 @@ static void broadcastFeederState(uint32_t state) {
     }
 }
 
-static void retireFeederSlot(FeederSlot &st, uint64_t aoTs, uint32_t freqMhz) {
-    if (!st.hwTs || !st.statPage) return;
+static bool retireFeederSlot(FeederSlot &st, uint64_t aoTs, uint32_t freqMhz, bool updateAo) {
+    if (!st.hwTs || !st.statPage) return false;
     const uint32_t eop = __atomic_load_n(&st.hwTs->eop_ts, __ATOMIC_ACQUIRE);
     uint64_t best = st.statPage->done_fence;
     for (uint32_t k = 0; k < 16u; ++k) {
@@ -215,11 +217,16 @@ static void retireFeederSlot(FeederSlot &st, uint64_t aoTs, uint32_t freqMhz) {
             st.inflight[k].active = false;
         }
     }
+    bool retired = false;
     if (best != st.statPage->done_fence) {
         __atomic_store_n(&st.statPage->done_fence, best, __ATOMIC_RELEASE);
+        retired = true;
     }
-    __atomic_store_n(&st.statPage->gpu_ao_ts, aoTs, __ATOMIC_RELAXED);
+    if (updateAo || retired) {
+        __atomic_store_n(&st.statPage->gpu_ao_ts, aoTs, __ATOMIC_RELAXED);
+    }
     __atomic_store_n(&st.statPage->gpu_freq_mhz, freqMhz, __ATOMIC_RELAXED);
+    return retired;
 }
 
 static bool isCrossSlotHazard(const A830SubmitSlot &s, uint32_t readerSlot) {
@@ -303,15 +310,11 @@ static void a830_feeder_thread(void *, wait_result_t) {
     bool sleeping = false;
     uint32_t freqCache = 0u;
     uint64_t lastFreqReadNs = 0ULL;
+    uint64_t aoCache = 0ULL;
+    uint64_t lastAoReadNs = 0ULL;
 
     for (;;) {
         const uint64_t curNs = nowNs();
-        if (curNs - lastFreqReadNs >= 20000000ULL) { // refresh freq cache at 50 Hz (zero MMIO on hot path)
-            uint32_t changes = 0u;
-            annibale_gpu_speed(&freqCache, &changes);
-            lastFreqReadNs = curNs;
-        }
-        const uint64_t aoTs = a830_k90_read_ao_ts();
 
         if (__atomic_exchange_n(&gDoorbellPending, 0u, __ATOMIC_ACQ_REL) != 0u) {
             lastActivityNs = curNs;
@@ -325,7 +328,25 @@ static void a830_feeder_thread(void *, wait_result_t) {
         for (uint32_t i = 0; i < kMaxFeederSlots; ++i) {
             if (__atomic_load_n(&gFeederSlots[i].active, __ATOMIC_ACQUIRE) != 0u) {
                 anyActive = true;
-                retireFeederSlot(gFeederSlots[i], aoTs, freqCache);
+                break;
+            }
+        }
+
+        if (anyActive) {
+            if (curNs - lastFreqReadNs >= 20000000ULL) { // refresh freq cache at 50 Hz (zero MMIO on hot path)
+                uint32_t changes = 0u;
+                annibale_gpu_speed(&freqCache, &changes);
+                lastFreqReadNs = curNs;
+            }
+            const bool refreshAo = (curNs - lastAoReadNs >= 1000000ULL); // refresh AO counter at 1 kHz (avoid tight-loop MMIO)
+            if (refreshAo) {
+                aoCache = a830_k90_read_ao_ts();
+                lastAoReadNs = curNs;
+            }
+            for (uint32_t i = 0; i < kMaxFeederSlots; ++i) {
+                if (__atomic_load_n(&gFeederSlots[i].active, __ATOMIC_ACQUIRE) != 0u) {
+                    (void)retireFeederSlot(gFeederSlots[i], aoCache, freqCache, refreshAo);
+                }
             }
         }
 
@@ -544,7 +565,9 @@ void A830DirectUserClient::destroyContextLocked(uint32_t idx) {
         gFeederSlots[fs].hasStashed = false;
     }
 
+    AnnibaleGPULock();
     a830_k90_slot_release(ctx.hw.slot);
+    AnnibaleGPUUnlock();
     OSSafeReleaseNULL(ctx.ringMem);
     OSSafeReleaseNULL(ctx.hwTsMem);
     OSSafeReleaseNULL(ctx.statMem);
@@ -554,10 +577,14 @@ void A830DirectUserClient::destroyContextLocked(uint32_t idx) {
 void A830DirectUserClient::freeBoLocked(uint32_t idx) {
     if (!fBos || idx >= kMaxClientBos || !fBos[idx].inUse) return;
     A830ClientBo &bo = fBos[idx];
-    if (bo.iova != 0ULL && bo.bytes != 0ULL && annibale_gpu_ready()) {
-        if (annibale_gpu_unmap(bo.iova, bo.bytes)) {
-            annibale_gpu_address_free(bo.iova, bo.bytes);
+    if (bo.iova != 0ULL && bo.bytes != 0ULL) {
+        AnnibaleGPULock();
+        if (annibale_gpu_ready()) {
+            if (annibale_gpu_unmap(bo.iova, bo.bytes)) {
+                annibale_gpu_address_free(bo.iova, bo.bytes);
+            }
         }
+        AnnibaleGPUUnlock();
     }
     OSSafeReleaseNULL(bo.memory);
     if (bo.surface) {
@@ -614,12 +641,15 @@ bool A830DirectUserClient::mapMemoryIntoGpuLocked(IOMemoryDescriptor *memory,
     if (!memory || !outIova || size == 0ULL || ((offset | size) & 4095ULL) != 0ULL) {
         return false;
     }
+    AnnibaleGPULock();
     if (!annibale_gpu_ready()) {
+        AnnibaleGPUUnlock();
         return false;
     }
     uint32_t refusal = 0u;
     const uint64_t iova = annibale_gpu_address(size, &refusal);
     if (iova == 0ULL) {
+        AnnibaleGPUUnlock();
         return false;
     }
     addr64_t phys = 0;
@@ -637,8 +667,10 @@ bool A830DirectUserClient::mapMemoryIntoGpuLocked(IOMemoryDescriptor *memory,
         if (annibale_gpu_unmap(iova, size)) {
             annibale_gpu_address_free(iova, size);
         }
+        AnnibaleGPUUnlock();
         return false;
     }
+    AnnibaleGPUUnlock();
     *outIova = iova;
     return true;
 }
@@ -678,8 +710,7 @@ IOReturn A830DirectUserClient::clientMemoryForType(UInt32 type,
         const uint32_t boIdx = type - kTokenBoBase;
         if (fBos[boIdx].inUse && fBos[boIdx].memory) {
             *memory  = fBos[boIdx].memory;
-            *options = kIOMapWriteCombineCache |
-                       ((fBos[boIdx].flags & A830_BO_READ_ONLY) ? kIOMapReadOnly : 0);
+            *options = (fBos[boIdx].flags & A830_BO_READ_ONLY) ? kIOMapReadOnly : 0;
             fBos[boIdx].memory->retain();
             ret = kIOReturnSuccess;
         }
@@ -738,18 +769,25 @@ IOReturn A830DirectUserClient::handleCreateContext(IOExternalMethodArguments *ar
     }
 
     a830_k90_slot_hw hw{};
-    if (!a830_k90_slot_acquire(isCompositor, fPid, &hw)) {
+    AnnibaleGPULock();
+    const bool acquired = a830_k90_slot_acquire(isCompositor, fPid, &hw);
+    AnnibaleGPUUnlock();
+    if (!acquired) {
         IOLockUnlock(gColdLock);
         return kIOReturnNotReady;
     }
     if (hw.slot >= kMaxFeederSlots || hw.timestamps_phys == 0ULL ||
         (hw.timestamps_phys & PAGE_MASK) != 0ULL || hw.timestamp_view == 0ULL) {
+        AnnibaleGPULock();
         a830_k90_slot_release(hw.slot);
+        AnnibaleGPUUnlock();
         IOLockUnlock(gColdLock);
         return kIOReturnIOError;
     }
     if (__atomic_load_n(&gFeederSlots[hw.slot].active, __ATOMIC_ACQUIRE) != 0u) {
+        AnnibaleGPULock();
         a830_k90_slot_release(hw.slot);
+        AnnibaleGPUUnlock();
         IOLockUnlock(gColdLock);
         return kIOReturnBusy;
     }
@@ -766,7 +804,9 @@ IOReturn A830DirectUserClient::handleCreateContext(IOExternalMethodArguments *ar
         OSSafeReleaseNULL(ringMem);
         OSSafeReleaseNULL(statMem);
         OSSafeReleaseNULL(hwTsMem);
+        AnnibaleGPULock();
         a830_k90_slot_release(hw.slot);
+        AnnibaleGPUUnlock();
         IOLockUnlock(gColdLock);
         return kIOReturnNoMemory;
     }
