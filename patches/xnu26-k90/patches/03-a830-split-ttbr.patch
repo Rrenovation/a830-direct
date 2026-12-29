@@ -1,0 +1,99 @@
+diff --git a/xnu/files/bsd/dev/adreno8/adreno8.c b/xnu/files/bsd/dev/adreno8/adreno8.c
+index a91b9a1..2450ee4 100644
+--- a/xnu/files/bsd/dev/adreno8/adreno8.c
++++ b/xnu/files/bsd/dev/adreno8/adreno8.c
+@@ -125,6 +125,7 @@ bool adreno8_direct_ring;                      /* cold-boot ordinary HFI/CP_INIT
+ bool adreno8_gpu_stall;                        /* adreno8_gpu_stall=1 */
+ bool adreno8_gpu_coherent;                     /* gpu_coherent=1 */
+ bool adreno8_a830_llcc;                        /* a830_llcc=1: MAIR idx3 (0xF4) Outer-WBRWA LLCC SCID 9 */
++bool adreno8_a830_split_ttbr;                  /* a830_split_ttbr=1: CB0 Split 39b+39b TCR=0xB5193519 */
+ bool adreno8_cb0_actlr;                        /* adreno8_cb0_actlr=1 */
+ bool adreno8_gmu_ab_asked;                     /* adreno8_gmu_ab=1 */
+ bool adreno8_gpu_recover_enabled;              /* gpu_recover=1 */
+@@ -457,6 +458,11 @@ adreno8_init(void)
+ 		printf("adreno8: a830_llcc=1 active: GPU WC BOs use MAIR idx3 (0xF4, Outer-WBRWA -> LLCC SCID 9)\n");
+ 	}
+ 	one = 0;
++	adreno8_a830_split_ttbr = PE_parse_boot_argn("a830_split_ttbr", &one, sizeof(one)) && one == 1;
++	if (adreno8_a830_split_ttbr) {
++		printf("adreno8: a830_split_ttbr=1 active: CB0 Split-TTBR0/TTBR1 TCR=0xB5193519\n");
++	}
++	one = 0;
+ 	adreno8_cb0_actlr = PE_parse_boot_argn("adreno8_cb0_actlr", &one, sizeof(one)) && one == 1;
+ 	one = 0;
+ 	adreno8_gmu_ab_asked = PE_parse_boot_argn("adreno8_gmu_ab", &one, sizeof(one)) && one == 1;
+diff --git a/xnu/files/bsd/dev/adreno8/adreno8_private.h b/xnu/files/bsd/dev/adreno8/adreno8_private.h
+index aae0d09..e24f62e 100644
+--- a/xnu/files/bsd/dev/adreno8/adreno8_private.h
++++ b/xnu/files/bsd/dev/adreno8/adreno8_private.h
+@@ -243,6 +243,7 @@ struct adreno8_gpu_space {
+ #define SCTLR_CFCFG             (1u << 7)       /* SMMUv2 context fault configuration: stall instead of terminate */
+ #define SCTLR_M                 1u              /* CB SCTLR bit 0: stage-1 translation on; the secure preflight reads only this bit of context 3 */
+ #define TCR_39_BITS             (25u | 1u << 8 | 1u << 10 | 3u << 12 | 1u << 23)     /* 39 bits, three levels (dt: qcom,use-3-lvl-tables) */
++#define TCR_SPLIT_39_BITS       0xB5193519u     /* A830Direct: 39b TTBR0 + 39b TTBR1 (TG1=4K, EPD1=0) */
+ #define TCR2_39_BITS            (1u | 1u << 4 | 7u << 15) /* 36-bit PA, 16-bit ASID, upstream separation */
+ #define MAIR0_NORMAL            0xf404ff44
+ #define FSR_ALL                 0xc00001fe      /* every fault bit cleared by writing ones */
+@@ -277,6 +278,7 @@ extern uint32_t adreno8_gmu_from_pll;
+ extern bool adreno8_gpu_stall;
+ extern bool adreno8_gpu_coherent;
+ extern bool adreno8_a830_llcc;
++extern bool adreno8_a830_split_ttbr;
+ extern bool adreno8_cb0_actlr;
+ extern bool adreno8_gmu_ab_asked;
+ extern bool adreno8_gpu_recover_enabled;
+diff --git a/xnu/files/bsd/dev/adreno8/adreno8_smmu.c b/xnu/files/bsd/dev/adreno8/adreno8_smmu.c
+index b2eba30..f2544fd 100644
+--- a/xnu/files/bsd/dev/adreno8/adreno8_smmu.c
++++ b/xnu/files/bsd/dev/adreno8/adreno8_smmu.c
+@@ -890,6 +890,9 @@ adreno8_space_registers(struct adreno8_gpu_space *space)
+ {
+ 	uint64_t root = space->tables[0].phys | (uint64_t)space->context << 48;
+ 	uint32_t cb = (adreno8_smmu_pages + space->context) * adreno8_smmu_page;
++	const bool split_cb0 = (space == &adreno8_gpu_space && space->context == 0 && adreno8_a830_split_ttbr);
++	const uint32_t expected_tcr = split_cb0 ? TCR_SPLIT_39_BITS : TCR_39_BITS;
++	const uint64_t expected_ttbr1 = split_cb0 ? space->tables[0].phys : 0ULL;
+ 	bool ok;
+ 
+ 	/* TBI0/1 can read as one on MMU-500; all IOVAs here are untagged and below SMMU_VA_LIMIT. */
+@@ -900,18 +903,18 @@ adreno8_space_registers(struct adreno8_gpu_space *space)
+ 	uint32_t tcr = adreno8_get(&adreno8_smmu, "cb tcr", cb + SMMU_CB_TCR);
+ 	/* After the CP and GMU run, device CB0 reads TCR with EPD1 (bit 23) clear; TTBR1 stays 0
+ 	 * and every IOVA here is below the 39-bit TTBR0 limit, so that walk is never selected. */
+-	if (space == &adreno8_gpu_space && tcr == (TCR_39_BITS & ~(1u << 23))) {
++	if (!split_cb0 && space == &adreno8_gpu_space && tcr == (TCR_39_BITS & ~(1u << 23))) {
+ 		static bool reported;
+ 		if (!reported)
+ 			printf("adreno8: %u: GPU context TCR EPD1 was cleared after GPU execution (%#x)\n", adreno8_step, tcr);
+ 		reported = true;
+ 	} else {
+-		ok &= tcr == TCR_39_BITS;
++		ok &= tcr == expected_tcr;
+ 	}
+ 	ok &= adreno8_get(&adreno8_smmu, "cb ttbr0, low", cb + SMMU_CB_TTBR0) == (uint32_t)root;
+ 	ok &= adreno8_get(&adreno8_smmu, "cb ttbr0, high", cb + SMMU_CB_TTBR0 + 4) == (uint32_t)(root >> 32);
+-	ok &= adreno8_get(&adreno8_smmu, "cb ttbr1, low", cb + SMMU_CB_TTBR1) == 0;
+-	ok &= adreno8_get(&adreno8_smmu, "cb ttbr1, high", cb + SMMU_CB_TTBR1 + 4) == 0;
++	ok &= adreno8_get(&adreno8_smmu, "cb ttbr1, low", cb + SMMU_CB_TTBR1) == (uint32_t)expected_ttbr1;
++	ok &= adreno8_get(&adreno8_smmu, "cb ttbr1, high", cb + SMMU_CB_TTBR1 + 4) == (uint32_t)(expected_ttbr1 >> 32);
+ 	ok &= adreno8_get(&adreno8_smmu, "cb mair0", cb + SMMU_CB_MAIR0) == MAIR0_NORMAL;
+ 	ok &= adreno8_get(&adreno8_smmu, "cb mair1", cb + SMMU_CB_MAIR1) == 0;
+ 	if (adreno8_direct_ring && space == &adreno8_gpu_space && space->context == 0)
+@@ -1015,11 +1018,14 @@ adreno8_space_on(struct adreno8_gpu_space *space, uint32_t stream, uint32_t matc
+ 	adreno8_put(&adreno8_smmu, "cb a2r", adreno8_smmu_page + SMMU_CBA2R(space->context), 1);
+ 	adreno8_put(&adreno8_smmu, "cb bar", adreno8_smmu_page + SMMU_CBAR(space->context), STAGE_1);
+ 	adreno8_put(&adreno8_smmu, "cb tcr2", cb + SMMU_CB_TCR2, TCR2_39_BITS);
+-	adreno8_put(&adreno8_smmu, "cb tcr", cb + SMMU_CB_TCR, TCR_39_BITS);
++	const bool split_cb0 = (space == &adreno8_gpu_space && space->context == 0 && adreno8_a830_split_ttbr);
++	const uint32_t tcr_val = split_cb0 ? TCR_SPLIT_39_BITS : TCR_39_BITS;
++	const uint64_t ttbr1_val = split_cb0 ? space->tables[0].phys : 0ULL;
++	adreno8_put(&adreno8_smmu, "cb tcr", cb + SMMU_CB_TCR, tcr_val);
+ 	adreno8_put(&adreno8_smmu, "cb ttbr0, low", cb + SMMU_CB_TTBR0, (uint32_t)root);
+ 	adreno8_put(&adreno8_smmu, "cb ttbr0, high", cb + SMMU_CB_TTBR0 + 4, (uint32_t)(root >> 32));
+-	adreno8_put(&adreno8_smmu, "cb ttbr1, low", cb + SMMU_CB_TTBR1, 0);
+-	adreno8_put(&adreno8_smmu, "cb ttbr1, high", cb + SMMU_CB_TTBR1 + 4, 0);
++	adreno8_put(&adreno8_smmu, "cb ttbr1, low", cb + SMMU_CB_TTBR1, (uint32_t)ttbr1_val);
++	adreno8_put(&adreno8_smmu, "cb ttbr1, high", cb + SMMU_CB_TTBR1 + 4, (uint32_t)(ttbr1_val >> 32));
+ 	adreno8_put(&adreno8_smmu, "cb mair0", cb + SMMU_CB_MAIR0, MAIR0_NORMAL);
+ 	adreno8_put(&adreno8_smmu, "cb mair1", cb + SMMU_CB_MAIR1, 0);
+ 	adreno8_put(&adreno8_smmu, "cb fsr", cb + SMMU_CB_FSR, FSR_ALL);

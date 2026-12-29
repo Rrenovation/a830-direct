@@ -1,0 +1,48 @@
+diff --git a/xnu/files/bsd/dev/annibale/annibale_gpu_dispatch.c b/xnu/files/bsd/dev/annibale/annibale_gpu_dispatch.c
+index 3d7deed..5ee179e 100644
+--- a/xnu/files/bsd/dev/annibale/annibale_gpu_dispatch.c
++++ b/xnu/files/bsd/dev/annibale/annibale_gpu_dispatch.c
+@@ -14,6 +14,7 @@
+ #endif
+ 
+ extern bool AnnibaleGPUStart(void);
++extern bool A830DirectServiceStart(void);
+ 
+ uint32_t gpu_va;
+ uint32_t gpu_log;
+@@ -39,6 +40,14 @@ adreno8_step_service(void)
+ 		adreno8_bo_stop();
+ 		return false;
+ 	}
++	uint32_t a830_direct = 0;
++	if (PE_parse_boot_argn("a830_direct", &a830_direct, sizeof(a830_direct)) && a830_direct == 1) {
++		if (!A830DirectServiceStart()) {
++			adreno8_say("adreno8: a830_direct=1 requested, but A830DirectServiceStart() failed (legacy AnnibaleGPU unaffected)\n");
++		} else {
++			adreno8_say("adreno8: a830_direct=1 active: parallel A830DirectService registered\n");
++		}
++	}
+ 	adreno8_memory_set_recover_armed(adreno8_gpu_recover_enabled);
+ 	if (adreno8_gpu8_ifpc) {
+ 		adreno8_gpu_oob_release();
+diff --git a/xnu26/patches/30-iokit%conf%files.patch b/xnu26/patches/30-iokit%conf%files.patch
+index 74825f2..9be71ba 100644
+--- a/xnu26/patches/30-iokit%conf%files.patch
++++ b/xnu26/patches/30-iokit%conf%files.patch
+@@ -2,7 +2,7 @@ diff --git a/iokit/conf/files b/iokit/conf/files
+ index c72c690d7c74..988b5f4789cf 100644
+ --- a/iokit/conf/files
+ +++ b/iokit/conf/files
+-@@ -80,12 +80,32 @@ iokit/Kernel/IOSubMemoryDescriptor.cpp			optional iokitcpp
++@@ -80,12 +80,33 @@ iokit/Kernel/IOSubMemoryDescriptor.cpp			optional iokitcpp
+  iokit/Kernel/IOGuardPageMemoryDescriptor.cpp		optional iokitcpp
+  
+  iokit/Kernel/IOPlatformExpert.cpp			optional iokitcpp
+@@ -14,6 +14,7 @@ index c72c690d7c74..988b5f4789cf 100644
+ +iokit/Kernel/MiniIOMobileFramebuffer.cpp		optional iokitcpp
+ +iokit/Kernel/MiniAppleARMBacklight.cpp		optional iokitcpp
+ +iokit/Kernel/AnnibaleGPU.cpp				optional iokitcpp
+++iokit/Kernel/A830DirectService.cpp			optional iokitcpp
+ +iokit/Kernel/AnnibaleWLAN.cpp			optional iokitcpp
+ +iokit/Kernel/AnnibaleBT.cpp				optional iokitcpp
+ +iokit/Kernel/AnnibaleBattery.cpp			optional iokitcpp

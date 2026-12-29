@@ -1,0 +1,117 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
+#
+# apply-k90-xnu-debug-patch.sh -- Idempotent injector / checker / reverter for
+# A830Direct's 4 boot-arg gated debug patches onto a writable clone of
+# `hackios-xnu-kernel-redmi-k90-annibale`.
+#
+# Usage:
+#   ./scripts/apply-k90-xnu-debug-patch.sh [--check | --revert] <target-k90-xnu-repo>
+set -euo pipefail
+
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+PACK="$ROOT/patches/xnu26-k90"
+MODE="apply"
+
+if [[ $# -lt 1 ]]; then
+  echo "Usage: $0 [--check | --revert] <target-k90-xnu-repo>" >&2
+  exit 1
+fi
+
+if [[ "$1" == "--check" ]]; then
+  MODE="check"
+  shift
+elif [[ "$1" == "--revert" ]]; then
+  MODE="revert"
+  shift
+fi
+
+TARGET="$(cd "$1" && pwd)"
+
+# Guardrail: refuse to ever touch the read-only reference clone!
+if [[ "$TARGET" == *"/refs/"* ]]; then
+  echo "ERROR: refusing to modify read-only reference clone: $TARGET" >&2
+  exit 1
+fi
+
+if [[ ! -d "$TARGET/xnu/files" || ! -d "$TARGET/xnu26/patches" ]]; then
+  echo "ERROR: $TARGET does not look like hackios-xnu-kernel-redmi-k90-annibale" >&2
+  exit 1
+fi
+
+PATCHES=(
+  "$PACK/patches/01-a830-llcc-mair3.patch"
+  "$PACK/patches/02-a830-direct-service.patch"
+  "$PACK/patches/03-a830-split-ttbr.patch"
+  "$PACK/patches/04-a830-dpu-ubwc5.patch"
+)
+
+KERNEL_HEADERS=(
+  "$ROOT/abi/a830_ring_abi.h"
+  "$ROOT/metal/pm4/pm4_a830.hpp"
+  "$ROOT/kernel/smmu/a830_smmu_regs.hpp"
+  "$ROOT/kernel/smmu/a830_pagetable.hpp"
+  "$ROOT/kernel/smmu/a830_tlb_batch.hpp"
+  "$ROOT/kernel/dispatch/a830_surface_fence.hpp"
+  "$ROOT/kernel/dispatch/a830_hwsched_queue.hpp"
+  "$ROOT/kernel/dispatch/a830_dispatcher.hpp"
+  "$ROOT/kernel/scanout/a830_scanout_ubwc5.hpp"
+  "$ROOT/kernel/hw/a830_hw_bridge.hpp"
+  "$ROOT/kernel/xnu/a830_xnu_service.hpp"
+  "$ROOT/kernel/xnu/a830_xnu_io_adapter.hpp"
+)
+
+if [[ "$MODE" == "check" ]]; then
+  echo "==> Dry-run checking all 4 A830Direct debug patches against $TARGET"
+  TMP_CHECK="$(mktemp -d)"
+  trap 'rm -rf "$TMP_CHECK"' EXIT
+  cp -R "$TARGET/xnu" "$TMP_CHECK/xnu"
+  cp -R "$TARGET/xnu26" "$TMP_CHECK/xnu26"
+  for p in "${PATCHES[@]}"; do
+    echo "  [check] $(basename "$p")"
+    git -C "$TMP_CHECK" apply --whitespace=nowarn "$p"
+  done
+  echo "OK: All 4 patches apply cleanly with zero fuzz!"
+  exit 0
+fi
+
+if [[ "$MODE" == "revert" ]]; then
+  echo "==> Reverting A830Direct debug patches from $TARGET"
+  for (( idx=${#PATCHES[@]}-1; idx>=0; idx-- )); do
+    p="${PATCHES[$idx]}"
+    if git -C "$TARGET" apply --reverse --check "$p" 2>/dev/null; then
+      echo "  [revert] $(basename "$p")"
+      git -C "$TARGET" apply --reverse "$p"
+    fi
+  done
+  rm -rf "$TARGET/xnu/files/iokit/Kernel/a830"
+  rm -f  "$TARGET/xnu/files/iokit/Kernel/A830DirectService.cpp"
+  rm -f  "$TARGET/.a830_debug_patches_applied"
+  echo "OK: Reverted cleanly."
+  exit 0
+fi
+
+echo "==> Syncing A830Direct zero-STL kernel headers into $TARGET/xnu/files/iokit/Kernel/a830/"
+mkdir -p "$TARGET/xnu/files/iokit/Kernel/a830"
+for h in "${KERNEL_HEADERS[@]}"; do
+  cp -p "$h" "$TARGET/xnu/files/iokit/Kernel/a830/"
+done
+cp -p "$PACK/overlay/iokit/Kernel/A830DirectService.cpp" \
+      "$TARGET/xnu/files/iokit/Kernel/A830DirectService.cpp"
+
+if [[ -f "$TARGET/.a830_debug_patches_applied" ]]; then
+  echo "==> Patches already applied (headers & A830DirectService.cpp refreshed cleanly)."
+else
+  echo "==> Applying 4 boot-arg gated debug patches to $TARGET"
+  for p in "${PATCHES[@]}"; do
+    echo "  [apply] $(basename "$p")"
+    git -C "$TARGET" apply --whitespace=nowarn "$p"
+  done
+  printf "applied\n" > "$TARGET/.a830_debug_patches_applied"
+fi
+
+echo "DONE: Run xnu26/build-macos.sh and test incrementally with XL_CMDLINE boot-args:"
+echo "  Stage 1 (LLCC SCID 9):   a830_llcc=1"
+echo "  Stage 2 (Direct Svc):    a830_llcc=1 a830_direct=1"
+echo "  Stage 3 (Split TTBR):    a830_llcc=1 a830_direct=1 a830_split_ttbr=1"
+echo "  Stage 4 (UBWC 5.0 DPU):  a830_llcc=1 a830_direct=1 a830_split_ttbr=1 a830_ubwc5=1"

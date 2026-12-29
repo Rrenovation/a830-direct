@@ -5,7 +5,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 OUT="$ROOT/build/host-tests"
 mkdir -p "$OUT"
 
-echo "==> [1/14] Pure C11 check (abi/a830_ring_abi.h + compiler/mesa-ir3/a830_ir3_backend.h)"
+echo "==> [1/16] Pure C11 check (abi/a830_ring_abi.h + compiler/mesa-ir3/a830_ir3_backend.h)"
 clang -std=c11 -Wall -Wextra -Werror -O2 -fsanitize=address,undefined \
   -I"$ROOT/abi" \
   -I"$ROOT/compiler/mesa-ir3" \
@@ -13,7 +13,7 @@ clang -std=c11 -Wall -Wextra -Werror -O2 -fsanitize=address,undefined \
   -o "$OUT/test_abi_c11"
 "$OUT/test_abi_c11"
 
-echo "==> [2/14] C++20 M1 ABI + SMMU suite (ASan + UBSan)"
+echo "==> [2/16] C++20 M1 ABI + SMMU suite (ASan + UBSan)"
 clang++ -std=c++20 -Wall -Wextra -Werror -O2 -fsanitize=address,undefined \
   -I"$ROOT/abi" \
   -I"$ROOT/kernel/smmu" \
@@ -21,7 +21,7 @@ clang++ -std=c++20 -Wall -Wextra -Werror -O2 -fsanitize=address,undefined \
   -o "$OUT/test_m1_abi_and_smmu"
 "$OUT/test_m1_abi_and_smmu"
 
-echo "==> [3/14] C++20 M1 Dispatch + SurfaceFence + Recovery suite (ASan + UBSan)"
+echo "==> [3/16] C++20 M1 Dispatch + SurfaceFence + Recovery suite (ASan + UBSan)"
 clang++ -std=c++20 -Wall -Wextra -Werror -O2 -fsanitize=address,undefined \
   -I"$ROOT/abi" \
   -I"$ROOT/kernel/smmu" \
@@ -30,7 +30,7 @@ clang++ -std=c++20 -Wall -Wextra -Werror -O2 -fsanitize=address,undefined \
   -o "$OUT/test_m1_dispatch"
 "$OUT/test_m1_dispatch"
 
-echo "==> [4/14] C++20 M2 Gen8 PM4 + GMEM + UBWC5 + Epoch suite (ASan + UBSan)"
+echo "==> [4/16] C++20 M2 Gen8 PM4 + GMEM + UBWC5 + Epoch suite (ASan + UBSan)"
 clang++ -std=c++20 -Wall -Wextra -Werror -O2 -fsanitize=address,undefined \
   -I"$ROOT/metal/pm4" \
   -I"$ROOT/metal/runtime" \
@@ -38,7 +38,7 @@ clang++ -std=c++20 -Wall -Wextra -Werror -O2 -fsanitize=address,undefined \
   -o "$OUT/test_m2_pm4_and_epoch"
 "$OUT/test_m2_pm4_and_epoch"
 
-echo "==> [5/14] C++20 M2 Inline Render/Compute Encoders + E2E Ring suite (ASan + UBSan)"
+echo "==> [5/16] C++20 M2 Inline Render/Compute Encoders + E2E Ring suite (ASan + UBSan)"
 clang++ -std=c++20 -Wall -Wextra -Werror -O2 -fsanitize=address,undefined \
   -I"$ROOT/abi" \
   -I"$ROOT/kernel/smmu" \
@@ -49,7 +49,7 @@ clang++ -std=c++20 -Wall -Wextra -Werror -O2 -fsanitize=address,undefined \
   -o "$OUT/test_m2_inline_encoder"
 "$OUT/test_m2_inline_encoder"
 
-echo "==> [6/14] C++20 M2 Sandbox-Safe PSO Baker Cache suite (ASan + UBSan)"
+echo "==> [6/16] C++20 M2 Sandbox-Safe PSO Baker Cache suite (ASan + UBSan)"
 clang++ -std=c++20 -Wall -Wextra -Werror -O2 -fsanitize=address,undefined -pthread \
   -I"$ROOT/metal/pm4" \
   -I"$ROOT/compiler/pso-baker" \
@@ -57,7 +57,7 @@ clang++ -std=c++20 -Wall -Wextra -Werror -O2 -fsanitize=address,undefined -pthre
   -o "$OUT/test_m2_pso_baker"
 "$OUT/test_m2_pso_baker"
 
-echo "==> [7/14] C++20 M2 Zero-libLLVM AIR Frontend + Baker Bridge suite (ASan + UBSan)"
+echo "==> [7/16] C++20 M2 Zero-libLLVM AIR Frontend + Baker Bridge suite (ASan + UBSan)"
 clang++ -std=c++20 -Wall -Wextra -Werror -O2 -fsanitize=address,undefined -pthread \
   -I"$ROOT/metal/pm4" \
   -I"$ROOT/compiler/pso-baker" \
@@ -66,7 +66,7 @@ clang++ -std=c++20 -Wall -Wextra -Werror -O2 -fsanitize=address,undefined -pthre
   -o "$OUT/test_m2_air_frontend"
 "$OUT/test_m2_air_frontend"
 
-echo "==> [8/14] C++20 M2 Pure Static Mesa ir3 Backend Interface suite (ASan + UBSan)"
+echo "==> [8/16] C++20 M2 Pure Static Mesa ir3 Backend Interface suite (ASan + UBSan)"
 clang++ -std=c++20 -Wall -Wextra -Werror -O2 -fsanitize=address,undefined -pthread \
   -I"$ROOT/metal/pm4" \
   -I"$ROOT/compiler/pso-baker" \
@@ -76,7 +76,7 @@ clang++ -std=c++20 -Wall -Wextra -Werror -O2 -fsanitize=address,undefined -pthre
   -o "$OUT/test_m2_ir3_backend"
 "$OUT/test_m2_ir3_backend"
 
-echo "==> [9/14] C++20 M3 UBWC 5.0 Scanout & K90 x=603 Seam suite (ASan + UBSan)"
+echo "==> [9/16] C++20 M3 UBWC 5.0 Scanout & K90 x=603 Seam suite (ASan + UBSan)"
 clang++ -std=c++20 -Wall -Wextra -Werror -O2 -fsanitize=address,undefined \
   -I"$ROOT/abi" \
   -I"$ROOT/metal/pm4" \
@@ -85,7 +85,7 @@ clang++ -std=c++20 -Wall -Wextra -Werror -O2 -fsanitize=address,undefined \
   -o "$OUT/test_m3_scanout_ubwc5"
 "$OUT/test_m3_scanout_ubwc5"
 
-echo "==> [10/14] C++20 M3 K90 UBWC 5.0 Seam Probe & CLI suite (ASan + UBSan)"
+echo "==> [10/16] C++20 M3 K90 UBWC 5.0 Seam Probe & CLI suite (ASan + UBSan)"
 clang++ -std=c++20 -Wall -Wextra -Werror -O2 -fsanitize=address,undefined \
   -I"$ROOT/abi" \
   -I"$ROOT/metal/pm4" \
@@ -103,7 +103,7 @@ clang++ -std=c++20 -Wall -Wextra -Werror -O2 \
   -o "$OUT/ubwc5_seam_probe"
 "$OUT/ubwc5_seam_probe"
 
-echo "==> [11/14] C++20 SM8750 kernel/hw Bridge suite (ASan + UBSan)"
+echo "==> [11/16] C++20 SM8750 kernel/hw Bridge suite (ASan + UBSan)"
 clang++ -std=c++20 -Wall -Wextra -Werror -O2 -fsanitize=address,undefined \
   -I"$ROOT/abi" \
   -I"$ROOT/metal/pm4" \
@@ -115,7 +115,7 @@ clang++ -std=c++20 -Wall -Wextra -Werror -O2 -fsanitize=address,undefined \
   -o "$OUT/test_hw_bridge"
 "$OUT/test_hw_bridge"
 
-echo "==> [12/14] C++20 XNU 8-Method KernelService Full-Stack suite (ASan + UBSan)"
+echo "==> [12/16] C++20 XNU 8-Method KernelService Full-Stack suite (ASan + UBSan)"
 clang++ -std=c++20 -Wall -Wextra -Werror -O2 -fsanitize=address,undefined \
   -I"$ROOT/abi" \
   -I"$ROOT/metal/pm4" \
@@ -129,7 +129,7 @@ clang++ -std=c++20 -Wall -Wextra -Werror -O2 -fsanitize=address,undefined \
   -o "$OUT/test_xnu_service"
 "$OUT/test_xnu_service"
 
-echo "==> [13/14] C++20 M1/M4 sop-sub Hardware Latency Probe (ASan + UBSan)"
+echo "==> [13/16] C++20 M1/M4 sop-sub Hardware Latency Probe (ASan + UBSan)"
 clang++ -std=c++20 -Wall -Wextra -Werror -O2 -fsanitize=address,undefined \
   -I"$ROOT/abi" \
   -I"$ROOT/kernel/smmu" \
@@ -141,7 +141,7 @@ clang++ -std=c++20 -Wall -Wextra -Werror -O2 -fsanitize=address,undefined \
   -o "$OUT/sop_latency_probe"
 "$OUT/sop_latency_probe"
 
-echo "==> [14/14] C++20 M2 CPU Recording Microbenchmark (-O3)"
+echo "==> [14/16] C++20 M2 CPU Recording Microbenchmark (-O3)"
 clang++ -std=c++20 -Wall -Wextra -Werror -O3 \
   -I"$ROOT/abi" \
   -I"$ROOT/kernel/smmu" \
@@ -151,3 +151,29 @@ clang++ -std=c++20 -Wall -Wextra -Werror -O3 \
   "$ROOT/bench/draw_overhead_bench.cpp" \
   -o "$OUT/draw_overhead_bench"
 "$OUT/draw_overhead_bench"
+
+echo "==> [15/16] XNU iokitcpp C++17 (-fno-exceptions -fno-rtti) Header Compat check"
+clang++ -std=gnu++17 -fno-exceptions -fno-rtti -Wall -Wextra -Werror -O2 \
+  -I"$ROOT/abi" \
+  -I"$ROOT/metal/pm4" \
+  -I"$ROOT/kernel/smmu" \
+  -I"$ROOT/kernel/dispatch" \
+  -I"$ROOT/kernel/scanout" \
+  -I"$ROOT/kernel/hw" \
+  -I"$ROOT/kernel/xnu" \
+  "$ROOT/tests/test_xnu_kernel_cpp17_compat.cpp" \
+  -o "$OUT/test_xnu_kernel_cpp17_compat"
+"$OUT/test_xnu_kernel_cpp17_compat"
+
+if [[ -d "/root/K90/refs/hackios-xnu-kernel-redmi-k90-annibale/xnu" ]]; then
+  echo "==> [16/16] K90 XNU 4-Patch Dry-Run, Apply, Idempotency & Revert check"
+  TMP_XNU="$(mktemp -d)"
+  trap 'rm -rf "$TMP_XNU"' EXIT
+  cp -R /root/K90/refs/hackios-xnu-kernel-redmi-k90-annibale/xnu "$TMP_XNU/xnu"
+  cp -R /root/K90/refs/hackios-xnu-kernel-redmi-k90-annibale/xnu26 "$TMP_XNU/xnu26"
+  git -C "$TMP_XNU" init -q
+  "$ROOT/scripts/apply-k90-xnu-debug-patch.sh" --check "$TMP_XNU"
+  "$ROOT/scripts/apply-k90-xnu-debug-patch.sh" "$TMP_XNU"
+  "$ROOT/scripts/apply-k90-xnu-debug-patch.sh" "$TMP_XNU"
+  "$ROOT/scripts/apply-k90-xnu-debug-patch.sh" --revert "$TMP_XNU"
+fi

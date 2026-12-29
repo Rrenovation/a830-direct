@@ -1,0 +1,65 @@
+diff --git a/xnu/files/bsd/dev/adreno8/adreno8.c b/xnu/files/bsd/dev/adreno8/adreno8.c
+--- a/xnu/files/bsd/dev/adreno8/adreno8.c
++++ b/xnu/files/bsd/dev/adreno8/adreno8.c
+@@ -124,6 +124,7 @@
+ bool adreno8_direct_ring;                      /* cold-boot ordinary HFI/CP_INIT diagnostic */
+ bool adreno8_gpu_stall;                        /* adreno8_gpu_stall=1 */
+ bool adreno8_gpu_coherent;                     /* gpu_coherent=1 */
++bool adreno8_a830_llcc;                        /* a830_llcc=1: MAIR idx3 (0xF4) Outer-WBRWA LLCC SCID 9 */
+ bool adreno8_cb0_actlr;                        /* adreno8_cb0_actlr=1 */
+ bool adreno8_gmu_ab_asked;                     /* adreno8_gmu_ab=1 */
+ bool adreno8_gpu_recover_enabled;              /* gpu_recover=1 */
+@@ -450,6 +451,11 @@
+ 	one = 0;
+ 	adreno8_gpu_coherent = PE_parse_boot_argn("gpu_coherent", &one, sizeof(one)) && one == 1;
+ 	one = 0;
++	adreno8_a830_llcc = PE_parse_boot_argn("a830_llcc", &one, sizeof(one)) && one == 1;
++	if (adreno8_a830_llcc && !adreno8_gpu_coherent) {
++		printf("adreno8: a830_llcc=1 active: GPU WC BOs use MAIR idx3 (0xF4, Outer-WBRWA -> LLCC SCID 9)\n");
++	}
++	one = 0;
+ 	adreno8_cb0_actlr = PE_parse_boot_argn("adreno8_cb0_actlr", &one, sizeof(one)) && one == 1;
+ 	one = 0;
+ 	adreno8_gmu_ab_asked = PE_parse_boot_argn("adreno8_gmu_ab", &one, sizeof(one)) && one == 1;
+diff --git a/xnu/files/bsd/dev/adreno8/adreno8_private.h b/xnu/files/bsd/dev/adreno8/adreno8_private.h
+--- a/xnu/files/bsd/dev/adreno8/adreno8_private.h
++++ b/xnu/files/bsd/dev/adreno8/adreno8_private.h
+@@ -276,6 +276,7 @@
+ extern uint32_t adreno8_gmu_from_pll;
+ extern bool adreno8_gpu_stall;
+ extern bool adreno8_gpu_coherent;
++extern bool adreno8_a830_llcc;
+ extern bool adreno8_cb0_actlr;
+ extern bool adreno8_gmu_ab_asked;
+ extern bool adreno8_gpu_recover_enabled;
+diff --git a/xnu/files/bsd/dev/adreno8/adreno8_smmu.c b/xnu/files/bsd/dev/adreno8/adreno8_smmu.c
+--- a/xnu/files/bsd/dev/adreno8/adreno8_smmu.c
++++ b/xnu/files/bsd/dev/adreno8/adreno8_smmu.c
+@@ -929,7 +929,7 @@
+ static uint32_t
+ adreno8_space_s2cr(const struct adreno8_gpu_space *space)
+ {
+-	uint32_t shcfg = (space == &adreno8_gpu_space && adreno8_gpu_coherent) ?
++	uint32_t shcfg = (space == &adreno8_gpu_space && (adreno8_gpu_coherent || adreno8_a830_llcc)) ?
+ 	    SMMU_S2CR_SHCFG_DEF : SMMU_S2CR_SHCFG_NSH;
+ 	return shcfg | space->context;
+ }
+diff --git a/xnu/files/bsd/dev/adreno8/adreno8_smmu_private.h b/xnu/files/bsd/dev/adreno8/adreno8_smmu_private.h
+--- a/xnu/files/bsd/dev/adreno8/adreno8_smmu_private.h
++++ b/xnu/files/bsd/dev/adreno8/adreno8_smmu_private.h
+@@ -55,7 +55,14 @@
+ adreno8_bo_attributes(uint32_t prot)
+ {
+ 	uint64_t attributes = adreno8_space_attributes(prot);
+-	if (attributes != 0 && adreno8_gpu_coherent) attributes |= 1ULL << 2 | 3ULL << 8;
++	if (attributes != 0) {
++		if (adreno8_gpu_coherent) {
++			attributes |= (1ULL << 2) | (3ULL << 8);
++		} else if (adreno8_a830_llcc) {
++			/* A830Direct: MAIR0 idx 3 (0xF4, Inner-NC Outer-WBRWA) + Outer-Shareable -> LLCC SCID 9 */
++			attributes |= (3ULL << 2);
++		}
++	}
+ 	return attributes;
+ }
+ 

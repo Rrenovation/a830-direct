@@ -22,6 +22,13 @@
 #include <stddef.h>
 #include <stdbool.h>
 
+#if defined(__has_include) && __has_include(<new>) && !defined(XNU_KERNEL_PRIVATE)
+#include <new>
+#elif !defined(A830_PLACEMENT_NEW_DEFINED) && !defined(XNU_KERNEL_PRIVATE)
+#define A830_PLACEMENT_NEW_DEFINED 1
+inline void *operator new(size_t, void *p) noexcept { return p; }
+#endif
+
 namespace a830::xnu {
 
 // Status codes mapped cleanly to XNU IOReturn in a830_xnu_io_adapter.hpp.
