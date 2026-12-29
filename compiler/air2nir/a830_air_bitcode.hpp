@@ -103,8 +103,13 @@ inline constexpr uint32_t kMdNode           = 3u;
 inline constexpr uint32_t kMdName           = 4u;
 inline constexpr uint32_t kMdDistinctNode   = 5u;
 inline constexpr uint32_t kMdKind           = 6u;
+inline constexpr uint32_t kMdOldNode        = 8u;
 inline constexpr uint32_t kMdNamedNode      = 10u;
-inline constexpr uint32_t kMdStrings        = 37u;
+inline constexpr uint32_t kMdAttachment     = 11u;
+inline constexpr uint32_t kMdStrings        = 35u;
+inline constexpr uint32_t kMdGlobalDeclAtt  = 36u;
+inline constexpr uint32_t kMdIndexOffset    = 38u;
+inline constexpr uint32_t kMdIndex          = 39u;
 
 // FUNCTION_BLOCK codes
 inline constexpr uint32_t kFnDeclareBlocks  = 1u;
@@ -900,6 +905,9 @@ private:
     void handleMetadataRecord(uint32_t code,
                               const std::vector<uint64_t> &ops,
                               const std::string &blob) {
+        // Function-local METADATA_BLOCK (debug info) must not shift module-level metadata IDs.
+        if (inFunctionBlock_) return;
+
         if (code == bc::kMdName) {
             pendingMdName_ = opsToString(ops);
             return;
@@ -917,27 +925,20 @@ private:
             n.str = opsToString(ops);
             mod_->mdNodes.push_back(std::move(n));
         } else if (code == bc::kMdStrings && ops.size() >= 2u) {
-            // Packed LLVM 6+ METADATA_STRINGS: ops[0]=count, ops[1]=blobOffset, blob=sizes(VBR)+chars
+            // Packed LLVM 6+ METADATA_STRINGS (code 35):
+            //   ops[0]=count, ops[1]=charBase, blob[0..charBase)=VBR6 lengths, blob[charBase..)=chars
             const uint32_t count = static_cast<uint32_t>(ops[0]);
             const size_t charBase = static_cast<size_t>(ops[1]);
             if (charBase <= blob.size()) {
-                size_t p = 0u;
+                BitstreamReader lbr(reinterpret_cast<const uint8_t *>(blob.data()), charBase);
                 size_t cp = charBase;
-                for (uint32_t i = 0; i < count && p < charBase; ++i) {
-                    uint64_t slen = 0ULL;
-                    uint32_t shift = 0u;
-                    while (p < charBase) {
-                        uint8_t b = static_cast<uint8_t>(blob[p++]);
-                        slen |= static_cast<uint64_t>(b & 0x7Fu) << shift;
-                        if ((b & 0x80u) == 0u) break;
-                        shift += 7u;
-                    }
+                for (uint32_t i = 0; i < count; ++i) {
+                    const uint64_t slen = lbr.readVbr(6u);
+                    if (!lbr.ok() || slen > blob.size() - cp) break;
                     AirMdNode n{};
                     n.isString = true;
-                    if (cp + slen <= blob.size()) {
-                        n.str.assign(blob.data() + cp, static_cast<size_t>(slen));
-                        cp += static_cast<size_t>(slen);
-                    }
+                    n.str.assign(blob.data() + cp, static_cast<size_t>(slen));
+                    cp += static_cast<size_t>(slen);
                     mod_->mdNodes.push_back(std::move(n));
                 }
             }
@@ -951,8 +952,15 @@ private:
             AirMdNode n{};
             for (uint64_t o : ops) n.operands.push_back(static_cast<int32_t>(o));
             mod_->mdNodes.push_back(std::move(n));
-        } else if (code != bc::kMdKind) {
-            // Preserve slot indexing for unhandled metadata node types
+        } else if (code == bc::kMdKind ||
+                   code == bc::kMdAttachment ||
+                   code == bc::kMdGlobalDeclAtt ||
+                   code == bc::kMdIndexOffset ||
+                   code == bc::kMdIndex) {
+            // Non-node metadata records do not allocate a metadata slot.
+            return;
+        } else {
+            // Preserve slot indexing for debug-info/unhandled metadata node types (DILocation, etc.)
             mod_->mdNodes.push_back(AirMdNode{});
         }
     }

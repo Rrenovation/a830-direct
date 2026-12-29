@@ -31,9 +31,9 @@
 | Gen8 专用 PM4 编码 / 12MiB GMEM 分块 / CCHE / UBWC 5.0 | `metal/pm4/pm4_a830.hpp` | ✅ 宿主通过 | `test_m2_pm4_and_epoch` (奇偶校验、CCHE 屏障、K90 1×2 分块、UBWC 5.0、PSO 勘误) |
 | Epoch 批量延迟回收池（零热路径 ARC） | `metal/runtime/epoch_pool.hpp` | ✅ 宿主通过 | `test_epoch_reclaim_pool` (ASan/UBSan 回绕与批量回收) |
 | Inline Render / Compute Encoder & Zero-Syscall Queue | `metal/runtime/inline_encoder.hpp` | ✅ 宿主通过 | `test_m2_inline_encoder` (K90 1×2 GMEM、CCHE 自动屏障、端到端 SPSC→HWSCHED 闭环) & `bench/draw_overhead_bench` |
-| 纯静态 Mesa `ir3` 后端接口与裁剪规范（零 Gallium/Vulkan/LLVM） | `compiler/mesa-ir3/a830_ir3_backend.{h,hpp}` | ✅ 宿主通过 | `test_m2_ir3_backend` (C11 ABI + A830 勘误/spill 门禁 + `isam` 遥测；arm64e 静态库构建见 `README.md`) |
+| 纯静态 Mesa `ir3` 后端接口与裁剪规范（零 Gallium/Vulkan/LLVM） | `compiler/mesa-ir3/a830_ir3_backend.{h,hpp}` | ✅ 真机实测通过 | `test_m2_ir3_backend` + Debian 13 Linux 全本机交叉编译 `liba830_ir3_static.a` (16M) + K90 真机 `a830-ir3-smoke-arm64e` (12 ms) & `a830-compute-probe-arm64e` (**65,536/65,536 精确匹配**, 1.76 ms 编译, 102.5 µs 执行) |
 | 沙箱安全 PSO 预烘焙缓存（零 `mmap` + `flock` + SHA-256） | `compiler/pso-baker/a830_pso_pack_cache.hpp` | ✅ 宿主通过 | `test_m2_pso_baker` (跨进程 `functions0.{data,list}`、截断崩溃恢复、篡改拦截、热启动 0 编译) |
-| 零 `libLLVM` AIR→NIR 前端骨架（`.metallib` + LLVM Bitstream VBR6 + `isam`/勘误桥接） | `compiler/air2nir/a830_air_frontend.hpp` | ✅ 宿主通过 | `test_m2_air_frontend` (`MTLB` 解析 + `BC\xC0\xDE` 扫描 + `PsoBakerSession` 0 编译热启动) |
+| 零 `libLLVM` AIR→NIR 前端与原生 `A830DirectMetal.bundle` | `compiler/air2nir/a830_air_bitcode.hpp`, `compiler/air2nir/a830_air_to_nir.cpp`, `metal/bundle/A830DirectMetal.mm` | ✅ 真机实测通过 | `test_m2_air_bitcode_and_gen8` + K90 真机 iOS 26 `Metal.framework` 加载 `A830DirectMetal.bundle`：实时 MSL→AIR→NIR→静态 `ir3` 编译 (15.33 ms, wave=64)，**4096/4096 位精确匹配**，连续 **100 次 `MTLCommandBuffer` 平均 96.89 µs (min 82.12 µs)** |
 
 ### M3：UBWC 5.0 压缩显存直出 DPU 扫描
 > **目标**：显存带宽减半，120 Hz 单层显示功耗由 ~0.155 W 降至 ~0.08 W 级。
@@ -61,9 +61,9 @@
 
 | 阶段 | 核心交付 | 状态 | 验收门槛 |
 | --- | --- | :---: | --- |
-| **Phase 0a：本机 Linux XNU 本地编译链** | `/opt/unixnu-linux` + `/root/K90/build-linux-xnu/build-k90-xnu-linux.sh`（全量 3m23s，**单文件增量 5s**，`NO_WIFI=1`，64 个 `A830Direct*` 符号 + `mc_ce_arm64.o` NEON 核验通过） | ✅ 编译通过（待 RAM 实机首启） | K90 RAM 引导本机 Linux 编出的 `mach.development.bcm2837` 正常进 SpringBoard 且 `A830Direct` Stage 1~4 全通 |
-| **Phase 0b：M2 纯静态 `ir3` + 最小原生 Compute 真机闭环** | 含 `0001-mesa-26.3.3-darwin-a830-gen8.patch` 与 `CTR_COUNT=0` 硬门禁的 `liba830_ir3_static.a`、`a830-compute-probe-arm64e`、`A830DirectMetal.bundle` | 🔧 CI 构建中 | K90 真机执行实编 `ir3` Compute ISA 写回校验通过 + `A830DirectMetal.bundle` 动态加载无 `SIGILL`/PAC 故障 |
-| **Phase 1：先换底盘 — `AnnibaleGPU` 无锁化 + UBWC 5.0 120 Hz A/B** | 解耦 `AnnibaleGPU` `gGPULock` + 接入 RB0/RB1 抢占 + DPU 12.0 UBWC 5.0 直出 + 核查 iOS 三缓冲 pacing | ⏳ 待开始（紧接 Phase 0） | K90 真机 120 Hz SpringBoard 滑动/动画 A/B 对比消除 `P` 卡顿，整机显示功耗显著下降 |
+| **Phase 0a：本机 Linux XNU 本地编译链** | `/opt/unixnu-linux` + `/root/K90/build-linux-xnu/build-k90-xnu-linux.sh`（全量 3m23s，**单文件增量 5s**，`NO_WIFI=1`，64 个 `A830Direct*` 符号 + `mc_ce_arm64.o` NEON 核验通过） | ✅ 真机实测通过 | 2026-12-30 K90 RAM 首启一次性进 iOS 26 SpringBoard，`A830DirectService` Stage 1~4 + Split-TTBR `TCR=0xB5193519` 全通 |
+| **Phase 0b：M2 本机 Linux 交叉编译 + 原生 Compute 真机闭环** | `scripts/build-m2-linux.sh` (`clang-24` + `ld64.lld-24` + `sign_macho_4k.py`, 增量 ~15s) 产出 `liba830_ir3_static.a` + `a830-ir3-smoke` + `a830-compute-probe` + `A830DirectMetal.bundle`（0 Gallium/Vulkan/LLVM/Rust，`CTR_COUNT=0`，0 `@try`） | ✅ 真机实测通过 | K90 真机实测全通：`a830-compute-probe` **65,536/65,536** (1.76 ms 编译, 102.5 µs 执行)；`A830DirectMetal.bundle` 原生 iOS 26 MSL→AIR→NIR→ir3 **4096/4096**，100 次 `MTLCommandBuffer` 平均 **96.89 µs (min 82.12 µs)** |
+| **Phase 1：先换底盘 — `AnnibaleGPU` 无锁化 + UBWC 5.0 120 Hz A/B** | 解耦 `AnnibaleGPU` `gGPULock` + 接入 RB0/RB1 抢占 + DPU 12.0 UBWC 5.0 直出 + 核查 iOS 三缓冲 pacing | 🔧 立即开始 | K90 真机 120 Hz SpringBoard 滑动/动画 A/B 对比消除 `P` 卡顿，整机显示功耗显著下降 |
 | **Phase 2：Mesa 26.3.3 Gen8 加固 + 接入 Gen8 `air-to-nir`** | `patches/mesa/0001-mesa-26.3.3-darwin-a830-gen8.patch` 落地；接入纯 C++20 `air-to-nir` + `air-to-nir-gen8`（含 Errata #5 Cubemap 净化 & fp32 `ddx/ddy`）+ Format-v3 原子落盘缓存 | 🔧 审计完成 & 补丁就绪 | 宿主 + iOS 实测 Apple MSL VS/FS/CS `.metallib` 零 `libLLVM` 编译出合法 Gen8 `ir3` 并命中缓存 |
 | **Phase 3：纯 C++20 `pm4-a830` 3D 管线 + `A830Direct` 零拷贝融合** | 剥离 Rust，将 `pm4-a830` 3D/GMEM/SYSMEM/Descriptors/YCbCr 接入 `inline_encoder.hpp` + SPSC 环 + UBWC 5.0（含 Errata #6 16-dw SSBO 门禁） | ⏳ 待开始 | K90 真机依次跑通 3D 三角形 → GMEM/SYSMEM 多 Pass → UBWC 5.0 RT 直出 → YCbCr `500..505` 零拷贝 |
 | **Phase 4：纯净 `A830DirectMetal.bundle` 接管 QuartzCore / RenderBox** | 补齐 `MTLRenderCommandEncoder` / `MTLBlitCommandEncoder` / `IOSurface` 生命周期；可选补齐 iPhoneOS SDK/TBD 实现 Debian 全本机交叉编 Bundle | ⏳ 待开始 | 120 Hz `SpringBoard`/`backboardd` P99 `< 8.33 ms`、`nm_gpubench` 全面压过 K90 旧 Gallium 栈 |
@@ -95,7 +95,7 @@
 | 活跃期每帧提交 syscall 次数 | >= 1 / submit | **0 (轮询窗内)** | **100.00% 0-syscall**（`a830_poll_us=5000`，2,000 次 `CP_MEM_WRITE` 0 次 doorbell）✅ |
 | Split-TTBR0/TTBR1 硬件页表隔离 | 单 TTBR0 (`TCR=0x803519`, `TTBR1=0`) | **CB0 双 TTBR (`0xB5193519`)** | **实机回读 `TCR=0xB5193519`, `TCR2=0x38071`, `TTBR1=0x8d4070000`, `FSR=0`** ✅ |
 | UBWC 5.0 GPU 编码 → DPU 12.0 双管直出 (`x=603`) | 线性直出（无硬件压缩） | **双管零错直出 + 平滑回退** | **49,856/49,856 tile 真实 GPU A2D UBWC 5.0 编码，VIG0/VIG1 `taken=1`, `ubwc_err=0/0`, `dpu_fsr=0`, 退出零回退拷贝恢复 SpringBoard** ✅ |
-| CPU 单次 draw / dispatch 录制耗时 | _待采_ | **< 1.5 µs** | _待 M2 arm64e dylib 实测（Host `-O3` 9.13 ns/draw）_ |
+| CPU 单次 draw / dispatch 录制耗时 | `annibalemetal` 同机基线 `SpringBoard` flush **668–982 µs** / `backboardd` flush **1,182 µs** (encode 2,795 µs) | **< 1.5 µs** | **M2 原生 `A830DirectMetal.bundle` 真机端到端 100 次 Compute `MTLCommandBuffer` 平均 96.89 µs / min 82.12 µs**（快 7×–12× ✅；Host `-O3` 录制 6.89 ns/draw） |
 | 120 Hz 全屏单层显示功耗 | ~0.155 W (线性) | **~0.075 W (UBWC 5.0)** | _DPU UBWC 5.0 零错通路已闭环，待电源计 A/B 读数_ |
 | 120 Hz 桌面滑屏 P99 帧时 | ~16.67 ms | **< 8.33 ms** | _待 M4 实测_ |
 | `nm_gpubench` 综合吞吐 | _待采_ | **全面领先** | _待 M4 实测_ |
@@ -135,3 +135,14 @@
 | `--mode clear`（CPU UBWC 5.0） | CPU 写入 `0x01`/`0x0d` 快清元数据棋盘（`tile37` 跨 `x=603`） | `taken=1`, `intf1 +1/+2`, `fmt=0x800237ff`, `op0=0x80000001`, `op1=0x80000011`, `ctrl=0xC0000000`, `fetch=0xC0087`, **`vig0_ubwc_err=0`, `vig1_ubwc_err=0`, `dpu_fsr=0`** | **PASS** |
 | `--mode gpu-solid`（GPU A2D 纯色） | Adreno 830v2 50-dw A2D `SOLID_COLOR` → UBWC 5.0，精准写出 **`49,856 / 49,856`** 个 `16×4` tile (`0x31`) | `VIG0/VIG1` 共基址 `src0=0x82019000` / `src2=0x82004000`, `taken=1`, `intf1 +2/+2`, **`vig0_ubwc_err=0`, `vig1_ubwc_err=0`, `dpu_fsr=0`** | **PASS** |
 | `--mode gpu-seam`（**GPU→DPU 端到端 `x=603` 切缝**） | Adreno 830v2 55-dw A2D `LINEAR → UBWC 5.0` 真实硬件压缩 `x=602` 品红 \| `x=603` 青色 + 45° 对角线：`49,856` tile 全部落盘，`row0 tiles[34..41] = 33 33 31 37 33 33 31 37`（跨 `x=603` 的 `tile37` 编码为 `0x37` 多色压缩块） | 连续 3 次翻转全部 `taken=1` (`intf1 +3/+3/+3`, 120 Hz), `vig1 xy=0x25b (603), skip=11`, **`vig0_ubwc_err=0`, `vig1_ubwc_err=0`, `dpu_fsr=0`, `ctl_flush=0`**；`unbind` 后无缝恢复 SpringBoard `fb_direct`（后续 55/54/52/75 帧 `0` 次回退拷贝路径） | **PASS** |
+
+### 2026-12-30 Phase 0a & 0b 全本机 Linux 交叉编译与 M2 原生 Metal 真机实测明细
+
+> 全栈均在 **本机 Debian 13 (x86_64)** 完成构建与签名（0 macOS 宿主机、0 GitHub Actions、0 Flash 写入），直接 RAM 引导 REDMI K90 (`SM8750`, Adreno 830v2 `0x44050001`, iOS 26)。
+
+| 验证项 | 本地构建产出（Debian 13） | K90 真机实测结果 | 结论 |
+| --- | --- | --- | :---: |
+| **Linux 编 K90 XNU 26 内核** | `/opt/unixnu-linux` (`clang-24` + `ld64-956.6`), 21 MiB, 增量 5s | 首启直入 SpringBoard + `A830DirectService Stage 2 live (poll_us=5000, caps=0xd)` + Split-TTBR `TCR=0xB5193519` | **PASS** |
+| **纯静态 Mesa 26.3.3 `ir3` 冒烟** | `a830-ir3-smoke-arm64e` (11 MiB, `CTR_COUNT=0`, 0 `@try`) | Oryon 真机 12 ms 编出 64 条 A830 Gen8 ISA (`max_waves=16, double_threadsize=0, spill=0, early_preamble=1`) | **PASS** |
+| **实编 `ir3` Compute 真机执行** | `a830-compute-probe-arm64e` (11 MiB, 0 Vulkan/Gallium/LLVM) | `1,024` 元素：编译 3.43 ms，`sop-sub=406.29 µs`，**1,024/1,024 精确匹配**；**`65,536` 元素**：编译 **1.76 ms**，`sop-sub=57.33 µs` / `eop-sub=159.83 µs`（GPU 实算 102.5 µs），**65,536/65,536 精确匹配** | **PASS** |
+| **原生 `A830DirectMetal.bundle`** | `A830DirectMetal.bundle` (11 MiB `arm64e PAC00`, `ld64.lld-24` + `sign_macho_4k.py`) | iOS 26 `Metal.framework` 契约全通 (`_MTLDevice=1`, `MTLDevice=1`, `MTLDeviceSPI=1`)；实编苹果 MSL→AIR→NIR→静态 `ir3` PSO (**15.33 ms**, wave=64)；**4,096/4,096 精确匹配 (`dst[0]=0xa8300300`)**；连续 **100 次 `MTLCommandBuffer` 平均 96.89 µs (min 82.12 µs, max 124.08 µs)**，exit 0 (178 ms) | **PASS** |

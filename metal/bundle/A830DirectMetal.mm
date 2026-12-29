@@ -76,6 +76,7 @@ typedef struct A830TargetDeviceArch {
 
 @interface _MTLCommandEncoder : _MTLObjectWithLabel
 - (instancetype)initWithCommandBuffer:(id<MTLCommandBuffer>)commandBuffer;
+- (void)endEncoding;
 @end
 
 @interface _MTLComputePipelineState : NSObject
@@ -851,7 +852,10 @@ struct A830RecordedIb {
     } else {
         self = [super initWithDevice:reinterpret_cast<id<MTLDevice>>(dev) maxCommandBufferCount:64];
     }
-    if (!self) return nil;
+    if (!self) {
+        fprintf(stderr, "[A830DirectMetal] CommandQueue super init returned nil\n");
+        return nil;
+    }
     _device = dev;
     _nextFence.store(1ULL, std::memory_order_relaxed);
     _totalDoorbells.store(0ULL, std::memory_order_relaxed);
@@ -861,7 +865,11 @@ struct A830RecordedIb {
     // Share the device's A830DirectUserClient so all device BOs share the exact same SMMU TTBR0!
     auto &io = a830::iokit::api();
     _conn = dev ? [dev boConnection] : 0;
-    if (!io.loaded() || !_conn) return nil;
+    if (!io.loaded() || !_conn) {
+        fprintf(stderr, "[A830DirectMetal] CommandQueue missing IOKit/conn (loaded=%d conn=0x%x)\n",
+                io.loaded() ? 1 : 0, (unsigned)_conn);
+        return nil;
+    }
 
     A830CreateContextReq creq{};
     creq.flags      = A830_CTX_PRIO_NORMAL;
@@ -870,6 +878,8 @@ struct A830RecordedIb {
     size_t crsz = sizeof(crep);
     kern_return_t kr = io.callStruct(_conn, A830_METHOD_CREATE_CONTEXT, &creq, sizeof(creq), &crep, &crsz);
     if (kr != KERN_SUCCESS || crep.ctx_handle == 0u) {
+        fprintf(stderr, "[A830DirectMetal] CommandQueue CREATE_CONTEXT failed kr=0x%x handle=%u\n",
+                (unsigned)kr, crep.ctx_handle);
         return nil;
     }
     _ctxHandle = crep.ctx_handle;
@@ -881,9 +891,12 @@ struct A830RecordedIb {
 
     mach_vm_address_t ringVa = 0, tsVa = 0, statVa = 0;
     mach_vm_size_t ringSz = 0, tsSz = 0, statSz = 0;
-    if (io.mapMem64(_conn, _ringToken, mach_task_self(), &ringVa, &ringSz, 1) != KERN_SUCCESS ||
-        io.mapMem64(_conn, _hwTsToken, mach_task_self(), &tsVa, &tsSz, 1) != KERN_SUCCESS ||
-        io.mapMem64(_conn, _statToken, mach_task_self(), &statVa, &statSz, 1) != KERN_SUCCESS) {
+    kern_return_t m1 = io.mapMem64(_conn, _ringToken, mach_task_self(), &ringVa, &ringSz, 1);
+    kern_return_t m2 = io.mapMem64(_conn, _hwTsToken, mach_task_self(), &tsVa, &tsSz, 1);
+    kern_return_t m3 = io.mapMem64(_conn, _statToken, mach_task_self(), &statVa, &statSz, 1);
+    if (m1 != KERN_SUCCESS || m2 != KERN_SUCCESS || m3 != KERN_SUCCESS) {
+        fprintf(stderr, "[A830DirectMetal] CommandQueue mapMem64 failed m1=0x%x m2=0x%x m3=0x%x (toks=%u,%u,%u)\n",
+                (unsigned)m1, (unsigned)m2, (unsigned)m3, _ringToken, _hwTsToken, _statToken);
         A830DestroyContextReq dreq{ _ctxHandle, 0u };
         io.callStruct(_conn, A830_METHOD_DESTROY_CONTEXT, &dreq, sizeof(dreq), nullptr, nullptr);
         _ctxHandle = 0u;
@@ -896,6 +909,7 @@ struct A830RecordedIb {
     // 1 MiB pinned IB1 ring BO + 256 KiB inline setBytes staging BO
     if (!a830AllocBo(_conn, _ctxHandle, 1024ULL * 1024ULL, A830_BO_CPU_MAP | A830_BO_IB1, _ibArenaBo) ||
         !a830AllocBo(_conn, _ctxHandle, 256ULL * 1024ULL, A830_BO_CPU_MAP, _scratchBo)) {
+        fprintf(stderr, "[A830DirectMetal] CommandQueue IB/scratch BO alloc failed\n");
         a830FreeBo(_conn, _ctxHandle, _ibArenaBo);
         a830FreeBo(_conn, _ctxHandle, _scratchBo);
         A830DestroyContextReq dreq{ _ctxHandle, 0u };
@@ -1269,6 +1283,7 @@ struct A830RecordedIb {
         rec.ib1Dwords = _writer.dwordsWritten();
         [_cmdBuf appendIb:rec];
     }
+    [super endEncoding];
 }
 
 @end
@@ -1318,7 +1333,9 @@ struct A830RecordedIb {
 - (void)synchronizeResource:(id<MTLResource>)res { (void)res; __atomic_thread_fence(__ATOMIC_SEQ_CST); }
 
 - (void)endEncoding {
+    if (_ended) return;
     _ended = YES;
+    [super endEncoding];
 }
 
 @end
@@ -1421,12 +1438,9 @@ struct A830RecordedIb {
         rec.ib2Dwords = pass.ib2Dwords;
         [_cmdBuf appendIb:rec];
     }
+    [super endEncoding];
 }
 
-@end
-
-@interface NSObject (A830PrivateMTLFunction)
-- (NSData *)bitcodeData;
 @end
 
 @implementation A830DirectMetalDevice

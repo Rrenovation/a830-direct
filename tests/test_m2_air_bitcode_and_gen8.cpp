@@ -256,6 +256,108 @@ static void test_air_full_bitcode_decode() {
     std::printf("  [PASS] test_air_full_bitcode_decode (0x0B17C0DE + STRTAB blob + !air.kernel + 6 SSA insts)\n");
 }
 
+static void test_air_packed_md_strings_vbr6() {
+    BitWriter bw;
+    bw.writeBits(0xDEC04342u, 32u);
+
+    // MODULE_BLOCK (8) using LLVM 6+ METADATA_STRINGS (code 35, VBR6 lengths) + non-slot records!
+    size_t modOff = bw.enterSubblock(2u, bc::kModule, 3u);
+    bw.writeStrRec(3u, bc::kModTriple, "air64-apple-ios26.0.0");
+
+    size_t tyOff = bw.enterSubblock(3u, bc::kTypeNew, 3u);
+    bw.writeUnabbrev(3u, bc::kTyNumEntry, {4u});
+    bw.writeUnabbrev(3u, bc::kTyVoid, {});
+    bw.writeUnabbrev(3u, bc::kTyInteger, {32u});
+    bw.writeUnabbrev(3u, bc::kTyPointer, {1u, 1u});
+    bw.writeUnabbrev(3u, bc::kTyFunction, {0u, 0u, 2u, 1u});
+    bw.endSubblock(3u, tyOff);
+
+    // Global function 0 (named via VALUE_SYMTAB)
+    bw.writeUnabbrev(3u, bc::kModFunction, {3u, 0u, 0u, 0u, 0u});
+
+    size_t gcOff = bw.enterSubblock(3u, bc::kConstants, 3u);
+    bw.writeUnabbrev(3u, bc::kCstSetType, {1u});
+    bw.writeUnabbrev(3u, bc::kCstInteger, {0u}); // val 1 -> 0
+    bw.writeUnabbrev(3u, bc::kCstInteger, {2u}); // val 2 -> 1
+    bw.endSubblock(3u, gcOff);
+
+    size_t vsOff = bw.enterSubblock(3u, bc::kValueSymtab, 3u);
+    {
+        std::vector<uint64_t> ops = {0u};
+        for (unsigned char c : std::string("vbr6_kernel")) ops.push_back(c);
+        bw.writeUnabbrev(3u, bc::kVstEntry, ops);
+    }
+    bw.endSubblock(3u, vsOff);
+
+    size_t mdOff = bw.enterSubblock(3u, bc::kMetadata, 3u);
+    // Non-slot record BEFORE strings must NOT shift metadata IDs!
+    bw.writeUnabbrev(3u, bc::kMdIndexOffset, {0u, 0u});
+    // Define abbrev #4: [Lit(35), VBR(6), VBR(6), Blob] for METADATA_STRINGS
+    bw.writeBits(kAbbrevDefineAbbrev, 3u);
+    bw.writeVbr(4u, 5u);
+    bw.writeBits(1u, 1u); bw.writeVbr(bc::kMdStrings, 8u);
+    bw.writeBits(0u, 1u); bw.writeBits(bc::kEncVbr, 3u); bw.writeVbr(6u, 5u);
+    bw.writeBits(0u, 1u); bw.writeBits(bc::kEncVbr, 3u); bw.writeVbr(6u, 5u);
+    bw.writeBits(0u, 1u); bw.writeBits(bc::kEncBlob, 3u);
+
+    const std::vector<std::string> strs = {
+        "air.buffer",                  // md1
+        "air.location_index",          // md2
+        "air.thread_position_in_grid", // md3
+    };
+    BitWriter lenBw;
+    for (const auto &s : strs) lenBw.writeVbr(s.size(), 6u);
+    const auto &lenBytes = lenBw.bytes();
+    std::string blob(reinterpret_cast<const char *>(lenBytes.data()), lenBytes.size());
+    const size_t charBase = blob.size();
+    for (const auto &s : strs) blob += s;
+
+    bw.writeBits(4u, 3u);
+    bw.writeVbr(strs.size(), 6u);
+    bw.writeVbr(charBase, 6u);
+    bw.writeVbr(blob.size(), 6u);
+    bw.align32();
+    for (unsigned char c : blob) bw.writeBits(c, 8u);
+    bw.align32();
+
+    // Non-slot records BETWEEN nodes must NOT shift IDs!
+    bw.writeUnabbrev(3u, bc::kMdAttachment, {0u, 1u});
+    bw.writeUnabbrev(3u, bc::kMdGlobalDeclAtt, {0u, 1u});
+    bw.writeUnabbrev(3u, bc::kMdValue, {1u, 1u});            // md4 (const 0)
+    bw.writeUnabbrev(3u, bc::kMdValue, {1u, 2u});            // md5 (const 1)
+    bw.writeUnabbrev(3u, bc::kMdValue, {3u, 0u});            // md6 (fn 0)
+    bw.writeUnabbrev(3u, bc::kMdNode, {4u, 1u, 2u, 4u});     // md7 (arg0 = buffer(0))
+    bw.writeUnabbrev(3u, bc::kMdNode, {5u, 3u});             // md8 (arg1 = tid)
+    bw.writeUnabbrev(3u, bc::kMdNode, {7u, 8u});             // md9 (argList)
+    bw.writeUnabbrev(3u, bc::kMdNode, {6u, 0u, 9u});         // md10 (entry, idx 9)
+    bw.writeUnabbrev(3u, bc::kMdIndex, {1u, 2u});            // non-slot
+    bw.writeStrRec(3u, bc::kMdName, "air.kernel");
+    bw.writeUnabbrev(3u, bc::kMdNamedNode, {9u});
+    bw.endSubblock(3u, mdOff);
+
+    // Function block containing a nested function-local METADATA_BLOCK (must be ignored)
+    size_t fnOff = bw.enterSubblock(3u, bc::kFunction, 3u);
+    bw.writeUnabbrev(3u, bc::kFnDeclareBlocks, {1u});
+    size_t fnMdOff = bw.enterSubblock(3u, bc::kMetadata, 3u);
+    bw.writeStrRec(3u, bc::kMdStringOld, "fn_local_debug_ignored");
+    bw.endSubblock(3u, fnMdOff);
+    bw.writeUnabbrev(3u, bc::kFnRet, {});
+    bw.endSubblock(3u, fnOff);
+
+    bw.endSubblock(3u, modOff);
+
+    AirModule mod{};
+    assert(decodeAirBitcode(bw.bytes().data(), bw.bytes().size(), mod));
+    assert(mod.valid);
+    assert(mod.mdNodes.size() == 10u);
+    const AirFunction *fn = mod.findEntry("vbr6_kernel");
+    assert(fn != nullptr && fn->stage == ShaderStage::Kernel);
+    assert(fn->params.size() == 2u);
+    assert(fn->params[0].kind == AirParamKind::Buffer && fn->params[0].locationIndex == 0u);
+    assert(fn->params[1].kind == AirParamKind::ThreadPositionInGrid && fn->params[1].argIndex == 1u);
+    std::printf("  [PASS] test_air_packed_md_strings_vbr6 (code 35 VBR6 + non-slot ID stability + fn-local md guard)\n");
+}
+
 static void test_gen8_a830_compute_and_a2d_pm4() {
     uint32_t ib[256]{};
     Pm4Writer w(ib, 256u);
@@ -331,6 +433,7 @@ static void test_gen8_a830_compute_and_a2d_pm4() {
 int main() {
     std::printf("Running M2 Full AIR Bitcode + Gen8 A830v2 Hardware PM4 tests...\n");
     test_air_full_bitcode_decode();
+    test_air_packed_md_strings_vbr6();
     test_gen8_a830_compute_and_a2d_pm4();
     std::printf("ALL M2 AIR BITCODE + GEN8 PM4 TESTS PASSED!\n");
     return 0;

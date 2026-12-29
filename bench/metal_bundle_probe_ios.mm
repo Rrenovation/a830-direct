@@ -80,18 +80,33 @@ int main(int argc, char **argv) {
                [dev.name UTF8String], dev.hasUnifiedMemory ? 1 : 0,
                (unsigned long)dev.maxThreadsPerThreadgroup.width);
 
-        // Load real Apple-compiled .metallib via iOS 26 _MTLDevice!
+        // Load Apple-compiled .metallib if present, else compile MSL source via iOS 26 _MTLDevice!
         NSError *err = nil;
+        id<MTLLibrary> lib = nil;
         NSData *libData = [NSData dataWithContentsOfFile:[NSString stringWithUTF8String:metallibPath]];
-        if (!libData) {
-            fprintf(stderr, "FAIL: cannot read %s\n", metallibPath);
-            return 4;
-        }
-        dispatch_data_t ddata = dispatch_data_create(libData.bytes, libData.length, nullptr, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
-        id<MTLLibrary> lib = [dev newLibraryWithData:ddata error:&err];
-        if (!lib) {
-            fprintf(stderr, "FAIL: newLibraryWithData: %s\n", err ? [[err description] UTF8String] : "nil");
-            return 5;
+        if (libData) {
+            dispatch_data_t ddata = dispatch_data_create(libData.bytes, libData.length, nullptr, DISPATCH_DATA_DESTRUCTOR_DEFAULT);
+            lib = [dev newLibraryWithData:ddata error:&err];
+            if (!lib) {
+                fprintf(stderr, "FAIL: newLibraryWithData: %s\n", err ? [[err description] UTF8String] : "nil");
+                return 5;
+            }
+        } else {
+            NSString *msl =
+                @"#include <metal_stdlib>\n"
+                 "using namespace metal;\n"
+                 "kernel void a830_metal_fma(device const uint *src [[buffer(0)]],\n"
+                 "                           device uint *dst [[buffer(1)]],\n"
+                 "                           constant uint &count [[buffer(2)]],\n"
+                 "                           uint tid [[thread_position_in_grid]]) {\n"
+                 "  if (tid < count) { dst[tid] = src[tid] * 3u + 0xA8300000u + tid; }\n"
+                 "}\n";
+            printf("[a830-metal-probe] compiling MSL -> Apple AIR via iOS 26 newLibraryWithSource...\n");
+            lib = [dev newLibraryWithSource:msl options:nil error:&err];
+            if (!lib) {
+                fprintf(stderr, "FAIL: newLibraryWithSource: %s\n", err ? [[err description] UTF8String] : "nil");
+                return 5;
+            }
         }
         id<MTLFunction> fn = [lib newFunctionWithName:@"a830_metal_fma"];
         if (!fn) {
