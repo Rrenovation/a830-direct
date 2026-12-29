@@ -1,0 +1,23 @@
+name: A830Direct Host Verification (16 Suites)
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  host-tests:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout A830Direct
+        uses: actions/checkout@v4
+
+      - name: Verify clang toolchain
+        run: |
+          clang --version
+          clang++ --version
+
+      - name: Run full ASan/UBSan + C++17 XNU compat + microbenchmark suite
+        run: ./scripts/run-host-tests.sh

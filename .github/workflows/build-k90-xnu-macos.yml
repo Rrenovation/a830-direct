@@ -1,0 +1,174 @@
+name: Build K90 XNU 12377 Kernel (macOS 15 Native Xcode)
+
+on:
+  workflow_dispatch:
+    inputs:
+      k90_kernel_repo:
+        description: "Upstream K90 XNU kernel repo (owner/repo)"
+        required: false
+        default: "iola1999/hackios-xnu-kernel-redmi-k90-annibale"
+        type: string
+      k90_kernel_ref:
+        description: "Upstream K90 XNU branch or commit"
+        required: false
+        default: "k90-port"
+        type: string
+      apply_a830_patches:
+        description: "Inject A830Direct 4-stage boot-arg gated debug patches"
+        required: false
+        default: true
+        type: boolean
+      with_wifi:
+        description: "Also compile ath12k Wi-Fi object (slower; disable for GPU bring-up)"
+        required: false
+        default: false
+        type: boolean
+      clean_cache:
+        description: "Force clean rebuild (ignore cached BUILD/obj)"
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: k90-xnu-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-xnu-arm64:
+    runs-on: macos-15
+    timeout-minutes: 90
+
+    steps:
+      - name: Checkout A830Direct
+        uses: actions/checkout@v4
+
+      - name: Inspect macOS Runner & Select Latest Xcode with iPhoneOS SDK
+        run: |
+          uname -a
+          sysctl -n machdep.cpu.brand_string || true
+          ls -ld /Applications/Xcode*.app
+          SELECTED=""
+          for x in $(ls -d /Applications/Xcode*.app | sort -rV); do
+            if [ -d "$x/Contents/Developer/Platforms/iPhoneOS.platform/Developer/SDKs" ]; then
+              SELECTED="$x"
+              break
+            fi
+          done
+          if [ -z "$SELECTED" ]; then
+            echo "ERROR: No Xcode with iPhoneOS SDK found on runner" >&2
+            exit 1
+          fi
+          sudo xcode-select -s "$SELECTED/Contents/Developer"
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-path
+          brew list make >/dev/null 2>&1 || brew install make
+          echo "/opt/homebrew/opt/make/libexec/gnubin" >> "$GITHUB_PATH"
+          echo "/opt/homebrew/bin" >> "$GITHUB_PATH"
+
+      - name: Clone K90 XNU Kernel Repository
+        env:
+          K90_REPO: ${{ inputs.k90_kernel_repo || 'iola1999/hackios-xnu-kernel-redmi-k90-annibale' }}
+          K90_REF:  ${{ inputs.k90_kernel_ref  || 'k90-port' }}
+        run: |
+          git clone --depth 1 --branch "$K90_REF" "https://github.com/${K90_REPO}.git" k90-xnu
+          K90_SHA="$(git -C k90-xnu rev-parse --short HEAD)"
+          echo "K90_SHA=$K90_SHA" >> "$GITHUB_ENV"
+          echo "Cloned $K90_REPO @ $K90_REF ($K90_SHA)"
+
+      - name: Inject A830Direct 4-Stage Boot-Arg Debug Patches
+        if: ${{ inputs.apply_a830_patches != false }}
+        run: |
+          ./scripts/apply-k90-xnu-debug-patch.sh --check k90-xnu
+          ./scripts/apply-k90-xnu-debug-patch.sh k90-xnu
+
+      - name: Compute Cache Keys
+        id: cachekey
+        run: |
+          DEPS_HASH="$(shasum -a 256 k90-xnu/xnu26/deps-macos.sh k90-xnu/xnu26/apply.sh | shasum -a 256 | cut -c1-16)"
+          PATCH_HASH="$(shasum -a 256 k90-xnu/xnu26/patches/series k90-xnu/xnu26/patches/30-iokit%conf%files.patch | shasum -a 256 | cut -c1-16)"
+          XCODE_VER="$(xcodebuild -version | tr '\n' '-' | tr ' ' '_' | tr -cd 'A-Za-z0-9._-')"
+          echo "deps_key=k90-xnu26-deps-${XCODE_VER}-${DEPS_HASH}" >> "$GITHUB_OUTPUT"
+          echo "obj_key=k90-xnu26-obj-${XCODE_VER}-${{ env.K90_SHA }}-${PATCH_HASH}-${{ github.sha }}" >> "$GITHUB_OUTPUT"
+          echo "obj_restore=k90-xnu26-obj-${XCODE_VER}-${{ env.K90_SHA }}-${PATCH_HASH}-" >> "$GITHUB_OUTPUT"
+
+      - name: Restore XNU26 Dependencies & SDK Cache
+        if: ${{ inputs.clean_cache != true }}
+        uses: actions/cache@v4
+        with:
+          path: k90-xnu/xnu-deps/26
+          key: ${{ steps.cachekey.outputs.deps_key }}
+
+      - name: Restore XNU Source & Incremental BUILD Cache
+        if: ${{ inputs.clean_cache != true }}
+        uses: actions/cache@v4
+        with:
+          path: k90-xnu/xnu-src/xnu-12377.121.6
+          key: ${{ steps.cachekey.outputs.obj_key }}
+          restore-keys: |
+            ${{ steps.cachekey.outputs.obj_restore }}
+
+      - name: Prepare Apple xnu-12377.121.6 Source Tree
+        working-directory: k90-xnu
+        run: |
+          if [ ! -d "xnu-src/xnu-12377.121.6/.git" ]; then
+            bash xnu26/apply.sh
+          else
+            echo "Reusing cached xnu-12377.121.6 tree (build-macos.sh will sync updated overlays)"
+            if [ "${{ inputs.apply_a830_patches != false }}" = "true" ] && ! grep -q "A830DirectService.cpp" xnu-src/xnu-12377.121.6/iokit/conf/files; then
+              python3 -c 'p="xnu-src/xnu-12377.121.6/iokit/conf/files"; s=open(p).read().replace("iokit/Kernel/AnnibaleGPU.cpp\t\t\t\toptional iokitcpp\n", "iokit/Kernel/AnnibaleGPU.cpp\t\t\t\toptional iokitcpp\niokit/Kernel/A830DirectService.cpp\t\t\toptional iokitcpp\n", 1); open(p,"w").write(s)'
+            fi
+          fi
+
+      - name: Stage 1 Dependencies & Export Kernel Headers
+        working-directory: k90-xnu
+        env:
+          NO_WIFI: ${{ inputs.with_wifi == true && '' || '1' }}
+        run: |
+          bash xnu26/deps-macos.sh --stage1
+          if [ ! -d "xnu-src/xnu-12377.121.6/BUILD/dst/System/Library/Frameworks/Kernel.framework/PrivateHeaders" ]; then
+            bash xnu26/build-macos.sh exporthdrs installhdrs
+          fi
+          bash xnu26/deps-macos.sh --stage2
+
+      - name: Build K90 ARM64 DEVELOPMENT Kernel (mach.development.bcm2837)
+        working-directory: k90-xnu
+        env:
+          NO_WIFI: ${{ inputs.with_wifi == true && '' || '1' }}
+        run: |
+          bash xnu26/build-macos.sh
+
+      - name: Package Kernel Artifact & Bring-Up Metadata
+        run: |
+          OUT="dist-k90-kernel"
+          mkdir -p "$OUT"
+          KERNEL="k90-xnu/xnu-src/xnu-12377.121.6/BUILD/obj/DEVELOPMENT_ARM64_BCM2837/mach.development.bcm2837"
+          if [ ! -f "$KERNEL" ]; then
+            echo "ERROR: Kernel binary not found at $KERNEL" >&2
+            exit 1
+          fi
+          cp "$KERNEL" "$OUT/mach.development.bcm2837"
+          (cd "$OUT" && shasum -a 256 mach.development.bcm2837 > mach.development.bcm2837.sha256)
+          file "$OUT/mach.development.bcm2837" | tee "$OUT/build-info.txt"
+          {
+            echo "a830_direct_sha=${GITHUB_SHA}"
+            echo "k90_kernel_repo=${{ inputs.k90_kernel_repo || 'iola1999/hackios-xnu-kernel-redmi-k90-annibale' }}"
+            echo "k90_kernel_ref=${{ inputs.k90_kernel_ref || 'k90-port' }}"
+            echo "k90_kernel_sha=${K90_SHA}"
+            echo "apply_a830_patches=${{ inputs.apply_a830_patches != false }}"
+            echo "with_wifi=${{ inputs.with_wifi == true }}"
+          } >> "$OUT/build-info.txt"
+          {
+            echo 'Stage 0 (Baseline):      XL_CMDLINE="-v adreno_keep=1" ./xl run'
+            echo 'Stage 1 (LLCC SCID 9):   XL_CMDLINE="-v adreno_keep=1 a830_llcc=1" ./xl run'
+            echo 'Stage 2 (Direct Svc):    XL_CMDLINE="-v adreno_keep=1 a830_llcc=1 a830_direct=1" ./xl run'
+            echo 'Stage 3 (Split TTBR):    XL_CMDLINE="-v adreno_keep=1 a830_llcc=1 a830_direct=1 a830_split_ttbr=1" ./xl run'
+            echo 'Stage 4 (UBWC 5.0 DPU):  XL_CMDLINE="-v adreno_keep=1 a830_llcc=1 a830_direct=1 a830_split_ttbr=1 a830_ubwc5=1" ./xl run'
+          } > "$OUT/bootargs-stages.txt"
+          ls -lh "$OUT"
+
+      - name: Upload Kernel Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: k90-mach-development-a830direct-${{ github.run_number }}
+          path: dist-k90-kernel/
+          retention-days: 14
