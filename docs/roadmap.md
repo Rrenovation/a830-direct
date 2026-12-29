@@ -20,6 +20,7 @@
 | 无锁合并投递 & 选择性重放 | `kernel/dispatch/a830_dispatcher.hpp` | ✅ 宿主通过 | `test_m1_dispatch` (6 项场景全通) |
 | XNU SM8750 硬件桥接底座（Split-TTBR + LLCC SCID 9 + 8 步复位 + DPU 双管翻转） | `kernel/hw/a830_hw_bridge.hpp` | ✅ 宿主通过 | `test_hw_bridge` (完整 MMIO 序列与 `A830Dispatcher` 恢复重放闭环；待真机接 `ml_io_map` 实测 `sop - sub < 50 µs`) |
 | XNU 8 方法控制面服务 & `ml_io_map`/`IOUserClient` 薄胶水 | `kernel/xnu/a830_xnu_service.hpp`, `kernel/xnu/a830_xnu_io_adapter.hpp` | ✅ 宿主通过 | `test_xnu_service` (全部 8 个冷路径方法 + 2 MiB SMMU + 零 syscall 提交 + K90 UBWC 5.0 翻转全栈闭环) |
+| `sop - sub` 延迟探针 & 真机集成清单 | `bench/sop_latency_probe.{hpp,cpp}`, `docs/k90-bringup-checklist.md` | ✅ 宿主通过 / ⏳ 待真机 | `sop_latency_probe` (19.2 MHz 环回 P99 < 50 µs、99.9% 零 syscall；待真机实采回填) |
 
 ### M2：专用 Gen8 PM4 发射器 + 原地无锁 Metal 前端 + 纯静态 `ir3` 编译层
 > **目标**：彻底脱离 Gallium/Vulkan，单次 draw/dispatch CPU 录制 `< 1.5 µs`。
