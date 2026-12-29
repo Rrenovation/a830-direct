@@ -1,0 +1,198 @@
+# SPDX-License-Identifier: MIT
+#
+# Mesa mesa-26.3.3 Darwin iOS arm64e + Adreno 830v2 (0x44050001 / Gen8) patch.
+#
+# Covers verified gaps found by auditing upstream mesa-26.3.3 against real
+# SM8750 / Adreno 830 silicon errata and Darwin EL0/sandbox constraints
+# (cross-checked against Snapdragon8Elite-Hackintosh metal-v2 F1 errata):
+#   1. Darwin EL0 CTR_EL0 SIGILL fix (src/util/cache_ops_aarch64.c -> CTR_COUNT=0)
+#   2. Darwin iOS sandbox HW_MEMSIZE fallback (src/util/os_misc.c)
+#   3. Gen8 Errata #0: enforce !supports_double_threadsize in ir3_should_double_threadsize()
+#   4. Gen8 Errata #1: >= 6 delay slots before/after a0.x/a1.x writes & after dp2acc/dp4acc
+#   5. Gen8 Errata #3: forbid cat4 (rptN) on Gen8 in ir3_supports_rpt()
+#   6. Gen8 Errata #4: cap max_const_{pipeline,frag,geom,compute} to 511 on Gen8
+#   7. Thread-safe atomic GCM init (ir3_nir.c) & loop_depth fmad scalar ALU guard (ir3_compiler_nir.c)
+
+diff --git a/src/freedreno/ir3/ir3.c b/src/freedreno/ir3/ir3.c
+--- a/src/freedreno/ir3/ir3.c
++++ b/src/freedreno/ir3/ir3.c
+@@ -197,6 +197,9 @@ ir3_should_double_threadsize(struct ir3_shader_variant *v, unsigned regs_count)
+ {
+    const struct ir3_compiler *compiler = v->compiler;
+ 
++   if (!compiler->info->props.supports_double_threadsize)
++      return false;
++
+    /* If the user forced a particular wavesize respect that. */
+    if (v->shader_options.real_wavesize == IR3_SINGLE_ONLY)
+       return false;
+@@ -2099,6 +2102,8 @@ ir3_supports_rpt(struct ir3_compiler *compiler, unsigned opc)
+    case 3:
+       return opc != OPC_DP2ACC && opc != OPC_DP4ACC;
+    case 4:
++      if (compiler->gen >= 8)
++         return false;
+       return opc != OPC_RCP;
+    default:
+       return false;
+diff --git a/src/freedreno/ir3/ir3_compiler.c b/src/freedreno/ir3/ir3_compiler.c
+--- a/src/freedreno/ir3/ir3_compiler.c
++++ b/src/freedreno/ir3/ir3_compiler.c
+@@ -321,6 +321,14 @@ ir3_compiler_create(struct fd_device *dev, const struct fd_dev_id *dev_id,
+          compiler->delay_slots.alu_to_alu = 2;
+          compiler->delay_slots.non_alu = 5;
+          compiler->delay_slots.cat3_src2_read = 1;
++      } else if (compiler->gen >= 8) {
++         compiler->delay_slots.alu_to_alu = 3;
++         compiler->delay_slots.non_alu = 6;
++         compiler->delay_slots.cat3_src2_read = 2;
++         compiler->max_const_pipeline = 511;
++         compiler->max_const_frag = 511;
++         compiler->max_const_geom = 511;
++         compiler->max_const_compute = 511;
+       }
+    } else {
+       compiler->max_const_pipeline = 512;
+diff --git a/src/freedreno/ir3/ir3_delay.c b/src/freedreno/ir3/ir3_delay.c
+--- a/src/freedreno/ir3/ir3_delay.c
++++ b/src/freedreno/ir3/ir3_delay.c
+@@ -70,12 +70,21 @@ ir3_delayslots(struct ir3_compiler *compiler,
+       return 0;
+ 
+    if (writes_addr0(assigner) || writes_addr1(assigner)) {
++      if (compiler->gen >= 8)
++         return MAX2(compiler->delay_slots.non_alu, 6);
+       if (assigner->opc == OPC_MOV)
+          return compiler->delay_slots.non_alu;
+       else
+          return 0;
+    }
+ 
++   if (compiler->gen >= 8 && (writes_addr0(consumer) || writes_addr1(consumer)))
++      return MAX2(compiler->delay_slots.non_alu, 6);
++
++   if (compiler->gen >= 8 &&
++       (assigner->opc == OPC_DP2ACC || assigner->opc == OPC_DP4ACC))
++      return MAX2(compiler->delay_slots.non_alu, 6);
++
+    if (soft && needs_ss(compiler, assigner, consumer))
+       return soft_ss_delay(assigner);
+ 
+diff --git a/src/freedreno/ir3/ir3_legalize.c b/src/freedreno/ir3/ir3_legalize.c
+--- a/src/freedreno/ir3/ir3_legalize.c
++++ b/src/freedreno/ir3/ir3_legalize.c
+@@ -532,9 +532,13 @@ ir3_required_delay(struct ir3_legalize_state *state,
+       unsigned src_cycle =
+          state->cycle + ir3_src_read_delay(compiler, instr, n);
+ 
++      const bool consumer_alu =
++         is_alu(instr) &&
++         !(compiler->gen >= 8 && (writes_addr0(instr) || writes_addr1(instr)));
++
+       for (unsigned elem = 0; elem < elems; elem++, num++) {
+          unsigned ready_cycle =
+-            *get_ready_slot(state, src, num, is_alu(instr), true);
++            *get_ready_slot(state, src, num, consumer_alu, true);
+          delay = MAX2(delay, MAX2(ready_cycle, src_cycle) - src_cycle);
+ 
+          /* Increment cycle for ALU instructions with (rptN) where sources are
+@@ -608,9 +612,13 @@ delay_update(struct ir3_compiler *compiler,
+                   reset_ready_slot = true;
+                } else if ((dst->flags & IR3_REG_PREDICATE) ||
+                           reg_num(dst) == REG_A0) {
+-                  delay = compiler->delay_slots.non_alu;
++                  delay = MAX2(compiler->delay_slots.non_alu, 6);
+                   if (!matching_size)
+                      continue;
++               } else if (compiler->gen >= 8 &&
++                          (instr->opc == OPC_DP2ACC ||
++                           instr->opc == OPC_DP4ACC)) {
++                  delay = MAX2(compiler->delay_slots.non_alu, 6);
+                } else {
+                   delay = (consumer_alu && matching_size)
+                              ? compiler->delay_slots.alu_to_alu
+diff --git a/src/freedreno/ir3/ir3_compiler_nir.c b/src/freedreno/ir3/ir3_compiler_nir.c
+--- a/src/freedreno/ir3/ir3_compiler_nir.c
++++ b/src/freedreno/ir3/ir3_compiler_nir.c
+@@ -580,8 +580,17 @@ emit_alu(struct ir3_context *ctx, nir_alu_instr *alu)
+    dst_sz = alu->def.num_components;
+    assert(dst_sz == 1 || ir3_supports_vectorized_nir_op(alu->op));
+ 
++   static int keep_loop_fmad = -1;
++   int klf = __atomic_load_n(&keep_loop_fmad, __ATOMIC_RELAXED);
++   if (klf == -1) {
++      const char *env_klf = getenv("A830_IR3_KEEP_LOOP_FMAD");
++      klf = (env_klf && env_klf[0] == '0') ? 0 : 1;
++      __atomic_store_n(&keep_loop_fmad, klf, __ATOMIC_RELAXED);
++   }
++
+    bool use_shared = !alu->def.divergent &&
+       ctx->compiler->info->props.has_scalar_alu &&
++      !(klf && ctx->loop_depth > 0 && alu->op == nir_op_fmad) &&
+       /* it probably isn't worth emulating these with scalar-only ops */
+       alu->op != nir_op_udot_4x8_uadd &&
+       alu->op != nir_op_udot_4x8_uadd_sat &&
+diff --git a/src/freedreno/ir3/ir3_nir.c b/src/freedreno/ir3/ir3_nir.c
+--- a/src/freedreno/ir3/ir3_nir.c
++++ b/src/freedreno/ir3/ir3_nir.c
+@@ -329,11 +329,14 @@ ir3_optimize_loop(struct ir3_compiler *compiler,
+       progress |= OPT(s, nir_shrink_vec_array_vars, nir_var_function_temp | nir_var_mem_shared);
+ 
+       static int gcm = -1;
+-      if (gcm == -1)
+-         gcm = debug_get_num_option("GCM", 0);
+-      if (gcm == 1)
++      int gcm_val = __atomic_load_n(&gcm, __ATOMIC_RELAXED);
++      if (gcm_val == -1) {
++         gcm_val = (int)debug_get_num_option("GCM", 0);
++         __atomic_store_n(&gcm, gcm_val, __ATOMIC_RELAXED);
++      }
++      if (gcm_val == 1)
+          progress |= OPT(s, nir_opt_gcm, true);
+-      else if (gcm == 2)
++      else if (gcm_val == 2)
+          progress |= OPT(s, nir_opt_gcm, false);
+       nir_opt_peephole_select_options peephole_select_options = {
+          .limit = 16,
+diff --git a/src/util/cache_ops_aarch64.c b/src/util/cache_ops_aarch64.c
+--- a/src/util/cache_ops_aarch64.c
++++ b/src/util/cache_ops_aarch64.c
+@@ -29,9 +29,16 @@
+ static uint32_t
+ get_ctr_el0(void)
+ {
++#if defined(__APPLE__)
++   /* Darwin EL0 traps `mrs ctr_el0` with SIGILL. Oryon/SM8750 uses 64-byte
++    * data cache lines (CWG = DminLine = 4 -> 16 words = 64 bytes). Returning a
++    * conservative 64B line size guarantees zero SIGILL (`CTR_COUNT=0` gate). */
++   return (4u << 24) | (4u << 16);
++#else
+    uint32_t ctr_el0;
+    __asm("mrs\t%x0, ctr_el0" : "=r"(ctr_el0));
+    return ctr_el0;
++#endif
+ }
+ 
+ static uint32_t
+diff --git a/src/util/os_misc.c b/src/util/os_misc.c
+--- a/src/util/os_misc.c
++++ b/src/util/os_misc.c
+@@ -371,8 +371,16 @@ os_get_total_physical_memory(uint64_t *size)
+    const long phys_pages = sysconf(_SC_PHYS_PAGES);
+    const long page_size = sysconf(_SC_PAGESIZE);
+ 
+-   if (phys_pages <= 0 || page_size <= 0)
+-      return false;
++   if (phys_pages <= 0 || page_size <= 0) {
++#if DETECT_OS_APPLE
++      /* iOS app/WebKit sandboxes may deny _SC_PHYS_PAGES while allowing HW_MEMSIZE. */
++      size_t len = sizeof(*size);
++      int mib[2] = {CTL_HW, HW_MEMSIZE};
++      return sysctl(mib, 2, size, &len, NULL, 0) == 0 && *size;
++#else
++      return false;
++#endif
++   }
+ 
+    *size = (uint64_t)phys_pages * (uint64_t)page_size;
+    return true;

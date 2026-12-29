@@ -51,11 +51,28 @@ MESA_BUILD="$WORK_DIR/build"
 echo "[a830-ir3] target=${TARGET} mesa_ref=${MESA_REF}"
 echo "[a830-ir3] work=${WORK_DIR} out=${OUT_DIR}"
 
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+MESA_PATCH_DIR="${MESA_PATCH_DIR:-$REPO_ROOT/patches/mesa}"
+
 if [ ! -d "$MESA_SRC/.git" ]; then
   echo "[a830-ir3] cloning Mesa ${MESA_REF} (shallow)..."
   git clone --depth 1 --branch "$MESA_REF" "$MESA_REPO" "$MESA_SRC"
 else
   echo "[a830-ir3] reusing Mesa source at $MESA_SRC ($(git -C "$MESA_SRC" rev-parse --short HEAD))"
+fi
+
+# Apply A830Direct Darwin + Adreno 830v2 Gen8 errata patches idempotently.
+if [ -d "$MESA_PATCH_DIR" ]; then
+  for p in "$MESA_PATCH_DIR"/*.patch; do
+    [ -f "$p" ] || continue
+    if git -C "$MESA_SRC" apply --reverse --check "$p" >/dev/null 2>&1; then
+      echo "[a830-ir3] patch already applied: $(basename "$p")"
+    else
+      echo "[a830-ir3] applying patch: $(basename "$p")"
+      git -C "$MESA_SRC" apply "$p"
+    fi
+  done
 fi
 
 COMMON_MESON_ARGS=(
@@ -357,6 +374,7 @@ PY
 
 cat > "$OUT_DIR/mesa_ir3_cflags.txt" <<EOF
 -DHAVE_FUNC_ATTRIBUTE_PACKED=1
+-DHAVE_FUNC_ATTRIBUTE_UNUSED=1
 -DNDEBUG
 -I${OUT_DIR}/include/include
 -I${OUT_DIR}/include/src

@@ -9,6 +9,9 @@
 #ifndef HAVE_FUNC_ATTRIBUTE_PACKED
 #define HAVE_FUNC_ATTRIBUTE_PACKED 1
 #endif
+#ifndef HAVE_FUNC_ATTRIBUTE_UNUSED
+#define HAVE_FUNC_ATTRIBUTE_UNUSED 1
+#endif
 #ifndef MESA_DEBUG
 #define MESA_DEBUG 0
 #endif
@@ -41,6 +44,7 @@
 _Static_assert(sizeof(nir_instr_type) == 1,
                "Mesa libnir.a requires HAVE_FUNC_ATTRIBUTE_PACKED=1 so ENUM_PACKED matches 1-byte enum ABI");
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -66,19 +70,20 @@ A830MesaIr3Context *a830_mesa_ir3_create(const struct A830Ir3CompilerConfig *cfg
     ctx->dev_id.gpu_id = 0u;
     ctx->dev_id.chip_id = (uint64_t)A830_IR3_CHIP_ID_A830V2;
 
-    const struct fd_dev_rec *rec = fd_dev_rec_find(&ctx->dev_id);
-    if (!rec || !rec->info) {
+    const struct fd_dev_info *info = fd_dev_info_raw(&ctx->dev_id);
+    if (!info) {
         /* Try full 64-bit SM8750 chip_id encoding as fallback */
         ctx->dev_id.chip_id = 0xffff44050001ULL;
-        rec = fd_dev_rec_find(&ctx->dev_id);
+        info = fd_dev_info_raw(&ctx->dev_id);
     }
-    if (!rec || !rec->info) {
+    if (!info) {
         free(ctx);
         return NULL;
     }
 
-    ctx->dev_info = rec->info;
-    ctx->gpu_name = rec->name ? rec->name : "Adreno (TM) 830";
+    ctx->dev_info = info;
+    const char *name = fd_dev_name(&ctx->dev_id);
+    ctx->gpu_name = name ? name : "Adreno (TM) 830";
 
     struct ir3_compiler_options opts;
     memset(&opts, 0, sizeof(opts));
@@ -222,8 +227,19 @@ int32_t a830_mesa_ir3_compile_nir(A830MesaIr3Context *ctx,
     out->double_threadsize     = v->info.double_threadsize ? 1u : 0u;
     out->pvtmem_per_wave       = v->pvtmem_per_wave ? 1u : 0u;
 
-    if (emit_disasm && v->disasm_info.disasm) {
-        out->disasm_text = strdup(v->disasm_info.disasm);
+    if (emit_disasm) {
+        if (v->disasm_info.disasm) {
+            out->disasm_text = strdup(v->disasm_info.disasm);
+        } else {
+            char *buf = NULL;
+            size_t sz = 0u;
+            FILE *mem = open_memstream(&buf, &sz);
+            if (mem) {
+                ir3_shader_disasm(v, v->bin, mem);
+                fclose(mem);
+                out->disasm_text = buf;
+            }
+        }
     }
 
     ralloc_free(v);

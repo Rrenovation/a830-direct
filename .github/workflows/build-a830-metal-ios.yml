@@ -91,7 +91,7 @@ jobs:
         run: |
           HOST_ARCH="$(uname -m)"
           XCODE_VER="$(xcodebuild -version | tr '\n' '-' | tr ' ' '_' | tr -cd 'A-Za-z0-9._-')"
-          SCRIPT_HASH="$(shasum -a 256 scripts/build-mesa-ir3-ios.sh | cut -c1-12)"
+          SCRIPT_HASH="$(cat scripts/build-mesa-ir3-ios.sh patches/mesa/*.patch | shasum -a 256 | cut -c1-12)"
           echo "key=a830-mesa-ir3-${MESA_REF}-${HOST_ARCH}-${XCODE_VER}-${SCRIPT_HASH}" >> "$GITHUB_OUTPUT"
 
       - name: Restore Cached Static Mesa ir3 Archives (host + ios-arm64e)
@@ -249,6 +249,12 @@ jobs:
 
           rm -f dist-m2-metal/*.o
 
+          # Hard gate (GPU-002): zero @try/@catch/@finally under arm64e PAC
+          if grep -rnE "@try|@catch|@finally" metal/ bench/*.mm compiler/; then
+            echo "ERROR: Forbidden ObjC exception construct (@try/@catch/@finally) detected under arm64e PAC!" >&2
+            exit 1
+          fi
+
           for BIN in dist-m2-metal/a830-ir3-smoke-arm64e dist-m2-metal/a830-compute-probe-arm64e dist-m2-metal/A830DirectMetal.bundle/A830DirectMetal dist-m2-metal/a830-metal-bundle-probe-arm64e; do
             codesign -f -s - "$BIN"
             file "$BIN"
@@ -258,7 +264,15 @@ jobs:
               echo "ERROR: Forbidden dynamic dependency detected in $BIN!" >&2
               exit 1
             fi
+            # Hard gate (GPU-002): ZERO EL0 `mrs ..., ctr_el0` instructions (CTR_COUNT=0)
+            CTR_HITS="$(otool -tV "$BIN" | grep -i "ctr_el0" || true)"
+            if [ -n "$CTR_HITS" ]; then
+              echo "ERROR: Forbidden EL0 ctr_el0 read detected in $BIN (triggers SIGILL on Darwin):" >&2
+              echo "$CTR_HITS" >&2
+              exit 1
+            fi
           done
+          echo "PASS: arm64e hard gates clean (0 forbidden dylibs, 0 @try/@catch, CTR_COUNT=0)"
 
       - name: Package & Upload M2 Static ir3 Artifact
         run: |

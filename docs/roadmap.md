@@ -43,15 +43,46 @@
 | SM8750 UBWC 5.0 几何校验、Sidecar 表与 K90 `x=603` 双管切缝规划 | `kernel/scanout/a830_scanout_ubwc5.hpp` | ✅ 真机实测通过 | `test_m3_scanout_ubwc5` + K90 真机 DPU 12.0 实测（`SSPP_UBWC_STATIC_CTRL +0x044 = 0xC0000000`, `SSPP_FETCH_CONFIG +0x048 = 0x000C0087`, `VIG0/VIG1` 共基址 `src0/src2`, `vig0_ubwc_err=0`, `vig1_ubwc_err=0`, `dpu_fsr=0`） |
 | K90 `1206×2622` 单 DSI `x=603` 切缝测试图生成器与真机 GPU→DPU 端到端探针 | `bench/ubwc5_seam_probe.{hpp,cpp}`, `bench/ubwc5_dpu_probe_ios.cpp` | ✅ 真机实测通过 | K90 真机实测 `linear` / `clear` / `gpu-solid` / `gpu-seam` 四模式全通：Adreno 830v2 A2D 硬件压缩 `1206×2622` 切缝图写入全部 `49,856` 个 `16×4` UBWC 5.0 tile（`tile37` 跨 `x=603` 编码 `0x37`），DPU 12.0 双管直出锁存零错，退出后平滑回退 SpringBoard 线性直出（待补整机功耗仪 A/B 对照） |
 
-### M4：整机合成接管与极限调优
-> **目标**：120 Hz 桌面 P99 `< 8.33 ms`（0% 跨拍），单任务挂起秒级无感恢复。
+### M4：整机合成接管与极限调优（2026-12-29 整合规划基线）
+> **目标**：先换底盘打掉 120 Hz `P` 卡顿，再引入经 SM8750 真机验证的纯 C++20 `air-to-nir`（Gen8 版）+ `pm4-a830` 核心冲刺纯净 `A830DirectMetal.bundle`（0 Vulkan / 0 Turnip / 0 Rust / 0 `libLLVM`）接管 QuartzCore / RenderBox，达成 120 Hz 桌面 P99 `< 8.33 ms`（0% 跨拍）。
 
-| 任务 | 状态 | 验收门槛 |
-| --- | :---: | --- |
-| 接管 `backboardd` / `SpringBoard` | ⏳ 待真机 | 120 Hz 滑动 & 控制中心 P99 `< 8.33 ms` |
-| `nm_gpubench` 同机 A/B 对照 | ⏳ 待真机 | 全面压过 K90 原 Gallium 栈 |
-| `device const` → `isam` 重排 & 稀疏 spill | ⏳ 待真机 | 大型着色器编译内存/耗时 & 缓冲读吞吐实测提升 |
-| （可选）Hexagon CDSP/NPU 异构计算旁路 | ⏳ 远期 | FP16 矩阵计算负载零风险卸载 |
+#### 外部对标与“取精华、保优势”架构边界（`Snapdragon8Elite-Hackintosh` `metal-v2/`）
+- **保留并发挥 `A830Direct` 独家优势（不倒退）**：
+  1. **内核投递底座**：坚持真机已闭环的 **0-syscall 无锁 SPSC + HWSCHED RB0/RB1 抢占 + Split-TTBR0/TTBR1 + LLCC SCID 9**（不采纳 `NativeAdrenoABI` ioctl 提交）；
+  2. **显示直出压缩**：坚持真机已闭环的 **DPU 12.0 双管 `x=603` + Adreno 830v2 UBWC 5.0 硬件压缩直出**（`Snapdragon8Elite-Hackintosh` scanout 仍强制 `TILE6_LINEAR`）；
+  3. **纯 C++20 / ObjC++ 零 Rust 用户态**：不引入 `rust/metal-plan` 与 `rust/native-metal-v2-ffi`（彻底省去跨语言序列化开销与 `rust-pac-rewrite.py` `arm64e` PAC 脆弱点）。
+- **精准吸收其 SM8750 真机实证资产（省去 A740→A830 重复试错）**：
+  1. **Mesa `ir3` Gen8 Errata & Darwin 门禁**：落地 `patches/mesa/0001-mesa-26.3.3-darwin-a830-gen8.patch` + CI 机械硬门禁（`CTR_COUNT=0`、全栈 0 `@try/@catch/@finally`）；
+  2. **纯 C++20 `air-to-nir` + `air-to-nir-gen8` + Format-v3 持久化缓存**：取代 M2 最小 Compute 原型，直接覆盖 VS/FS/CS 与 stitching graph；
+  3. **纯 C/C++ `pm4-a830` 核心**：提炼 `nmv2_a830_regs.h` / `nmv2_pm4_encoder.c` / `descriptors_a830.cpp` / `gmem_a830.cpp`（3D/GMEM/SYSMEM/MSAA/YCbCr `500..505` 零拷贝、`min_slice_sz` 3D-only、`tile_all=1`），直连 `A830Direct` 原地编码器 + SPSC 环 + UBWC 5.0；
+  4. **QuartzCore 实机优化经验**：`O(1)` BO-ref 哈希、批量 PKT4/7、Segment 尾 CCU Clean、FS Prefetch Invalidate 与三缓冲 pacing 核查。
+
+#### 分阶段推进清单（按拍板顺序执行）
+
+| 阶段 | 核心交付 | 状态 | 验收门槛 |
+| --- | --- | :---: | --- |
+| **Phase 0a：本机 Linux XNU 本地编译链** | `/opt/unixnu-linux` + `/root/K90/build-linux-xnu/build-k90-xnu-linux.sh`（全量 3m23s，**单文件增量 5s**，`NO_WIFI=1`，64 个 `A830Direct*` 符号 + `mc_ce_arm64.o` NEON 核验通过） | ✅ 编译通过（待 RAM 实机首启） | K90 RAM 引导本机 Linux 编出的 `mach.development.bcm2837` 正常进 SpringBoard 且 `A830Direct` Stage 1~4 全通 |
+| **Phase 0b：M2 纯静态 `ir3` + 最小原生 Compute 真机闭环** | 含 `0001-mesa-26.3.3-darwin-a830-gen8.patch` 与 `CTR_COUNT=0` 硬门禁的 `liba830_ir3_static.a`、`a830-compute-probe-arm64e`、`A830DirectMetal.bundle` | 🔧 CI 构建中 | K90 真机执行实编 `ir3` Compute ISA 写回校验通过 + `A830DirectMetal.bundle` 动态加载无 `SIGILL`/PAC 故障 |
+| **Phase 1：先换底盘 — `AnnibaleGPU` 无锁化 + UBWC 5.0 120 Hz A/B** | 解耦 `AnnibaleGPU` `gGPULock` + 接入 RB0/RB1 抢占 + DPU 12.0 UBWC 5.0 直出 + 核查 iOS 三缓冲 pacing | ⏳ 待开始（紧接 Phase 0） | K90 真机 120 Hz SpringBoard 滑动/动画 A/B 对比消除 `P` 卡顿，整机显示功耗显著下降 |
+| **Phase 2：Mesa 26.3.3 Gen8 加固 + 接入 Gen8 `air-to-nir`** | `patches/mesa/0001-mesa-26.3.3-darwin-a830-gen8.patch` 落地；接入纯 C++20 `air-to-nir` + `air-to-nir-gen8`（含 Errata #5 Cubemap 净化 & fp32 `ddx/ddy`）+ Format-v3 原子落盘缓存 | 🔧 审计完成 & 补丁就绪 | 宿主 + iOS 实测 Apple MSL VS/FS/CS `.metallib` 零 `libLLVM` 编译出合法 Gen8 `ir3` 并命中缓存 |
+| **Phase 3：纯 C++20 `pm4-a830` 3D 管线 + `A830Direct` 零拷贝融合** | 剥离 Rust，将 `pm4-a830` 3D/GMEM/SYSMEM/Descriptors/YCbCr 接入 `inline_encoder.hpp` + SPSC 环 + UBWC 5.0（含 Errata #6 16-dw SSBO 门禁） | ⏳ 待开始 | K90 真机依次跑通 3D 三角形 → GMEM/SYSMEM 多 Pass → UBWC 5.0 RT 直出 → YCbCr `500..505` 零拷贝 |
+| **Phase 4：纯净 `A830DirectMetal.bundle` 接管 QuartzCore / RenderBox** | 补齐 `MTLRenderCommandEncoder` / `MTLBlitCommandEncoder` / `IOSurface` 生命周期；可选补齐 iPhoneOS SDK/TBD 实现 Debian 全本机交叉编 Bundle | ⏳ 待开始 | 120 Hz `SpringBoard`/`backboardd` P99 `< 8.33 ms`、`nm_gpubench` 全面压过 K90 旧 Gallium 栈 |
+
+#### Mesa 26.3.3 vs `Snapdragon8Elite-Hackintosh` 6 条 Gen8 Errata + Darwin 源码审计台账（2026-12-29 实查）
+
+| 编号 | 核查项 | `mesa-26.3.3` 上游现状（文件:行号） | 处置 |
+| --- | --- | --- | --- |
+| **D1 (致命)** | Darwin EL0 `mrs ctr_el0` 触发 `SIGILL`（`CTR_COUNT=0`） | `src/util/cache_ops_aarch64.c:33` 仍无条件内联 `mrs ctr_el0` | **已写入补丁** (`#if defined(__APPLE__)` 返回 64B line `0x04040000`) + CI `otool -tV` 门禁 |
+| **D2** | iOS 沙箱 `_SC_PHYS_PAGES` 失败回退 `HW_MEMSIZE` | `src/util/os_misc.c:374` 直接 `return false` | **已写入补丁**（Apple 平台回退 `sysctl(CTL_HW, HW_MEMSIZE)`） |
+| **D3** | 循环内 `fmad` 标量 ALU 误用 + `static int gcm` 数据竞争 | `ir3_compiler_nir.c:583` 未屏蔽 `loop_depth>0 && fmad`；`ir3_nir.c:331` 非原子读写 | **已写入补丁**（默认屏蔽循环 `fmad` 走 SALU + `__atomic_*` 读写 `gcm`） |
+| **Errata #0** | 单 wavesize (`supports_double_threadsize=false`, 32 KiB SLM) | `freedreno_devices.py:1440` & `ir3.c:616` 已就位；但 `ir3.c:196` `ir3_should_double_threadsize()` **未检查该 flag** | **已写入补丁**（函数入口直接拦 `!supports_double_threadsize`） |
+| **Errata #1** | `a0.x/a1.x` 写前后 & `dp2acc/dp4acc` 后 `>= 6` delay slots | `ir3_delay.c:72-77` 与 `ir3_legalize.c:537,609-618` **均未覆盖**消费端写 `a0/a1` 及 `dp2acc/dp4acc`（A830 仍继承 `has_dp4acc=True`） | **已写入补丁**（`gen >= 8` 全部强制 `>= 6` slots） |
+| **Errata #2** | Gen8 `delay_slots = {alu=3, non_alu=6, cat3_src2_read=2}` | `ir3_compiler.c:251-253` 默认值即 `{3, 6, 2}` 且 `L320` 仅对 `gen==7` 覆写 | **上游已满足**（补丁显式固化 `else if (compiler->gen >= 8)`） |
+| **Errata #3** | 禁止 Gen8 `cat4 (rptN)` + Gen8 EFU | `ir3.c:2101-2102` `ir3_supports_rpt()` `case 4` 仍放行除 `OPC_RCP` 外的所有 cat4 `(rptN)` | **已写入补丁**（`compiler->gen >= 8` `case 4` 恒返回 `false`） |
+| **Errata #4** | 非 bindless `ldc` 常量长度 `<= 511` vec4（非 512） | `ir3_compiler.c:273-284` 对 `gen >= 7` 仍设为 `512` | **已写入补丁**（`gen >= 8` 全阶段压至 `511`） |
+| **Errata #5** | Cubemap 全 0/NaN 坐标净化 + 禁止 fp16 `ddx/ddy`（扩 fp32） | `ir3_nir.c:1117` / `ir3_compiler.c:191` 未自动净化坐标或扩宽 fp16 导数 | **归口 Phase 2**：在 `air-to-nir` 前端 NIR lowering pass 强制处理 |
+| **Errata #6** | A8xx 16-dw SSBO 描述符 `<= 2 GiB` 且 `dw4..15 = 0` | `freedreno_devices.py:1444` 已设 `2 GiB-1`；需 PM4 侧强制清零 `dw4..15` | **归口 Phase 3**：在 `pm4-a830` 描述符编码器加静态/运行门禁 |
+| **额外观察** | `has_salu_int_narrowing_quirk` & `has_fs_tex_prefetch` | Mesa 26.3.3 `freedreno_devices.py:1499` 新增 `has_salu_int_narrowing_quirk=True`；`L1531` 提示 `a830` 可能需要关闭 `has_fs_tex_prefetch` | 记入 Phase 3 FS 实机首测观察项（对应 `patch-fs-prefetch-invalidate.py`） |
 
 ---
 
