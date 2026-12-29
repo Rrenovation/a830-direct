@@ -1,0 +1,2124 @@
+diff --git a/xnu/files/bsd/dev/adreno8/adreno8_bo.c b/xnu/files/bsd/dev/adreno8/adreno8_bo.c
+index 8b2f106..31579c5 100644
+--- a/xnu/files/bsd/dev/adreno8/adreno8_bo.c
++++ b/xnu/files/bsd/dev/adreno8/adreno8_bo.c
+@@ -23,7 +23,7 @@ static uint64_t bo_mapped_low = UINT64_MAX, bo_mapped_high;
+ void
+ adreno8_bo_stop(void)
+ {
+-	bo_state = BO_FAILED;
++	__atomic_store_n(&bo_state, BO_FAILED, __ATOMIC_RELEASE);
+ 	adreno8_reset_required = true;
+ 	adreno8_hwsched_memory_failed();
+ }
+@@ -68,7 +68,7 @@ adreno8_bo_ready(void)
+ bool
+ adreno8_bo_enabled(void)
+ {
+-	return bo_state == BO_ENABLED;
++	return __atomic_load_n(&bo_state, __ATOMIC_ACQUIRE) == BO_ENABLED;
+ }
+ 
+ bool
+@@ -85,7 +85,7 @@ adreno8_bo_enable(void)
+ 		adreno8_to_memory(bo_guard, PAGE_SIZE);
+ 		bo_guard_pte = kvtophys(bo_guard) | adreno8_space_attributes(ADRENO8_MEM_READ) | ADRENO8_PTE_EXTERNAL;
+ 	}
+-	bo_state = BO_ENABLED;
++	__atomic_store_n(&bo_state, BO_ENABLED, __ATOMIC_RELEASE);
+ 	return adreno8_bo_ready();
+ }
+ 
+@@ -93,7 +93,7 @@ void
+ adreno8_bo_suspend(void)
+ {
+ 	if (bo_state == BO_ENABLED) {
+-		bo_state = BO_STOPPED;
++		__atomic_store_n(&bo_state, BO_STOPPED, __ATOMIC_RELEASE);
+ 		bo_checked = 0;
+ 	}
+ }
+@@ -811,3 +811,45 @@ adreno8_bo_release(uint64_t address, uint64_t size)
+ 	bo_held_count--;
+ 	return true;
+ }
++
++/* Single-TLBI combined unmap + release (halves synchronous SMMU TLB invalidations). */
++bool
++adreno8_bo_unmap_release(uint64_t address, uint64_t size)
++{
++	if (!adreno8_bo_ready()) return false;
++	if (!bo_range(address, size)) return bo_fail("unmap-release range");
++	for (uint64_t at = 0; at < size; at += SMMU_GRANULE) {
++		uint64_t *entry = adreno8_space_entry(&adreno8_gpu_space, address + at);
++		if (!entry || !bo_owned(*entry)) return bo_fail("unmap-release ownership");
++	}
++	uint64_t *guard = adreno8_space_entry(&adreno8_gpu_space, address + size);
++	if (!guard || *guard != bo_guard_pte) return bo_fail("unmap-release guard page");
++
++	uint64_t began = mach_absolute_time();
++	for (uint64_t at = 0; at < size; at += SMMU_GRANULE)
++		*adreno8_space_entry(&adreno8_gpu_space, address + at) = 0;
++	*guard = 0;
++	bool published = adreno8_space_publish_range(&adreno8_gpu_space, address, size + SMMU_GRANULE);
++	unmap_note(began, mach_absolute_time());
++	if (!published) return bo_fail("unmap-release TLB synchronization");
++
++	uint64_t end = address + size + SMMU_GRANULE;
++	if (bo_mapped_low < bo_mapped_high) {
++		if (bo_mapped_low >= address && bo_mapped_high <= end) {
++			bo_mapped_low = UINT64_MAX;
++			bo_mapped_high = 0;
++		} else if (bo_mapped_low >= address && bo_mapped_low < end) {
++			bo_mapped_low = end;
++		} else if (bo_mapped_high > address && bo_mapped_high <= end) {
++			bo_mapped_high = address;
++		}
++		if (bo_mapped_low >= bo_mapped_high) {
++			bo_mapped_low = UINT64_MAX;
++			bo_mapped_high = 0;
++		}
++	}
++	bo_note_release(address, size);
++	bo_held_bytes -= size + SMMU_GRANULE;
++	bo_held_count--;
++	return true;
++}
+diff --git a/xnu/files/bsd/dev/adreno8/adreno8_bo_private.h b/xnu/files/bsd/dev/adreno8/adreno8_bo_private.h
+index 1a189f0..d2619ff 100644
+--- a/xnu/files/bsd/dev/adreno8/adreno8_bo_private.h
++++ b/xnu/files/bsd/dev/adreno8/adreno8_bo_private.h
+@@ -37,6 +37,7 @@ bool adreno8_bo_commit(void);
+  * mapping and backing pages remain owned until cold reset. */
+ bool adreno8_bo_unmap(uint64_t address, uint64_t size);
+ bool adreno8_bo_release(uint64_t address, uint64_t size);
++bool adreno8_bo_unmap_release(uint64_t address, uint64_t size);
+ /* Print `count` dwords from GPU address `address` through the CB0 page table, for a hang report.
+  * Pages that are not mapped are named, not read. */
+ void adreno8_bo_dump_words(const char *what, uint64_t address, uint32_t count);
+diff --git a/xnu/files/bsd/dev/adreno8/adreno8_context.c b/xnu/files/bsd/dev/adreno8/adreno8_context.c
+index 4c0aa35..a0ac53a 100644
+--- a/xnu/files/bsd/dev/adreno8/adreno8_context.c
++++ b/xnu/files/bsd/dev/adreno8/adreno8_context.c
+@@ -12,9 +12,26 @@
+ #include "adreno8_context_private.h"
+ #ifdef KERNEL
+ #include <sys/proc.h>
++#include <kern/locks.h>
+ #endif
+ 
+ #define printf adreno8_say
++#ifdef KERNEL
++static LCK_GRP_DECLARE(adreno8_ctx_lck_grp, "adreno8-ctx");
++static lck_mtx_t context_slot_mtx[ADRENO8_CONTEXT_SLOTS];
++static bool context_slot_mtx_inited;
++static void
++context_slot_locks_init(void)
++{
++	if (__atomic_load_n(&context_slot_mtx_inited, __ATOMIC_ACQUIRE)) {
++		return;
++	}
++	for (uint32_t i = 0; i < ADRENO8_CONTEXT_SLOTS; i++) {
++		lck_mtx_init(&context_slot_mtx[i], &adreno8_ctx_lck_grp, LCK_ATTR_NULL);
++	}
++	__atomic_store_n(&context_slot_mtx_inited, true, __ATOMIC_RELEASE);
++}
++#endif
+ #define CONTEXT_BYTES 4096u
+ #define CONTEXT_USER_RECORD_BYTES (192u * 1024u)
+ #define CONTEXT_HEADER_WORDS 12u
+@@ -248,10 +265,10 @@ context_inflight_pid(uint32_t slot, uint32_t ts)
+ static bool
+ context_fail(const char *what)
+ {
+-	if (context_failed) return false;
+-	context_failed = true;
++	if (__atomic_load_n(&context_failed, __ATOMIC_ACQUIRE)) return false;
++	__atomic_store_n(&context_failed, true, __ATOMIC_RELEASE);
+ 	for (uint32_t i = 0; i < ADRENO8_CONTEXT_SLOTS; i++)
+-		context_slots[i].state = CONTEXT_FAILED;
++		__atomic_store_n(&context_slots[i].state, CONTEXT_FAILED, __ATOMIC_RELEASE);
+ 	adreno8_reset_required = true;
+ 	adreno8_hwsched_memory_failed();
+ 	printf("adreno8: context %s failed; submissions closed and pages retained until cold reset\n", what);
+@@ -266,9 +283,9 @@ context_slot_fail(uint32_t slot, const char *what)
+ 	context_slot_ensure_meta(slot);
+ 	struct adreno8_context_slot *s = &context_slots[slot];
+ 
+-	if (s->state == CONTEXT_FAILED)
++	if (__atomic_load_n(&s->state, __ATOMIC_ACQUIRE) == CONTEXT_FAILED)
+ 		return false;
+-	s->state = CONTEXT_FAILED;
++	__atomic_store_n(&s->state, CONTEXT_FAILED, __ATOMIC_RELEASE);
+ 	s->fault_count++;
+ 	printf("adreno8: ctx %u (slot %u) %s failed; context isolated while other contexts stay alive\n",
+ 	    s->id, slot, what);
+@@ -350,6 +367,9 @@ context_prepare_slot(uint32_t slot)
+ bool
+ adreno8_context_prepare(void)
+ {
++#ifdef KERNEL
++	context_slot_locks_init();
++#endif
+ 	for (uint32_t i = 0; i < context_boot_slot_count(); i++) {
+ 		if (!context_prepare_slot(i))
+ 			return false;
+@@ -386,7 +406,7 @@ context_register_slot(uint32_t slot)
+ 	pointers[8] = s->queue->gmu_address;
+ 	if (!adreno8_hfi_send(134, pointers, 9, "context pointers"))
+ 		return context_slot_fail(slot, "pointer ACK");
+-	s->state = CONTEXT_REGISTERED;
++	__atomic_store_n(&s->state, CONTEXT_REGISTERED, __ATOMIC_RELEASE);
+ 	return true;
+ }
+ 
+@@ -817,6 +837,10 @@ adreno8_context_submit_slot(uint32_t slot, const uint64_t *addresses, const uint
+ 	depth = adreno8_context_depth();
+ 	if (!context_register_slot(slot) || (s->last >= depth && !context_wait_slot(slot, s->last - depth + 1)))
+ 		return 0;
++#ifdef KERNEL
++	context_slot_locks_init();
++	lck_mtx_lock(&context_slot_mtx[slot]);
++#endif
+ 	timestamp = context_next_ts(s->last);
+ 	struct context_inflight *r = &context_inflight[slot][timestamp % CONTEXT_INFLIGHT_MAX];
+ 
+@@ -825,10 +849,14 @@ adreno8_context_submit_slot(uint32_t slot, const uint64_t *addresses, const uint
+ 	memcpy(r->words, words, count * sizeof(words[0]));
+ 	if (!context_publish(slot, timestamp, addresses, words, count)) {
+ 		r->timestamp = 0;
++#ifdef KERNEL
++		lck_mtx_unlock(&context_slot_mtx[slot]);
++#endif
+ 		return 0;
+ 	}
+-	s->last = timestamp;
+-	submit_history[submit_history_next++ % SUBMIT_HISTORY] = (struct submit_record){
++	__atomic_store_n(&s->last, timestamp, __ATOMIC_RELEASE);
++	uint32_t hidx = __atomic_fetch_add(&submit_history_next, 1u, __ATOMIC_RELAXED) % SUBMIT_HISTORY;
++	submit_history[hidx] = (struct submit_record){
+ 		.context_id = s->id,
+ 		.timestamp = timestamp,
+ 		.count = count,
+@@ -837,9 +865,153 @@ adreno8_context_submit_slot(uint32_t slot, const uint64_t *addresses, const uint
+ 		.ib_last_addr = addresses[count - 1],
+ 		.pid = r->pid,
+ 	};
++#ifdef KERNEL
++	lck_mtx_unlock(&context_slot_mtx[slot]);
++#endif
+ 	return context_encode_fence(slot, timestamp);
+ }
+ 
++/* Lock-free DRAM EOP completion check (safe without gGPULock). */
++bool
++adreno8_context_done_fast(uint32_t timestamp)
++{
++	uint32_t slot, ts;
++
++	if (!timestamp || __atomic_load_n(&context_failed, __ATOMIC_ACQUIRE))
++		return false;
++	context_decode_fence(timestamp, &slot, &ts);
++	if (slot >= context_slot_count() || !ts)
++		return false;
++	struct adreno8_context_slot *s = &context_slots[slot];
++	if (__atomic_load_n(&s->state, __ATOMIC_ACQUIRE) != CONTEXT_REGISTERED)
++		return false;
++	vm_offset_t view = __atomic_load_n(&s->timestamp_view, __ATOMIC_ACQUIRE);
++	uint32_t last = __atomic_load_n(&s->last, __ATOMIC_ACQUIRE);
++	if (!view || !last || context_ts_before(last, ts))
++		return false;
++	adreno8_settle();
++	uint32_t eop = adreno8_rd(view + CONTEXT_EOP);
++	if (context_ts_before(last, eop))
++		return false;
++	return !context_ts_before(eop, ts);
++}
++
++bool
++adreno8_context_slot_registered_fast(uint32_t slot)
++{
++	if (__atomic_load_n(&context_failed, __ATOMIC_ACQUIRE) || slot >= context_slot_count())
++		return false;
++	struct adreno8_context_slot *s = &context_slots[slot];
++	return __atomic_load_n(&s->state, __ATOMIC_ACQUIRE) == CONTEXT_REGISTERED &&
++	    __atomic_load_n(&s->queue_view, __ATOMIC_ACQUIRE) != 0 &&
++	    __atomic_load_n(&s->timestamp_view, __ATOMIC_ACQUIRE) != 0;
++}
++
++bool
++adreno8_context_register_slot_sync(uint32_t slot)
++{
++	if (slot >= context_slot_count())
++		return false;
++	return context_register_slot(slot);
++}
++
++/* Per-slot fast-path submission without gGPULock (returns 0 to fall back to slow path). */
++uint32_t
++adreno8_context_submit_slot_fast(uint32_t slot, const uint64_t *addresses, const uint32_t *words, uint32_t count)
++{
++#ifndef KERNEL
++	(void)slot; (void)addresses; (void)words; (void)count;
++	return 0;
++#else
++	if (__atomic_load_n(&context_failed, __ATOMIC_ACQUIRE) ||
++	    !__atomic_load_n(&context_slot_mtx_inited, __ATOMIC_ACQUIRE) ||
++	    slot >= context_slot_count() ||
++	    !addresses || !words || !count || count > ADRENO8_CONTEXT_MAX_IBS)
++		return 0;
++	for (uint32_t i = 0; i < count; i++) {
++		if (!addresses[i] || (addresses[i] & 3) || !words[i] || words[i] > 0xfffff ||
++		    addresses[i] >= ADRENO8_GPU_BO_END || addresses[i] + (uint64_t)words[i] * 4 > ADRENO8_GPU_BO_END)
++			return 0;
++	}
++	struct adreno8_context_slot *s = &context_slots[slot];
++	uint32_t depth = adreno8_context_depth();
++
++	lck_mtx_lock(&context_slot_mtx[slot]);
++	if (__atomic_load_n(&context_failed, __ATOMIC_ACQUIRE) ||
++	    __atomic_load_n(&s->state, __ATOMIC_ACQUIRE) != CONTEXT_REGISTERED ||
++	    !s->queue_view || !s->timestamp_view) {
++		lck_mtx_unlock(&context_slot_mtx[slot]);
++		return 0;
++	}
++	if (s->last >= depth) {
++		uint32_t oldest = s->last - depth + 1u;
++		adreno8_settle();
++		uint32_t eop = adreno8_rd(s->timestamp_view + CONTEXT_EOP);
++		if (context_ts_before(eop, oldest)) {
++			lck_mtx_unlock(&context_slot_mtx[slot]);
++			return 0;
++		}
++	}
++	uint32_t length = 8u + count * 3u;
++	uint32_t aligned = (length + 3u) & ~3u;
++	uint32_t read = adreno8_rd(s->queue_view + 20);
++	uint32_t write = adreno8_rd(s->queue_view + 24);
++	if (read >= CONTEXT_QUEUE_WORDS || write >= CONTEXT_QUEUE_WORDS || ((read | write) & 3u)) {
++		lck_mtx_unlock(&context_slot_mtx[slot]);
++		return 0;
++	}
++	uint32_t empty = write >= read ? (CONTEXT_QUEUE_WORDS - (write - read)) : (read - write);
++	if (empty <= aligned) {
++		lck_mtx_unlock(&context_slot_mtx[slot]);
++		return 0;
++	}
++
++	uint32_t timestamp = context_next_ts(s->last);
++	struct context_inflight *r = &context_inflight[slot][timestamp % CONTEXT_INFLIGHT_MAX];
++	*r = (struct context_inflight){ .timestamp = timestamp, .count = count, .pid = proc_selfpid() };
++	memcpy(r->addresses, addresses, count * sizeof(addresses[0]));
++	memcpy(r->words, words, count * sizeof(words[0]));
++
++	uint32_t msg[8 + ADRENO8_CONTEXT_MAX_IBS * 3] = {0};
++	s->sequence = (s->sequence + 1u) & 0xfffu;
++	msg[0] = 130u | (length << 8) | (s->sequence << 20);
++	msg[1] = s->id;
++	msg[2] = CONTEXT_NOTIFY;
++	msg[3] = timestamp;
++	msg[6] = count;
++	for (uint32_t i = 0; i < count; i++) {
++		msg[8 + i * 3] = (uint32_t)addresses[i];
++		msg[9 + i * 3] = (uint32_t)(addresses[i] >> 32);
++		msg[10 + i * 3] = words[i] * 4u;
++	}
++	adreno8_reset_required = true;
++	for (uint32_t i = 0; i < aligned; i++) {
++		adreno8_wr(s->queue_view + CONTEXT_HEADER_WORDS * 4 + write * 4,
++		    i < length ? msg[i] : 0xfafafafa);
++		write = (write + 1u) % CONTEXT_QUEUE_WORDS;
++	}
++	adreno8_settle();
++	adreno8_wr(s->queue_view + 24, write);
++	adreno8_settle();
++	(void)adreno8_unit_wake();
++	adreno8_wr(adreno8_gmu.base + GMU_HOST2GMU_SET, s->doorbell_bit);
++	__atomic_store_n(&s->last, timestamp, __ATOMIC_RELEASE);
++
++	uint32_t hidx = __atomic_fetch_add(&submit_history_next, 1u, __ATOMIC_RELAXED) % SUBMIT_HISTORY;
++	submit_history[hidx] = (struct submit_record){
++		.context_id = s->id,
++		.timestamp = timestamp,
++		.count = count,
++		.ib0_addr = addresses[0],
++		.ib0_words = words[0],
++		.ib_last_addr = addresses[count - 1],
++		.pid = r->pid,
++	};
++	lck_mtx_unlock(&context_slot_mtx[slot]);
++	return context_encode_fence(slot, timestamp);
++#endif
++}
++
+ uint32_t
+ adreno8_context_submit(const uint64_t *addresses, const uint32_t *words, uint32_t count)
+ {
+@@ -1033,21 +1205,36 @@ adreno8_context_reset_for_recovery(void)
+ 			done[i] = eop[i];
+ 		}
+ 	}
+-	context_failed = false;
++	__atomic_store_n(&context_failed, false, __ATOMIC_RELEASE);
+ 	context_inflight_described = false;
+ 	for (uint32_t i = 0; i < context_slot_count(); i++) {
+ 		struct adreno8_context_slot *s = &context_slots[i];
+ 
++#ifdef KERNEL
++		if (__atomic_load_n(&context_slot_mtx_inited, __ATOMIC_ACQUIRE))
++			lck_mtx_lock(&context_slot_mtx[i]);
++#endif
+ 		s->fault_count = 0;
+ 		s->last_fault_ts = 0;
+ 		s->last_fault_err = 0;
+ 		s->struck_ts = 0;
+ 		s->reported = false;
+-		if (s->state == CONTEXT_COLD)
++		if (s->state == CONTEXT_COLD) {
++#ifdef KERNEL
++			if (__atomic_load_n(&context_slot_mtx_inited, __ATOMIC_ACQUIRE))
++				lck_mtx_unlock(&context_slot_mtx[i]);
++#endif
+ 			continue;
+-		s->state = (s->queue_view && s->timestamp_view) ? CONTEXT_PREPARED : CONTEXT_COLD;
+-		if (s->state == CONTEXT_COLD)
++		}
++		__atomic_store_n(&s->state, (s->queue_view && s->timestamp_view) ? CONTEXT_PREPARED : CONTEXT_COLD,
++		    __ATOMIC_RELEASE);
++		if (s->state == CONTEXT_COLD) {
++#ifdef KERNEL
++			if (__atomic_load_n(&context_slot_mtx_inited, __ATOMIC_ACQUIRE))
++				lck_mtx_unlock(&context_slot_mtx[i]);
++#endif
+ 			continue;
++		}
+ 		s->checked = 0;
+ 		if (s->queue_view) {
+ 			adreno8_wr(s->queue_view + 20, 0);
+@@ -1058,6 +1245,10 @@ adreno8_context_reset_for_recovery(void)
+ 			adreno8_wr(s->timestamp_view + CONTEXT_EOP, done[i]);
+ 		}
+ 		adreno8_settle();
++#ifdef KERNEL
++		if (__atomic_load_n(&context_slot_mtx_inited, __ATOMIC_ACQUIRE))
++			lck_mtx_unlock(&context_slot_mtx[i]);
++#endif
+ 	}
+ }
+ 
+diff --git a/xnu/files/bsd/dev/adreno8/adreno8_context_private.h b/xnu/files/bsd/dev/adreno8/adreno8_context_private.h
+index 871386c..82406ab 100644
+--- a/xnu/files/bsd/dev/adreno8/adreno8_context_private.h
++++ b/xnu/files/bsd/dev/adreno8/adreno8_context_private.h
+@@ -45,6 +45,11 @@ uint32_t adreno8_context_depth_target(uint32_t slot, uint32_t depth);
+  * failure and is never a fence. */
+ uint32_t adreno8_context_submit(const uint64_t *addresses, const uint32_t *words, uint32_t count);
+ uint32_t adreno8_context_submit_slot(uint32_t slot, const uint64_t *addresses, const uint32_t *words, uint32_t count);
++/* Lock-free fast-path submit/done helpers (a830_fastpath=1). */
++bool adreno8_context_done_fast(uint32_t timestamp);
++bool adreno8_context_slot_registered_fast(uint32_t slot);
++bool adreno8_context_register_slot_sync(uint32_t slot);
++uint32_t adreno8_context_submit_slot_fast(uint32_t slot, const uint64_t *addresses, const uint32_t *words, uint32_t count);
+ /* Completion requires EOP memory and healthy transport/device state. */
+ bool adreno8_context_done(uint32_t timestamp);
+ uint32_t adreno8_context_last(void);
+diff --git a/xnu/files/bsd/dev/adreno8/adreno8_gmu.c b/xnu/files/bsd/dev/adreno8/adreno8_gmu.c
+index eb3d02d..b219223 100644
+--- a/xnu/files/bsd/dev/adreno8/adreno8_gmu.c
++++ b/xnu/files/bsd/dev/adreno8/adreno8_gmu.c
+@@ -1,6 +1,10 @@
+ /* SM8750 GMU memory, firmware loading, startup and diagnostics. */
+ #include "adreno8_memory_private.h"
+ #include <sys/annibale_rpmh.h>
++#include <kern/locks.h>
++
++static LCK_GRP_DECLARE(adreno8_unit_lck_grp, "adreno8-unit");
++static LCK_MTX_DECLARE(adreno8_unit_mtx, &adreno8_unit_lck_grp);
+ 
+ #define printf adreno8_say
+ 
+@@ -664,23 +668,28 @@ bool
+ adreno8_unit_sleep(void)
+ {
+ 	/* RSCC sleep drops GMU-held GX/MXC/DDR votes; never sleep it when IFPC is disabled (OOB_GPU held). */
+-	if (adreno8_unit_asleep || !adreno8_gmu_runs || adreno8_direct_ring || !adreno8_gpu8_ifpc) {
+-		return adreno8_unit_asleep;
++	lck_mtx_lock(&adreno8_unit_mtx);
++	if (__atomic_load_n(&adreno8_unit_asleep, __ATOMIC_ACQUIRE) || !adreno8_gmu_runs || adreno8_direct_ring || !adreno8_gpu8_ifpc) {
++		bool was = __atomic_load_n(&adreno8_unit_asleep, __ATOMIC_ACQUIRE);
++		lck_mtx_unlock(&adreno8_unit_mtx);
++		return was;
+ 	}
+ 	adreno8_wr(adreno8_gmu.base + GMU_RSCC_CONTROL_REQ, 1);
+ 	adreno8_settle();
+ 	for (unsigned i = 0; (adreno8_rd(adreno8_rscc.base + RSCC_RSC_STATUS) & RSCC_ASLEEP) == 0; i++) {
+ 		if (i == 200) {
+ 			adreno8_wr(adreno8_gmu.base + GMU_RSCC_CONTROL_REQ, 0);
++			lck_mtx_unlock(&adreno8_unit_mtx);
+ 			return false;
+ 		}
+ 		delay(5);
+ 	}
+-	adreno8_unit_asleep = true;
++	__atomic_store_n(&adreno8_unit_asleep, true, __ATOMIC_RELEASE);
+ 	annibale_busy(ANNIBALE_BUSY_GPU, false);
+ 	adreno8_unit_sleeps++;
+ 	adreno8_wr(adreno8_gmu.base + GMU_RSCC_CONTROL_REQ, 0);
+ 	adreno8_settle();
++	lck_mtx_unlock(&adreno8_unit_mtx);
+ 	return true;
+ }
+ 
+@@ -689,10 +698,15 @@ adreno8_unit_wake(void)
+ {
+ 	unsigned i;
+ 
+-	if (!adreno8_unit_asleep) {
++	if (!__atomic_load_n(&adreno8_unit_asleep, __ATOMIC_ACQUIRE)) {
+ 		return true;
+ 	}
+-	adreno8_unit_asleep = false;
++	lck_mtx_lock(&adreno8_unit_mtx);
++	if (!__atomic_load_n(&adreno8_unit_asleep, __ATOMIC_ACQUIRE)) {
++		lck_mtx_unlock(&adreno8_unit_mtx);
++		return true;
++	}
++	__atomic_store_n(&adreno8_unit_asleep, false, __ATOMIC_RELEASE);
+ 	annibale_busy(ANNIBALE_BUSY_GPU, true);
+ 	adreno8_wr(adreno8_gmu.base + GMU_RSCC_CONTROL_REQ, 2);
+ 	adreno8_settle();
+@@ -702,6 +716,7 @@ adreno8_unit_wake(void)
+ 	}
+ 	adreno8_wr(adreno8_gmu.base + GMU_RSCC_CONTROL_REQ, 0);
+ 	adreno8_settle();
++	lck_mtx_unlock(&adreno8_unit_mtx);
+ 	if (i == 2000) {
+ 		printf("adreno8: the GPU's request unit does not wake: ack %#x, busy %#x\n",
+ 		    adreno8_rd(adreno8_gmu.base + GMU_RSCC_CONTROL_ACK), adreno8_rd(adreno8_rscc.base + RSCC_SEQ_BUSY));
+diff --git a/xnu/files/bsd/dev/adreno8/adreno8_hfi.c b/xnu/files/bsd/dev/adreno8/adreno8_hfi.c
+index 647a4ac..b9babf4 100644
+--- a/xnu/files/bsd/dev/adreno8/adreno8_hfi.c
++++ b/xnu/files/bsd/dev/adreno8/adreno8_hfi.c
+@@ -7,9 +7,15 @@
+ #include <sys/annibale_input.h>
+ #include <sys/sysctl.h>
+ #include <kern/sched_prim.h>
++#include <kern/locks.h>
+ 
+ #define printf adreno8_say
+ 
++static LCK_GRP_DECLARE(adreno8_hfi_lck_grp, "adreno8-hfi");
++static LCK_MTX_DECLARE(adreno8_hfi_mtx, &adreno8_hfi_lck_grp);
++static uint64_t adreno8_hfi_last_poll_at;
++static uint32_t adreno8_hfi_last_poll_irqs;
++
+ static unsigned adreno8_hfi_seq;
+ static bool adreno8_ordinary_attempted, adreno8_ordinary_started;
+ bool adreno8_hfi_tables_sent;
+@@ -520,11 +526,54 @@ adreno8_hfi_poll(void)
+ {
+ 	unsigned notices = 0;
+ 	bool ack = false;
++	bool ok;
+ 	if (adreno8_direct_ring && adreno8_ordinary_attempted && !adreno8_ordinary_started)
+ 		return adreno8_hfi_failed();
+-	if (adreno8_gmu.base == 0 || adreno8_hfi_view_table == 0 ||
+-	    adreno8_hfi_view_resp == 0 || adreno8_hfi_view_debug == 0 ||
+-	    !adreno8_hfi_pump(0, &ack, NULL, NULL, &notices)) {
++	lck_mtx_lock(&adreno8_hfi_mtx);
++	ok = (adreno8_gmu.base != 0 && adreno8_hfi_view_table != 0 &&
++	    adreno8_hfi_view_resp != 0 && adreno8_hfi_view_debug != 0 &&
++	    adreno8_hfi_pump(0, &ack, NULL, NULL, &notices));
++	if (ok) {
++		__atomic_store_n(&adreno8_hfi_last_poll_at, mach_absolute_time(), __ATOMIC_RELEASE);
++		__atomic_store_n(&adreno8_hfi_last_poll_irqs, __atomic_load_n(&hfi_irqs, __ATOMIC_RELAXED), __ATOMIC_RELEASE);
++	}
++	lck_mtx_unlock(&adreno8_hfi_mtx);
++	if (!ok) {
++		adreno8_hfi_failed();
++		adreno8_gmu_post_mortem();
++		return false;
++	}
++	return true;
++}
++
++bool
++adreno8_hfi_try_poll(void)
++{
++	uint64_t now, since;
++	uint32_t irqs;
++
++	if (adreno8_direct_ring || adreno8_gmu.base == 0 || adreno8_hfi_view_table == 0 ||
++	    adreno8_hfi_view_resp == 0 || adreno8_hfi_view_debug == 0) {
++		return true;
++	}
++	now = mach_absolute_time();
++	irqs = __atomic_load_n(&hfi_irqs, __ATOMIC_RELAXED);
++	absolutetime_to_nanoseconds(now - __atomic_load_n(&adreno8_hfi_last_poll_at, __ATOMIC_ACQUIRE), &since);
++	if (since < 400000ull && irqs == __atomic_load_n(&adreno8_hfi_last_poll_irqs, __ATOMIC_ACQUIRE)) {
++		return true;
++	}
++	if (!lck_mtx_try_lock(&adreno8_hfi_mtx)) {
++		return true;
++	}
++	unsigned notices = 0;
++	bool ack = false;
++	bool ok = adreno8_hfi_pump(0, &ack, NULL, NULL, &notices);
++	if (ok) {
++		__atomic_store_n(&adreno8_hfi_last_poll_at, now, __ATOMIC_RELEASE);
++		__atomic_store_n(&adreno8_hfi_last_poll_irqs, __atomic_load_n(&hfi_irqs, __ATOMIC_RELAXED), __ATOMIC_RELEASE);
++	}
++	lck_mtx_unlock(&adreno8_hfi_mtx);
++	if (!ok) {
+ 		adreno8_hfi_failed();
+ 		adreno8_gmu_post_mortem();
+ 		return false;
+@@ -538,17 +587,20 @@ adreno8_hfi_get_value(uint32_t type, uint32_t subtype, uint32_t *val_out, uint32
+ 	uint32_t msg[3];
+ 	uint64_t start, elapsed = 0;
+ 	unsigned notices = 0;
++	bool ok = false;
+ 
+ 	if (val_out == NULL || err_out == NULL) {
+ 		return false;
+ 	}
+ 	*val_out = 0;
+ 	*err_out = 0xffffffffu;
++	lck_mtx_lock(&adreno8_hfi_mtx);
+ 	adreno8_hfi_seq = (adreno8_hfi_seq + 1) & 0xfff;
+ 	msg[0] = (adreno8_hfi_seq << 20) | (3u << 8) | 12u;
+ 	msg[1] = type;
+ 	msg[2] = subtype;
+ 	if (!adreno8_queue_write(msg, 3u)) {
++		lck_mtx_unlock(&adreno8_hfi_mtx);
+ 		return false;
+ 	}
+ 	start = mach_absolute_time();
+@@ -556,16 +608,19 @@ adreno8_hfi_get_value(uint32_t type, uint32_t subtype, uint32_t *val_out, uint32
+ 		bool ack = false;
+ 		absolutetime_to_nanoseconds(mach_absolute_time() - start, &elapsed);
+ 		if (elapsed >= 1000000000ULL) {
+-			return false;
++			break;
+ 		}
+ 		if (!adreno8_hfi_pump(msg[0], &ack, val_out, err_out, &notices)) {
+-			return false;
++			break;
+ 		}
+ 		if (ack) {
+-			return *err_out == 0;
++			ok = (*err_out == 0);
++			break;
+ 		}
+ 		adreno8_sleep_us(100);
+ 	}
++	lck_mtx_unlock(&adreno8_hfi_mtx);
++	return ok;
+ }
+ 
+ bool
+@@ -581,10 +636,12 @@ adreno8_hfi_send(uint32_t id, const uint32_t *payload, uint32_t count, const cha
+ 	    ((adreno8_direct_ring || adreno8_gpu8_secure_mode == SECURE_MODE_TRANSLATION_B) && adreno8_gpu_faulted())) {
+ 		return adreno8_hfi_failed();
+ 	}
++	lck_mtx_lock(&adreno8_hfi_mtx);
+ 	adreno8_hfi_seq = (adreno8_hfi_seq + 1) & 0xfff;
+ 	msg[0] = (adreno8_hfi_seq << 20) | ((count + 1) << 8) | id;
+ 	for (uint32_t i = 0; i < count; i++) msg[i + 1] = payload[i];
+ 	if (!adreno8_queue_write(msg, count + 1)) {
++		lck_mtx_unlock(&adreno8_hfi_mtx);
+ 		printf("adreno8: %u: could not queue HFI %u (%s)\n", adreno8_step, id, what);
+ 		return adreno8_hfi_failed();
+ 	}
+@@ -599,9 +656,13 @@ adreno8_hfi_send(uint32_t id, const uint32_t *payload, uint32_t count, const cha
+ 			break;
+ 		}
+ 		if (!adreno8_hfi_pump(msg[0], &ack, NULL, NULL, &notices)) break;
+-		if (ack) return true;
++		if (ack) {
++			lck_mtx_unlock(&adreno8_hfi_mtx);
++			return true;
++		}
+ 		adreno8_sleep_us(100);
+ 	}
++	lck_mtx_unlock(&adreno8_hfi_mtx);
+ 	adreno8_hfi_failed();
+ 	adreno8_gmu_post_mortem();
+ 	return false;
+@@ -1049,12 +1110,14 @@ adreno8_hfi_send_quiesce(uint32_t id, const uint32_t *payload, uint32_t count,
+ 	    ((adreno8_direct_ring || adreno8_gpu8_secure_mode == SECURE_MODE_TRANSLATION_B) && adreno8_gpu_faulted())) {
+ 		return false;
+ 	}
++	lck_mtx_lock(&adreno8_hfi_mtx);
+ 	adreno8_hfi_seq = (adreno8_hfi_seq + 1) & 0xfff;
+ 	msg[0] = (adreno8_hfi_seq << 20) | ((count + 1) << 8) | id;
+ 	for (uint32_t i = 0; i < count; i++) {
+ 		msg[i + 1] = payload[i];
+ 	}
+ 	if (!adreno8_queue_write(msg, count + 1)) {
++		lck_mtx_unlock(&adreno8_hfi_mtx);
+ 		printf("adreno8: quiesce: could not queue HFI %u (%s)\n", id, what);
+ 		return false;
+ 	}
+@@ -1063,13 +1126,16 @@ adreno8_hfi_send_quiesce(uint32_t id, const uint32_t *payload, uint32_t count,
+ 		bool ack = false;
+ 		absolutetime_to_nanoseconds(mach_absolute_time() - start, &elapsed);
+ 		if (elapsed >= timeout_ns) {
++			lck_mtx_unlock(&adreno8_hfi_mtx);
+ 			printf("adreno8: quiesce: HFI %u (%s) sequence %u timed out\n", id, what, msg[0] >> 20);
+ 			return false;
+ 		}
+ 		if (!adreno8_hfi_pump(msg[0], &ack, NULL, NULL, &notices)) {
++			lck_mtx_unlock(&adreno8_hfi_mtx);
+ 			return false;
+ 		}
+ 		if (ack) {
++			lck_mtx_unlock(&adreno8_hfi_mtx);
+ 			return true;
+ 		}
+ 		adreno8_sleep_us(100);
+diff --git a/xnu/files/bsd/dev/adreno8/adreno8_hfi_speed.inc b/xnu/files/bsd/dev/adreno8/adreno8_hfi_speed.inc
+index 50e3cd3..b0ac131 100644
+--- a/xnu/files/bsd/dev/adreno8/adreno8_hfi_speed.inc
++++ b/xnu/files/bsd/dev/adreno8/adreno8_hfi_speed.inc
+@@ -339,6 +339,42 @@ adreno8_speed_prepare(uint32_t in_flight_fence)
+ 	return 0u;
+ }
+ 
++bool
++adreno8_speed_needs_work(void)
++{
++	if (!__atomic_load_n(&adreno8_hfi_tables_sent, __ATOMIC_ACQUIRE)) {
++		return false;
++	}
++	if (__atomic_load_n(&adreno8_bus_resting, __ATOMIC_ACQUIRE) ||
++	    __atomic_load_n(&adreno8_speed_pending_want, __ATOMIC_ACQUIRE) != 0) {
++		return true;
++	}
++	uint32_t asked = __atomic_load_n(&adreno8_speed_asked, __ATOMIC_ACQUIRE);
++	if (asked <= 1) {
++		return false;
++	}
++	uint64_t now = mach_absolute_time();
++	uint32_t cur = __atomic_load_n(&adreno8_speed_now, __ATOMIC_ACQUIRE);
++	uint32_t touch_want = adreno8_touch_speed ? MIN(adreno8_touch_speed, asked) : asked;
++	if (cur < touch_want) {
++		uint64_t touched = annibale_cpufreq_touched();
++		if (touched != 0 && touched <= now) {
++			uint64_t touch_age = 0;
++			absolutetime_to_nanoseconds(now - touched, &touch_age);
++			if (touch_age < (uint64_t)adreno8_touch_ms * 1000000ULL) {
++				return true;
++			}
++		}
++	}
++	uint64_t ticked = __atomic_load_n(&adreno8_speed_ticked, __ATOMIC_ACQUIRE);
++	uint64_t elapsed = 0;
++	if (ticked == 0 || now < ticked) {
++		return true;
++	}
++	absolutetime_to_nanoseconds(now - ticked, &elapsed);
++	return elapsed >= SPEED_TICK_NS;
++}
++
+ void
+ adreno8_speed_tick(void)
+ {
+diff --git a/xnu/files/bsd/dev/adreno8/adreno8_hwsched_private.h b/xnu/files/bsd/dev/adreno8/adreno8_hwsched_private.h
+index f787372..993f9e2 100644
+--- a/xnu/files/bsd/dev/adreno8/adreno8_hwsched_private.h
++++ b/xnu/files/bsd/dev/adreno8/adreno8_hwsched_private.h
+@@ -38,6 +38,8 @@ extern bool adreno8_hfi_tables_sent;
+ bool adreno8_hfi_send(uint32_t id, const uint32_t *payload, uint32_t count, const char *what);
+ /* Drain response/debug queues and stop allocations on transport or device faults. */
+ bool adreno8_hfi_poll(void);
++bool adreno8_hfi_try_poll(void);
++bool adreno8_speed_needs_work(void);
+ void adreno8_hfi_worked(uint64_t *microseconds, uint32_t *count, uint32_t by[7]);
+ /* Waits for the GPU between two looks: on the GMU's message interrupt (boot-arg gpu_irq). */
+ void adreno8_hfi_irq_attach(void);
+diff --git a/xnu/files/bsd/dev/annibale/annibale_gpu_dispatch.c b/xnu/files/bsd/dev/annibale/annibale_gpu_dispatch.c
+index 5ee179e..bb2d769 100644
+--- a/xnu/files/bsd/dev/annibale/annibale_gpu_dispatch.c
++++ b/xnu/files/bsd/dev/annibale/annibale_gpu_dispatch.c
+@@ -137,6 +137,36 @@ annibale_gpu_unmap(uint64_t address, uint64_t size)
+ 	return annibale_platform_is_annibale() && adreno8_bo_unmap(address, size);
+ }
+ 
++bool
++annibale_gpu_unmap_release(uint64_t address, uint64_t size)
++{
++	return annibale_platform_is_annibale() && adreno8_bo_unmap_release(address, size);
++}
++
++bool
++annibale_gpu_parameter_fast(uint32_t which, uint64_t *value)
++{
++	if (!annibale_platform_is_annibale() || !value || !adreno8_bo_enabled()) {
++		return false;
++	}
++	switch (which) {
++	case 0x01: *value = 830; break;
++	case 0x02: *value = 0xc00000; break;
++	case 0x03: *value = 0x44050001; break;
++	case 0x04: *value = adreno8_gx_hz[adreno8_gx_count - 1]; break;
++	case 0x06: *value = 0x04000000; break;
++	case 0x07: *value = adreno8_gpu8_preempt ? 2 : 1; break;
++	case 0x08:
++	case 0x09:
++	case 0x0a:
++	case 0x11: *value = 0; break;
++	case 0x10: *value = 16; break;
++	case 0x14: *value = 0x1fffffffff000ULL; break;
++	default: return false;
++	}
++	return true;
++}
++
+ void
+ annibale_gpu_to_memory(void *start, uint64_t size)
+ {
+@@ -232,6 +262,68 @@ annibale_gpu_done(uint32_t fence)
+ 	return annibale_platform_is_annibale() && adreno8_bo_ready() && adreno8_context_done(fence);
+ }
+ 
++bool
++annibale_gpu_done_fast(uint32_t fence)
++{
++	return annibale_platform_is_annibale() && adreno8_bo_enabled() && adreno8_context_done_fast(fence);
++}
++
++bool
++annibale_gpu_hfi_try_poll(void)
++{
++	return !annibale_platform_is_annibale() || adreno8_hfi_try_poll();
++}
++
++bool
++annibale_gpu_speed_needs_work(void)
++{
++	return annibale_platform_is_annibale() && adreno8_speed_needs_work();
++}
++
++void
++annibale_gpu_speed_tick_now(void)
++{
++	if (annibale_platform_is_annibale() && adreno8_bo_ready()) {
++		adreno8_speed_tick();
++	}
++}
++
++bool
++annibale_gpu_slot_registered_fast(int32_t slot, uint32_t *resolved_out)
++{
++	if (!annibale_platform_is_annibale() || !adreno8_bo_enabled()) {
++		return false;
++	}
++	uint32_t resolved = !adreno8_gpu8_preempt ? ADRENO8_CONTEXT_SLOT_HIGH :
++	    (slot >= 0 ? (uint32_t)slot : annibale_gpu_caller_slot());
++	if (resolved_out != NULL) {
++		*resolved_out = resolved;
++	}
++	return adreno8_context_slot_registered_fast(resolved);
++}
++
++bool
++annibale_gpu_register_slot(int32_t slot)
++{
++	if (!annibale_platform_is_annibale() || !adreno8_bo_ready()) {
++		return false;
++	}
++	uint32_t resolved = !adreno8_gpu8_preempt ? ADRENO8_CONTEXT_SLOT_HIGH :
++	    (slot >= 0 ? (uint32_t)slot : annibale_gpu_caller_slot());
++	return adreno8_context_register_slot_sync(resolved);
++}
++
++uint32_t
++annibale_gpu_submit_slot_fast(int32_t slot, const uint64_t *addresses, const uint32_t *words, uint32_t count)
++{
++	if (!annibale_platform_is_annibale() || !adreno8_bo_enabled()) {
++		return 0;
++	}
++	uint32_t resolved = !adreno8_gpu8_preempt ? ADRENO8_CONTEXT_SLOT_HIGH :
++	    (slot >= 0 ? (uint32_t)slot : annibale_gpu_caller_slot());
++	return adreno8_context_submit_slot_fast(resolved, addresses, words, count);
++}
++
+ uint32_t
+ annibale_gpu_irqs(void)
+ {
+diff --git a/xnu/files/iokit/Kernel/AnnibaleGPU.cpp b/xnu/files/iokit/Kernel/AnnibaleGPU.cpp
+index 62c3474..0e9b2bd 100644
+--- a/xnu/files/iokit/Kernel/AnnibaleGPU.cpp
++++ b/xnu/files/iokit/Kernel/AnnibaleGPU.cpp
+@@ -73,6 +73,8 @@ extern uint32_t gpu_va;                 /* boot-arg gpu_va: 0 as before, 1 descr
+ bool annibale_gpu_map(uint64_t address, uint64_t phys, bool read_only);
+ bool annibale_gpu_mapped(void);
+ bool annibale_gpu_unmap(uint64_t address, uint64_t size);
++bool annibale_gpu_unmap_release(uint64_t address, uint64_t size);
++bool annibale_gpu_parameter_fast(uint32_t which, uint64_t * value);
+ void annibale_gpu_to_memory(void * start, uint64_t size);
+ int32_t annibale_gpu_context_acquire(uint32_t prio);
+ void annibale_gpu_context_release(int32_t slot);
+@@ -82,6 +84,13 @@ uint32_t annibale_gpu_submit(const uint64_t * addresses, const uint32_t * words,
+ uint32_t annibale_gpu_submit_slot(int32_t slot, const uint64_t * addresses, const uint32_t * words, uint32_t count);
+ extern uint32_t gpu_log;
+ bool annibale_gpu_done(uint32_t fence);
++bool annibale_gpu_done_fast(uint32_t fence);
++bool annibale_gpu_hfi_try_poll(void);
++bool annibale_gpu_speed_needs_work(void);
++void annibale_gpu_speed_tick_now(void);
++bool annibale_gpu_slot_registered_fast(int32_t slot, uint32_t * resolved_out);
++bool annibale_gpu_register_slot(int32_t slot);
++uint32_t annibale_gpu_submit_slot_fast(int32_t slot, const uint64_t * addresses, const uint32_t * words, uint32_t count);
+ uint32_t annibale_gpu_retired(void);
+ uint32_t annibale_gpu_retired_for(uint32_t fence);
+ bool annibale_gpu_progress(uint64_t * sig);
+@@ -270,6 +279,7 @@ static bool gGPUReported;
+ static bool gGPUCached;                         /* boot-arg gpu_cached=1 */
+ static bool gGPUCoherent;                       /* boot-arg gpu_coherent=1: the GPU snoops the caches (adreno8.c) */
+ static bool gGPUSaidSetIova;                    /* MSM_INFO_SET_IOVA has been refused out loud once */
++static TUNABLE(uint32_t, gA830Fastpath, "a830_fastpath", 0); /* boot-arg a830_fastpath=1: decouple gGPULock hot paths */
+ 
+ /* PID -> IOGPU role table updated by RunningBoard (`type = 1`) and consulted on 3D submit. */
+ struct gpu_pid_role {
+@@ -378,15 +388,56 @@ static uint32_t gGPUIrqsSeen;                   /* annibale_gpu_irqs() at the la
+ 
+ #include "AnnibaleGPUWait.inc"
+ 
++/* Lock-free fence wait using DRAM EOP + HFI IRQ pause (never touches gGPULock). */
++static bool
++gpuWaitFast(uint32_t fence, uint64_t milliseconds)
++{
++	if (fence == 0) {
++		return true;
++	}
++	if (__atomic_load_n(&gGPUReported, __ATOMIC_ACQUIRE) || !annibale_gpu_accepting()) {
++		return false;
++	}
++	if (annibale_gpu_done_fast(fence)) {
++		return true;
++	}
++	if (milliseconds == 0) {
++		return false;
++	}
++	uint64_t began = mach_absolute_time(), patience;
++	nanoseconds_to_absolutetime(milliseconds * NSEC_PER_MSEC, &patience);
++	for (;;) {
++		uint32_t seen = annibale_gpu_irqs();
++		if (annibale_gpu_done_fast(fence)) {
++			(void)annibale_gpu_hfi_try_poll();
++			return true;
++		}
++		if (__atomic_load_n(&gGPUReported, __ATOMIC_ACQUIRE) || !annibale_gpu_accepting() ||
++		    (mach_absolute_time() - began) >= patience) {
++			return false;
++		}
++		(void)annibale_gpu_hfi_try_poll();
++		annibale_gpu_pause(seen, 50u, 500u);
++	}
++}
++
+ bool
+ MiniIOSurfaceDrawn(MiniIOSurface * surface, uint64_t milliseconds)
+ {
+-	uint32_t fence = surface->drawn;
++	uint32_t fence = __atomic_load_n(&surface->drawn, __ATOMIC_ACQUIRE);
+ 	bool done = true;
+ 	bool syncCache = false;
+ 
++	if (gA830Fastpath != 0 && gGPUCoherent && gGPULock != NULL) {
++		if (!__atomic_load_n(&gGPUReported, __ATOMIC_ACQUIRE) && annibale_gpu_accepting()) {
++			if (fence == 0 || gpuWaitFast(fence, milliseconds)) {
++				return true;
++			}
++		}
++	}
+ 	if (gGPULock != NULL) {
+ 		IOLockLock(gGPULock);
++		fence = __atomic_load_n(&surface->drawn, __ATOMIC_ACQUIRE);
+ 		done = !gGPUReported && (fence == 0 || (annibale_gpu_ready() && gpuWait(fence, milliseconds)));
+ 		if (done && fence != 0 && surface->cpuSyncedFence != fence) {
+ 			surface->cpuSyncedFence = fence;
+@@ -742,6 +793,9 @@ AnnibaleGPUStart(void)
+ 	if (__atomic_load_n(&gGPUIdleCall, __ATOMIC_ACQUIRE) == NULL) {
+ 		__atomic_store_n(&gGPUIdleCall, thread_call_allocate(gpuIdleSpeedRun, NULL), __ATOMIC_RELEASE);
+ 	}
++	if (gA830Fastpath != 0) {
++		IOLog("AnnibaleGPU: a830_fastpath=1 active (per-client/per-slot submit, lockless wait/present, 1-TLBI unmap)\n");
++	}
+ 	gGPUService = gpu; /* Keep the actual registered service for repeated start checks. */
+ 	return true;
+ }
+@@ -838,6 +892,8 @@ class AnnibaleGPUUserClient : public IOUserClient
+ 	task_t                  fTask;
+ 	uint32_t                fClientType;
+ 	pid_t                   fPid;
++	IOLock *                fClientLock;            /* protects fBuffers[], fQueues[], fClosing when a830_fastpath=1 */
++	bool                    fClosing;
+ 	struct gpu_buffer *     fBuffers;               /* handle n is fBuffers[n - 1] */
+ 	uint32_t                fNextQueue;
+ 	struct gpu_queue        fQueues[GPU_CLIENT_QUEUES];
+@@ -853,12 +909,19 @@ class AnnibaleGPUUserClient : public IOUserClient
+ 
+ 	struct gpu_buffer * buffer(uint32_t handle);
+ 	uint32_t lastUse(uint32_t handle);
++	uint32_t lastUseFast(uint32_t handle);
+ 	struct gpu_buffer * newBuffer(IOMemoryDescriptor * memory, uint64_t from, uint64_t size, uint32_t flags, uint32_t * handle, IOReturn * error,
+ 	    struct gpu_garbage * garbage = NULL);
++	uint64_t mapPagesLocked(IOMemoryDescriptor * memory, uint64_t from, uint64_t size, uint32_t flags, IOReturn * error,
++	    struct gpu_garbage * garbage);
++	struct gpu_buffer * insertHandleLocked(IOMemoryDescriptor * memory, MiniIOSurface * surface, uint64_t address,
++	    uint64_t size, uint32_t flags, bool pooled, uint32_t * handle);
+ 	uint64_t reclaimSpace(uint64_t size, uint32_t * refusal, struct gpu_garbage * garbage);
+ 	void enlist(bool in);
+ 	void freeBuffer(struct gpu_buffer * b, struct gpu_garbage * garbage = NULL);
++	void freeDetachedBuffer(struct gpu_buffer * detached, const int32_t * qSlots, uint32_t qCount, struct gpu_garbage * garbage);
+ 	uint32_t busyFences(struct gpu_buffer * b, uint32_t fences[GPU_CLIENT_QUEUES + 3]);
++	uint32_t busyFencesDetached(struct gpu_buffer * b, const int32_t * qSlots, uint32_t qCount, uint32_t fences[GPU_CLIENT_QUEUES + 3]);
+ 	bool keep(IOMemoryDescriptor * memory, uint64_t address, uint64_t size, uint32_t flags, struct gpu_garbage * garbage = NULL);
+ 	bool dropKept(struct gpu_kept * k, struct gpu_garbage * garbage = NULL);
+ 	void reap(struct gpu_garbage * garbage = NULL, uint32_t budget = 0);
+@@ -868,6 +931,8 @@ class AnnibaleGPUUserClient : public IOUserClient
+ 	IOReturn memoryBuffer(struct annibale_memory * request, struct gpu_io_stat * io);
+ 	IOReturn gemInfo(struct msm_gem_info * request);
+ 	IOReturn submit(struct msm_gem_submit * request, struct gpu_io_stat * io);
++	IOReturn submitFast(struct msm_gem_submit * request, struct msm_gem_submit_bo * bos, struct msm_gem_submit_cmd * cmds,
++	    uint64_t entered, struct gpu_io_stat * io);
+ 	IOReturn submitQueueNew(struct msm_submitqueue * request);
+ 	IOReturn submitQueueClose(uint32_t id);
+ 	IOReturn submitQueueQuery(struct msm_submitqueue_query * query, uint64_t * faults);
+@@ -922,6 +987,15 @@ AnnibaleGPUUserClient::start(IOService * provider)
+ 		fBuffers = NULL;
+ 		return false;
+ 	}
++	fClientLock = IOLockAlloc();
++	if (fClientLock == NULL) {
++		IODelete(fKept, struct gpu_kept, GPU_KEPT);
++		fKept = NULL;
++		IODelete(fBuffers, struct gpu_buffer, GPU_BUFFERS);
++		fBuffers = NULL;
++		return false;
++	}
++	fClosing = false;
+ 	IOLockLock(gGPULock);
+ 	enlist(true);
+ 	IOLockUnlock(gGPULock);
+@@ -966,7 +1040,8 @@ AnnibaleGPUUserClient::clientMemoryForType(UInt32 type, IOOptionBits * options,
+ 	if (fBuffers == NULL) {
+ 		return kIOReturnUnsupported;
+ 	}
+-	IOLockLock(gGPULock);
++	IOLock * mapLock = (gA830Fastpath != 0 && fClientLock != NULL) ? fClientLock : gGPULock;
++	IOLockLock(mapLock);
+ 	b = buffer(type);
+ 	if (b != NULL) {
+ 		b->memory->retain();
+@@ -985,7 +1060,7 @@ AnnibaleGPUUserClient::clientMemoryForType(UInt32 type, IOOptionBits * options,
+ 		}
+ 		ret = kIOReturnSuccess;
+ 	}
+-	IOLockUnlock(gGPULock);
++	IOLockUnlock(mapLock);
+ 	return ret;
+ }
+ 
+@@ -1094,6 +1169,10 @@ AnnibaleGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArgumen
+ 
+ 	switch (selector) {
+ 	case kMsmGetParam:
++		if (gA830Fastpath != 0 && annibale_platform_is_annibale()) {
++			ret = annibale_gpu_parameter_fast(r.param.param, &r.param.value) ? kIOReturnSuccess : kIOReturnBadArgument;
++			break;
++		}
+ 		gpuLockIoctl(kMsmGetParam);
+ 		ret = annibale_gpu_parameter(r.param.param, &r.param.value) ? kIOReturnSuccess : kIOReturnBadArgument;
+ 		IOLockUnlock(gGPULock);
+@@ -1124,6 +1203,50 @@ AnnibaleGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArgumen
+ 	case kMsmGemCpuPrep:                            /* is the GPU done with a buffer */
+ 	case kMsmWaitFence:
+ 		waitBegan = mach_absolute_time();
++		if (gA830Fastpath != 0 && annibale_platform_is_annibale()) {
++			if (selector == kMsmWaitFence) {
++				patience = millisecondsUntil(&r.waitFence.timeout);
++				if (gpuWaitFast(r.waitFence.fence, patience)) {
++					slowWait("fence", waitBegan);
++					break;
++				}
++			} else {
++				bool nosync = (r.cpuPrep.op & MSM_PREP_NOSYNC) != 0;
++				patience = nosync ? 0 : millisecondsUntil(&r.cpuPrep.timeout);
++				bool fastDone = true;
++				for (int pass = 0; pass < 2 && (fence = lastUseFast(r.cpuPrep.handle)) != 0; pass++) {
++					if (!gpuWaitFast(fence, patience)) {
++						fastDone = false;
++						break;
++					}
++					if (lastUseFast(r.cpuPrep.handle) == fence) {
++						break;
++					}
++				}
++				if (fastDone) {
++					slowWait("cpu-prep", waitBegan);
++					break;
++				}
++				if (nosync && !__atomic_load_n(&gGPUReported, __ATOMIC_ACQUIRE) && annibale_gpu_accepting()) {
++					ret = kIOReturnBusy;
++					slowWait("cpu-prep", waitBegan);
++					break;
++				}
++			}
++		}
++		if (gA830Fastpath != 0 && selector == kMsmGemCpuPrep) {
++			for (int pass = 0; pass < 2 && (fence = lastUseFast(r.cpuPrep.handle)) != 0; pass++) {
++				gpuLockIoctl(selector);
++				bool ok = waitTimedFence("cpu-prep", fence, &r.cpuPrep.timeout, r.cpuPrep.op & MSM_PREP_NOSYNC,
++				    kIOReturnBusy, &ret);
++				IOLockUnlock(gGPULock);
++				if (!ok || lastUseFast(r.cpuPrep.handle) == fence) {
++					break;
++				}
++			}
++			slowWait("cpu-prep", waitBegan);
++			break;
++		}
+ 		gpuLockIoctl(selector);
+ 		if (selector == kMsmWaitFence) {
+ 			waitTimedFence("fence", r.waitFence.fence, &r.waitFence.timeout, false, kIOReturnTimeout, &ret);
+diff --git a/xnu/files/iokit/Kernel/AnnibaleGPUMemory.inc b/xnu/files/iokit/Kernel/AnnibaleGPUMemory.inc
+index bc51611..b78be14 100644
+--- a/xnu/files/iokit/Kernel/AnnibaleGPUMemory.inc
++++ b/xnu/files/iokit/Kernel/AnnibaleGPUMemory.inc
+@@ -77,8 +77,15 @@ gpuGarbageYield(struct gpu_garbage * garbage)
+ static bool
+ gpuReleaseMapping(uint64_t address, uint64_t size)
+ {
++	if (gA830Fastpath != 0 && annibale_platform_is_annibale()) {
++		if (gGPUReported || !annibale_gpu_ready() || !annibale_gpu_unmap_release(address, size)) {
++			__atomic_store_n(&gGPUReported, true, __ATOMIC_RELEASE);
++			return false;
++		}
++		return true;
++	}
+ 	if (gGPUReported || !annibale_gpu_ready() || !annibale_gpu_unmap(address, size)) {
+-		gGPUReported = true;
++		__atomic_store_n(&gGPUReported, true, __ATOMIC_RELEASE);
+ 		return false;
+ 	}
+ 	annibale_gpu_address_free(address, size);
+@@ -141,6 +148,85 @@ AnnibaleGPUUserClient::busyFences(struct gpu_buffer * b, uint32_t fences[GPU_CLI
+ 	return count;
+ }
+ 
++uint32_t
++AnnibaleGPUUserClient::busyFencesDetached(struct gpu_buffer * b, const int32_t * qSlots, uint32_t qCount,
++    uint32_t fences[GPU_CLIENT_QUEUES + 3])
++{
++	uint32_t count = 0;
++	const uint32_t cap = GPU_CLIENT_QUEUES + 3;
++
++	gpuAddBusyFence(fences, &count, cap, annibale_gpu_last());
++	if (adreno8_gpu8_preempt && qSlots != NULL) {
++		for (uint32_t i = 0; i < qCount; i++) {
++			if (qSlots[i] >= 0) {
++				gpuAddBusyFence(fences, &count, cap, annibale_gpu_last_for(qSlots[i]));
++			}
++		}
++	}
++	if (b != NULL) {
++		gpuAddBusyFence(fences, &count, cap, b->fence);
++		if (b->surface != NULL) {
++			gpuAddBusyFence(fences, &count, cap, __atomic_load_n(&b->surface->drawn, __ATOMIC_ACQUIRE));
++		}
++	}
++	return count;
++}
++
++/* Called under gGPULock with a buffer already detached from fBuffers[] under fClientLock. */
++void
++AnnibaleGPUUserClient::freeDetachedBuffer(struct gpu_buffer * b, const int32_t * qSlots, uint32_t qCount,
++    struct gpu_garbage * garbage)
++{
++	uint32_t pending[GPU_CLIENT_QUEUES + 3];
++	uint32_t busyCount = (!gGPUReported && annibale_gpu_ready()) ? busyFencesDetached(b, qSlots, qCount, pending) : 0;
++	bool busy = gGPUReported || !annibale_gpu_ready() || busyCount != 0;
++
++	while (busy && busyCount > GPU_LEFT_FENCES && !gGPUReported && annibale_gpu_ready()) {
++		(void)gpuWait(pending[busyCount - 1], GPU_PATIENCE_MS);
++		busyCount = (!gGPUReported && annibale_gpu_ready()) ? busyFencesDetached(b, qSlots, qCount, pending) : 0;
++		busy = gGPUReported || !annibale_gpu_ready() || busyCount != 0;
++	}
++	if (busy && fLeftCount == GPU_LEFT && !gGPUReported && annibale_gpu_ready()) {
++		reap(garbage, GPU_REAP_CLOSE_BUDGET);
++	}
++	if (busy && fLeftCount == GPU_LEFT && !gGPUReported && annibale_gpu_ready()) {
++		do {
++			for (uint32_t k = 0; k < busyCount && !gGPUReported && annibale_gpu_ready(); k++) {
++				(void)gpuWait(pending[k], GPU_PATIENCE_MS);
++			}
++			busyCount = (!gGPUReported && annibale_gpu_ready()) ? busyFencesDetached(b, qSlots, qCount, pending) : 0;
++			busy = gGPUReported || !annibale_gpu_ready() || busyCount != 0;
++		} while (busy && fLeftCount == GPU_LEFT && !gGPUReported && annibale_gpu_ready());
++	}
++	if (busy && fLeftCount < GPU_LEFT && busyCount <= GPU_LEFT_FENCES) {
++		struct gpu_left * left = &fLeft[fLeftCount++];
++
++		left->memory = b->memory;
++		left->surface = b->surface;
++		left->address = b->address;
++		left->size = b->size;
++		for (uint32_t k = 0; k < GPU_LEFT_FENCES; k++) {
++			left->fences[k] = k < busyCount ? pending[k] : 0;
++		}
++		if (busyCount == 0) {
++			left->fences[0] = b->fence;
++		}
++		left->flags = b->flags;
++		left->pooled = b->pooled;
++	} else {
++		if (!busy && b->surface == NULL && b->pooled &&
++		    keep(b->memory, b->address, b->size, b->flags, garbage)) {
++			b->memory = NULL;
++		} else if (busy || !gpuReleaseMapping(b->address, b->size)) {
++			__atomic_store_n(&gGPUReported, true, __ATOMIC_RELEASE);
++			IOLog("AnnibaleGPU: retaining %llu bytes until reset after unconfirmed completion or unmap\n", b->size);
++			return;
++		}
++		gpuGarbageReleaseMemory(garbage, b->memory);
++		gpuGarbageDropSurface(garbage, b->surface);
++	}
++}
++
+ /*
+  * With the lock held. Any submission made before the buffer was given back may still read it, named
+  * in it or not (an argument buffer holds bare GPU addresses), so its pages leave the GPU's address
+@@ -272,6 +358,40 @@ AnnibaleGPUUserClient::gemClose(uint32_t handle)
+ 	struct gpu_garbage garbage = {};
+ 	IOReturn ret = kIOReturnSuccess;
+ 
++	if (gA830Fastpath != 0 && fClientLock != NULL) {
++		struct gpu_buffer detached = {};
++		int32_t qSlots[GPU_CLIENT_QUEUES];
++		uint32_t qCount = 0;
++		bool found = false;
++
++		IOLockLock(fClientLock);
++		struct gpu_buffer * b = buffer(handle);
++		if (b != NULL) {
++			detached = *b;
++			for (uint32_t i = 0; i < GPU_CLIENT_QUEUES; i++) {
++				if (fQueues[i].id != 0 && fQueues[i].slot >= 0) {
++					qSlots[qCount++] = fQueues[i].slot;
++				}
++			}
++			b->surface = NULL;
++			b->pooled = false;
++			__atomic_store_n(&b->memory, NULL, __ATOMIC_RELEASE);
++			fBufferCount--;
++			fBufferBytes -= detached.size;
++			found = true;
++		}
++		IOLockUnlock(fClientLock);
++		if (!found) {
++			return kIOReturnBadArgument;
++		}
++		gpuLockIoctl(kDrmGemClose);
++		freeDetachedBuffer(&detached, qSlots, qCount, &garbage);
++		reap(&garbage, GPU_REAP_CLOSE_BUDGET);
++		IOLockUnlock(gGPULock);
++		gpuGarbageFlush(&garbage);
++		return kIOReturnSuccess;
++	}
++
+ 	gpuLockIoctl(kDrmGemClose);
+ 	struct gpu_buffer * b = buffer(handle);
+ 
+@@ -291,6 +411,109 @@ AnnibaleGPUUserClient::clientClose(void)
+ {
+ 	struct gpu_garbage garbage = {};
+ 
++	if (fBuffers != NULL && gA830Fastpath != 0 && fClientLock != NULL) {
++		int32_t qSlots[GPU_CLIENT_QUEUES];
++		uint32_t qCount = 0;
++
++		IOLockLock(fClientLock);
++		fClosing = true;
++		for (uint32_t i = 0; i < GPU_CLIENT_QUEUES; i++) {
++			if (fQueues[i].id != 0 && fQueues[i].slot >= 0) {
++				qSlots[qCount++] = fQueues[i].slot;
++			}
++			fQueues[i] = {};
++		}
++		IOLockUnlock(fClientLock);
++
++		IOLockLock(gGPULock);
++		enlist(false);
++		if (annibale_gpu_ready()) {
++			if (qCount != 0) {
++				for (uint32_t i = 0; i < qCount; i++) {
++					uint32_t tail = annibale_gpu_last_for(qSlots[i]);
++					if (tail != 0) {
++						gpuWait(tail, 1000);
++					}
++				}
++			} else {
++				gpuWait(annibale_gpu_last(), 1000);
++			}
++		}
++		for (uint32_t i = 0; i < fLeftCount; i++) {
++			fLeft[i].pooled = false;
++		}
++		IOLockUnlock(gGPULock);
++
++		/* Detach buffers in small batches under fClientLock, then release under gGPULock (never nested). */
++		for (uint32_t cursor = 0; cursor < GPU_BUFFERS;) {
++			struct gpu_buffer batch[16];
++			uint32_t n = 0;
++
++			IOLockLock(fClientLock);
++			while (cursor < GPU_BUFFERS && n < 16) {
++				if (fBuffers[cursor].memory != NULL) {
++					batch[n] = fBuffers[cursor];
++					batch[n].pooled = false;
++					fBuffers[cursor].surface = NULL;
++					fBuffers[cursor].pooled = false;
++					__atomic_store_n(&fBuffers[cursor].memory, NULL, __ATOMIC_RELEASE);
++					fBufferCount--;
++					fBufferBytes -= batch[n].size;
++					n++;
++				}
++				cursor++;
++			}
++			IOLockUnlock(fClientLock);
++			if (n != 0) {
++				IOLockLock(gGPULock);
++				for (uint32_t k = 0; k < n; k++) {
++					gpuGarbageYield(&garbage);
++					freeDetachedBuffer(&batch[k], qSlots, qCount, &garbage);
++				}
++				IOLockUnlock(gGPULock);
++				gpuGarbageFlush(&garbage);
++			}
++		}
++
++		IOLockLock(gGPULock);
++		for (;;) {
++			gpuGarbageYield(&garbage);
++			uint32_t before = fLeftCount;
++			reap(&garbage, GPU_GARBAGE_CAP / 2);
++			if (fLeftCount == before) {
++				break;
++			}
++		}
++		for (uint32_t i = 0; i < GPU_KEPT; i++) {
++			if (fKept[i].memory != NULL) {
++				gpuGarbageYield(&garbage);
++				dropKept(&fKept[i], &garbage);
++			}
++		}
++		if (fLeftCount != 0) {
++			IOLog("AnnibaleGPU: the GPU is not done with %u buffers of a program that is gone: they stay its own\n", fLeftCount);
++		}
++		for (uint32_t i = 0; i < qCount; i++) {
++			annibale_gpu_context_release(qSlots[i]);
++		}
++		bool samePidLeft = false;
++		for (uint32_t i = 0; i < GPU_CLIENTS; i++) {
++			if (gGPUClients[i] != NULL && gGPUClients[i]->fPid == fPid) {
++				samePidLeft = true;
++				break;
++			}
++		}
++		if (!samePidLeft && annibale_platform_is_annibale()) {
++			adreno8_context_forget_pid(fPid);
++		}
++		IOLockUnlock(gGPULock);
++		gpuGarbageFlush(&garbage);
++		if (!isInactive()) {
++			terminate();
++		}
++		return kIOReturnSuccess;
++	}
++
+ 	if (fBuffers != NULL) {
+ 		IOLockLock(gGPULock);
+ 		enlist(false);
+@@ -380,6 +603,10 @@ AnnibaleGPUUserClient::free(void)
+ 		IODelete(fBuffers, struct gpu_buffer, GPU_BUFFERS);
+ 		fBuffers = NULL;
+ 	}
++	if (fClientLock != NULL) {
++		IOLockFree(fClientLock);
++		fClientLock = NULL;
++	}
+ 	IOUserClient::free();
+ }
+ 
+@@ -433,6 +660,44 @@ AnnibaleGPUUserClient::lastUse(uint32_t handle)
+ 	return drawn;
+ }
+ 
++uint32_t
++AnnibaleGPUUserClient::lastUseFast(uint32_t handle)
++{
++	if (fClientLock == NULL || fBuffers == NULL) {
++		return annibale_gpu_last();
++	}
++	uint32_t fence = 0, drawn = 0;
++	bool found = false;
++
++	IOLockLock(fClientLock);
++	struct gpu_buffer * b = buffer(handle);
++	if (b != NULL) {
++		fence = __atomic_load_n(&b->fence, __ATOMIC_ACQUIRE);
++		drawn = b->surface != NULL ? __atomic_load_n(&b->surface->drawn, __ATOMIC_ACQUIRE) : 0;
++		found = true;
++	}
++	IOLockUnlock(fClientLock);
++	if (!found) {
++		return annibale_gpu_last();
++	}
++	if (drawn == 0) {
++		return fence;
++	}
++	if (fence == 0) {
++		return drawn;
++	}
++	if (((drawn ^ fence) & 0xf8000000u) == 0) {
++		if ((int32_t) ((uint32_t) (drawn - fence) << 5) > 0) {
++			fence = drawn;
++		}
++		return fence;
++	}
++	if (!annibale_gpu_accepting() || !annibale_gpu_done_fast(fence)) {
++		return fence;
++	}
++	return drawn;
++}
++
+ /*
+  * What a buffer of this client's is, without the GPU lock (batch 8). Everything asked here is
+  * fixed when the buffer is made and never written again while it lives (address, flags), or is
+@@ -719,6 +984,81 @@ AnnibaleGPUUserClient::newBuffer(IOMemoryDescriptor * memory, uint64_t from, uin
+ 	return b;
+ }
+ 
++/* Map pages into GPU SMMU under gGPULock without touching fBuffers[] (a830_fastpath=1). */
++uint64_t
++AnnibaleGPUUserClient::mapPagesLocked(IOMemoryDescriptor * memory, uint64_t from, uint64_t size, uint32_t flags,
++    IOReturn * error, struct gpu_garbage * garbage)
++{
++	if (gGPUReported || !annibale_gpu_ready()) {
++		*error = kIOReturnNotReady;
++		return 0;
++	}
++	if (size == 0 || from > memory->getLength() ||
++	    size > memory->getLength() - from || ((from | size) & 4095) != 0) {
++		*error = kIOReturnBadArgument;
++		return 0;
++	}
++	uint32_t refusal = 0;
++	uint64_t address = annibale_gpu_address(size, &refusal);
++	if (address == 0 && refusal == GPU_REFUSE_NO_RANGE) {
++		address = reclaimSpace(size, &refusal, garbage);
++	}
++	if (address == 0) {
++		*error = refusal == GPU_REFUSE_NO_RANGE ? kIOReturnNoSpace :
++		    refusal == GPU_REFUSE_NO_TABLE ? kIOReturnVMError : kIOReturnNotReady;
++		return 0;
++	}
++	bool mapped = true;
++	addr64_t phys = 0;
++	IOByteCount length = 0;
++	for (uint64_t offset = 0; offset < size && mapped; offset += 4096, phys += 4096, length -= 4096) {
++		if (length < 4096) {
++			phys = memory->getPhysicalSegment(from + offset, &length, kIOMemoryMapperNone);
++			mapped = phys != 0 && (phys & 4095) == 0 && length >= 4096;
++		}
++		mapped = mapped && annibale_gpu_map(address + offset, phys, flags & MSM_BO_GPU_READONLY);
++	}
++	mapped = annibale_gpu_mapped() && mapped;
++	if (!mapped) {
++		(void)gpuReleaseMapping(address, size);
++		IOLog("AnnibaleGPU: a buffer of %llu bytes cannot be entered into the GPU's address space\n", size);
++		*error = kIOReturnNotReady;
++		return 0;
++	}
++	return address;
++}
++
++/* Insert an already-mapped GPU buffer into fBuffers[] under fClientLock (never nested with gGPULock). */
++struct gpu_buffer *
++AnnibaleGPUUserClient::insertHandleLocked(IOMemoryDescriptor * memory, MiniIOSurface * surface, uint64_t address,
++    uint64_t size, uint32_t flags, bool pooled, uint32_t * handle)
++{
++	if (fClosing) {
++		return NULL;
++	}
++	for (uint32_t n = 0; n < GPU_BUFFERS; n++) {
++		uint32_t i = (fNextBuffer + n) % GPU_BUFFERS;
++
++		if (fBuffers[i].memory == NULL) {
++			struct gpu_buffer * b = &fBuffers[i];
++			bzero(b, sizeof(*b));
++			b->address = address;
++			b->size = size;
++			b->flags = flags;
++			b->surface = surface;
++			b->pooled = pooled;
++			__atomic_store_n(&b->memory, memory, __ATOMIC_RELEASE);
++			fNextBuffer = i + 1;
++			fBufferCount++;
++			fBufferBytes += size;
++			*handle = i + 1;
++			return b;
++		}
++	}
++	IOLog("AnnibaleGPU: no handles left for a buffer of %llu bytes\n", size);
++	return NULL;
++}
++
+ /* With the lock held. */
+ bool
+ AnnibaleGPUUserClient::dropKept(struct gpu_kept * k, struct gpu_garbage * garbage)
+@@ -897,6 +1237,123 @@ AnnibaleGPUUserClient::gemNew(struct msm_gem_new * request, uint64_t * iova, str
+ 	 * backboardd made 218 buffers of 8 MB or more. The program sees the size it asked for; the rest
+ 	 * is mapped and unused.
+ 	 */
++	if (gA830Fastpath != 0 && fClientLock != NULL) {
++		struct gpu_garbage garbage = {};
++		uint64_t acq = ioLock(io, kMsmGemNew);
++
++		if (gGPUReported || !annibale_gpu_ready()) {
++			ioUnlock(io, acq);
++			return kIOReturnNotReady;
++		}
++		struct gpu_kept * found = NULL;
++		uint64_t old;
++		nanoseconds_to_absolutetime(GPU_KEPT_SECONDS * NSEC_PER_SEC, &old);
++		bool size_seen = false;
++		uint32_t expired = 0;
++		for (uint32_t i = 0; i < GPU_KEPT; i++) {
++			struct gpu_kept * k = &fKept[i];
++			if (k->memory != NULL && began - k->since > old && expired < GPU_EXPIRE_BUDGET) {
++				if (!dropKept(k, &garbage)) {
++					ioUnlock(io, acq);
++					gpuGarbageFlush(&garbage);
++					return kIOReturnNotReady;
++				}
++				gGPUStat.expire_drop++;
++				expired++;
++			}
++			if (k->memory != NULL && k->size >= size && k->size - size <= size / 4) {
++				size_seen = true;
++				if (k->flags == request->flags &&
++				    (found == NULL || k->size < found->size || (k->size == found->size && k->since > found->since))) {
++					found = k;
++				}
++			}
++		}
++		if (found != NULL) {
++			struct gpu_kept picked = *found;
++			found->memory = NULL;
++			fKeptBytes -= picked.size;
++			gGPUStat.given_again++;
++			gGPUStat.hit_by_size[picked.size < (64u << 10) ? 0 : picked.size < (1u << 20) ? 1 : picked.size < (8u << 20) ? 2 : 3]++;
++			ioUnlock(io, acq);
++			gpuGarbageFlush(&garbage);
++
++			IOLockLock(fClientLock);
++			b = insertHandleLocked(picked.memory, NULL, picked.address, picked.size, picked.flags, true, &request->handle);
++			IOLockUnlock(fClientLock);
++			if (b != NULL) {
++				if (iova) *iova = picked.address;
++				if (gGPUKeep == 2) {
++					gpuPagesToMemory(picked.memory, picked.size, true);
++				}
++				return kIOReturnSuccess;
++			}
++			IOLockLock(gGPULock);
++			if (!keep(picked.memory, picked.address, picked.size, picked.flags, &garbage)) {
++				if (gpuReleaseMapping(picked.address, picked.size)) {
++					gpuGarbageReleaseMemory(&garbage, picked.memory);
++				}
++			}
++			IOLockUnlock(gGPULock);
++			gpuGarbageFlush(&garbage);
++			return kIOReturnNoResources;
++		}
++		gGPUStat.miss_size += !size_seen;
++		gGPUStat.miss_flags += size_seen;
++		ioUnlock(io, acq);
++		gpuGarbageFlush(&garbage);
++
++		memory = IOBufferMemoryDescriptor::inTaskWithOptions(TASK_NULL, kIODirectionInOut | kIOMemoryPageable |
++		    kIOMemoryPurgeable | (gGPUCached ? 0 : kIOMapWriteCombineCache), (vm_size_t) size, PAGE_SIZE);
++		IOReturn wired = memory != NULL ? kIOReturnSuccess : kIOReturnNoMemory, owned = kIOReturnSuccess;
++		if (memory != NULL) {
++			owned = memory->setOwnership(fTask, kIOMemoryLedgerTagGraphics, VM_LEDGER_FLAG_FROM_KERNEL);
++			wired = memory->prepare();
++		}
++		if (owned != kIOReturnSuccess && !saidOwner) {
++			saidOwner = true;
++			IOLog("AnnibaleGPU: a buffer stays its maker's purgeable memory, not its graphics memory: %#x\n", owned);
++		}
++		if (wired != kIOReturnSuccess) {
++			OSSafeReleaseNULL(memory);
++			return kIOReturnNoMemory;
++		}
++		if (!gGPUCoherent) {
++			gpuPagesToMemory(memory, size, false);
++		}
++		uint64_t allocated = mach_absolute_time();
++		acq = ioLock(io, kMsmGemNew);
++		gGPUStat.locking += mach_absolute_time() - allocated;
++		IOReturn error = kIOReturnNoMemory;
++		uint64_t address = mapPagesLocked(memory, 0, size, request->flags, &error, &garbage);
++		if (address != 0) {
++			gGPUStat.made++;
++			gGPUStat.making += mach_absolute_time() - began;
++			gGPUStat.allocating += allocated - began;
++			gGPUStat.made_by_size[size < (64u << 10) ? 0 : size < (1u << 20) ? 1 : size < (8u << 20) ? 2 : 3]++;
++		}
++		ioUnlock(io, acq);
++		gpuGarbageFlush(&garbage);
++		if (address == 0) {
++			memory->release();
++			return error;
++		}
++		IOLockLock(fClientLock);
++		b = insertHandleLocked(memory, NULL, address, size, request->flags, true, &request->handle);
++		IOLockUnlock(fClientLock);
++		if (b == NULL) {
++			IOLockLock(gGPULock);
++			bool unmapped = gpuReleaseMapping(address, size);
++			IOLockUnlock(gGPULock);
++			if (unmapped) {
++				memory->release();
++			}
++			return kIOReturnNoResources;
++		}
++		if (iova) *iova = address;
++		return kIOReturnSuccess;
++	}
++
+ 	struct gpu_garbage garbage = {};
+ 	uint64_t acq = ioLock(io, kMsmGemNew);
+ 
+@@ -1081,6 +1538,70 @@ AnnibaleGPUUserClient::surfaceBuffer(struct annibale_surface * request, struct g
+ 	}
+ 	MiniIOSurfaceProbe(s, MINISURF_PROBE_IMPORT, 0);
+ 
++	if (gA830Fastpath != 0 && fClientLock != NULL) {
++		/* Lock-free wrt gGPULock cache-hit check for already-imported IOSurface! */
++		IOLockLock(fClientLock);
++		for (uint32_t i = 0; i < GPU_BUFFERS; i++) {
++			if (fBuffers[i].memory != NULL && fBuffers[i].surface == s) {
++				request->handle = i + 1;
++				IOLockUnlock(fClientLock);
++				memory->release();
++				MiniIOSurfaceDrop(s);
++				return kIOReturnSuccess;
++			}
++		}
++		IOLockUnlock(fClientLock);
++
++		uint64_t acq = ioLock(io, kAnnibaleSurface);
++		uint64_t inLock = mach_absolute_time();
++		IOReturn error = kIOReturnNoMemory;
++		struct gpu_garbage garbage = {};
++		uint64_t address = mapPagesLocked(pixelsMemory, pixelsOffset, size, 0, &error, &garbage);
++		if (address != 0) {
++			gGPUStat.surfaces++;
++		}
++		gGPUStat.taking += mach_absolute_time() - began;
++		if (gWaitLines) {
++			uint64_t cost, at;
++			absolutetime_to_nanoseconds(mach_absolute_time() - inLock, &cost);
++			if (cost >= (uint64_t) GPU_IMPORT_NOTICE_US * NSEC_PER_USEC) {
++				absolutetime_to_nanoseconds(mach_absolute_time(), &at);
++				annibale_tl("tl: S %d %llu surface %u %llu %llu at %llu\n", proc_pid(current_proc()),
++				    (unsigned long long)thread_tid(current_thread()), request->surface, size >> 10, cost / 1000, at / 1000);
++			}
++		}
++		ioUnlock(io, acq);
++		gpuGarbageFlush(&garbage);
++		if (address == 0) {
++			memory->release();
++			MiniIOSurfaceDrop(s);
++			return error;
++		}
++
++		bool raced = false;
++		IOLockLock(fClientLock);
++		for (uint32_t i = 0; i < GPU_BUFFERS; i++) {
++			if (fBuffers[i].memory != NULL && fBuffers[i].surface == s) {
++				request->handle = i + 1;
++				raced = true;
++				break;
++			}
++		}
++		if (!raced) {
++			b = insertHandleLocked(memory, s, address, size, 0, false, &request->handle);
++		}
++		IOLockUnlock(fClientLock);
++		if (raced || b == NULL) {
++			IOLockLock(gGPULock);
++			(void)gpuReleaseMapping(address, size);
++			IOLockUnlock(gGPULock);
++			memory->release();
++			MiniIOSurfaceDrop(s);
++			return raced ? kIOReturnSuccess : kIOReturnNoResources;
++		}
++		return kIOReturnSuccess;
++	}
++
+ 	uint64_t acq = ioLock(io, kAnnibaleSurface);
+ 	uint64_t inLock = mach_absolute_time();
+ 
+@@ -1176,6 +1697,32 @@ AnnibaleGPUUserClient::memoryBuffer(struct annibale_memory * request, struct gpu
+ 		memory->release();
+ 		return ret;
+ 	}
++	if (gA830Fastpath != 0 && fClientLock != NULL) {
++		uint64_t acq = ioLock(io, kAnnibaleMemory);
++		IOReturn error = kIOReturnNoMemory;
++		struct gpu_garbage garbage = {};
++		uint64_t address = mapPagesLocked(memory, 0, request->size, flags, &error, &garbage);
++		ioUnlock(io, acq);
++		gpuGarbageFlush(&garbage);
++		if (address == 0) {
++			memory->release();
++			return error;
++		}
++		IOLockLock(fClientLock);
++		b = insertHandleLocked(memory, NULL, address, request->size, flags, false, &request->handle);
++		IOLockUnlock(fClientLock);
++		if (b == NULL) {
++			IOLockLock(gGPULock);
++			bool unmapped = gpuReleaseMapping(address, request->size);
++			IOLockUnlock(gGPULock);
++			if (unmapped) {
++				memory->release();
++			}
++			return kIOReturnNoResources;
++		}
++		return kIOReturnSuccess;
++	}
++
+ 	uint64_t acq = ioLock(io, kAnnibaleMemory);
+ 	IOReturn error = kIOReturnNoMemory;
+ 	struct gpu_garbage garbage = {};
+diff --git a/xnu/files/iokit/Kernel/AnnibaleGPUSubmit.inc b/xnu/files/iokit/Kernel/AnnibaleGPUSubmit.inc
+index f8c5333..d345ba1 100644
+--- a/xnu/files/iokit/Kernel/AnnibaleGPUSubmit.inc
++++ b/xnu/files/iokit/Kernel/AnnibaleGPUSubmit.inc
+@@ -18,6 +18,55 @@ AnnibaleGPUUserClient::submitQueueNew(struct msm_submitqueue * request)
+ 	int32_t slot = -1;
+ 	uint32_t freeIdx = GPU_CLIENT_QUEUES;
+ 
++	if (gA830Fastpath != 0 && fClientLock != NULL) {
++		if (annibale_platform_is_annibale()) {
++			gpuLockIoctl(kMsmSubmitQueueNew);
++			if (adreno8_context_pid_disabled(fPid)) {
++				IOLockUnlock(gGPULock);
++				return kIOReturnNotPermitted;
++			}
++			uint64_t prios = 1;
++			ret = !annibale_gpu_parameter(0x07, &prios) ? kIOReturnNotReady
++			    : (request->flags != 0 || request->prio >= prios) ? kIOReturnBadArgument : kIOReturnSuccess;
++			if (ret == kIOReturnSuccess) {
++				slot = annibale_gpu_context_acquire(request->prio);
++				if (slot < 0) {
++					ret = kIOReturnNotReady;
++				}
++			}
++			IOLockUnlock(gGPULock);
++			if (ret != kIOReturnSuccess) {
++				return ret;
++			}
++		}
++		IOLockLock(fClientLock);
++		for (uint32_t i = 0; i < GPU_CLIENT_QUEUES; i++) {
++			if (fQueues[i].id == 0) {
++				freeIdx = i;
++				break;
++			}
++		}
++		if (freeIdx == GPU_CLIENT_QUEUES || fClosing) {
++			IOLockUnlock(fClientLock);
++			if (slot >= 2) {
++				IOLockLock(gGPULock);
++				annibale_gpu_context_release(slot);
++				IOLockUnlock(gGPULock);
++			}
++			return kIOReturnNoMemory;
++		}
++		uint32_t id = ++fNextQueue;
++		if (id == 0) {
++			id = ++fNextQueue;
++		}
++		fQueues[freeIdx].id = id;
++		fQueues[freeIdx].prio = request->prio;
++		fQueues[freeIdx].slot = slot;
++		request->id = id;
++		IOLockUnlock(fClientLock);
++		return kIOReturnSuccess;
++	}
++
+ 	gpuLockIoctl(kMsmSubmitQueueNew);
+ 	for (uint32_t i = 0; i < GPU_CLIENT_QUEUES; i++) {
+ 		if (fQueues[i].id == 0) {
+@@ -67,6 +116,32 @@ AnnibaleGPUUserClient::submitQueueClose(uint32_t id)
+ 	if (id == 0) {
+ 		return kIOReturnBadArgument;
+ 	}
++	if (gA830Fastpath != 0 && fClientLock != NULL) {
++		IOLockLock(fClientLock);
++		for (uint32_t i = 0; i < GPU_CLIENT_QUEUES; i++) {
++			if (fQueues[i].id == id) {
++				slot = fQueues[i].slot;
++				fQueues[i] = {};
++				found = true;
++				break;
++			}
++		}
++		IOLockUnlock(fClientLock);
++		if (found && slot >= 0) {
++			gpuLockIoctl(kMsmSubmitQueueClose);
++			if (annibale_gpu_ready()) {
++				uint32_t tail = annibale_gpu_last_for(slot);
++				if (tail != 0) {
++					gpuWait(tail, 1000);
++				}
++				if (slot >= 2) {
++					annibale_gpu_context_release(slot);
++				}
++			}
++			IOLockUnlock(gGPULock);
++		}
++		return found ? kIOReturnSuccess : kIOReturnBadArgument;
++	}
+ 	gpuLockIoctl(kMsmSubmitQueueClose);
+ 	for (uint32_t i = 0; i < GPU_CLIENT_QUEUES; i++) {
+ 		if (fQueues[i].id == id) {
+@@ -98,6 +173,23 @@ AnnibaleGPUUserClient::submitQueueQuery(struct msm_submitqueue_query * query, ui
+ 	if (query->id == 0) {
+ 		return kIOReturnBadArgument;
+ 	}
++	if (gA830Fastpath != 0 && fClientLock != NULL) {
++		IOLockLock(fClientLock);
++		for (uint32_t i = 0; i < GPU_CLIENT_QUEUES; i++) {
++			if (fQueues[i].id == query->id) {
++				slot = fQueues[i].slot;
++				found = true;
++				break;
++			}
++		}
++		IOLockUnlock(fClientLock);
++		if (!found) {
++			return kIOReturnBadArgument;
++		}
++		*faults = (query->param == 0 && annibale_platform_is_annibale() && slot >= 0) ?
++		    annibale_gpu_context_faults(slot) : 0;
++		return query->param == 0 ? kIOReturnSuccess : kIOReturnUnsupported;
++	}
+ 	gpuLockIoctl(kMsmSubmitQueueQuery);
+ 	for (uint32_t i = 0; i < GPU_CLIENT_QUEUES; i++) {
+ 		if (fQueues[i].id == query->id) {
+@@ -160,6 +252,10 @@ AnnibaleGPUUserClient::submit(struct msm_gem_submit * request, struct gpu_io_sta
+ 		ret = kIOReturnVMError;
+ 		goto out;
+ 	}
++	if (gA830Fastpath != 0 && a830 && gGPUCoherent && fClientLock != NULL) {
++		ret = submitFast(request, bos, cmds, entered, io);
++		goto out;
++	}
+ 	acq = ioLock(io, kMsmGemSubmit);
+ 	if (a830 && adreno8_context_pid_disabled(fPid)) {
+ 		ioUnlock(io, acq);
+@@ -541,3 +637,284 @@ out:
+ 	}
+ 	return ret;
+ }
++
++/*
++ * Fast-path submission (a830_fastpath=1): completely decoupled from gGPULock!
++ * Uses only per-client fClientLock -> per-slot context_slot_mtx[slot], lock-free
++ * depth & cross-slot IOSurface waits, non-blocking HFI MSGQ drain, and unlocked
++ * 5-second statistics logging so backboardd (RB0) never stalls behind BO alloc/unmap/reap.
++ */
++IOReturn
++AnnibaleGPUUserClient::submitFast(struct msm_gem_submit * request, struct msm_gem_submit_bo * bos,
++    struct msm_gem_submit_cmd * cmds, uint64_t entered, struct gpu_io_stat * io)
++{
++	uint64_t addresses[GPU_SUBMIT_CMDS];
++	uint32_t words[GPU_SUBMIT_CMDS], count = 0;
++	uint32_t crossFences[16];
++	static uint64_t gFastBusySince[16];
++	int32_t slot = -1;
++	uint32_t resolvedSlot = 0;
++
++	if (__atomic_load_n(&gGPUReported, __ATOMIC_ACQUIRE) || !annibale_gpu_accepting()) {
++		return kIOReturnNotReady;
++	}
++	if (adreno8_context_pid_disabled(fPid)) {
++		return kIOReturnNotPermitted;
++	}
++
++	/* Pre-submit opportunistic touch/load GPU speed boost without blocking on gGPULock!
++	 * If a speed transition needs the pipeline drained, wait lock-free on drainFence first. */
++	if (annibale_gpu_speed_needs_work() && IOLockTryLock(gGPULock)) {
++		uint32_t drainFence = 0;
++		if (!gGPUReported && annibale_gpu_ready()) {
++			drainFence = annibale_gpu_speed_prepare();
++		}
++		IOLockUnlock(gGPULock);
++		if (drainFence != 0 && gpuWaitFast(drainFence, 20u)) {
++			if (IOLockTryLock(gGPULock)) {
++				if (!gGPUReported && annibale_gpu_ready()) {
++					annibale_gpu_speed_tick_now();
++				}
++				IOLockUnlock(gGPULock);
++			}
++		}
++	}
++
++	for (uint32_t attempt = 0; attempt < 4; attempt++) {
++		uint32_t crossCount = 0;
++		uint32_t depthTarget = 0;
++		bool needRegister = false;
++		uint64_t clientPre = gGPUIoLog ? mach_absolute_time() : 0;
++
++		IOLockLock(fClientLock);
++		uint64_t clientAcq = gGPUIoLog ? mach_absolute_time() : 0;
++		if (gGPUIoLog) {
++			io->queueing += clientAcq - clientPre;
++		}
++		if (fClosing) {
++			if (gGPUIoLog) io->span += mach_absolute_time() - clientAcq;
++			IOLockUnlock(fClientLock);
++			return kIOReturnNotReady;
++		}
++		slot = submitQueueSlot(request->queueid);
++		if (!annibale_gpu_slot_registered_fast(slot, &resolvedSlot)) {
++			needRegister = true;
++		} else {
++			uint32_t depth = adreno8_context_depth();
++			depthTarget = annibale_gpu_depth_target(slot, depth);
++			if (depthTarget != 0 && annibale_gpu_done_fast(depthTarget)) {
++				depthTarget = 0;
++			}
++			if (adreno8_gpu8_preempt && !(request->flags & MSM_SUBMIT_NO_IMPLICIT)) {
++				for (uint32_t i = 0; i < request->nr_bos && crossCount < 16; i++) {
++					struct gpu_buffer * b = buffer(bos[i].handle);
++					uint32_t drawn = (b != NULL && b->surface != NULL) ?
++					    __atomic_load_n(&b->surface->drawn, __ATOMIC_ACQUIRE) : 0;
++					if (drawn != 0 && ((drawn >> 27) & 0x1fu) != resolvedSlot &&
++					    !annibale_gpu_done_fast(drawn)) {
++						bool dup = false;
++						for (uint32_t c = 0; c < crossCount; c++) {
++							if (crossFences[c] == drawn) { dup = true; break; }
++						}
++						if (!dup) crossFences[crossCount++] = drawn;
++					}
++				}
++			}
++		}
++
++		if (needRegister || depthTarget != 0 || crossCount != 0) {
++			if (gGPUIoLog) io->span += mach_absolute_time() - clientAcq;
++			IOLockUnlock(fClientLock);
++
++			if (needRegister) {
++				IOLockLock(gGPULock);
++				bool ok = !gGPUReported && annibale_gpu_ready() &&
++				    annibale_gpu_context_healthy(slot) && annibale_gpu_register_slot(slot);
++				IOLockUnlock(gGPULock);
++				if (!ok) {
++					return kIOReturnNotReady;
++				}
++				continue;
++			}
++			if (depthTarget != 0) {
++				uint64_t depthBegan = mach_absolute_time();
++				depthWaitEntry(depthTarget, adreno8_context_depth());
++				bool ok = gpuWaitFast(depthTarget, GPU_PATIENCE_MS);
++				depthWaitExit(depthTarget, depthBegan);
++				if (!ok) {
++					IOLockLock(gGPULock);
++					bool lok = !gGPUReported && annibale_gpu_ready() && gpuWait(depthTarget, GPU_PATIENCE_MS);
++					IOLockUnlock(gGPULock);
++					if (!lok) return kIOReturnTimeout;
++				}
++			}
++			for (uint32_t c = 0; c < crossCount; c++) {
++				if (!gpuWaitFast(crossFences[c], GPU_PATIENCE_MS)) {
++					IOLockLock(gGPULock);
++					(void)gpuWait(crossFences[c], GPU_PATIENCE_MS);
++					IOLockUnlock(gGPULock);
++				}
++			}
++			continue;
++		}
++
++		/* Validate command buffers under per-client fClientLock only. */
++		count = 0;
++		for (uint32_t i = 0; i < request->nr_cmds; i++) {
++			struct gpu_buffer * b = cmds[i].submit_idx < request->nr_bos ?
++			    buffer(bos[cmds[i].submit_idx].handle) : NULL;
++			uint64_t address = b ? b->address + cmds[i].submit_offset : 0;
++
++			if (cmds[i].type != MSM_SUBMIT_CMD_BUF) {
++				continue;
++			}
++			if (b == NULL || cmds[i].nr_relocs != 0 || (cmds[i].size & 3) || (cmds[i].submit_offset & 3) ||
++			    (uint64_t) cmds[i].submit_offset + cmds[i].size > b->size ||
++			    cmds[i].size == 0 || cmds[i].size / 4 > 0xfffff || b->address >= GPU_ADDRESS_END ||
++			    address >= GPU_ADDRESS_END || cmds[i].size > GPU_ADDRESS_END - address) {
++				IOLog("AnnibaleGPU: command buffer %u of a submission: buffer %u, offset %u, %u bytes, %u relocations: not taken\n",
++				    i, cmds[i].submit_idx, cmds[i].submit_offset, cmds[i].size, cmds[i].nr_relocs);
++				if (gGPUIoLog) io->span += mach_absolute_time() - clientAcq;
++				IOLockUnlock(fClientLock);
++				return kIOReturnBadArgument;
++			}
++			addresses[count] = address;
++			words[count++] = cmds[i].size / 4;
++		}
++		if (count == 0) {
++			if (gGPUIoLog) io->span += mach_absolute_time() - clientAcq;
++			IOLockUnlock(fClientLock);
++			return kIOReturnBadArgument;
++		}
++
++		/* Memory barrier before publishing GPU commands (gpu_coherent=1). */
++		annibale_gpu_to_memory(NULL, 0);
++
++		uint32_t busyIdx = resolvedSlot < 16u ? resolvedSlot : 0u;
++		uint32_t prevTail = annibale_gpu_last_for(slot);
++		if (gFastBusySince[busyIdx] == 0 || prevTail == 0 || annibale_gpu_retired_for(prevTail) == prevTail) {
++			gFastBusySince[busyIdx] = mach_absolute_time();
++		}
++
++		request->fence = annibale_gpu_submit_slot_fast(slot, addresses, words, count);
++		if (request->fence == 0) {
++			if (gGPUIoLog) io->span += mach_absolute_time() - clientAcq;
++			IOLockUnlock(fClientLock);
++			if (attempt < 2) {
++				uint32_t dt = annibale_gpu_depth_target(slot, adreno8_context_depth());
++				if (dt != 0 && gpuWaitFast(dt, GPU_PATIENCE_MS)) {
++					continue;
++				}
++			}
++			IOLockLock(gGPULock);
++			bool isolated = slot >= 1 && annibale_gpu_ready() && !annibale_gpu_context_healthy(slot);
++			if (!gGPUReported && !isolated) {
++				request->fence = annibale_gpu_submit_slot(slot, addresses, words, count);
++				if (request->fence == 0 && !gGPUReported) {
++					annibale_gpu_report("the ring is full");
++					__atomic_store_n(&gGPUReported, !annibale_gpu_recover(), __ATOMIC_RELEASE);
++				}
++			}
++			IOLockUnlock(gGPULock);
++			if (request->fence == 0) {
++				return isolated ? kIOReturnNotReady : kIOReturnTimeout;
++			}
++			IOLockLock(fClientLock);
++		}
++
++		if (request->flags & MSM_SUBMIT_FENCE_FD_OUT) {
++			request->fence_fd = -1;
++		}
++		for (uint32_t i = 0; i < request->nr_bos; i++) {
++			struct gpu_buffer * b = buffer(bos[i].handle);
++			if (b != NULL) {
++				__atomic_store_n(&b->fence, request->fence, __ATOMIC_RELEASE);
++				if (b->surface != NULL &&
++				    (bos[i].flags == 0 || (bos[i].flags & MSM_SUBMIT_BO_WRITE) != 0)) {
++					__atomic_store_n(&b->surface->drawn, request->fence, __ATOMIC_RELEASE);
++					b->surface->drawnSince = gFastBusySince[busyIdx];
++				}
++			}
++		}
++		uint32_t subNo = fSubmits++;
++		if (gGPUIoLog) io->span += mach_absolute_time() - clientAcq;
++		IOLockUnlock(fClientLock);
++
++		/* Everything below runs completely outside fClientLock and gGPULock! */
++		gpuNoteSubmit(fPid);
++		(void)annibale_gpu_hfi_try_poll();
++
++		if (subNo < 4) {
++			IOLog("AnnibaleGPU: submission %u: %u command buffers, the first at %#llx, %u words\n",
++			    request->fence, count, addresses[0], words[0]);
++		}
++		if (annibale_gpu_speed_needs_work() && IOLockTryLock(gGPULock)) {
++			if (!gGPUReported && annibale_gpu_ready()) {
++				annibale_gpu_speed_tick_now();
++			}
++			IOLockUnlock(gGPULock);
++		}
++		if (__atomic_load_n(&fLeftCount, __ATOMIC_RELAXED) >= (GPU_LEFT * 3u) / 4u && IOLockTryLock(gGPULock)) {
++			struct gpu_garbage garbage = {};
++			reap(&garbage, 8u);
++			IOLockUnlock(gGPULock);
++			gpuGarbageFlush(&garbage);
++		}
++
++		/* Lockless 5-second statistics: snapshot under TryLock, print IOLog completely unlocked! */
++		__atomic_fetch_add(&gGPUStat.submissions, 1u, __ATOMIC_RELAXED);
++		__atomic_fetch_add(&gGPUStat.submitting, mach_absolute_time() - entered, __ATOMIC_RELAXED);
++		__atomic_fetch_add(&gGPUStat.commands, count, __ATOMIC_RELAXED);
++		__atomic_fetch_add(&gGPUStat.buffers, request->nr_bos, __ATOMIC_RELAXED);
++		uint64_t now = mach_absolute_time();
++		uint64_t since = __atomic_load_n(&gGPUStat.since, __ATOMIC_RELAXED);
++		if (since == 0) {
++			__atomic_compare_exchange_n(&gGPUStat.since, &since, now, false, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
++		} else {
++			uint64_t nanos = 0;
++			absolutetime_to_nanoseconds(now - since, &nanos);
++			if (nanos >= 5 * NSEC_PER_SEC && IOLockTryLock(gGPULock)) {
++				uint64_t checkNs = 0;
++				if (gGPUStat.since != 0) {
++					absolutetime_to_nanoseconds(now - gGPUStat.since, &checkNs);
++				}
++				if (checkNs >= 5 * NSEC_PER_SEC && gGPUStat.submissions != 0) {
++					uint32_t subs = gGPUStat.submissions, cmdsCnt = gGPUStat.commands, bufsCnt = gGPUStat.buffers;
++					uint64_t subTicks = gGPUStat.submitting;
++					uint64_t worked = 0;
++					uint32_t timed = 0, by[7] = {0}, mhz = 0, changes = 0;
++					uint32_t irqsNow = annibale_gpu_irqs(), irqsDelta = irqsNow - gGPUIrqsSeen;
++					gGPUIrqsSeen = irqsNow;
++					annibale_gpu_worked(&worked, &timed, by);
++					annibale_gpu_speed(&mhz, &changes);
++					uint32_t made = gGPUStat.made, given = gGPUStat.given_again;
++					uint64_t making = gGPUStat.making, allocT = gGPUStat.allocating, lockT = gGPUStat.locking;
++					uint32_t surfs = gGPUStat.surfaces;
++					uint64_t taking = gGPUStat.taking;
++					bzero(&gGPUStat, sizeof(gGPUStat));
++					gGPUStat.since = now;
++					IOLockUnlock(gGPULock);
++
++					uint64_t subNs = 0, makNs = 0, alcNs = 0, lckNs = 0, takNs = 0;
++					absolutetime_to_nanoseconds(subTicks, &subNs);
++					absolutetime_to_nanoseconds(making, &makNs);
++					absolutetime_to_nanoseconds(allocT, &alcNs);
++					absolutetime_to_nanoseconds(lockT, &lckNs);
++					absolutetime_to_nanoseconds(taking, &takNs);
++					IOLog("AnnibaleGPU[fast]: %u submissions in %llu ms: %llu us each in kernel (%u cmds, %u bufs); "
++					    "GPU worked %llu us on each of %u (%u<0.1 %u<0.25 %u<0.5 %u<1 %u<2 %u<4 %u>=4 ms); "
++					    "%u MHz (%u chg), %u irqs; made %u (%llu us/%llu lock), kept %u, surfs %u (%llu us)\n",
++					    subs, checkNs / NSEC_PER_MSEC, subNs / NSEC_PER_USEC / subs, cmdsCnt, bufsCnt,
++					    timed ? worked / timed : 0, timed, by[0], by[1], by[2], by[3], by[4], by[5], by[6],
++					    mhz, changes, irqsDelta, made, made ? makNs / NSEC_PER_USEC / made : 0,
++					    made ? lckNs / NSEC_PER_USEC / made : 0, given, surfs,
++					    surfs ? takNs / NSEC_PER_USEC / surfs : 0);
++				} else {
++					IOLockUnlock(gGPULock);
++				}
++			}
++		}
++		return kIOReturnSuccess;
++	}
++	return kIOReturnTimeout;
++}

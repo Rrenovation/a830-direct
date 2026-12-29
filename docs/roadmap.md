@@ -21,7 +21,7 @@
 | XNU SM8750 硬件桥接底座（Split-TTBR + LLCC SCID 9 + 8 步复位 + DPU 双管翻转） | `kernel/hw/a830_hw_bridge.hpp` | ✅ 真机实测通过 | `test_hw_bridge` + K90 真机 Stage 1~4 全栈闭环（Split-TTBR `TCR=0xB5193519` + DPU 12.0 UBWC 5.0 双管零错直出） |
 | XNU 8 方法控制面服务 & `ml_io_map`/`IOUserClient` 薄胶水 | `kernel/xnu/a830_xnu_service.hpp`, `kernel/xnu/a830_xnu_io_adapter.hpp` | ✅ 真机实测通过 | `test_xnu_service` + K90 真机全部 8 方法闭环（含 `IMPORT_IOSURFACE` + `BIND_SCANOUT_UBWC5` 实机联调） |
 | `sop - sub` 延迟探针 & 真机集成清单 | `bench/sop_latency_probe.{hpp,cpp}`, `bench/sop_latency_probe_ios.cpp`, `docs/k90-bringup-checklist.md` | ✅ 真机实测通过 | K90 真机 Adreno 830v2 (`0x44050001`, Stage 1~4 全开, 160 MHz): RB0 `CP_NOP` **`sop-sub` P50 16.29 µs / P99 36.29 µs** (`feed-sub` P50 **0.16 µs**); Split-TTBR `CP_MEM_WRITE` P50 **35.17 µs** / P99 **40.92 µs** / max **48.29 µs** (**100.00% 0-syscall**) |
-| K90 XNU 4 阶段 `boot-arg` Debug 补丁包与幂等注入脚本 | `patches/xnu26-k90/`, `scripts/apply-k90-xnu-debug-patch.sh` | ✅ 真机实测通过 (Stage 1~4 全通) | Stage 1 (`a830_llcc=1`) + Stage 2 (`a830_direct=1`) + Stage 3 (`a830_split_ttbr=1` CB0 `TCR=0xB5193519`, `TTBR1!=0`, `FSR=0`) + Stage 4 (`a830_ubwc5=1` DPU 12.0 双管 `x=603` 零错锁存) 全部在 K90 原生零 hack 内核跑通；`00-fix-mc-ce-neon-clobbers.patch` 真机原生通过 ARMv8/v9 CE SHA-512 自检 |
+| K90 XNU 6 阶段 `boot-arg` Debug 补丁包与幂等注入脚本 | `patches/xnu26-k90/`, `scripts/apply-k90-xnu-debug-patch.sh` | ✅ 真机实测通过 (Stage 1~5 全通) | Stage 1 (`a830_llcc=1`) + Stage 2 (`a830_direct=1`) + Stage 3 (`a830_split_ttbr=1` CB0 `TCR=0xB5193519`, `TTBR1!=0`, `FSR=0`) + Stage 4 (`a830_ubwc5=1` DPU 12.0 双管 `x=603` 零错锁存) + Stage 5 (`05-a830-annibale-fastpath.patch`, `a830_fastpath=1 fb_pri=92` 消除 `tl: L` 锁堵 34→0) 全部在 K90 原生零 hack 内核跑通；`00-fix-mc-ce-neon-clobbers.patch` 真机原生通过 ARMv8/v9 CE SHA-512 自检 |
 
 ### M2：专用 Gen8 PM4 发射器 + 原地无锁 Metal 前端 + 纯静态 `ir3` 编译层
 > **目标**：彻底脱离 Gallium/Vulkan，单次 draw/dispatch CPU 录制 `< 1.5 µs`。
@@ -63,8 +63,8 @@
 | --- | --- | :---: | --- |
 | **Phase 0a：本机 Linux XNU 本地编译链** | `/opt/unixnu-linux` + `/root/K90/build-linux-xnu/build-k90-xnu-linux.sh`（全量 3m23s，**单文件增量 5s**，`NO_WIFI=1`，64 个 `A830Direct*` 符号 + `mc_ce_arm64.o` NEON 核验通过） | ✅ 真机实测通过 | 2026-12-30 K90 RAM 首启一次性进 iOS 26 SpringBoard，`A830DirectService` Stage 1~4 + Split-TTBR `TCR=0xB5193519` 全通 |
 | **Phase 0b：M2 本机 Linux 交叉编译 + 原生 Compute 真机闭环** | `scripts/build-m2-linux.sh` (`clang-24` + `ld64.lld-24` + `sign_macho_4k.py`, 增量 ~15s) 产出 `liba830_ir3_static.a` + `a830-ir3-smoke` + `a830-compute-probe` + `A830DirectMetal.bundle`（0 Gallium/Vulkan/LLVM/Rust，`CTR_COUNT=0`，0 `@try`） | ✅ 真机实测通过 | K90 真机实测全通：`a830-compute-probe` **65,536/65,536** (1.76 ms 编译, 102.5 µs 执行)；`A830DirectMetal.bundle` 原生 iOS 26 MSL→AIR→NIR→ir3 **4096/4096**，100 次 `MTLCommandBuffer` 平均 **96.89 µs (min 82.12 µs)** |
-| **Phase 1：先换底盘 — `AnnibaleGPU` 无锁化 + UBWC 5.0 120 Hz A/B** | 解耦 `AnnibaleGPU` `gGPULock` + 接入 RB0/RB1 抢占 + DPU 12.0 UBWC 5.0 直出 + 核查 iOS 三缓冲 pacing | 🔧 立即开始 | K90 真机 120 Hz SpringBoard 滑动/动画 A/B 对比消除 `P` 卡顿，整机显示功耗显著下降 |
-| **Phase 2：Mesa 26.3.3 Gen8 加固 + 接入 Gen8 `air-to-nir`** | `patches/mesa/0001-mesa-26.3.3-darwin-a830-gen8.patch` 落地；接入纯 C++20 `air-to-nir` + `air-to-nir-gen8`（含 Errata #5 Cubemap 净化 & fp32 `ddx/ddy`）+ Format-v3 原子落盘缓存 | 🔧 审计完成 & 补丁就绪 | 宿主 + iOS 实测 Apple MSL VS/FS/CS `.metallib` 零 `libLLVM` 编译出合法 Gen8 `ir3` 并命中缓存 |
+| **Phase 1：先换底盘 — `AnnibaleGPU` 无锁化 + UBWC 5.0 120 Hz A/B** | `05-a830-annibale-fastpath.patch`（`a830_fastpath=1 fb_pri=92`）：per-client `fClientLock` + per-slot `context_slot_mtx[16]` + 无锁 `MiniIOSurfaceDrawn`/`kMsmWaitFence`/`kMsmGemCpuPrep` + 单次 TLBI `adreno8_bo_unmap_release` + 非阻塞 HFI MSGQ + 预提交 touch-boost + 锁外 5s 统计 | ✅ 真机实测通过 | 同内核冷启 10 手势 120 Hz A/B：`tl: L` **34→0** (`-100%`)，`backboardd` submit 锁排队 P99 **807→0 µs**、submit 总耗时 P50 **1,029→19 µs**（54×）、64 次 flush 中位数 **1,045→79 µs**（13.2×），120 Hz P95 **32.64→24.08 ms (-26.2%)** / P99 **53.12→43.56 ms (-18.0%)** |
+| **Phase 2：Mesa 26.3.3 Gen8 加固 + 接入 Gen8 `air-to-nir`** | `patches/mesa/0001-mesa-26.3.3-darwin-a830-gen8.patch` 落地；接入纯 C++20 `air-to-nir` + `air-to-nir-gen8`（含 Errata #5 Cubemap 净化 & fp32 `ddx/ddy`）+ Format-v3 原子落盘缓存 | 🔧 立即开始 | 宿主 + iOS 实测 Apple MSL VS/FS/CS `.metallib` 零 `libLLVM` 编译出合法 Gen8 `ir3` 并命中缓存 |
 | **Phase 3：纯 C++20 `pm4-a830` 3D 管线 + `A830Direct` 零拷贝融合** | 剥离 Rust，将 `pm4-a830` 3D/GMEM/SYSMEM/Descriptors/YCbCr 接入 `inline_encoder.hpp` + SPSC 环 + UBWC 5.0（含 Errata #6 16-dw SSBO 门禁） | ⏳ 待开始 | K90 真机依次跑通 3D 三角形 → GMEM/SYSMEM 多 Pass → UBWC 5.0 RT 直出 → YCbCr `500..505` 零拷贝 |
 | **Phase 4：纯净 `A830DirectMetal.bundle` 接管 QuartzCore / RenderBox** | 补齐 `MTLRenderCommandEncoder` / `MTLBlitCommandEncoder` / `IOSurface` 生命周期；可选补齐 iPhoneOS SDK/TBD 实现 Debian 全本机交叉编 Bundle | ⏳ 待开始 | 120 Hz `SpringBoard`/`backboardd` P99 `< 8.33 ms`、`nm_gpubench` 全面压过 K90 旧 Gallium 栈 |
 
@@ -97,7 +97,7 @@
 | UBWC 5.0 GPU 编码 → DPU 12.0 双管直出 (`x=603`) | 线性直出（无硬件压缩） | **双管零错直出 + 平滑回退** | **49,856/49,856 tile 真实 GPU A2D UBWC 5.0 编码，VIG0/VIG1 `taken=1`, `ubwc_err=0/0`, `dpu_fsr=0`, 退出零回退拷贝恢复 SpringBoard** ✅ |
 | CPU 单次 draw / dispatch 录制耗时 | `annibalemetal` 同机基线 `SpringBoard` flush **668–982 µs** / `backboardd` flush **1,182 µs** (encode 2,795 µs) | **< 1.5 µs** | **M2 原生 `A830DirectMetal.bundle` 真机端到端 100 次 Compute `MTLCommandBuffer` 平均 96.89 µs / min 82.12 µs**（快 7×–12× ✅；Host `-O3` 录制 6.89 ns/draw） |
 | 120 Hz 全屏单层显示功耗 | ~0.155 W (线性) | **~0.075 W (UBWC 5.0)** | _DPU UBWC 5.0 零错通路已闭环，待电源计 A/B 读数_ |
-| 120 Hz 桌面滑屏 P99 帧时 | ~16.67 ms | **< 8.33 ms** | _待 M4 实测_ |
+| 120 Hz 桌面滑屏 P99 帧时 | 基线 10 手势 P95 `32.64 ms` / P99 `53.12 ms` (`83.7 fps`) | **< 8.33 ms** | Phase 1 仅换内核底盘 (`a830_fastpath=1`) 已降至 **P95 `24.08 ms` (-26.2%) / P99 `43.56 ms` (-18.0%) (`89.4 fps`)**；内核锁开销归零，剩余瓶颈已锁定为旧用户态 Gallium 录制（1–3.7 ms）与线性纹理带宽，由 Phase 2~4 纯净前端接管解决 |
 | `nm_gpubench` 综合吞吐 | _待采_ | **全面领先** | _待 M4 实测_ |
 
 ### 2026-12-29 Stage 2 真机实测明细（`a830_llcc=1 a830_direct=1 adreno8_preempt=1`）
@@ -146,3 +146,25 @@
 | **纯静态 Mesa 26.3.3 `ir3` 冒烟** | `a830-ir3-smoke-arm64e` (11 MiB, `CTR_COUNT=0`, 0 `@try`) | Oryon 真机 12 ms 编出 64 条 A830 Gen8 ISA (`max_waves=16, double_threadsize=0, spill=0, early_preamble=1`) | **PASS** |
 | **实编 `ir3` Compute 真机执行** | `a830-compute-probe-arm64e` (11 MiB, 0 Vulkan/Gallium/LLVM) | `1,024` 元素：编译 3.43 ms，`sop-sub=406.29 µs`，**1,024/1,024 精确匹配**；**`65,536` 元素**：编译 **1.76 ms**，`sop-sub=57.33 µs` / `eop-sub=159.83 µs`（GPU 实算 102.5 µs），**65,536/65,536 精确匹配** | **PASS** |
 | **原生 `A830DirectMetal.bundle`** | `A830DirectMetal.bundle` (11 MiB `arm64e PAC00`, `ld64.lld-24` + `sign_macho_4k.py`) | iOS 26 `Metal.framework` 契约全通 (`_MTLDevice=1`, `MTLDevice=1`, `MTLDeviceSPI=1`)；实编苹果 MSL→AIR→NIR→静态 `ir3` PSO (**15.33 ms**, wave=64)；**4,096/4,096 精确匹配 (`dst[0]=0xa8300300`)**；连续 **100 次 `MTLCommandBuffer` 平均 96.89 µs (min 82.12 µs, max 124.08 µs)**，exit 0 (178 ms) | **PASS** |
+
+### 2026-12-30 Phase 1（`AnnibaleGPU` 无锁化 `05-a830-annibale-fastpath.patch`）120 Hz SpringBoard A/B 真机实测
+
+> **严格对照条件**：同一份本地 Linux 编译的 XNU 26 内核二进制（SHA-256 `b84e2587...`），两次实验间完整冷重启，启动参数除对照组开关（Run A: `a830_fastpath=0 fb_pri=0` vs Run B: `a830_fastpath=1 fb_pri=92`）外完全一致（`touch_lat=1 gpu_io_log=1 fb_hz=120 fb_ca_hz=120 fb_direct=1 adreno8_preempt=1 adreno8_inflight=4 a830_llcc=1 a830_direct=1 a830_split_ttbr=1 a830_ubwc5=1`），使用 `/annibale/bin/anntouch` 自动回放完全相同的 **10 组高频手势**（6 组桌面翻页 + 2 组 Spotlight 高斯模糊下拉/收起 + 2 组 Today View 滑动）。
+
+| 实测指标 | Run A 基线 (`a830_fastpath=0`) | Run B 换底盘 (`a830_fastpath=1 fb_pri=92`) | 变化幅度 |
+| --- | ---: | ---: | ---: |
+| `tl: L`（`>= 2 ms` 内核锁堵次数 / 峰值） | `34` 次 / `7,985 µs` | **`0` 次 / `0 µs`** | **`-100%`（清零）** |
+| `backboardd` `submit` 锁排队 (P95 / P99 / max) | `159 / 807 / 2,197 µs` | **`0 / 0 / 6 µs`** | **峰值降 `366×`** |
+| `backboardd` `submit` 持锁耗时 (P50 / P95 / P99) | `999 / 2,058 / 2,552 µs` | **`4 / 11 / 20 µs`** | **P50 快 `250×`** |
+| `backboardd` `submit` 总耗时 (P50 / P95 / P99) | `1,029 / 2,169 / 2,833 µs` | **`19 / 255 / 844 µs`** | **P50 快 `54×` / P95 快 `8.5×` / P99 快 `3.4×`** |
+| 全进程 `submit` 总耗时 (P50 / P95) | `677 / 1,992 µs` | **`16 / 237 µs`** | **P50 快 `42×`** |
+| `backboardd` 64-flush 窗口均值 (中位 / 最小 / 最大) | `1,045 / 629 / 2,351 µs` | **`79 / 50 / 210 µs`** | **中位快 `13.2×` / 峰值快 `11.2×`** |
+| `backboardd` `tl: mt` flush 均值 / 峰值 (`n=1,258`) | `1,119.3 / 14,174 µs` | **`97.7 / 7,015 µs`** | **均值快 `11.5×`** |
+| 120 Hz 10 手势平均帧率 | `83.7 fps` | **`89.4 fps`** | **`+5.7 fps`** |
+| 120 Hz 10 手势帧间隔 P50 / P95 / P99 | `8.76 / 32.64 / 53.12 ms` | **`8.46 / 24.08 / 43.56 ms`** | **P95 `-26.2%` / P99 `-18.0%`** |
+| 120 Hz 掉拍占比 (`> 9.5 ms`) | `40.2%` | **`31.9%`** | **`-8.3 pp`** |
+
+**Phase 1 关键真机工程发现**：
+1. **严格两级无嵌套锁 DAG**：per-client `fClientLock`（保护 `fBuffers[]`/`fQueues[]`）与全局 `gGPULock`（保护 `adreno8_gpu_space`/`fKept[]`/`fLeft[]`/`gGPUClients[]`）**严禁互相嵌套**，`context_slot_mtx[0..15]`、`adreno8_hfi_mtx`、`adreno8_unit_mtx` 作为叶子锁；`MiniIOSurfaceDrawn()`、`kMsmWaitFence`、`kMsmGemCpuPrep` 与 `submitFast()` 全部无锁直查原子完成的 fence。
+2. **提交前非阻塞 Touch-Boost 调频（`annibale_cpufreq_touched()` + `annibale_gpu_speed_prepare()`）**：初次实测发现若只在提交后尝试 `adreno8_speed_tick_now()`，首个重手势（`MercuryPosterExtension`）仍会被压在 `160 MHz` 触发 `118–236 ms` 尾峰；改为提交前非阻塞 `TryLock` 检测触摸/负载升频并锁外等待短 `drainFence` 后，`backboardd` `submit` P99 直接从 `118,472 µs` 压降至 **`844 µs`**。
+3. **直指下一阶段瓶颈**：内核 `gGPULock` 与提交阻塞已彻底清零（`tl: L = 0`，`backboardd` flush 均值 `97.7 µs`）；剩余的 `24 ms` P95 帧时已完全归因于旧用户态 `libannibalemetal.dylib` 的 Mesa Freedreno Gallium CPU 录制（`1,000–3,700 µs/cb`）以及线性纹理高带宽读写（`3.5–6.3 ms`）——直接印证 Phase 2~4（纯 C++20 Gen8 `air-to-nir` + `pm4-a830` + UBWC 5.0 RT 直出）是打穿 120 Hz `< 8.33 ms` P99 的决定性一步。

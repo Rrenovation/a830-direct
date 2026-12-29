@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 #
 # apply-k90-xnu-debug-patch.sh -- Idempotent injector / checker / reverter for
-# A830Direct's 4 boot-arg gated debug patches onto a writable clone of
+# A830Direct's 6 boot-arg gated debug patches onto a writable clone of
 # `hackios-xnu-kernel-redmi-k90-annibale`.
 #
 # Usage:
@@ -45,6 +45,7 @@ PATCHES=(
   "$PACK/patches/02-a830-direct-service.patch"
   "$PACK/patches/03-a830-split-ttbr.patch"
   "$PACK/patches/04-a830-dpu-ubwc5.patch"
+  "$PACK/patches/05-a830-annibale-fastpath.patch"
 )
 
 KERNEL_HEADERS=(
@@ -63,7 +64,7 @@ KERNEL_HEADERS=(
 )
 
 if [[ "$MODE" == "check" ]]; then
-  echo "==> Dry-run checking all 4 A830Direct debug patches against $TARGET"
+  echo "==> Dry-run checking all ${#PATCHES[@]} A830Direct debug patches against $TARGET"
   TMP_CHECK="$(mktemp -d)"
   trap 'rm -rf "$TMP_CHECK"' EXIT
   cp -R "$TARGET/xnu" "$TMP_CHECK/xnu"
@@ -72,7 +73,7 @@ if [[ "$MODE" == "check" ]]; then
     echo "  [check] $(basename "$p")"
     git -C "$TMP_CHECK" apply --whitespace=nowarn "$p"
   done
-  echo "OK: All 4 patches apply cleanly with zero fuzz!"
+  echo "OK: All ${#PATCHES[@]} patches apply cleanly with zero fuzz!"
   exit 0
 fi
 
@@ -100,19 +101,40 @@ done
 cp -p "$PACK/overlay/iokit/Kernel/A830DirectService.cpp" \
       "$TARGET/xnu/files/iokit/Kernel/A830DirectService.cpp"
 
-if [[ -f "$TARGET/.a830_debug_patches_applied" ]]; then
-  echo "==> Patches already applied (headers & A830DirectService.cpp refreshed cleanly)."
-else
-  echo "==> Applying 4 boot-arg gated debug patches to $TARGET"
-  for p in "${PATCHES[@]}"; do
-    echo "  [apply] $(basename "$p")"
+MARKER="$TARGET/.a830_debug_patches_applied"
+if [[ -f "$MARKER" ]] && grep -qx "applied" "$MARKER"; then
+  # Upgrade legacy marker written by the 5-patch (00..04) script.
+  printf "%s\n" \
+    "00-fix-mc-ce-neon-clobbers.patch" \
+    "01-a830-llcc-mair3.patch" \
+    "02-a830-direct-service.patch" \
+    "03-a830-split-ttbr.patch" \
+    "04-a830-dpu-ubwc5.patch" > "$MARKER"
+fi
+
+echo "==> Ensuring all ${#PATCHES[@]} boot-arg gated debug patches are applied to $TARGET"
+APPLIED_NOW=0
+for p in "${PATCHES[@]}"; do
+  base="$(basename "$p")"
+  if [[ -f "$MARKER" ]] && grep -qxF "$base" "$MARKER"; then
+    echo "  [skip]  $base (recorded)"
+  elif git -C "$TARGET" apply --reverse --check "$p" 2>/dev/null; then
+    echo "  [skip]  $base (already applied)"
+    printf "%s\n" "$base" >> "$MARKER"
+  else
+    echo "  [apply] $base"
     git -C "$TARGET" apply --whitespace=nowarn "$p"
-  done
-  printf "applied\n" > "$TARGET/.a830_debug_patches_applied"
+    printf "%s\n" "$base" >> "$MARKER"
+    APPLIED_NOW=$((APPLIED_NOW + 1))
+  fi
+done
+if [[ "$APPLIED_NOW" -eq 0 ]]; then
+  echo "==> All patches already applied (headers & A830DirectService.cpp refreshed cleanly)."
 fi
 
 echo "DONE: Run xnu26/build-macos.sh and test incrementally with XL_CMDLINE boot-args:"
-echo "  Stage 1 (LLCC SCID 9):   a830_llcc=1"
-echo "  Stage 2 (Direct Svc):    a830_llcc=1 a830_direct=1"
-echo "  Stage 3 (Split TTBR):    a830_llcc=1 a830_direct=1 a830_split_ttbr=1"
-echo "  Stage 4 (UBWC 5.0 DPU):  a830_llcc=1 a830_direct=1 a830_split_ttbr=1 a830_ubwc5=1"
+echo "  Stage 1 (LLCC SCID 9):    a830_llcc=1"
+echo "  Stage 2 (Direct Svc):     a830_llcc=1 a830_direct=1"
+echo "  Stage 3 (Split TTBR):     a830_llcc=1 a830_direct=1 a830_split_ttbr=1"
+echo "  Stage 4 (UBWC 5.0 DPU):   a830_llcc=1 a830_direct=1 a830_split_ttbr=1 a830_ubwc5=1"
+echo "  Stage 5 (120Hz Fastpath): a830_llcc=1 a830_direct=1 a830_split_ttbr=1 a830_ubwc5=1 a830_fastpath=1 fb_pri=92"
