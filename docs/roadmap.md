@@ -19,6 +19,7 @@
 | HWSCHED 4 KiB 硬件队列编码器 | `kernel/dispatch/a830_hwsched_queue.hpp` | ✅ 宿主通过 | `test_hwsched_queue` |
 | 无锁合并投递 & 选择性重放 | `kernel/dispatch/a830_dispatcher.hpp` | ✅ 宿主通过 | `test_m1_dispatch` (6 项场景全通) |
 | XNU SM8750 硬件桥接底座（Split-TTBR + LLCC SCID 9 + 8 步复位 + DPU 双管翻转） | `kernel/hw/a830_hw_bridge.hpp` | ✅ 宿主通过 | `test_hw_bridge` (完整 MMIO 序列与 `A830Dispatcher` 恢复重放闭环；待真机接 `ml_io_map` 实测 `sop - sub < 50 µs`) |
+| XNU 8 方法控制面服务 & `ml_io_map`/`IOUserClient` 薄胶水 | `kernel/xnu/a830_xnu_service.hpp`, `kernel/xnu/a830_xnu_io_adapter.hpp` | ✅ 宿主通过 | `test_xnu_service` (全部 8 个冷路径方法 + 2 MiB SMMU + 零 syscall 提交 + K90 UBWC 5.0 翻转全栈闭环) |
 
 ### M2：专用 Gen8 PM4 发射器 + 原地无锁 Metal 前端 + 纯静态 `ir3` 编译层
 > **目标**：彻底脱离 Gallium/Vulkan，单次 draw/dispatch CPU 录制 `< 1.5 µs`。
@@ -30,7 +31,7 @@
 | Inline Render / Compute Encoder & Zero-Syscall Queue | `metal/runtime/inline_encoder.hpp` | ✅ 宿主通过 | `test_m2_inline_encoder` (K90 1×2 GMEM、CCHE 自动屏障、端到端 SPSC→HWSCHED 闭环) & `bench/draw_overhead_bench` |
 | 纯静态 Mesa `ir3` 编译库（零 Gallium） | `compiler/mesa-ir3/` | ⏳ 待开始 | 静态链接校验 (`otool -L` 零 Gallium/Vulkan/LLVM 依赖) |
 | 沙箱安全 PSO 预烘焙缓存（零 `mmap` + `flock` + SHA-256） | `compiler/pso-baker/a830_pso_pack_cache.hpp` | ✅ 宿主通过 | `test_m2_pso_baker` (跨进程 `functions0.{data,list}`、截断崩溃恢复、篡改拦截、热启动 0 编译) |
-| 零 `libLLVM` AIR→NIR 前端 | `compiler/air2nir/` | ⏳ 待开始 | 宿主着色器回归测试 |
+| 零 `libLLVM` AIR→NIR 前端骨架（`.metallib` + LLVM Bitstream VBR6 + `isam`/勘误桥接） | `compiler/air2nir/a830_air_frontend.hpp` | ✅ 宿主通过 | `test_m2_air_frontend` (`MTLB` 解析 + `BC\xC0\xDE` 扫描 + `PsoBakerSession` 0 编译热启动) |
 
 ### M3：UBWC 5.0 压缩显存直出 DPU 扫描
 > **目标**：显存带宽减半，120 Hz 单层显示功耗由 ~0.155 W 降至 ~0.08 W 级。
