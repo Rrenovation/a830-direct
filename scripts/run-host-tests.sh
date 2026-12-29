@@ -5,14 +5,14 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 OUT="$ROOT/build/host-tests"
 mkdir -p "$OUT"
 
-echo "==> [1/4] Pure C11 check (abi/a830_ring_abi.h)"
+echo "==> [1/7] Pure C11 check (abi/a830_ring_abi.h)"
 clang -std=c11 -Wall -Wextra -Werror -O2 -fsanitize=address,undefined \
   -I"$ROOT/abi" \
   "$ROOT/tests/test_abi_c11.c" \
   -o "$OUT/test_abi_c11"
 "$OUT/test_abi_c11"
 
-echo "==> [2/4] C++20 M1 ABI + SMMU suite (ASan + UBSan)"
+echo "==> [2/7] C++20 M1 ABI + SMMU suite (ASan + UBSan)"
 clang++ -std=c++20 -Wall -Wextra -Werror -O2 -fsanitize=address,undefined \
   -I"$ROOT/abi" \
   -I"$ROOT/kernel/smmu" \
@@ -20,7 +20,7 @@ clang++ -std=c++20 -Wall -Wextra -Werror -O2 -fsanitize=address,undefined \
   -o "$OUT/test_m1_abi_and_smmu"
 "$OUT/test_m1_abi_and_smmu"
 
-echo "==> [3/4] C++20 M1 Dispatch + SurfaceFence + Recovery suite (ASan + UBSan)"
+echo "==> [3/7] C++20 M1 Dispatch + SurfaceFence + Recovery suite (ASan + UBSan)"
 clang++ -std=c++20 -Wall -Wextra -Werror -O2 -fsanitize=address,undefined \
   -I"$ROOT/abi" \
   -I"$ROOT/kernel/smmu" \
@@ -29,10 +29,41 @@ clang++ -std=c++20 -Wall -Wextra -Werror -O2 -fsanitize=address,undefined \
   -o "$OUT/test_m1_dispatch"
 "$OUT/test_m1_dispatch"
 
-echo "==> [4/4] C++20 M2 Gen8 PM4 + GMEM + UBWC5 + Epoch suite (ASan + UBSan)"
+echo "==> [4/7] C++20 M2 Gen8 PM4 + GMEM + UBWC5 + Epoch suite (ASan + UBSan)"
 clang++ -std=c++20 -Wall -Wextra -Werror -O2 -fsanitize=address,undefined \
   -I"$ROOT/metal/pm4" \
   -I"$ROOT/metal/runtime" \
   "$ROOT/tests/test_m2_pm4_and_epoch.cpp" \
   -o "$OUT/test_m2_pm4_and_epoch"
 "$OUT/test_m2_pm4_and_epoch"
+
+echo "==> [5/7] C++20 M2 Inline Render/Compute Encoders + E2E Ring suite (ASan + UBSan)"
+clang++ -std=c++20 -Wall -Wextra -Werror -O2 -fsanitize=address,undefined \
+  -I"$ROOT/abi" \
+  -I"$ROOT/kernel/smmu" \
+  -I"$ROOT/kernel/dispatch" \
+  -I"$ROOT/metal/pm4" \
+  -I"$ROOT/metal/runtime" \
+  "$ROOT/tests/test_m2_inline_encoder.cpp" \
+  -o "$OUT/test_m2_inline_encoder"
+"$OUT/test_m2_inline_encoder"
+
+echo "==> [6/7] C++20 M3 UBWC 5.0 Scanout & K90 x=603 Seam suite (ASan + UBSan)"
+clang++ -std=c++20 -Wall -Wextra -Werror -O2 -fsanitize=address,undefined \
+  -I"$ROOT/abi" \
+  -I"$ROOT/metal/pm4" \
+  -I"$ROOT/kernel/scanout" \
+  "$ROOT/tests/test_m3_scanout_ubwc5.cpp" \
+  -o "$OUT/test_m3_scanout_ubwc5"
+"$OUT/test_m3_scanout_ubwc5"
+
+echo "==> [7/7] C++20 M2 CPU Recording Microbenchmark (-O3)"
+clang++ -std=c++20 -Wall -Wextra -Werror -O3 \
+  -I"$ROOT/abi" \
+  -I"$ROOT/kernel/smmu" \
+  -I"$ROOT/kernel/dispatch" \
+  -I"$ROOT/metal/pm4" \
+  -I"$ROOT/metal/runtime" \
+  "$ROOT/bench/draw_overhead_bench.cpp" \
+  -o "$OUT/draw_overhead_bench"
+"$OUT/draw_overhead_bench"
