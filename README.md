@@ -35,5 +35,8 @@ a830-direct/
 
 ## 文档导航
 
+- [架构决策记录 (ADR-0001)](docs/adr-0001-design-rationale.md)
 - [架构总设计](docs/architecture.md)
 - [SM8750 / Adreno 830v2 硬件核实基线](docs/hardware-facts.md)
+- [实施路线图与性能账本](docs/roadmap.md)
+- [开发守则](AGENTS.md)

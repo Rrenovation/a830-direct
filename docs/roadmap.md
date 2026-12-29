@@ -1,0 +1,63 @@
+# A830Direct 实施路线图与性能账本
+
+状态图例：`✅ 宿主通过` · `🔧 开发中` · `⏳ 待开始 / 待真机`
+
+---
+
+## 里程碑总览
+
+### M1：零 Syscall 跨界 ABI + Split-TTBR SMMU + 无锁 HFI 投递底座
+> **目标**：彻底消灭 `gGPULock`、热路径堆分配、同步 TLB 风暴与 0.7 ms 提交黑盒。
+
+| 模块 | 路径 | 状态 | 验证方式 |
+| --- | --- | :---: | --- |
+| 跨界 ABI & 无锁 SPSC 环 | `abi/a830_ring_abi.h` | ✅ 宿主通过 | C11 + C++20 ASan/UBSan (`test_abi_c11`, `test_m1_abi_and_smmu`) |
+| Split-TTBR 寄存器与 LLCC `0xF4` | `kernel/smmu/a830_smmu_regs.hpp` | ✅ 宿主通过 | `test_smmu_regs_and_hfi128` |
+| 39-bit 2 MiB 大页引擎 & 独立 VA | `kernel/smmu/a830_pagetable.hpp` | ✅ 宿主通过 | `test_pagetable_2m_and_split`, `test_process_va_allocator` |
+| ASID 分配器 & 延迟 TLBI 攒批 | `kernel/smmu/a830_tlb_batch.hpp` | ✅ 宿主通过 | `test_asid_and_tlb_batch` |
+| Per-Surface / Per-Ring 写围栏 | `kernel/dispatch/a830_surface_fence.hpp` | ✅ 宿主通过 | `test_surface_fence` |
+| HWSCHED 4 KiB 硬件队列编码器 | `kernel/dispatch/a830_hwsched_queue.hpp` | ✅ 宿主通过 | `test_hwsched_queue` |
+| 无锁合并投递 & 选择性重放 | `kernel/dispatch/a830_dispatcher.hpp` | ✅ 宿主通过 | `test_m1_dispatch` (6 项场景全通) |
+| XNU 硬件桥接层（接入 8 步复位 + `TTBR1`） | `kernel/hw/` | ⏳ 待真机 | 待 K90 真机双系统就绪后实测 `sop - sub < 50 µs` |
+
+### M2：专用 Gen8 PM4 发射器 + 原地无锁 Metal 前端 + 纯静态 `ir3` 编译层
+> **目标**：彻底脱离 Gallium/Vulkan，单次 draw/dispatch CPU 录制 `< 1.5 µs`。
+
+| 模块 | 路径 | 状态 | 验证方式 |
+| --- | --- | :---: | --- |
+| Gen8 专用 PM4 编码 / 12MiB GMEM 分块 / CCHE / UBWC 5.0 | `metal/pm4/pm4_a830.hpp` | 🔧 开发中 | 宿主 PM4 字节级 + 奇偶校验 + GMEM 分块单测 |
+| Epoch 批量延迟回收池（零热路径 ARC） | `metal/runtime/epoch_pool.hpp` | 🔧 开发中 | 宿主 ASan/UBSan 生命周期与并发回收单测 |
+| Inline Render / Compute Encoder | `metal/runtime/` | ⏳ 待开始 | 宿主微基准测 CPU 录制耗时 (`bench/draw_overhead_bench`) |
+| 纯静态 Mesa `ir3` 编译库（零 Gallium） | `compiler/mesa-ir3/` | ⏳ 待开始 | 静态链接校验 (`otool -L` 零 Gallium/Vulkan/LLVM 依赖) |
+| 零 `libLLVM` AIR→NIR + PSO 预烘焙缓存 | `compiler/air2nir/`, `compiler/pso-baker/` | ⏳ 待开始 | 宿主着色器回归 + 沙箱 `MetalPackStore` 命中 0 编译 |
+
+### M3：UBWC 5.0 压缩显存直出 DPU 扫描
+> **目标**：显存带宽减半，120 Hz 单层显示功耗由 ~0.155 W 降至 ~0.08 W 级。
+
+| 模块 | 路径 | 状态 | 验证方式 |
+| --- | --- | :---: | --- |
+| SM8750 UBWC 5.0 几何校验 & Sidecar 表 | `kernel/scanout/a830_scanout_ubwc5.hpp` | ⏳ 待开始 | 宿主几何边界单测 |
+| K90 `1206×2622` 单 DSI `x=603` 切缝校准 | `bench/ubwc5_seam_probe` | ⏳ 待真机 | 实机测试图零裂纹、零色偏、功耗实测对照 |
+
+### M4：整机合成接管与极限调优
+> **目标**：120 Hz 桌面 P99 `< 8.33 ms`（0% 跨拍），单任务挂起秒级无感恢复。
+
+| 任务 | 状态 | 验收门槛 |
+| --- | :---: | --- |
+| 接管 `backboardd` / `SpringBoard` | ⏳ 待真机 | 120 Hz 滑动 & 控制中心 P99 `< 8.33 ms` |
+| `nm_gpubench` 同机 A/B 对照 | ⏳ 待真机 | 全面压过 K90 原 Gallium 栈 |
+| `device const` → `isam` 重排 & 稀疏 spill | ⏳ 待真机 | 大型着色器编译内存/耗时 & 缓冲读吞吐实测提升 |
+| （可选）Hexagon CDSP/NPU 异构计算旁路 | ⏳ 远期 | FP16 矩阵计算负载零风险卸载 |
+
+---
+
+## 真机性能对照账本（待真机回填）
+
+| 指标 | K90 旧 Gallium 栈基线 | `A830Direct` 目标 | `A830Direct` 实测 |
+| --- | ---: | ---: | ---: |
+| 提交到 GPU 开跑延迟 (`sop - sub`) | ~700 µs | **< 50 µs** | _待测_ |
+| CPU 单次 draw / dispatch 录制耗时 | _待采_ | **< 1.5 µs** | _待测_ |
+| 活跃期每帧提交 syscall 次数 | >= 1 / submit | **0 (轮询窗内)** | _待测_ |
+| 120 Hz 全屏单层显示功耗 | ~0.155 W (线性) | **~0.075 W (UBWC 5.0)** | _待测_ |
+| 120 Hz 桌面滑屏 P99 帧时 | ~16.67 ms | **< 8.33 ms** | _待测_ |
+| `nm_gpubench` 综合吞吐 | _待采_ | **全面领先** | _待测_ |
