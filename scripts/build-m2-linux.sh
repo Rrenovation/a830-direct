@@ -1,0 +1,217 @@
+#!/usr/bin/env bash
+# SPDX-License-Identifier: MIT
+#
+# build-m2-linux.sh -- Full local Linux cross-build of A830Direct M2 stack:
+#   1. Pure static Mesa 26.3.3 freedreno ir3 + nir (Host Linux + iOS arm64e)
+#      with Darwin CTR_COUNT=0 + Adreno 830v2 Gen8 errata patches applied
+#   2. Host Linux real Adreno 830v2 static ir3 smoke test
+#   3. iOS arm64e binaries & native Metal plugin bundle:
+#        - a830-ir3-smoke-arm64e
+#        - a830-compute-probe-arm64e
+#        - A830DirectMetal.bundle/A830DirectMetal
+#        - a830-metal-bundle-probe-arm64e
+#   4. 4 KiB ad-hoc Mach-O signing (`scripts/sign_macho_4k.py`) +
+#      GPU-002 mechanical hard gates (0 forbidden dylibs, 0 @try/@catch, CTR_COUNT=0).
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
+cd "$REPO_ROOT"
+
+TOOLCHAIN="${UNIXNU_TOOLCHAIN:-/opt/unixnu-linux}"
+IOS_SDK="${IOS_SDK:-$TOOLCHAIN/SDKs/iPhoneOS.sdk}"
+IOS_MIN_VER="${IOS_MIN_VER:-16.5}"
+IOS_CC="${IOS_CC:-$TOOLCHAIN/llvm/bin/clang}"
+IOS_CXX="${IOS_CXX:-$TOOLCHAIN/llvm/bin/clang++}"
+DARWIN_LLD="${DARWIN_LLD:-$(command -v ld64.lld-24 2>/dev/null || ([ -x "$TOOLCHAIN/bin/ld64.lld-24" ] && echo "$TOOLCHAIN/bin/ld64.lld-24") || command -v ld64.lld-23 2>/dev/null || command -v ld64.lld 2>/dev/null || true)}"
+OTOOL="${OTOOL:-$TOOLCHAIN/CommandLineTools/usr/bin/otool}"
+SIGN="${SIGN:-$REPO_ROOT/scripts/sign_macho_4k.py}"
+MESA_REF="${MESA_REF:-mesa-26.3.3}"
+OUT_DIR="${OUT_DIR:-$REPO_ROOT/dist-m2-metal-linux}"
+
+SKIP_HOST=0
+CLEAN_MESA=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --skip-host)  SKIP_HOST=1; shift ;;
+    --clean-mesa) CLEAN_MESA=1; shift ;;
+    --out)        OUT_DIR="$2"; shift 2 ;;
+    *) echo "Unknown arg: $1" >&2; exit 2 ;;
+  esac
+done
+
+[ -x "$IOS_CC" ] || { echo "ERROR: Missing IOS_CC=$IOS_CC" >&2; exit 1; }
+[ -x "$IOS_CXX" ] || { echo "ERROR: Missing IOS_CXX=$IOS_CXX" >&2; exit 1; }
+[ -x "$DARWIN_LLD" ] || { echo "ERROR: Missing DARWIN_LLD (install lld-22)" >&2; exit 1; }
+[ -d "$IOS_SDK/System/Library/Frameworks" ] || { echo "ERROR: Missing IOS_SDK=$IOS_SDK" >&2; exit 1; }
+[ -f "$SIGN" ] || { echo "ERROR: Missing SIGN=$SIGN" >&2; exit 1; }
+
+export MESA_SRC="${MESA_SRC:-$REPO_ROOT/build/mesa-src-shared}"
+export IOS_SDK IOS_MIN_VER DARWIN_LLD
+
+if [ "$CLEAN_MESA" = 1 ]; then
+  rm -rf "$REPO_ROOT/build/mesa-ir3-host" "$REPO_ROOT/build/mesa-work-host" \
+         "$REPO_ROOT/build/mesa-ir3-ios-arm64e" "$REPO_ROOT/build/mesa-work-ios-arm64e"
+fi
+
+echo "==> [1/5] Ensuring pure static Mesa ${MESA_REF} ir3 + nir archives..."
+if [ "$SKIP_HOST" = 0 ] && [ ! -f "$REPO_ROOT/build/mesa-ir3-host/lib/liba830_ir3_static.a" ]; then
+  "$REPO_ROOT/scripts/build-mesa-ir3-ios.sh" --target host --mesa-ref "$MESA_REF" --out "$REPO_ROOT/build/mesa-ir3-host"
+fi
+if [ ! -f "$REPO_ROOT/build/mesa-ir3-ios-arm64e/lib/liba830_ir3_static.a" ]; then
+  "$REPO_ROOT/scripts/build-mesa-ir3-ios.sh" --target ios-arm64e --mesa-ref "$MESA_REF" --out "$REPO_ROOT/build/mesa-ir3-ios-arm64e"
+else
+  echo "    Reusing cached build/mesa-ir3-ios-arm64e/lib/liba830_ir3_static.a"
+fi
+
+mkdir -p "$OUT_DIR"
+
+if [ "$SKIP_HOST" = 0 ]; then
+  echo "==> [2/5] Building & running Host Linux Adreno 830v2 static ir3 smoke test..."
+  HOST_CFLAGS="$(tr '\n' ' ' < "$REPO_ROOT/build/mesa-ir3-host/mesa_ir3_cflags.txt")"
+  clang -std=gnu11 -O2 -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare -Wno-missing-field-initializers -Werror \
+    -Icompiler/mesa-ir3 $HOST_CFLAGS \
+    -c compiler/mesa-ir3/a830_ir3_mesa_bridge.c -o "$OUT_DIR/a830_ir3_mesa_bridge_host.o"
+  clang++ -std=c++20 -O2 -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare -Wno-missing-field-initializers -Wno-c99-designator -Wno-reorder-init-list -Wno-gnu-anonymous-struct -Wno-nested-anon-types -Werror \
+    -Imetal/pm4 -Icompiler/pso-baker -Icompiler/mesa-ir3 -Icompiler/air2nir $HOST_CFLAGS \
+    -c compiler/air2nir/a830_air_to_nir.cpp -o "$OUT_DIR/a830_air_to_nir_host.o"
+  clang -std=c11 -O2 -Wall -Wextra -Werror \
+    -Icompiler/mesa-ir3 \
+    -c compiler/mesa-ir3/a830_ir3_smoke_tool.c -o "$OUT_DIR/a830_ir3_smoke_tool_host.o"
+  clang -std=c11 -O2 -Wall -Wextra -Werror \
+    -Icompiler/mesa-ir3 -Icompiler/air2nir \
+    -c compiler/air2nir/a830_air_compile_tool.c -o "$OUT_DIR/a830_air_compile_tool_host.o"
+
+  clang++ -O2 -fuse-ld=lld \
+    "$OUT_DIR/a830_ir3_mesa_bridge_host.o" \
+    "$OUT_DIR/a830_ir3_smoke_tool_host.o" \
+    "$REPO_ROOT/build/mesa-ir3-host/lib/liba830_ir3_static.a" \
+    -lz -lm -lpthread \
+    -o "$OUT_DIR/a830-ir3-smoke-host"
+  clang++ -O2 -fuse-ld=lld \
+    "$OUT_DIR/a830_ir3_mesa_bridge_host.o" \
+    "$OUT_DIR/a830_air_to_nir_host.o" \
+    "$OUT_DIR/a830_air_compile_tool_host.o" \
+    "$REPO_ROOT/build/mesa-ir3-host/lib/liba830_ir3_static.a" \
+    -lz -lm -lpthread \
+    -o "$OUT_DIR/a830-air-compile-host"
+  rm -f "$OUT_DIR"/*_host.o
+
+  "$OUT_DIR/a830-ir3-smoke-host" | tee "$OUT_DIR/a830-smoke-disasm.txt"
+else
+  echo "==> [2/5] Skipping Host Linux build (--skip-host)"
+fi
+
+echo "==> [3/5] Cross-compiling iOS arm64e probes & A830DirectMetal.bundle on Linux..."
+IOS_CFLAGS="$(tr '\n' ' ' < "$REPO_ROOT/build/mesa-ir3-ios-arm64e/mesa_ir3_cflags.txt")"
+IOS_BASE_FLAGS=(-target "arm64e-apple-ios${IOS_MIN_VER}" -isysroot "$IOS_SDK")
+IOS_LINK_FLAGS=("${IOS_BASE_FLAGS[@]}" -fuse-ld=lld "--ld-path=$DARWIN_LLD")
+
+"$IOS_CC" "${IOS_BASE_FLAGS[@]}" \
+  -std=gnu11 -O2 -fPIC -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare -Wno-missing-field-initializers -Werror \
+  -Icompiler/mesa-ir3 $IOS_CFLAGS \
+  -c compiler/mesa-ir3/a830_ir3_mesa_bridge.c -o "$OUT_DIR/a830_ir3_mesa_bridge_ios.o"
+"$IOS_CXX" "${IOS_BASE_FLAGS[@]}" \
+  -std=c++20 -O2 -fPIC -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare -Wno-missing-field-initializers -Wno-c99-designator -Wno-reorder-init-list -Wno-gnu-anonymous-struct -Wno-nested-anon-types -Werror \
+  -Imetal/pm4 -Icompiler/pso-baker -Icompiler/mesa-ir3 -Icompiler/air2nir $IOS_CFLAGS \
+  -c compiler/air2nir/a830_air_to_nir.cpp -o "$OUT_DIR/a830_air_to_nir_ios.o"
+
+# 1) Standalone static ir3 smoke tool (arm64e)
+"$IOS_CC" "${IOS_BASE_FLAGS[@]}" \
+  -std=c11 -O2 -Wall -Wextra -Werror \
+  -Icompiler/mesa-ir3 \
+  -c compiler/mesa-ir3/a830_ir3_smoke_tool.c -o "$OUT_DIR/a830_ir3_smoke_tool_ios.o"
+"$IOS_CXX" "${IOS_LINK_FLAGS[@]}" \
+  "$OUT_DIR/a830_ir3_mesa_bridge_ios.o" \
+  "$OUT_DIR/a830_ir3_smoke_tool_ios.o" \
+  "$REPO_ROOT/build/mesa-ir3-ios-arm64e/lib/liba830_ir3_static.a" \
+  -lz -lm \
+  -o "$OUT_DIR/a830-ir3-smoke-arm64e"
+
+# 2) On-device K90 silicon Compute probe (A830DirectService + static ir3 + A8XX CP_EXEC_CS)
+"$IOS_CXX" "${IOS_BASE_FLAGS[@]}" \
+  -std=c++20 -O2 -Wall -Wextra -Werror \
+  -Iabi -Imetal/pm4 -Imetal/runtime -Icompiler/mesa-ir3 \
+  -c bench/compute_ir3_probe_ios.cpp -o "$OUT_DIR/compute_ir3_probe_ios.o"
+"$IOS_CXX" "${IOS_LINK_FLAGS[@]}" \
+  "$OUT_DIR/a830_ir3_mesa_bridge_ios.o" \
+  "$OUT_DIR/compute_ir3_probe_ios.o" \
+  "$REPO_ROOT/build/mesa-ir3-ios-arm64e/lib/liba830_ir3_static.a" \
+  -framework CoreFoundation -lz -lm \
+  -o "$OUT_DIR/a830-compute-probe-arm64e"
+
+# 3) Native iOS 26 arm64e Metal Plugin Bundle: A830DirectMetal.bundle
+mkdir -p "$OUT_DIR/A830DirectMetal.bundle"
+cp metal/bundle/Info.plist "$OUT_DIR/A830DirectMetal.bundle/Info.plist"
+"$IOS_CXX" "${IOS_BASE_FLAGS[@]}" \
+  -x objective-c++ -fobjc-arc -std=c++20 -O2 -fPIC -Wall -Wextra -Wno-unused-parameter -Werror \
+  -Iabi -Imetal/pm4 -Imetal/runtime -Icompiler/pso-baker -Icompiler/mesa-ir3 -Icompiler/air2nir \
+  -c metal/bundle/A830DirectMetal.mm -o "$OUT_DIR/A830DirectMetal.o"
+"$IOS_CXX" "${IOS_LINK_FLAGS[@]}" \
+  -bundle -fobjc-arc \
+  "$OUT_DIR/A830DirectMetal.o" \
+  "$OUT_DIR/a830_ir3_mesa_bridge_ios.o" \
+  "$OUT_DIR/a830_air_to_nir_ios.o" \
+  "$REPO_ROOT/build/mesa-ir3-ios-arm64e/lib/liba830_ir3_static.a" \
+  -framework Foundation -framework CoreFoundation -framework Metal -framework IOSurface \
+  -lz -lm \
+  -Wl,-U,_OBJC_CLASS_\$__MTLObjectWithLabel -Wl,-U,_OBJC_METACLASS_\$__MTLObjectWithLabel \
+  -Wl,-U,_OBJC_CLASS_\$__MTLDevice -Wl,-U,_OBJC_METACLASS_\$__MTLDevice \
+  -Wl,-U,_OBJC_CLASS_\$__MTLResource -Wl,-U,_OBJC_METACLASS_\$__MTLResource \
+  -Wl,-U,_OBJC_CLASS_\$__MTLCommandQueue -Wl,-U,_OBJC_METACLASS_\$__MTLCommandQueue \
+  -Wl,-U,_OBJC_CLASS_\$__MTLCommandBuffer -Wl,-U,_OBJC_METACLASS_\$__MTLCommandBuffer \
+  -Wl,-U,_OBJC_CLASS_\$__MTLCommandEncoder -Wl,-U,_OBJC_METACLASS_\$__MTLCommandEncoder \
+  -Wl,-U,_OBJC_CLASS_\$__MTLComputePipelineState -Wl,-U,_OBJC_METACLASS_\$__MTLComputePipelineState \
+  -Wl,-U,_OBJC_CLASS_\$__MTLRenderPipelineState -Wl,-U,_OBJC_METACLASS_\$__MTLRenderPipelineState \
+  -Wl,-U,_OBJC_CLASS_\$__MTLSamplerState -Wl,-U,_OBJC_METACLASS_\$__MTLSamplerState \
+  -Wl,-U,_OBJC_CLASS_\$__MTLDepthStencilState -Wl,-U,_OBJC_METACLASS_\$__MTLDepthStencilState \
+  -o "$OUT_DIR/A830DirectMetal.bundle/A830DirectMetal"
+
+# 4) On-device Metal Bundle Verification Probe (arm64e)
+"$IOS_CXX" "${IOS_BASE_FLAGS[@]}" \
+  -x objective-c++ -fobjc-arc -std=c++20 -O2 -Wall -Wextra -Werror \
+  -c bench/metal_bundle_probe_ios.mm -o "$OUT_DIR/metal_bundle_probe_ios.o"
+"$IOS_CXX" "${IOS_LINK_FLAGS[@]}" \
+  -fobjc-arc \
+  "$OUT_DIR/metal_bundle_probe_ios.o" \
+  -framework Foundation -framework Metal \
+  -o "$OUT_DIR/a830-metal-bundle-probe-arm64e"
+
+rm -f "$OUT_DIR"/*.o
+
+echo "==> [4/5] Applying 4 KiB ad-hoc Mach-O code signatures & GPU-002 hard gates..."
+if grep -rnE "@try|@catch|@finally" metal/ bench/*.mm compiler/; then
+  echo "ERROR: Forbidden ObjC exception construct (@try/@catch/@finally) detected!" >&2
+  exit 1
+fi
+
+for BIN in \
+  "$OUT_DIR/a830-ir3-smoke-arm64e" \
+  "$OUT_DIR/a830-compute-probe-arm64e" \
+  "$OUT_DIR/A830DirectMetal.bundle/A830DirectMetal" \
+  "$OUT_DIR/a830-metal-bundle-probe-arm64e"; do
+  if [ "$BIN" = "$OUT_DIR/A830DirectMetal.bundle/A830DirectMetal" ]; then
+    python3 "$SIGN" --cdhash --identifier "com.a830direct.metal" \
+      --info-plist "$OUT_DIR/A830DirectMetal.bundle/Info.plist" "$BIN"
+    python3 "$SIGN" --verify --info-plist "$OUT_DIR/A830DirectMetal.bundle/Info.plist" "$BIN"
+  else
+    python3 "$SIGN" --cdhash --identifier "$(basename "$BIN")" "$BIN"
+    python3 "$SIGN" --verify "$BIN"
+  fi
+  file "$BIN"
+  "$OTOOL" -L "$BIN"
+  if "$OTOOL" -L "$BIN" | grep -iE "llvm|gallium|vulkan|annibaleair"; then
+    echo "ERROR: Forbidden dynamic dependency detected in $BIN!" >&2
+    exit 1
+  fi
+  CTR_HITS="$(llvm-objdump -d "$BIN" 2>/dev/null | grep -i "ctr_el0" || true)"
+  if [ -n "$CTR_HITS" ]; then
+    echo "ERROR: Forbidden EL0 ctr_el0 instruction in $BIN:" >&2
+    echo "$CTR_HITS" >&2
+    exit 1
+  fi
+done
+
+echo "==> [5/5] Summary:"
+ls -lh "$OUT_DIR" "$OUT_DIR/A830DirectMetal.bundle"
+echo "PASS: Full local Linux M2 arm64e build & hard gates (0 forbidden dylibs, 0 @try, CTR_COUNT=0)!"

@@ -12,7 +12,19 @@
 #   5. Gen8 Errata #3: forbid cat4 (rptN) on Gen8 in ir3_supports_rpt()
 #   6. Gen8 Errata #4: cap max_const_{pipeline,frag,geom,compute} to 511 on Gen8
 #   7. Thread-safe atomic GCM init (ir3_nir.c) & loop_depth fmad scalar ALU guard (ir3_compiler_nir.c)
+#   8. Enable real libnir.a (with_gfx_compute) for standalone -Dtools=freedreno without Gallium/Vulkan
 
+diff --git a/meson.build b/meson.build
+--- a/meson.build
++++ b/meson.build
+@@ -1075,6 +1075,7 @@ if with_clc
+ endif
+ 
+ with_gfx_compute = [
++  with_tools.contains('freedreno'),
+   with_any_opengl,
+   with_any_vk,
+   with_clc,
 diff --git a/src/freedreno/ir3/ir3.c b/src/freedreno/ir3/ir3.c
 --- a/src/freedreno/ir3/ir3.c
 +++ b/src/freedreno/ir3/ir3.c

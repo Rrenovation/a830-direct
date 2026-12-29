@@ -1425,6 +1425,10 @@ struct A830RecordedIb {
 
 @end
 
+@interface NSObject (A830PrivateMTLFunction)
+- (NSData *)bitcodeData;
+@end
+
 @implementation A830DirectMetalDevice
 
 + (void)initialize {
@@ -1611,7 +1615,9 @@ struct A830RecordedIb {
         return nil;
     }
 
-    NSData *bc = [computeFunction respondsToSelector:@selector(bitcodeData)] ? [computeFunction bitcodeData] : nil;
+    NSData *bc = [computeFunction respondsToSelector:@selector(bitcodeData)]
+                     ? [static_cast<id>(computeFunction) bitcodeData]
+                     : nil;
     if (!bc || bc.length < 4) {
         if (error) {
             *error = [NSError errorWithDomain:@"A830DirectMetal" code:2

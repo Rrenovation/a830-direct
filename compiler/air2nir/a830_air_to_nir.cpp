@@ -163,7 +163,7 @@ public:
                 const uint32_t slot = std::min<uint32_t>(pb->locationIndex, 31u);
                 outBufMask |= (1u << slot);
                 outMaxBufSlot = std::max<uint32_t>(outMaxBufSlot, slot + 1u);
-                nir_def *loHi = nir_load_const_ir3(&b_, 2, 32, nir_imm_int(&b_, 0), .base = slot * 2u);
+                nir_def *loHi = nir_load_const_ir3(&b_, 2, 32, nir_imm_int(&b_, 0), .base = static_cast<int>(slot * 2u));
                 values_[vid] = nir_pack_64_2x32(&b_, loHi);
             } else if (pb && pb->kind == AirParamKind::ThreadPositionInGrid) {
                 nir_def *wg  = nir_load_workgroup_id(&b_);
@@ -200,7 +200,7 @@ public:
                     const uint32_t slot = std::min<uint32_t>(a, 31u);
                     outBufMask |= (1u << slot);
                     outMaxBufSlot = std::max<uint32_t>(outMaxBufSlot, slot + 1u);
-                    nir_def *loHi = nir_load_const_ir3(&b_, 2, 32, nir_imm_int(&b_, 0), .base = slot * 2u);
+                    nir_def *loHi = nir_load_const_ir3(&b_, 2, 32, nir_imm_int(&b_, 0), .base = static_cast<int>(slot * 2u));
                     values_[vid] = nir_pack_64_2x32(&b_, loHi);
                 } else {
                     values_[vid] = nir_imm_intN_t(&b_, 0, typeScalarBitSize(mod_, argTy));

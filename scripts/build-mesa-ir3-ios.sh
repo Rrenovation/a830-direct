@@ -104,15 +104,64 @@ EXTRA_MESON_ARGS=()
 
 if [ "$TARGET" = "ios-arm64e" ] || [ "$TARGET" = "ios-arm64" ]; then
   ARCH="${TARGET#ios-}"
-  IOS_SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
-  IOS_CC="$(xcrun --sdk iphoneos --find clang)"
-  IOS_CXX="$(xcrun --sdk iphoneos --find clang++)"
-  IOS_AR="$(xcrun --sdk iphoneos --find ar)"
-  IOS_STRIP="$(xcrun --sdk iphoneos --find strip)"
-  echo "[a830-ir3] iPhoneOS SDK: $IOS_SDK (arch=$ARCH min=$IOS_MIN_VER)"
+  HOST_OS="$(uname -s)"
+  if [ "$HOST_OS" = "Darwin" ]; then
+    IOS_SDK="${IOS_SDK:-$(xcrun --sdk iphoneos --show-sdk-path)}"
+    IOS_CC="${IOS_CC:-$(xcrun --sdk iphoneos --find clang)}"
+    IOS_CXX="${IOS_CXX:-$(xcrun --sdk iphoneos --find clang++)}"
+    IOS_AR="${IOS_AR:-$(xcrun --sdk iphoneos --find ar)}"
+    IOS_STRIP="${IOS_STRIP:-$(xcrun --sdk iphoneos --find strip)}"
+    IOS_TRIPLE_FLAGS="'-arch', '${ARCH}', '-isysroot', '${IOS_SDK}', '-mios-version-min=${IOS_MIN_VER}'"
+    IOS_LINK_EXTRA=""
+  else
+    TOOLCHAIN="${UNIXNU_TOOLCHAIN:-/opt/unixnu-linux}"
+    IOS_SDK="${IOS_SDK:-$TOOLCHAIN/SDKs/iPhoneOS.sdk}"
+    IOS_CC="${IOS_CC:-$TOOLCHAIN/llvm/bin/clang}"
+    IOS_CXX="${IOS_CXX:-$TOOLCHAIN/llvm/bin/clang++}"
+    IOS_AR="${IOS_AR:-$(command -v llvm-ar 2>/dev/null || echo "$TOOLCHAIN/CommandLineTools/usr/bin/ar")}"
+    IOS_STRIP="${IOS_STRIP:-$TOOLCHAIN/CommandLineTools/usr/bin/strip}"
+    IOS_LLD="${DARWIN_LLD:-$(command -v ld64.lld-24 2>/dev/null || ([ -x "$TOOLCHAIN/bin/ld64.lld-24" ] && echo "$TOOLCHAIN/bin/ld64.lld-24") || command -v ld64.lld-23 2>/dev/null || command -v ld64.lld 2>/dev/null || true)}"
+    if [ ! -d "$IOS_SDK/System/Library/Frameworks" ]; then
+      echo "ERROR: Missing iPhoneOS SDK at IOS_SDK=$IOS_SDK" >&2
+      exit 1
+    fi
+    if [ -z "$IOS_LLD" ] || [ ! -x "$IOS_LLD" ]; then
+      echo "ERROR: Missing arm64e-capable ld64.lld (install lld-22 or set DARWIN_LLD)" >&2
+      exit 1
+    fi
+    IOS_TRIPLE_FLAGS="'-target', '${ARCH}-apple-ios${IOS_MIN_VER}', '-isysroot', '${IOS_SDK}'"
+    IOS_LINK_EXTRA=", '-fuse-ld=lld', '--ld-path=${IOS_LLD}'"
+
+    # /opt/unixnu-linux/llvm/bin/clang has default triple 'unknown', so Meson's
+    # initial preprocessor probe needs a wrapper that always injects -target.
+    WRAP_CC="$WORK_DIR/ios-${ARCH}-cc"
+    WRAP_CXX="$WORK_DIR/ios-${ARCH}-cxx"
+    cat > "$WRAP_CC" <<WEOF
+#!/bin/sh
+case " \$* " in
+  *" -c "*|*" -S "*|*" -E "*|*" -fsyntax-only "*|*" -M "*|*" -MM "*|*" --version "*|*" -dumpmachine "*|*" -dumpversion "*|*" -print-"*)
+    exec '${IOS_CC}' -target '${ARCH}-apple-ios${IOS_MIN_VER}' -isysroot '${IOS_SDK}' "\$@" ;;
+  *)
+    exec '${IOS_CC}' -target '${ARCH}-apple-ios${IOS_MIN_VER}' -isysroot '${IOS_SDK}' -fuse-ld=lld --ld-path='${IOS_LLD}' "\$@" ;;
+esac
+WEOF
+    cat > "$WRAP_CXX" <<WEOF
+#!/bin/sh
+case " \$* " in
+  *" -c "*|*" -S "*|*" -E "*|*" -fsyntax-only "*|*" -M "*|*" -MM "*|*" --version "*|*" -dumpmachine "*|*" -dumpversion "*|*" -print-"*)
+    exec '${IOS_CXX}' -target '${ARCH}-apple-ios${IOS_MIN_VER}' -isysroot '${IOS_SDK}' "\$@" ;;
+  *)
+    exec '${IOS_CXX}' -target '${ARCH}-apple-ios${IOS_MIN_VER}' -isysroot '${IOS_SDK}' -fuse-ld=lld --ld-path='${IOS_LLD}' "\$@" ;;
+esac
+WEOF
+    chmod +x "$WRAP_CC" "$WRAP_CXX"
+    IOS_CC="$WRAP_CC"
+    IOS_CXX="$WRAP_CXX"
+  fi
+  echo "[a830-ir3] iPhoneOS SDK: $IOS_SDK (host=$HOST_OS arch=$ARCH min=$IOS_MIN_VER)"
 
   # Synthetic zlib.pc pointing strictly at Apple iPhoneOS SDK libz so pkg-config
-  # never leaks Homebrew macOS x86_64/arm64 libraries into the iOS cross-build.
+  # never leaks host libraries into the iOS cross-build.
   PC_DIR="$WORK_DIR/ios-pkgconfig"
   mkdir -p "$PC_DIR"
   cat > "$PC_DIR/zlib.pc" <<EOF
@@ -139,14 +188,14 @@ strip = '${IOS_STRIP}'
 pkgconfig = 'pkg-config'
 
 [built-in options]
-c_args = ['-arch', '${ARCH}', '-isysroot', '${IOS_SDK}', '-mios-version-min=${IOS_MIN_VER}', '-fPIC', '-Wno-deprecated-declarations']
-cpp_args = ['-arch', '${ARCH}', '-isysroot', '${IOS_SDK}', '-mios-version-min=${IOS_MIN_VER}', '-fPIC', '-Wno-deprecated-declarations']
-objc_args = ['-arch', '${ARCH}', '-isysroot', '${IOS_SDK}', '-mios-version-min=${IOS_MIN_VER}', '-fPIC', '-Wno-deprecated-declarations']
-objcpp_args = ['-arch', '${ARCH}', '-isysroot', '${IOS_SDK}', '-mios-version-min=${IOS_MIN_VER}', '-fPIC', '-Wno-deprecated-declarations']
-c_link_args = ['-arch', '${ARCH}', '-isysroot', '${IOS_SDK}', '-mios-version-min=${IOS_MIN_VER}']
-cpp_link_args = ['-arch', '${ARCH}', '-isysroot', '${IOS_SDK}', '-mios-version-min=${IOS_MIN_VER}']
-objc_link_args = ['-arch', '${ARCH}', '-isysroot', '${IOS_SDK}', '-mios-version-min=${IOS_MIN_VER}']
-objcpp_link_args = ['-arch', '${ARCH}', '-isysroot', '${IOS_SDK}', '-mios-version-min=${IOS_MIN_VER}']
+c_args = [${IOS_TRIPLE_FLAGS}, '-fPIC', '-Wno-deprecated-declarations']
+cpp_args = [${IOS_TRIPLE_FLAGS}, '-fPIC', '-Wno-deprecated-declarations']
+objc_args = [${IOS_TRIPLE_FLAGS}, '-fPIC', '-Wno-deprecated-declarations']
+objcpp_args = [${IOS_TRIPLE_FLAGS}, '-fPIC', '-Wno-deprecated-declarations']
+c_link_args = [${IOS_TRIPLE_FLAGS}${IOS_LINK_EXTRA}]
+cpp_link_args = [${IOS_TRIPLE_FLAGS}${IOS_LINK_EXTRA}]
+objc_link_args = [${IOS_TRIPLE_FLAGS}${IOS_LINK_EXTRA}]
+objcpp_link_args = [${IOS_TRIPLE_FLAGS}${IOS_LINK_EXTRA}]
 
 [properties]
 sys_root = '${IOS_SDK}'
@@ -297,8 +346,22 @@ MERGED_LIB="$OUT_DIR/lib/liba830_ir3_static.a"
 if [ "$(uname -s)" = "Darwin" ]; then
   echo "[a830-ir3] merging static archives with xcrun libtool -static -> $MERGED_LIB"
   xcrun libtool -static -o "$MERGED_LIB" "${ABS_LIBS[@]}"
+elif [[ "$TARGET" == ios-* ]] && command -v llvm-ar >/dev/null 2>&1; then
+  echo "[a830-ir3] merging Mach-O static archives with llvm-ar --format=darwin -> $MERGED_LIB"
+  rm -f "$MERGED_LIB"
+  MRI="$WORK_DIR/merge.mri"
+  {
+    echo "CREATE $MERGED_LIB"
+    for lib in "${ABS_LIBS[@]}"; do
+      echo "ADDLIB $lib"
+    done
+    echo "SAVE"
+    echo "END"
+  } > "$MRI"
+  llvm-ar --format=darwin -M < "$MRI"
 else
   echo "[a830-ir3] merging static archives with ar MRI -> $MERGED_LIB"
+  rm -f "$MERGED_LIB"
   MRI="$WORK_DIR/merge.mri"
   {
     echo "CREATE $MERGED_LIB"
@@ -314,7 +377,11 @@ fi
 
 # Strict zero-Gallium / zero-Vulkan / zero-LLVM audit
 echo "[a830-ir3] auditing $MERGED_LIB for forbidden Gallium/Vulkan/LLVM objects..."
-BAD_OBJS="$(ar -t "$MERGED_LIB" | grep -iE "gallium|pipe_context|fd6_|turnip|tu_|vulkan|llvm" || true)"
+AR_LIST_TOOL="ar"
+if [[ "$TARGET" == ios-* ]] && command -v llvm-ar >/dev/null 2>&1; then
+  AR_LIST_TOOL="llvm-ar"
+fi
+BAD_OBJS="$("$AR_LIST_TOOL" -t "$MERGED_LIB" | grep -iE "gallium|pipe_context|fd6_|turnip|tu_|vulkan|llvm" || true)"
 if [ -n "$BAD_OBJS" ]; then
   echo "ERROR: forbidden objects leaked into $MERGED_LIB:" >&2
   echo "$BAD_OBJS" >&2
