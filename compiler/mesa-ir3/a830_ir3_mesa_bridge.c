@@ -91,6 +91,11 @@ uint32_t a830_mesa_ir3_gpu_gen(const A830MesaIr3Context *ctx) {
     return (ctx && ctx->compiler) ? (uint32_t)ctx->compiler->gen : 0u;
 }
 
+const struct nir_shader_compiler_options *
+a830_mesa_ir3_nir_options(const A830MesaIr3Context *ctx) {
+    return (ctx && ctx->compiler) ? &ctx->compiler->nir_options : NULL;
+}
+
 static uint32_t align_up_u32(uint32_t val, uint32_t align) {
     return (val + align - 1u) & ~(align - 1u);
 }

@@ -151,6 +151,12 @@ clang++ -std=c++20 -Wall -Wextra -Werror -fsyntax-only \
   -I"$ROOT/kernel/scanout" \
   -I"$ROOT/bench" \
   "$ROOT/bench/ubwc5_dpu_probe_ios.cpp"
+clang++ -std=c++20 -Wall -Wextra -Werror -fsyntax-only \
+  -I"$ROOT/abi" \
+  -I"$ROOT/metal/pm4" \
+  -I"$ROOT/metal/runtime" \
+  -I"$ROOT/compiler/mesa-ir3" \
+  "$ROOT/bench/compute_ir3_probe_ios.cpp"
 
 echo "==> [14/16] C++20 M2 CPU Recording Microbenchmark (-O3)"
 clang++ -std=c++20 -Wall -Wextra -Werror -O3 \
@@ -163,7 +169,7 @@ clang++ -std=c++20 -Wall -Wextra -Werror -O3 \
   -o "$OUT/draw_overhead_bench"
 "$OUT/draw_overhead_bench"
 
-echo "==> [15/16] XNU iokitcpp C++17 (-fno-exceptions -fno-rtti) Header Compat check"
+echo "==> [15/17] XNU iokitcpp C++17 (-fno-exceptions -fno-rtti) Header Compat check"
 clang++ -std=gnu++17 -fno-exceptions -fno-rtti -Wall -Wextra -Werror -O2 \
   -I"$ROOT/abi" \
   -I"$ROOT/metal/pm4" \
@@ -176,8 +182,17 @@ clang++ -std=gnu++17 -fno-exceptions -fno-rtti -Wall -Wextra -Werror -O2 \
   -o "$OUT/test_xnu_kernel_cpp17_compat"
 "$OUT/test_xnu_kernel_cpp17_compat"
 
+echo "==> [16/17] C++20 M2 Full Zero-libLLVM AIR Bitcode + Gen8 A830v2 PM4 suite (ASan + UBSan)"
+clang++ -std=c++20 -Wall -Wextra -Werror -O2 -fsanitize=address,undefined \
+  -I"$ROOT/metal/pm4" \
+  -I"$ROOT/compiler/pso-baker" \
+  -I"$ROOT/compiler/air2nir" \
+  "$ROOT/tests/test_m2_air_bitcode_and_gen8.cpp" \
+  -o "$OUT/test_m2_air_bitcode_and_gen8"
+"$OUT/test_m2_air_bitcode_and_gen8"
+
 if [[ -d "/root/K90/refs/hackios-xnu-kernel-redmi-k90-annibale/xnu" ]]; then
-  echo "==> [16/16] K90 XNU 4-Patch Dry-Run, Apply, Idempotency & Revert check"
+  echo "==> [17/17] K90 XNU 4-Patch Dry-Run, Apply, Idempotency & Revert check"
   TMP_XNU="$(mktemp -d)"
   trap 'rm -rf "$TMP_XNU"' EXIT
   cp -R /root/K90/refs/hackios-xnu-kernel-redmi-k90-annibale/xnu "$TMP_XNU/xnu"

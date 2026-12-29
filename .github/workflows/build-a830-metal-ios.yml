@@ -99,35 +99,69 @@ jobs:
             echo "Reusing cached build/mesa-ir3-ios-arm64e/lib/liba830_ir3_static.a"
           fi
 
-      - name: Compile & Run Real Adreno 830v2 Static ir3 Smoke Test (Host)
+      - name: Compile & Run Real Adreno 830v2 Static ir3 + Apple AIR->NIR Smoke Tests (Host)
         run: |
           mkdir -p dist-m2-metal
           HOST_CFLAGS="$(tr '\n' ' ' < build/mesa-ir3-host/mesa_ir3_cflags.txt)"
           clang -std=gnu11 -O2 -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare -Wno-missing-field-initializers -Werror \
             -Icompiler/mesa-ir3 $HOST_CFLAGS \
             -c compiler/mesa-ir3/a830_ir3_mesa_bridge.c -o dist-m2-metal/a830_ir3_mesa_bridge_host.o
+          clang++ -std=c++20 -O2 -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare -Wno-missing-field-initializers -Werror \
+            -Imetal/pm4 -Icompiler/pso-baker -Icompiler/mesa-ir3 -Icompiler/air2nir $HOST_CFLAGS \
+            -c compiler/air2nir/a830_air_to_nir.cpp -o dist-m2-metal/a830_air_to_nir_host.o
           clang -std=c11 -O2 -Wall -Wextra -Werror \
             -Icompiler/mesa-ir3 \
             -c compiler/mesa-ir3/a830_ir3_smoke_tool.c -o dist-m2-metal/a830_ir3_smoke_tool_host.o
+          clang -std=c11 -O2 -Wall -Wextra -Werror \
+            -Icompiler/mesa-ir3 -Icompiler/air2nir \
+            -c compiler/air2nir/a830_air_compile_tool.c -o dist-m2-metal/a830_air_compile_tool_host.o
+
           clang++ -O2 \
             dist-m2-metal/a830_ir3_mesa_bridge_host.o \
             dist-m2-metal/a830_ir3_smoke_tool_host.o \
             build/mesa-ir3-host/lib/liba830_ir3_static.a \
             -lz -lm \
             -o dist-m2-metal/a830-ir3-smoke-host
+          clang++ -O2 \
+            dist-m2-metal/a830_ir3_mesa_bridge_host.o \
+            dist-m2-metal/a830_air_to_nir_host.o \
+            dist-m2-metal/a830_air_compile_tool_host.o \
+            build/mesa-ir3-host/lib/liba830_ir3_static.a \
+            -lz -lm \
+            -o dist-m2-metal/a830-air-compile-host
           rm -f dist-m2-metal/*.o
+
           otool -L dist-m2-metal/a830-ir3-smoke-host
           ./dist-m2-metal/a830-ir3-smoke-host | tee dist-m2-metal/a830-smoke-disasm.txt
 
-      - name: Cross-Compile iOS arm64e Static ir3 Smoke Binary
+          # Compile real Apple MSL shader to .air + .metallib and lower with ZERO libLLVM!
+          if xcrun --sdk iphoneos --find metal >/dev/null 2>&1; then
+            xcrun --sdk iphoneos metal -c bench/a830_smoke_kernel.metal -o dist-m2-metal/a830_smoke.air
+            xcrun --sdk iphoneos metallib dist-m2-metal/a830_smoke.air -o dist-m2-metal/a830_smoke.metallib
+            ./dist-m2-metal/a830-air-compile-host dist-m2-metal/a830_smoke.air a830_metal_fma | tee dist-m2-metal/a830-air-disasm.txt
+            ./dist-m2-metal/a830-air-compile-host dist-m2-metal/a830_smoke.metallib a830_metal_fma
+          else
+            echo "NOTE: Apple metal toolchain not preinstalled on runner; skipping .metal -> .air step"
+          fi
+
+      - name: Cross-Compile iOS arm64e Static ir3 Compute Probe & Native A830DirectMetal.bundle
         run: |
           IOS_SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
           IOS_CFLAGS="$(tr '\n' ' ' < build/mesa-ir3-ios-arm64e/mesa_ir3_cflags.txt)"
+
+          # Compile shared C/C++ compiler objects once for iOS arm64e
           xcrun --sdk iphoneos clang \
             -arch arm64e -isysroot "$IOS_SDK" -mios-version-min=17.0 \
-            -std=gnu11 -O2 -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare -Wno-missing-field-initializers -Werror \
+            -std=gnu11 -O2 -fPIC -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare -Wno-missing-field-initializers -Werror \
             -Icompiler/mesa-ir3 $IOS_CFLAGS \
             -c compiler/mesa-ir3/a830_ir3_mesa_bridge.c -o dist-m2-metal/a830_ir3_mesa_bridge_ios.o
+          xcrun --sdk iphoneos clang++ \
+            -arch arm64e -isysroot "$IOS_SDK" -mios-version-min=17.0 \
+            -std=c++20 -O2 -fPIC -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare -Wno-missing-field-initializers -Werror \
+            -Imetal/pm4 -Icompiler/pso-baker -Icompiler/mesa-ir3 -Icompiler/air2nir $IOS_CFLAGS \
+            -c compiler/air2nir/a830_air_to_nir.cpp -o dist-m2-metal/a830_air_to_nir_ios.o
+
+          # 1) Standalone static ir3 smoke tool (arm64e)
           xcrun --sdk iphoneos clang \
             -arch arm64e -isysroot "$IOS_SDK" -mios-version-min=17.0 \
             -std=c11 -O2 -Wall -Wextra -Werror \
@@ -140,16 +174,70 @@ jobs:
             build/mesa-ir3-ios-arm64e/lib/liba830_ir3_static.a \
             -lz -lm \
             -o dist-m2-metal/a830-ir3-smoke-arm64e
-          rm -f dist-m2-metal/*.o
-          codesign -f -s - dist-m2-metal/a830-ir3-smoke-arm64e
-          file dist-m2-metal/a830-ir3-smoke-arm64e
-          otool -L dist-m2-metal/a830-ir3-smoke-arm64e
 
-          # Hard gate: ZERO libLLVM, libgallium, libvulkan, libannibaleair
-          if otool -L dist-m2-metal/a830-ir3-smoke-arm64e | grep -iE "llvm|gallium|vulkan|annibaleair"; then
-            echo "ERROR: Forbidden dynamic dependency detected!" >&2
-            exit 1
-          fi
+          # 2) On-device K90 silicon Compute probe (A830DirectService + static ir3 + A8XX CP_EXEC_CS)
+          xcrun --sdk iphoneos clang++ \
+            -arch arm64e -isysroot "$IOS_SDK" -mios-version-min=17.0 \
+            -std=c++20 -O2 -Wall -Wextra -Werror \
+            -Iabi -Imetal/pm4 -Imetal/runtime -Icompiler/mesa-ir3 \
+            -c bench/compute_ir3_probe_ios.cpp -o dist-m2-metal/compute_ir3_probe_ios.o
+          xcrun --sdk iphoneos clang++ \
+            -arch arm64e -isysroot "$IOS_SDK" -mios-version-min=17.0 \
+            dist-m2-metal/a830_ir3_mesa_bridge_ios.o \
+            dist-m2-metal/compute_ir3_probe_ios.o \
+            build/mesa-ir3-ios-arm64e/lib/liba830_ir3_static.a \
+            -framework CoreFoundation -lz -lm \
+            -o dist-m2-metal/a830-compute-probe-arm64e
+
+          # 3) Native iOS 26 arm64e Metal Plugin Bundle: A830DirectMetal.bundle
+          mkdir -p dist-m2-metal/A830DirectMetal.bundle
+          cp metal/bundle/Info.plist dist-m2-metal/A830DirectMetal.bundle/Info.plist
+          xcrun --sdk iphoneos clang++ \
+            -arch arm64e -isysroot "$IOS_SDK" -mios-version-min=17.0 \
+            -x objective-c++ -fobjc-arc -std=c++20 -O2 -fPIC -Wall -Wextra -Wno-unused-parameter -Werror \
+            -Iabi -Imetal/pm4 -Imetal/runtime -Icompiler/pso-baker -Icompiler/mesa-ir3 -Icompiler/air2nir \
+            -c metal/bundle/A830DirectMetal.mm -o dist-m2-metal/A830DirectMetal.o
+          xcrun --sdk iphoneos clang++ \
+            -arch arm64e -isysroot "$IOS_SDK" -mios-version-min=17.0 \
+            -bundle -fobjc-arc \
+            dist-m2-metal/A830DirectMetal.o \
+            dist-m2-metal/a830_ir3_mesa_bridge_ios.o \
+            dist-m2-metal/a830_air_to_nir_ios.o \
+            build/mesa-ir3-ios-arm64e/lib/liba830_ir3_static.a \
+            -framework Foundation -framework CoreFoundation -framework Metal -framework IOSurface \
+            -lz -lm \
+            -Wl,-U,_OBJC_CLASS_$__MTLObjectWithLabel -Wl,-U,_OBJC_METACLASS_$__MTLObjectWithLabel \
+            -Wl,-U,_OBJC_CLASS_$__MTLDevice -Wl,-U,_OBJC_METACLASS_$__MTLDevice \
+            -Wl,-U,_OBJC_CLASS_$__MTLResource -Wl,-U,_OBJC_METACLASS_$__MTLResource \
+            -Wl,-U,_OBJC_CLASS_$__MTLCommandQueue -Wl,-U,_OBJC_METACLASS_$__MTLCommandQueue \
+            -Wl,-U,_OBJC_CLASS_$__MTLCommandBuffer -Wl,-U,_OBJC_METACLASS_$__MTLCommandBuffer \
+            -Wl,-U,_OBJC_CLASS_$__MTLCommandEncoder -Wl,-U,_OBJC_METACLASS_$__MTLCommandEncoder \
+            -Wl,-U,_OBJC_CLASS_$__MTLComputePipelineState -Wl,-U,_OBJC_METACLASS_$__MTLComputePipelineState \
+            -Wl,-U,_OBJC_CLASS_$__MTLRenderPipelineState -Wl,-U,_OBJC_METACLASS_$__MTLRenderPipelineState \
+            -Wl,-U,_OBJC_CLASS_$__MTLSamplerState -Wl,-U,_OBJC_METACLASS_$__MTLSamplerState \
+            -Wl,-U,_OBJC_CLASS_$__MTLDepthStencilState -Wl,-U,_OBJC_METACLASS_$__MTLDepthStencilState \
+            -o dist-m2-metal/A830DirectMetal.bundle/A830DirectMetal
+
+          # 4) On-device Metal Bundle Verification Probe (arm64e)
+          xcrun --sdk iphoneos clang++ \
+            -arch arm64e -isysroot "$IOS_SDK" -mios-version-min=17.0 \
+            -x objective-c++ -fobjc-arc -std=c++20 -O2 -Wall -Wextra -Werror \
+            bench/metal_bundle_probe_ios.mm \
+            -framework Foundation -framework Metal \
+            -o dist-m2-metal/a830-metal-bundle-probe-arm64e
+
+          rm -f dist-m2-metal/*.o
+
+          for BIN in dist-m2-metal/a830-ir3-smoke-arm64e dist-m2-metal/a830-compute-probe-arm64e dist-m2-metal/A830DirectMetal.bundle/A830DirectMetal dist-m2-metal/a830-metal-bundle-probe-arm64e; do
+            codesign -f -s - "$BIN"
+            file "$BIN"
+            otool -L "$BIN"
+            # Hard gate: ZERO libLLVM, libgallium, libvulkan, libannibaleair
+            if otool -L "$BIN" | grep -iE "llvm|gallium|vulkan|annibaleair"; then
+              echo "ERROR: Forbidden dynamic dependency detected in $BIN!" >&2
+              exit 1
+            fi
+          done
 
       - name: Package & Upload M2 Static ir3 Artifact
         run: |

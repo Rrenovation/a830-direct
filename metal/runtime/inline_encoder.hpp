@@ -24,20 +24,19 @@
 namespace a830::runtime {
 
 // =========================================================================
-// 1. Minimal Gen8 Register Indices Used by Inline Encoders
-//    (Placeholder symbolic Gen8 dword offsets; hardware-validated values
-//     override cleanly without changing encoder structure or ABI.)
+// 1. Real Adreno 830v2 (A8XX / Mesa 26.3.3 a6xx.xml) Register Indices
 // =========================================================================
 namespace reg {
 inline constexpr uint32_t kGrasClViewportXOffset   = 0x8100u; // 6 consecutive floats
 inline constexpr uint32_t kGrasScScreenScissorTl   = 0x8110u; // TL + BR (2 regs)
-inline constexpr uint32_t kGrasScWindowScissorTl   = 0x8120u; // Bin window TL + BR
+inline constexpr uint32_t kGrasScWindowScissorTl   = 0x8235u; // A8XX bin window TL + BR
 inline constexpr uint32_t kRbWindowOffset          = 0x8890u; // Current GMEM bin X/Y
 inline constexpr uint32_t kRbMrt0BufInfo           = 0x8820u; // GMEM / UBWC target info
-inline constexpr uint32_t kRbResolveOperation      = 0x88D0u; // GMEM -> Sysmem/UBWC5 store
-inline constexpr uint32_t kVfdFetchInstrBase       = 0xA000u; // 2 regs (64b IOVA) per slot
-inline constexpr uint32_t kSpFsTexDescBase         = 0xA980u; // 2 regs (64b IOVA) per slot
-inline constexpr uint32_t kSpCsBufDescBase         = 0xA9C0u; // 2 regs (64b IOVA) per slot
+inline constexpr uint32_t kRbResolveOperation      = 0x88e3u; // GMEM -> Sysmem/UBWC5 store
+inline constexpr uint32_t kPcDgenRastCntl          = 0x9812u; // A8XX 32768 dgen tri quirk
+inline constexpr uint32_t kVfdFetchInstrBase       = 0xa090u; // 2 regs (64b IOVA) per slot
+inline constexpr uint32_t kSpFsTexDescBase         = 0xa980u; // 2 regs (64b IOVA) per slot
+inline constexpr uint32_t kSpCsBufDescBase         = 0xa9e8u; // A8XX SP_CS_BINDLESS_BASE[0..7]
 } // namespace reg
 
 // =========================================================================

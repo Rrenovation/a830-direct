@@ -31,9 +31,9 @@ inline constexpr uint32_t kCcuCount            = 6u;
 inline constexpr uint32_t kCcuColorReserve     = kCcuCount * (128u * 1024u); // 768 KiB
 inline constexpr uint32_t kCcuDepthReserve     = kCcuCount * (64u * 1024u);  // 384 KiB
 inline constexpr uint32_t kGmemUsableBytes     = kGmemTotalBytes - kCcuColorReserve - kCcuDepthReserve;
-inline constexpr uint32_t kBinAlignW           = 32u;
+inline constexpr uint32_t kBinAlignW           = 96u; // Adreno 830 3-slice / 6-CCU tile_align_w = 96
 inline constexpr uint32_t kBinAlignH           = 32u;
-inline constexpr uint32_t kMaxBinW             = 2048u;
+inline constexpr uint32_t kMaxBinW             = 2016u; // Multiple of 96 (21 * 96)
 inline constexpr uint32_t kMaxBinH             = 2048u;
 inline constexpr uint32_t kUbwc5Version        = 5u;
 inline constexpr uint32_t kUbwc5MinAccessLen   = 32u;
@@ -117,13 +117,14 @@ enum DrawStateEnable : uint32_t {
     kDsEnableAll     = kDsEnableBinning | kDsEnableGmem | kDsEnableSysmem,
 };
 
-// Render pass marker modes for CP_SET_MARKER
+// Render pass marker modes for CP_SET_MARKER (verified against Mesa 26.3.3 adreno_pm4.xml a6xx_marker)
 enum RenderMarker : uint32_t {
-    kMarkerDirectRender = 0x0u, // Sysmem
-    kMarkerBinning      = 0x1u, // Visibility binning pass
-    kMarkerGmemRender   = 0x2u, // GMEM tile pass
-    kMarkerResolve      = 0x3u, // GMEM -> Sysmem store/resolve
-    kMarkerCompute      = 0x7u, // Compute pass
+    kMarkerDirectRender = 0x1u, // RM6_DIRECT_RENDER
+    kMarkerBinning      = 0x2u, // RM6_BIN_VISIBILITY
+    kMarkerGmemRender   = 0x4u, // RM6_BIN_RENDER_START
+    kMarkerResolve      = 0x6u, // RM6_BIN_RESOLVE
+    kMarkerCompute      = 0x8u, // RM6_COMPUTE
+    kMarkerBlit2d       = 0xCu, // RM6_BLIT2DSCALE
 };
 
 // Primitive topologies for CP_DRAW_INDX_OFFSET
@@ -357,7 +358,7 @@ struct GmemBinPlan {
 };
 
 inline constexpr uint32_t alignUp32(uint32_t v, uint32_t a) {
-    return (v + a - 1u) & ~(a - 1u);
+    return a ? (((v + a - 1u) / a) * a) : v;
 }
 
 inline GmemBinPlan planA830GmemBins(const GmemPassDesc &desc) {
