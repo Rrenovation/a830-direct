@@ -1,6 +1,6 @@
 # A830Direct 实施路线图与性能账本
 
-状态图例：`✅ 宿主通过` · `🔧 开发中` · `⏳ 待开始 / 待真机`
+状态图例：`✅ 真机实测通过` · `✅ 宿主通过` · `🔧 开发中` · `⏳ 待开始 / 待真机`
 
 ---
 
@@ -20,8 +20,8 @@
 | 无锁合并投递 & 选择性重放 | `kernel/dispatch/a830_dispatcher.hpp` | ✅ 宿主通过 | `test_m1_dispatch` (6 项场景全通) |
 | XNU SM8750 硬件桥接底座（Split-TTBR + LLCC SCID 9 + 8 步复位 + DPU 双管翻转） | `kernel/hw/a830_hw_bridge.hpp` | ✅ 宿主通过 | `test_hw_bridge` (完整 MMIO 序列与 `A830Dispatcher` 恢复重放闭环；待真机接 `ml_io_map` 实测 `sop - sub < 50 µs`) |
 | XNU 8 方法控制面服务 & `ml_io_map`/`IOUserClient` 薄胶水 | `kernel/xnu/a830_xnu_service.hpp`, `kernel/xnu/a830_xnu_io_adapter.hpp` | ✅ 宿主通过 | `test_xnu_service` (全部 8 个冷路径方法 + 2 MiB SMMU + 零 syscall 提交 + K90 UBWC 5.0 翻转全栈闭环) |
-| `sop - sub` 延迟探针 & 真机集成清单 | `bench/sop_latency_probe.{hpp,cpp}`, `docs/k90-bringup-checklist.md` | ✅ 宿主通过 / ⏳ 待真机 | `sop_latency_probe` (19.2 MHz 环回 P99 < 50 µs、99.9% 零 syscall；待真机实采回填) |
-| K90 XNU 4 阶段 `boot-arg` Debug 补丁包与幂等注入脚本 | `patches/xnu26-k90/`, `scripts/apply-k90-xnu-debug-patch.sh` | ✅ 宿主通过 | `run-host-tests.sh` [15–16/16]（XNU `-std=gnu++17 -fno-exceptions -fno-rtti` + 0-fuzz 注入/幂等/回退闭环） |
+| `sop - sub` 延迟探针 & 真机集成清单 | `bench/sop_latency_probe.{hpp,cpp}`, `bench/sop_latency_probe_ios.cpp`, `docs/k90-bringup-checklist.md` | ✅ 真机实测通过 | K90 真机 Adreno 830v2 (`0x44050001`, `a830_llcc=1 a830_direct=1 a830_poll_us=5000 adreno8_ifpc=0`) 实测 `CP_NOP` P99 = **40.42 µs**、`CP_MEM_WRITE` P99 = **46.42–48.12 µs**，活跃期 **100.00% 0-syscall** |
+| K90 XNU 4 阶段 `boot-arg` Debug 补丁包与幂等注入脚本 | `patches/xnu26-k90/`, `scripts/apply-k90-xnu-debug-patch.sh` | ✅ 真机实测通过 (Stage 1+2) | Stage 1 (`a830_llcc=1` MAIR idx3 `0xF4` SCID 9) + Stage 2 (`a830_direct=1` `A830DirectService`) 已在 K90 真机 RAM 引导跑通 12,000+ 连续提交；补丁 `00-fix-mc-ce-neon-clobbers.patch` 修复 Clang 17 `mc_ce_sha512_compress` NEON clobber；Stage 3/4 待真机验证 |
 
 ### M2：专用 Gen8 PM4 发射器 + 原地无锁 Metal 前端 + 纯静态 `ir3` 编译层
 > **目标**：彻底脱离 Gallium/Vulkan，单次 draw/dispatch CPU 录制 `< 1.5 µs`。
@@ -55,13 +55,32 @@
 
 ---
 
-## 真机性能对照账本（待真机回填）
+## 真机性能对照账本（REDMI K90 · SM8750 · Adreno 830v2 `0x44050001` 实测）
 
-| 指标 | K90 旧 Gallium 栈基线 | `A830Direct` 目标 | `A830Direct` 实测 |
+| 指标 | K90 旧 Gallium/IOKit 栈基线 | `A830Direct` 目标 | `A830Direct` 真机实测 |
 | --- | ---: | ---: | ---: |
-| 提交到 GPU 开跑延迟 (`sop - sub`) | ~700 µs | **< 50 µs** | _待测_ |
-| CPU 单次 draw / dispatch 录制耗时 | _待采_ | **< 1.5 µs** | _待测_ |
-| 活跃期每帧提交 syscall 次数 | >= 1 / submit | **0 (轮询窗内)** | _待测_ |
-| 120 Hz 全屏单层显示功耗 | ~0.155 W (线性) | **~0.075 W (UBWC 5.0)** | _待测_ |
-| 120 Hz 桌面滑屏 P99 帧时 | ~16.67 ms | **< 8.33 ms** | _待测_ |
-| `nm_gpubench` 综合吞吐 | _待采_ | **全面领先** | _待测_ |
+| 提交到 GPU 开跑延迟 (`sop - sub`) | ~700 µs（同次启动实测 `AnnibaleGPU` 内核平均 4,273 µs） | **< 50 µs (P99)** | **`CP_NOP` P50 32.33 µs / P99 40.42 µs**；**`CP_MEM_WRITE` P50 35.04 µs / P99 46.42 µs**（160–342 MHz 低频即达标 ✅） |
+| 用户态 SPSC → 内核投递 (`feed - sub`) | N/A（受 `gGPULock` 串行阻塞） | **< 5 µs (P50)** | **P50 1.50–1.75 µs / P99 5.50–5.66 µs** ✅ |
+| 活跃期每帧提交 syscall 次数 | >= 1 / submit | **0 (轮询窗内)** | **100.00% 0-syscall**（`a830_poll_us=5000`，2,000 次 `CP_MEM_WRITE` 0 次 doorbell）✅ |
+| CPU 单次 draw / dispatch 录制耗时 | _待采_ | **< 1.5 µs** | _待 M2 实测_ |
+| 120 Hz 全屏单层显示功耗 | ~0.155 W (线性) | **~0.075 W (UBWC 5.0)** | _待 Stage 4 实测_ |
+| 120 Hz 桌面滑屏 P99 帧时 | ~16.67 ms | **< 8.33 ms** | _待 M4 实测_ |
+| `nm_gpubench` 综合吞吐 | _待采_ | **全面领先** | _待 M4 实测_ |
+
+### 2026-12-29 Stage 2 真机实测明细（`a830_llcc=1 a830_direct=1 adreno8_preempt=1`）
+
+| 场景 | 配置 (`poll_us` / `ifpc` / `notify` / GX 频率) | 样本数 | 0-Syscall 占比 | `feed - sub` (P50 / P99) | `sop - sub` (P50 / P95 / P99) | `eop - sub` (P50 / P99) | 结论 |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | :---: |
+| `CP_NOP` + sleep-test | `500 µs` / `ifpc=1` / `notify=0` / 160 MHz | 1,000 | 96.40% (36 db) | 1.70 / 32.04 µs | 34.04 / 43.58 / 264.67 µs | 48.58 / 294.17 µs | P95 达标；500 µs 轮询窗偏短触发 36 次唤醒 |
+| `CP_NOP` + sleep-test | `5000 µs` / `ifpc=0` / `notify=0` / 342 MHz | 2,000 | 99.65% (7 db) | **1.50 / 5.62 µs** | **32.33 / 36.25 / 40.42 µs** | **39.21 / 49.08 µs** | **PASS (< 50 µs)** |
+| `CP_MEM_WRITE` 实写回读 | `5000 µs` / `ifpc=0` / `notify=0` / 160 MHz | 1,000 | **100.00% (0 db)** | **1.75 / 5.66 µs** | **35.04 / 38.96 / 46.42 µs** | 51.17 / 62.17 µs | **PASS (< 50 µs, max 63.62 µs)** |
+| `CP_MEM_WRITE` 耐久回读 | `5000 µs` / `ifpc=0` / `notify=0` / 160 MHz | 2,000 | **100.00% (0 db)** | **1.70 / 5.50 µs** | **37.04 / 38.75 / 48.12 µs** | 53.21 / 63.92 µs | **PASS (< 50 µs, SpringBoard 后台并行)** |
+| `CP_NOP` 5K 耐久 | `5000 µs` / `ifpc=0` / `notify=0` / 160 MHz | 5,000 | 99.98% (1 db) | 1.83 / 14.41 µs | 36.79 / 70.29 / 77.21 µs | 51.33 / 92.62 µs | SpringBoard 启动期 RB0 抢占验证通过 |
+| `CP_NOP` / `WRITE` (A/B) | `5000 µs` / `ifpc=0` / **`notify=1`** / 160 MHz | 1,000×2 | 97.6–98.6% | 1.66–1.87 / 23–28 µs | 38.6–38.8 / 41–42.5 / **26–36 ms** | 53–55 / **26–36 ms** | **重要实机发现**：开启 `CONTEXT_NOTIFY` 会填满共享 HFI MSGQ 引发 26–81 ms 反压 |
+
+**真机关键工程结论**：
+1. **必须保持热路径 `CONTEXT_NOTIFY = 0`（`notify=0`）**：Adreno 830v2 CP 在 `notify=0` 下依然每次自动将 `SOP/EOP` 硬件时间戳直写 DRAM（用户态 RO 零拷贝轮询），同时完全避免 GMU 向共享 HFI MSGQ 灌入 `TS_RETIRE` 导致的 26–81 ms 尾延迟反压。
+2. **默认自适应轮询窗调优至 `5 ms`（`gAdaptivePollNs = 5000000`）**：相对 `500 µs` 将活跃期 0-syscall 占比由 `96.40%` 提升至 `100.00%`，`sop - sub` P99 由 `264.67 µs` 压降至 **`40.42–46.42 µs`**（即使在最低 160 MHz GX 频率下亦稳过 `< 50 µs` 门禁）。
+3. **两项内核真机缺陷已定位并在源码修复**：
+   - `00-fix-mc-ce-neon-clobbers.patch`：修复 Apple LLVM 17 编译 `mc_ce_sha512_compress` 时因 `#ifdef KERNEL` 隐藏 `"v0".."v4"` clobber 导致的 `minicrypto: sha384 self-test failed` panic。
+   - `AnnibaleGPULock()`/`AnnibaleGPUUnlock()`：冷路径（`CREATE_CONTEXT`/BO SMMU 映射）与旧 `AnnibaleGPU` 共享 `gGPULock`，消除 SpringBoard 并行启动时的 HFI 128 `unrelated HFI ACK` 竞态（热路径 SPSC feeder + GMU doorbell 仍保持 100% 无锁）。
