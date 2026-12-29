@@ -470,4 +470,90 @@ inline void emitA830A2dSolidColor(pm4::Pm4Writer &w,
     w.emitWaitForIdle();
 }
 
+// Silicon-verified REDMI K90 Stage 4 Adreno 830v2 A2D Linear -> UBWC 5.0 hardware
+// compressor (49,856 / 49,856 tiles proven on SM8750 DPU 12.0 dual-VIG x=603, 0 errors).
+inline bool emitA830A2dLinearToUbwc5(pm4::Pm4Writer &w,
+                                     uint64_t srcLinearIova,
+                                     uint32_t srcLinearPitch,
+                                     uint64_t dstUbwcBaseIova,
+                                     const pm4::Ubwc5Layout &lay,
+                                     uint32_t width,
+                                     uint32_t height) {
+    if (!lay.valid || srcLinearIova == 0ULL || dstUbwcBaseIova == 0ULL ||
+        width == 0u || height == 0u || srcLinearPitch == 0u) {
+        return false;
+    }
+    if (!w.reserve(64u)) return false;
+
+    // 1. Force BR pipe + SYSMEM CCU (6 CCUs * 128 KiB = 0xC0<<12) + invalidate CCU color
+    w.emitRaw(pm4::pkt7Header(0x17u /* CP_THREAD_CONTROL */, 1u));
+    w.emitRaw(1u /* BR */ | (1u << 27) /* CONCURRENT_BIN_DISABLE */);
+    w.emitWaitForIdle();
+    w.emitReg(0x88e5u /* RB_CCU_CACHE_CNTL */, (0xC0u << 16));
+    w.emitRaw(pm4::pkt7Header(pm4::kCpEventWrite7, 1u));
+    w.emitRaw(static_cast<uint32_t>(kA8EvCcuInvColor));
+    w.emitWaitForIdle();
+
+    // 2. Zero window offsets across RB / SP / TPL1
+    w.emitReg(0x8890u /* RB_WINDOW_OFFSET */, 0u);
+    w.emitReg(0xab07u /* SP_WINDOW_OFFSET */, 0u);
+    w.emitReg(0xb307u /* TPL1_WINDOW_OFFSET */, 0u);
+    w.emitReg(0xb2d1u /* TPL1_A2D_WINDOW_OFFSET */, 0u);
+
+    // 3. Configure A2D control (FMT6_8_8_8_8_UNORM = 0x30, mask = 0xF)
+    const uint32_t bltCntl = (0x30u << 8) | (0xFu << 20);
+    const uint32_t rbBlit[2] = { bltCntl, 0u };
+    w.emitRegs(0x8c00u /* RB_A2D_BLT_CNTL + PIXEL_CNTL */, rbBlit, 2u);
+    w.emitReg(0x8500u /* GRAS_A2D_BLT_CNTL */, bltCntl);
+    w.emitReg(0xb2d2u /* TPL1_A2D_BLT_CNTL */, (1u << 29)); // TEX_2D
+    w.emitReg(0xa9bfu /* SP_A2D_OUTPUT_INFO */, (0x30u << 3) | (0xFu << 12));
+
+    // 4. Source: Linear BGRA8
+    const uint32_t srcRegs[5] = {
+        0x30u | (0u << 8) | (0u << 10) | (1u << 20) | (1u << 22),
+        (width & 0x7FFFu) | ((height & 0x7FFFu) << 15),
+        static_cast<uint32_t>(srcLinearIova & 0xFFFFFFFFULL),
+        static_cast<uint32_t>(srcLinearIova >> 32),
+        srcLinearPitch << 3,
+    };
+    w.emitRegs(0xb2c0u /* TPL1_A2D_SRC_TEXTURE_INFO..PITCH */, srcRegs, 5u);
+
+    // 5. Destination: UBWC 5.0 BGRA8 (TILE6_3 + FLAGS=1)
+    const uint64_t dstPixIova  = dstUbwcBaseIova + lay.pixelOffset;
+    const uint64_t dstFlagIova = dstUbwcBaseIova + lay.metaOffset;
+    const uint32_t dstRegs[4] = {
+        0x30u | (3u << 8) | (0u << 10) | (1u << 12),
+        static_cast<uint32_t>(dstPixIova & 0xFFFFFFFFULL),
+        static_cast<uint32_t>(dstPixIova >> 32),
+        lay.pixelStride >> 6,
+    };
+    w.emitRegs(0x8c17u /* RB_A2D_DEST_BUFFER_INFO..PITCH */, dstRegs, 4u);
+
+    const uint32_t flagRegs[3] = {
+        static_cast<uint32_t>(dstFlagIova & 0xFFFFFFFFULL),
+        static_cast<uint32_t>(dstFlagIova >> 32),
+        (lay.metaStride >> 6) | ((lay.metaSize >> 7) << 11),
+    };
+    w.emitRegs(0x8c20u /* RB_A2D_DEST_FLAG_BUFFER_BASE..PITCH */, flagRegs, 3u);
+
+    // 6. Coordinates
+    const uint32_t coords[6] = {
+        0u, (width - 1u) << 8,
+        0u, (height - 1u) << 8,
+        0u, ((width - 1u) & 0x3FFFu) | (((height - 1u) & 0x3FFFu) << 16),
+    };
+    w.emitRegs(0x8501u /* GRAS_A2D_SRC_XMIN..DEST_BR */, coords, 6u);
+
+    // 7. Execute CP_BLIT(BLIT_OP_SCALE=3) + flush CCU & clean UCHE to DRAM/LLCC
+    w.emitRaw(pm4::pkt7Header(pm4::kCpBlit, 1u));
+    w.emitRaw(3u);
+    w.emitRaw(pm4::pkt7Header(pm4::kCpEventWrite7, 1u));
+    w.emitRaw(static_cast<uint32_t>(kA8EvCcuFlushColor));
+    w.emitRaw(pm4::pkt7Header(pm4::kCpEventWrite7, 1u));
+    w.emitRaw(static_cast<uint32_t>(kA8EvCacheClean));
+    w.emitRaw(pm4::pkt7Header(0x12u /* CP_WAIT_MEM_WRITES */, 0u));
+    w.emitWaitForIdle();
+    return !w.overflowed();
+}
+
 } // namespace a830::gen8

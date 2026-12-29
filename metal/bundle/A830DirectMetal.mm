@@ -34,6 +34,7 @@
 #include "air_to_nir/air_to_nir_cabi.h"
 #include "air_to_nir/air_cache_cabi.h"
 #include "air_to_nir_gen8_errata.h"
+#include "a830_pm4_batch_builder.hpp"
 
 #include <atomic>
 #include <cstdint>
@@ -298,6 +299,9 @@ uint32_t pixelFormatBytesPerPixel(MTLPixelFormat fmt) {
     NSUInteger                    _bytesPerRow;
     IOSurfaceRef                  _iosurface;
     NSUInteger                    _iosurfacePlane;
+    uint16_t                      _nmPixelFormat;
+    uint64_t                      _plane1Offset;
+    uint32_t                      _plane1BytesPerRow;
     BOOL                          _isUbwc5;
     a830::pm4::Ubwc5Layout        _ubwcLayout;
 }
@@ -308,14 +312,17 @@ uint32_t pixelFormatBytesPerPixel(MTLPixelFormat fmt) {
                      iosurface:(IOSurfaceRef)surface
                          plane:(NSUInteger)plane;
 - (BOOL)a830BindUbwc5Scanout;
+- (BOOL)a830PackTextureDescriptor:(uint32_t[16])outDwords;
 @end
 
 // =========================================================================
-// 6. Sampler & DepthStencil Lightweight States
+// 6. Sampler & DepthStencil Hardware States (Gen8 pm4-a830)
 // =========================================================================
 @interface A830DirectMetalSampler : _MTLSamplerState {
 @public
     __weak A830DirectMetalDevice *_device;
+    NmA830SamplerDescParams       _params;
+    uint32_t                      _hwDesc[16];
 }
 @end
 
@@ -323,6 +330,7 @@ uint32_t pixelFormatBytesPerPixel(MTLPixelFormat fmt) {
 @public
     __weak A830DirectMetalDevice *_device;
     BOOL                          _writesDepth;
+    NmDepthStencilPayload         _payload;
 }
 @end
 
@@ -356,6 +364,19 @@ uint32_t pixelFormatBytesPerPixel(MTLPixelFormat fmt) {
 }
 @end
 
+struct A830VfdBindingSpec {
+    uint32_t metalBufferIndex = 0u;
+    uint32_t stride           = 0u;
+    uint32_t stepFunction     = 0u; // 0 = per-vertex, 1 = per-instance
+};
+
+struct A830VfdAttrSpec {
+    uint32_t bindingSlot  = 0u; // index into _vfdBindings
+    uint32_t offset       = 0u;
+    uint32_t nmFormat     = 0u;
+    uint32_t dstRegid     = 0xFCu;
+};
+
 @interface A830DirectMetalRenderPipeline : _MTLRenderPipelineState {
 @public
     __weak A830DirectMetalDevice *_device;
@@ -365,9 +386,29 @@ uint32_t pixelFormatBytesPerPixel(MTLPixelFormat fmt) {
     A830BoAllocation              _fsBo;
     A830BoAllocation              _pm4Bo;
     a830::pm4::PrebakedPsoHeader  _psoHeader;
+    a830::pm4::NmRenderPipelineBundle _pipeBundle;
     NmAirVsFsLinkage              _linkage;
+    std::vector<NmAirBinding>     _vsBindings;
+    std::vector<NmAirBinding>     _fsBindings;
+    std::vector<NmAirInlineSamplerInfo> _vsInlineSamplers;
+    std::vector<NmAirInlineSamplerInfo> _fsInlineSamplers;
+    std::vector<A830VfdBindingSpec>     _vfdBindings;
+    std::vector<A830VfdAttrSpec>        _vfdAttrs;
+    std::vector<uint32_t>         _vsImmWords;
+    uint32_t                      _vsImmOffsetVec4;
+    int32_t                       _vsConstsUboIdx;
+    uint32_t                      _vsConstDataOffset;
+    uint32_t                      _vsConstDataSize;
+    std::vector<uint32_t>         _fsImmWords;
+    uint32_t                      _fsImmOffsetVec4;
+    int32_t                       _fsConstsUboIdx;
+    uint32_t                      _fsConstDataOffset;
+    uint32_t                      _fsConstDataSize;
+    uint32_t                      _vsMaxDescSlot;
+    uint32_t                      _fsMaxDescSlot;
     uint32_t                      _vsIr3Bytes;
     uint32_t                      _fsIr3Bytes;
+    BOOL                          _hasRealShaders;
     BOOL                          _vsCacheHit;
     BOOL                          _fsCacheHit;
 }
@@ -450,6 +491,8 @@ struct A830RecordedIb {
     A830DirectMetalComputePipeline *_pipeline;
     a830::runtime::IbSlice          _ibSlice;
     a830::pm4::Pm4Writer            _writer;
+    uint64_t                        _bufferBaseIovas[32];
+    uint64_t                        _bufferBaseSizes[32];
     uint64_t                        _bufferIovas[32];
     uint64_t                        _bufferSizes[32];
     uint32_t                        _boundBufMask;
@@ -470,17 +513,41 @@ struct A830RecordedIb {
     BOOL                          _ended;
 }
 - (instancetype)initWithA830CommandBuffer:(A830DirectMetalCommandBuffer *)cmdBuf;
+- (BOOL)a830CompressLinearTexture:(id<MTLTexture>)src toUbwc5Texture:(id<MTLTexture>)dst;
 @end
 
 // =========================================================================
-// 12. A830DirectMetalRenderEncoder (InlineRenderEncoder + GMEM 12 MiB)
+// 12. A830DirectMetalRenderEncoder (Pure C++20 pm4-a830 3D/GMEM/SYSMEM/YCbCr)
 // =========================================================================
 @interface A830DirectMetalRenderEncoder : _MTLCommandEncoder {
 @public
-    A830DirectMetalCommandBuffer     *_cmdBuf;
-    a830::runtime::InlineRenderEncoder _enc;
-    a830::runtime::IbSlice             _ib1;
-    a830::runtime::IbSlice             _ib2;
+    A830DirectMetalCommandBuffer      *_cmdBuf;
+    A830DirectMetalRenderPipeline     *_pipeline;
+    a830::pm4::A830Pm4BatchBuilder     _batch;
+    uint32_t                           _rtWidth;
+    uint32_t                           _rtHeight;
+    NmViewportScissorPayload           _vpScissor;
+    BOOL                               _vpDirty;
+    BOOL                               _pipeBound;
+    BOOL                               _hasDraws;
+    uint32_t                           _cullMode;
+    BOOL                               _frontCw;
+    NmDepthStencilPayload              _dsPayload;
+    BOOL                               _hasDsState;
+    uint32_t                           _stencilRefFront;
+    uint32_t                           _stencilRefBack;
+    uint64_t                           _vsBufBaseIovas[32];
+    uint64_t                           _vsBufBaseSizes[32];
+    uint64_t                           _vsBufIovas[32];
+    uint64_t                           _vsBufSizes[32];
+    uint64_t                           _fsBufBaseIovas[32];
+    uint64_t                           _fsBufBaseSizes[32];
+    uint64_t                           _fsBufIovas[32];
+    uint64_t                           _fsBufSizes[32];
+    A830DirectMetalTexture            *_vsTextures[32];
+    A830DirectMetalTexture            *_fsTextures[32];
+    A830DirectMetalSampler            *_vsSamplers[16];
+    A830DirectMetalSampler            *_fsSamplers[16];
     BOOL                               _ended;
 }
 - (instancetype)initWithA830CommandBuffer:(A830DirectMetalCommandBuffer *)cmdBuf
@@ -644,8 +711,16 @@ struct A830RecordedIb {
 
     const uint32_t bpp = pixelFormatBytesPerPixel(_pixelFormat);
     _bytesPerRow = ((_width * bpp) + 255u) & ~255u;
+    _nmPixelFormat = a830::pm4::mtlPixelFormatToNm(static_cast<uint32_t>(_pixelFormat));
+    _plane1Offset = 0ULL;
+    _plane1BytesPerRow = 0u;
 
+    // Allocate native SM8750 UBWC 5.0 layout for GPU-private BGRA8 render targets
+    // (shared RTs stay linear so CPU getBytes:/replaceRegion: works directly, and can be
+    // hardware-compressed to UBWC 5.0 via A2D for DPU 12.0 scanout).
+    const MTLStorageMode sm = static_cast<MTLStorageMode>((_options >> 4) & 0xF);
     const BOOL canUbwc = (!surface) &&
+                         (sm == MTLStorageModePrivate) &&
                          (_textureType == MTLTextureType2D) &&
                          (_sampleCount == 1) &&
                          (_mipmapLevelCount == 1) &&
@@ -655,7 +730,27 @@ struct A830RecordedIb {
 
     if (surface) {
         CFRetain(surface);
-        _bytesPerRow = IOSurfaceGetBytesPerRowOfPlane(surface, plane);
+        const size_t planeCount = IOSurfaceGetPlaneCount(surface);
+        const uint32_t fourcc = IOSurfaceGetPixelFormat(surface);
+        if (planeCount == 2u && (fourcc == 0x34323076u /* '420v' */ ||
+                                 fourcc == 0x34323066u /* '420f' */ ||
+                                 fourcc == 0x78343230u /* 'x420' */ ||
+                                 fourcc == 0x70303130u /* 'p010' */) &&
+            plane == 0u &&
+            (static_cast<uint32_t>(_pixelFormat) >= 500u || _pixelFormat == MTLPixelFormatBGRA8Unorm)) {
+            _nmPixelFormat = (fourcc == 0x34323066u) ? NM_FMT_YCBCR_420F :
+                             (fourcc == 0x34323076u) ? NM_FMT_YCBCR_420V : NM_FMT_YCBCR_P010;
+            _bytesPerRow       = IOSurfaceGetBytesPerRowOfPlane(surface, 0);
+            _plane1BytesPerRow = static_cast<uint32_t>(IOSurfaceGetBytesPerRowOfPlane(surface, 1));
+            IOSurfaceLock(surface, kIOSurfaceLockReadOnly, nullptr);
+            const auto p0 = reinterpret_cast<uintptr_t>(IOSurfaceGetBaseAddressOfPlane(surface, 0));
+            const auto p1 = reinterpret_cast<uintptr_t>(IOSurfaceGetBaseAddressOfPlane(surface, 1));
+            if (p1 > p0) _plane1Offset = static_cast<uint64_t>(p1 - p0);
+            IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, nullptr);
+        } else {
+            _bytesPerRow = IOSurfaceGetBytesPerRowOfPlane(surface, plane);
+            if (_bytesPerRow == 0) _bytesPerRow = IOSurfaceGetBytesPerRow(surface);
+        }
         if (!a830ImportIOSurfaceBo(conn, ctxHandle, surface, 0u, _bo)) {
             CFRelease(surface);
             _iosurface = nullptr;
@@ -679,6 +774,26 @@ struct A830RecordedIb {
 
     if (dev) dev->_allocatedBytes.fetch_add(_bo.sizeBytes, std::memory_order_relaxed);
     return self;
+}
+
+- (BOOL)a830PackTextureDescriptor:(uint32_t[16])outDwords {
+    if (!outDwords || _bo.iova == 0ULL) return NO;
+    NmA830TextureDescParams tp{};
+    tp.gpu_va              = _bo.iova;
+    tp.plane1_gpu_va       = (_plane1Offset != 0ULL) ? (_bo.iova + _plane1Offset) : 0ULL;
+    tp.width               = static_cast<uint32_t>(_width);
+    tp.height              = static_cast<uint32_t>(_height);
+    tp.depth_or_layers     = static_cast<uint32_t>((_textureType == MTLTextureType3D) ? _depth : _arrayLength);
+    tp.stride_bytes        = static_cast<uint32_t>(_bytesPerRow);
+    tp.plane1_stride_bytes = _plane1BytesPerRow;
+    tp.mip_levels          = static_cast<uint32_t>(_mipmapLevelCount);
+    tp.sample_count        = static_cast<uint32_t>(_sampleCount);
+    tp.pixel_format        = _nmPixelFormat;
+    tp.layout              = NM_LAYOUT_LINEAR;
+    tp.tex_type            = (_textureType == MTLTextureType1D || _textureType == MTLTextureType1DArray) ? 0u :
+                             (_textureType == MTLTextureTypeCube || _textureType == MTLTextureTypeCubeArray) ? 2u :
+                             (_textureType == MTLTextureType3D) ? 3u : 1u;
+    return (nm_a830_pack_texture_descriptor(&tp, outDwords) == NM_EMIT_OK) ? YES : NO;
 }
 
 - (void)dealloc {
@@ -1204,6 +1319,8 @@ struct A830RecordedIb {
     _cmdBuf = cmdBuf;
     _ibSlice = [cmdBuf->_queue allocIbSlice:1024u];
     _writer.reset(_ibSlice.cpuPtr, _ibSlice.capacityDwords);
+    std::memset(_bufferBaseIovas, 0, sizeof(_bufferBaseIovas));
+    std::memset(_bufferBaseSizes, 0, sizeof(_bufferBaseSizes));
     std::memset(_bufferIovas, 0, sizeof(_bufferIovas));
     std::memset(_bufferSizes, 0, sizeof(_bufferSizes));
     _boundBufMask = 0u;
@@ -1224,14 +1341,18 @@ struct A830RecordedIb {
 - (void)setBuffer:(id<MTLBuffer>)buffer offset:(NSUInteger)offset atIndex:(NSUInteger)index {
     if (_ended || index >= 32) return;
     A830DirectMetalBuffer *b = reinterpret_cast<A830DirectMetalBuffer *>(buffer);
-    _bufferIovas[index] = b ? ([b a830Iova] + offset) : 0ULL;
-    _bufferSizes[index] = (b && b->_length > offset) ? (b->_length - offset) : 0ULL;
+    _bufferBaseIovas[index] = b ? [b a830Iova] : 0ULL;
+    _bufferBaseSizes[index] = b ? b->_length : 0ULL;
+    _bufferIovas[index] = _bufferBaseIovas[index] ? (_bufferBaseIovas[index] + offset) : 0ULL;
+    _bufferSizes[index] = (_bufferBaseSizes[index] > offset) ? (_bufferBaseSizes[index] - offset) : 0ULL;
     _boundBufMask |= (1u << index);
     [_cmdBuf retainResourceIfNeeded:b];
 }
 
 - (void)setBufferOffset:(NSUInteger)offset atIndex:(NSUInteger)index {
-    (void)offset; (void)index;
+    if (_ended || index >= 32 || _bufferBaseIovas[index] == 0ULL) return;
+    _bufferIovas[index] = _bufferBaseIovas[index] + offset;
+    _bufferSizes[index] = (_bufferBaseSizes[index] > offset) ? (_bufferBaseSizes[index] - offset) : 0ULL;
 }
 
 - (void)setBuffers:(const id<MTLBuffer> *)buffers offsets:(const NSUInteger *)offsets withRange:(NSRange)range {
@@ -1405,6 +1526,35 @@ struct A830RecordedIb {
     }
 }
 
+- (BOOL)a830CompressLinearTexture:(id<MTLTexture>)src toUbwc5Texture:(id<MTLTexture>)dst {
+    if (_ended || !src || !dst) return NO;
+    A830DirectMetalTexture *st = reinterpret_cast<A830DirectMetalTexture *>(src);
+    A830DirectMetalTexture *dt = reinterpret_cast<A830DirectMetalTexture *>(dst);
+    if (!dt->_isUbwc5 || !dt->_ubwcLayout.valid || st->_bo.iova == 0ULL || dt->_bo.iova == 0ULL) {
+        return NO;
+    }
+    auto slice = [_cmdBuf->_queue allocIbSlice:128u];
+    if (!slice.valid()) return NO;
+    a830::pm4::Pm4Writer w(slice.cpuPtr, slice.capacityDwords);
+    if (!a830::gen8::emitA830A2dLinearToUbwc5(
+            w,
+            st->_bo.iova,
+            static_cast<uint32_t>(st->_bytesPerRow),
+            dt->_bo.iova,
+            dt->_ubwcLayout,
+            static_cast<uint32_t>(dt->_width),
+            static_cast<uint32_t>(dt->_height))) {
+        return NO;
+    }
+    A830RecordedIb rec{};
+    rec.ib1Iova   = slice.iova;
+    rec.ib1Dwords = w.dwordsWritten();
+    [_cmdBuf appendIb:rec];
+    [_cmdBuf retainResourceIfNeeded:st];
+    [_cmdBuf retainResourceIfNeeded:dt];
+    return YES;
+}
+
 - (void)optimizeContentsForGPUAccess:(id<MTLTexture>)tex { (void)tex; }
 - (void)optimizeContentsForCPUAccess:(id<MTLTexture>)tex { (void)tex; }
 - (void)synchronizeResource:(id<MTLResource>)res { (void)res; __atomic_thread_fence(__ATOMIC_SEQ_CST); }
@@ -1431,24 +1581,157 @@ struct A830RecordedIb {
     self = [super initWithCommandBuffer:reinterpret_cast<id<MTLCommandBuffer>>(cmdBuf)];
     if (!self) return nil;
     _cmdBuf = cmdBuf;
-    _ib1 = [cmdBuf->_queue allocIbSlice:512u];
-    _ib2 = [cmdBuf->_queue allocIbSlice:2048u];
+    _cullMode = NM_CULL_NONE;
+    _frontCw = NO;
+    _dsPayload = NmDepthStencilPayload{};
+    _hasDsState = NO;
+    _stencilRefFront = 0u;
+    _stencilRefBack = 0u;
+    std::memset(_vsBufBaseIovas, 0, sizeof(_vsBufBaseIovas));
+    std::memset(_vsBufBaseSizes, 0, sizeof(_vsBufBaseSizes));
+    std::memset(_vsBufIovas, 0, sizeof(_vsBufIovas));
+    std::memset(_vsBufSizes, 0, sizeof(_vsBufSizes));
+    std::memset(_fsBufBaseIovas, 0, sizeof(_fsBufBaseIovas));
+    std::memset(_fsBufBaseSizes, 0, sizeof(_fsBufBaseSizes));
+    std::memset(_fsBufIovas, 0, sizeof(_fsBufIovas));
+    std::memset(_fsBufSizes, 0, sizeof(_fsBufSizes));
+    for (int i = 0; i < 32; ++i) { _vsTextures[i] = nil; _fsTextures[i] = nil; }
+    for (int i = 0; i < 16; ++i) { _vsSamplers[i] = nil; _fsSamplers[i] = nil; }
 
-    a830::runtime::RenderPassConfig cfg{};
-    MTLRenderPassColorAttachmentDescriptor *c0 = desc.colorAttachments[0];
-    if (c0 && c0.texture) {
-        A830DirectMetalTexture *t = reinterpret_cast<A830DirectMetalTexture *>(c0.texture);
-        cfg.gmem.width           = static_cast<uint32_t>(t->_width);
-        cfg.gmem.height          = static_cast<uint32_t>(t->_height);
-        cfg.gmem.colorBytesPerPx = pixelFormatBytesPerPixel(t->_pixelFormat);
-        cfg.colorTargetIova      = t->_bo.iova;
-        cfg.colorTargetStride    = static_cast<uint32_t>(t->_bytesPerRow);
-        cfg.colorTargetUbwc5     = (t->_isUbwc5 != NO);
-        cfg.clearColor           = (c0.loadAction == MTLLoadActionClear);
-        cfg.storeColor           = (c0.storeAction != MTLStoreActionDontCare);
+    NmRenderPassBeginPayload rp{};
+    uint32_t colorCount = 0u;
+    uint32_t rtW = 0u, rtH = 0u;
+    uint32_t sampleCount = 1u;
+
+    for (NSUInteger i = 0; i < 8; ++i) {
+        MTLRenderPassColorAttachmentDescriptor *ca = desc.colorAttachments[i];
+        if (!ca || !ca.texture) continue;
+        A830DirectMetalTexture *t = reinterpret_cast<A830DirectMetalTexture *>(ca.texture);
+        if (rtW == 0u) {
+            rtW = static_cast<uint32_t>(t->_width);
+            rtH = static_cast<uint32_t>(t->_height);
+            sampleCount = t->_sampleCount ? static_cast<uint32_t>(t->_sampleCount) : 1u;
+        }
+        auto &dst = rp.colors[i];
+        dst.va           = t->_bo.iova;
+        dst.size_bytes   = t->_bo.sizeBytes;
+        dst.width        = static_cast<uint32_t>(t->_width);
+        dst.height       = static_cast<uint32_t>(t->_height);
+        dst.stride_bytes = static_cast<uint32_t>(t->_bytesPerRow);
+        dst.pixel_format = t->_nmPixelFormat;
+        dst.layout       = NM_LAYOUT_LINEAR;
+        dst.load_action  = (ca.loadAction == MTLLoadActionClear) ? NM_LOAD_ACTION_CLEAR :
+                           (ca.loadAction == MTLLoadActionLoad)  ? NM_LOAD_ACTION_LOAD :
+                                                                   NM_LOAD_ACTION_DONT_CARE;
+        dst.store_action = (ca.storeAction == MTLStoreActionDontCare) ? NM_STORE_ACTION_DONT_CARE :
+                                                                        NM_STORE_ACTION_STORE;
+        dst.sample_count = sampleCount;
+        if ([t storageMode] == MTLStorageModeMemoryless) {
+            dst.flags |= NM_ATT_FLAG_MEMORYLESS;
+        }
+        float cc[4] = {
+            static_cast<float>(ca.clearColor.red),
+            static_cast<float>(ca.clearColor.green),
+            static_cast<float>(ca.clearColor.blue),
+            static_cast<float>(ca.clearColor.alpha),
+        };
+        std::memcpy(dst.clear_value, cc, sizeof(cc));
+        colorCount = static_cast<uint32_t>(i + 1u);
         [_cmdBuf retainResourceIfNeeded:t];
     }
-    _enc.begin(cfg, _ib1, _ib2);
+
+    if (desc.depthAttachment && desc.depthAttachment.texture) {
+        A830DirectMetalTexture *dt = reinterpret_cast<A830DirectMetalTexture *>(desc.depthAttachment.texture);
+        if (rtW == 0u) {
+            rtW = static_cast<uint32_t>(dt->_width);
+            rtH = static_cast<uint32_t>(dt->_height);
+        }
+        rp.has_depth_stencil          = 1u;
+        rp.depth_stencil.va           = dt->_bo.iova;
+        rp.depth_stencil.size_bytes   = dt->_bo.sizeBytes;
+        rp.depth_stencil.width        = static_cast<uint32_t>(dt->_width);
+        rp.depth_stencil.height       = static_cast<uint32_t>(dt->_height);
+        rp.depth_stencil.stride_bytes = static_cast<uint32_t>(dt->_bytesPerRow);
+        rp.depth_stencil.pixel_format = dt->_nmPixelFormat;
+        rp.depth_stencil.layout       = NM_LAYOUT_LINEAR;
+        rp.depth_stencil.load_action  = (desc.depthAttachment.loadAction == MTLLoadActionClear) ? NM_LOAD_ACTION_CLEAR :
+                                        (desc.depthAttachment.loadAction == MTLLoadActionLoad)  ? NM_LOAD_ACTION_LOAD :
+                                                                                                  NM_LOAD_ACTION_DONT_CARE;
+        rp.depth_stencil.store_action = (desc.depthAttachment.storeAction == MTLStoreActionDontCare) ? NM_STORE_ACTION_DONT_CARE :
+                                                                                                       NM_STORE_ACTION_STORE;
+        rp.depth_stencil.sample_count = sampleCount;
+        if ([dt storageMode] == MTLStorageModeMemoryless) {
+            rp.depth_stencil.flags |= NM_ATT_FLAG_MEMORYLESS;
+        }
+        if (desc.stencilAttachment && desc.stencilAttachment.texture == desc.depthAttachment.texture) {
+            const uint32_t sLoad = (desc.stencilAttachment.loadAction == MTLLoadActionClear) ? NM_LOAD_ACTION_CLEAR :
+                                   (desc.stencilAttachment.loadAction == MTLLoadActionLoad)  ? NM_LOAD_ACTION_LOAD :
+                                                                                               NM_LOAD_ACTION_DONT_CARE;
+            const uint32_t sStore = (desc.stencilAttachment.storeAction == MTLStoreActionDontCare) ? NM_STORE_ACTION_DONT_CARE :
+                                                                                                     NM_STORE_ACTION_STORE;
+            rp.depth_stencil.flags |= NM_ATT_FLAG_HAS_STENCIL_ACTIONS |
+                                      ((sLoad & NM_ATT_FLAG_STENCIL_LOAD_MASK) << NM_ATT_FLAG_STENCIL_LOAD_SHIFT) |
+                                      ((sStore & NM_ATT_FLAG_STENCIL_STORE_MASK) << NM_ATT_FLAG_STENCIL_STORE_SHIFT);
+            rp.stencil_clear_value = desc.stencilAttachment.clearStencil & 0xFFu;
+        }
+        float cd = static_cast<float>(desc.depthAttachment.clearDepth);
+        std::memcpy(&rp.depth_stencil.clear_value[0], &cd, sizeof(cd));
+        [_cmdBuf retainResourceIfNeeded:dt];
+    } else if (desc.stencilAttachment && desc.stencilAttachment.texture) {
+        A830DirectMetalTexture *st = reinterpret_cast<A830DirectMetalTexture *>(desc.stencilAttachment.texture);
+        if (rtW == 0u) {
+            rtW = static_cast<uint32_t>(st->_width);
+            rtH = static_cast<uint32_t>(st->_height);
+        }
+        rp.has_depth_stencil          = 1u;
+        rp.depth_stencil.va           = st->_bo.iova;
+        rp.depth_stencil.size_bytes   = st->_bo.sizeBytes;
+        rp.depth_stencil.width        = static_cast<uint32_t>(st->_width);
+        rp.depth_stencil.height       = static_cast<uint32_t>(st->_height);
+        rp.depth_stencil.stride_bytes = static_cast<uint32_t>(st->_bytesPerRow);
+        rp.depth_stencil.pixel_format = NM_FMT_STENCIL8;
+        rp.depth_stencil.layout       = NM_LAYOUT_LINEAR;
+        rp.depth_stencil.load_action  = (desc.stencilAttachment.loadAction == MTLLoadActionClear) ? NM_LOAD_ACTION_CLEAR :
+                                        (desc.stencilAttachment.loadAction == MTLLoadActionLoad)  ? NM_LOAD_ACTION_LOAD :
+                                                                                                    NM_LOAD_ACTION_DONT_CARE;
+        rp.depth_stencil.store_action = (desc.stencilAttachment.storeAction == MTLStoreActionDontCare) ? NM_STORE_ACTION_DONT_CARE :
+                                                                                                         NM_STORE_ACTION_STORE;
+        rp.depth_stencil.sample_count = sampleCount;
+        if ([st storageMode] == MTLStorageModeMemoryless) {
+            rp.depth_stencil.flags |= NM_ATT_FLAG_MEMORYLESS;
+        }
+        rp.stencil_clear_value = desc.stencilAttachment.clearStencil & 0xFFu;
+        [_cmdBuf retainResourceIfNeeded:st];
+    }
+
+    _rtWidth  = rtW ? rtW : 1u;
+    _rtHeight = rtH ? rtH : 1u;
+    rp.color_count   = colorCount;
+    rp.render_width  = _rtWidth;
+    rp.render_height = _rtHeight;
+    rp.sample_count  = sampleCount;
+
+    const char *envMode = std::getenv("A830_RENDER_MODE");
+    const bool forceSysmem = (envMode && std::strcmp(envMode, "sysmem") == 0);
+    const bool forceGmem   = (envMode && std::strcmp(envMode, "gmem") == 0);
+    rp.render_mode = forceSysmem ? NM_RENDER_MODE_SYSMEM :
+                     forceGmem   ? NM_RENDER_MODE_GMEM :
+                     ((_rtWidth >= 64u && _rtHeight >= 64u) ? NM_RENDER_MODE_GMEM : NM_RENDER_MODE_SYSMEM);
+
+    _vpScissor = NmViewportScissorPayload{};
+    _vpScissor.width          = static_cast<float>(_rtWidth);
+    _vpScissor.height         = static_cast<float>(_rtHeight);
+    _vpScissor.znear          = 0.0f;
+    _vpScissor.zfar           = 1.0f;
+    _vpScissor.scissor_w      = _rtWidth;
+    _vpScissor.scissor_h      = _rtHeight;
+    _vpScissor.viewport_count = 1u;
+    _vpDirty = NO; // pm4-a830 initializes full-RT viewport/scissor on BEGIN_PASS; keeps GMEM IB2 active!
+
+    _batch.reset(1ULL, 1ULL, true);
+    if (colorCount > 0u || rp.has_depth_stencil) {
+        _batch.beginRenderPass(rp);
+    }
     return self;
 }
 
@@ -1457,63 +1740,456 @@ struct A830RecordedIb {
 - (void)setRenderPipelineState:(id<MTLRenderPipelineState>)state {
     if (_ended || !state) return;
     A830DirectMetalRenderPipeline *pso = reinterpret_cast<A830DirectMetalRenderPipeline *>(state);
-    _enc.setRenderPipelineState(pso->_psoHeader);
+    _pipeline = pso;
+    _pipeBound = NO;
     [_cmdBuf retainResourceIfNeeded:pso];
 }
 
 - (void)setViewport:(MTLViewport)vp {
     if (_ended) return;
-    _enc.setViewport(a830::runtime::Viewport{
-        static_cast<float>(vp.originX), static_cast<float>(vp.originY),
-        static_cast<float>(vp.width), static_cast<float>(vp.height),
-        static_cast<float>(vp.znear), static_cast<float>(vp.zfar)
-    });
+    const float ox = static_cast<float>(vp.originX);
+    const float oy = static_cast<float>(vp.originY);
+    const float w  = static_cast<float>(vp.width);
+    const float h  = static_cast<float>(vp.height);
+    const float zn = static_cast<float>(vp.znear);
+    const float zf = static_cast<float>(vp.zfar);
+    if (ox == _vpScissor.origin_x && oy == _vpScissor.origin_y &&
+        w  == _vpScissor.width    && h  == _vpScissor.height &&
+        zn == _vpScissor.znear    && zf == _vpScissor.zfar) {
+        return;
+    }
+    _vpScissor.origin_x = ox;
+    _vpScissor.origin_y = oy;
+    _vpScissor.width    = w;
+    _vpScissor.height   = h;
+    _vpScissor.znear    = zn;
+    _vpScissor.zfar     = zf;
+    _vpDirty = YES;
+}
+
+- (void)setViewports:(const MTLViewport *)viewports count:(NSUInteger)count {
+    if (viewports && count > 0) [self setViewport:viewports[0]];
 }
 
 - (void)setScissorRect:(MTLScissorRect)sc {
     if (_ended) return;
-    _enc.setScissorRect(a830::runtime::ScissorRect{
-        static_cast<uint32_t>(sc.x), static_cast<uint32_t>(sc.y),
-        static_cast<uint32_t>(sc.width), static_cast<uint32_t>(sc.height)
-    });
+    const uint32_t sx = static_cast<uint32_t>(sc.x);
+    const uint32_t sy = static_cast<uint32_t>(sc.y);
+    const uint32_t sw = static_cast<uint32_t>(sc.width);
+    const uint32_t sh = static_cast<uint32_t>(sc.height);
+    if (sx == _vpScissor.scissor_x && sy == _vpScissor.scissor_y &&
+        sw == _vpScissor.scissor_w && sh == _vpScissor.scissor_h) {
+        return;
+    }
+    _vpScissor.scissor_x = sx;
+    _vpScissor.scissor_y = sy;
+    _vpScissor.scissor_w = sw;
+    _vpScissor.scissor_h = sh;
+    _vpDirty = YES;
+}
+
+- (void)setScissorRects:(const MTLScissorRect *)rects count:(NSUInteger)count {
+    if (rects && count > 0) [self setScissorRect:rects[0]];
+}
+
+- (void)setCullMode:(MTLCullMode)cullMode {
+    if (_ended) return;
+    _cullMode = (cullMode == MTLCullModeFront) ? NM_CULL_FRONT :
+                (cullMode == MTLCullModeBack)  ? NM_CULL_BACK : NM_CULL_NONE;
+    _batch.setCullAndFrontFace(_cullMode, _frontCw ? true : false);
+}
+
+- (void)setFrontFacingWinding:(MTLWinding)winding {
+    if (_ended) return;
+    _frontCw = (winding == MTLWindingClockwise) ? YES : NO;
+    _batch.setCullAndFrontFace(_cullMode, _frontCw ? true : false);
+}
+
+- (void)setTriangleFillMode:(MTLTriangleFillMode)mode { (void)mode; }
+
+- (void)setDepthStencilState:(id<MTLDepthStencilState>)state {
+    if (_ended || !state) return;
+    A830DirectMetalDepthStencilState *ds = reinterpret_cast<A830DirectMetalDepthStencilState *>(state);
+    _dsPayload = ds->_payload;
+    _dsPayload.stencil_ref = (_stencilRefFront & 0xFFu) | ((_stencilRefBack & 0xFFu) << 8u);
+    _hasDsState = YES;
+    _batch.setDepthStencilState(_dsPayload);
+    [_cmdBuf retainResourceIfNeeded:ds];
+}
+
+- (void)setStencilReferenceValue:(uint32_t)referenceValue {
+    [self setStencilFrontReferenceValue:referenceValue backReferenceValue:referenceValue];
+}
+
+- (void)setStencilFrontReferenceValue:(uint32_t)frontReferenceValue
+                   backReferenceValue:(uint32_t)backReferenceValue {
+    if (_ended) return;
+    _stencilRefFront = frontReferenceValue & 0xFFu;
+    _stencilRefBack  = backReferenceValue & 0xFFu;
+    if (_hasDsState) {
+        _dsPayload.stencil_ref = _stencilRefFront | (_stencilRefBack << 8u);
+        _batch.setDepthStencilState(_dsPayload);
+    }
+}
+
+- (void)setBlendColorRed:(float)r green:(float)g blue:(float)b alpha:(float)a {
+    if (!_ended) _batch.setBlendColor(r, g, b, a);
 }
 
 - (void)setVertexBuffer:(id<MTLBuffer>)buf offset:(NSUInteger)off atIndex:(NSUInteger)idx {
-    if (_ended || !buf) return;
+    if (_ended || idx >= 32) return;
     A830DirectMetalBuffer *b = reinterpret_cast<A830DirectMetalBuffer *>(buf);
-    _enc.setVertexBuffer(static_cast<uint32_t>(idx), [b a830Iova], off);
+    _vsBufBaseIovas[idx] = b ? [b a830Iova] : 0ULL;
+    _vsBufBaseSizes[idx] = b ? b->_length : 0ULL;
+    _vsBufIovas[idx] = _vsBufBaseIovas[idx] ? (_vsBufBaseIovas[idx] + off) : 0ULL;
+    _vsBufSizes[idx] = (_vsBufBaseSizes[idx] > off) ? (_vsBufBaseSizes[idx] - off) : 0ULL;
     [_cmdBuf retainResourceIfNeeded:b];
 }
 
+- (void)setVertexBufferOffset:(NSUInteger)off atIndex:(NSUInteger)idx {
+    if (_ended || idx >= 32 || _vsBufBaseIovas[idx] == 0ULL) return;
+    _vsBufIovas[idx] = _vsBufBaseIovas[idx] + off;
+    _vsBufSizes[idx] = (_vsBufBaseSizes[idx] > off) ? (_vsBufBaseSizes[idx] - off) : 0ULL;
+}
+
+- (void)setVertexBuffers:(const id<MTLBuffer> *)buffers offsets:(const NSUInteger *)offsets withRange:(NSRange)range {
+    for (NSUInteger i = 0; i < range.length; ++i) {
+        [self setVertexBuffer:buffers[i] offset:offsets[i] atIndex:range.location + i];
+    }
+}
+
+- (void)setVertexBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)idx {
+    if (_ended || idx >= 32 || !bytes || length == 0) return;
+    const uint64_t va = [_cmdBuf->_queue stageInlineBytes:bytes length:length];
+    _vsBufBaseIovas[idx] = va;
+    _vsBufBaseSizes[idx] = length;
+    _vsBufIovas[idx] = va;
+    _vsBufSizes[idx] = length;
+}
+
+- (void)setFragmentBuffer:(id<MTLBuffer>)buf offset:(NSUInteger)off atIndex:(NSUInteger)idx {
+    if (_ended || idx >= 32) return;
+    A830DirectMetalBuffer *b = reinterpret_cast<A830DirectMetalBuffer *>(buf);
+    _fsBufBaseIovas[idx] = b ? [b a830Iova] : 0ULL;
+    _fsBufBaseSizes[idx] = b ? b->_length : 0ULL;
+    _fsBufIovas[idx] = _fsBufBaseIovas[idx] ? (_fsBufBaseIovas[idx] + off) : 0ULL;
+    _fsBufSizes[idx] = (_fsBufBaseSizes[idx] > off) ? (_fsBufBaseSizes[idx] - off) : 0ULL;
+    [_cmdBuf retainResourceIfNeeded:b];
+}
+
+- (void)setFragmentBufferOffset:(NSUInteger)off atIndex:(NSUInteger)idx {
+    if (_ended || idx >= 32 || _fsBufBaseIovas[idx] == 0ULL) return;
+    _fsBufIovas[idx] = _fsBufBaseIovas[idx] + off;
+    _fsBufSizes[idx] = (_fsBufBaseSizes[idx] > off) ? (_fsBufBaseSizes[idx] - off) : 0ULL;
+}
+
+- (void)setFragmentBuffers:(const id<MTLBuffer> *)buffers offsets:(const NSUInteger *)offsets withRange:(NSRange)range {
+    for (NSUInteger i = 0; i < range.length; ++i) {
+        [self setFragmentBuffer:buffers[i] offset:offsets[i] atIndex:range.location + i];
+    }
+}
+
+- (void)setFragmentBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)idx {
+    if (_ended || idx >= 32 || !bytes || length == 0) return;
+    const uint64_t va = [_cmdBuf->_queue stageInlineBytes:bytes length:length];
+    _fsBufBaseIovas[idx] = va;
+    _fsBufBaseSizes[idx] = length;
+    _fsBufIovas[idx] = va;
+    _fsBufSizes[idx] = length;
+}
+
+- (void)setVertexTexture:(id<MTLTexture>)tex atIndex:(NSUInteger)idx {
+    if (_ended || idx >= 32) return;
+    _vsTextures[idx] = reinterpret_cast<A830DirectMetalTexture *>(tex);
+    [_cmdBuf retainResourceIfNeeded:tex];
+}
+
 - (void)setFragmentTexture:(id<MTLTexture>)tex atIndex:(NSUInteger)idx {
-    if (_ended || !tex) return;
-    A830DirectMetalTexture *t = reinterpret_cast<A830DirectMetalTexture *>(tex);
-    _enc.setFragmentTexture(static_cast<uint32_t>(idx), t->_bo.iova);
-    [_cmdBuf retainResourceIfNeeded:t];
+    if (_ended || idx >= 32) return;
+    _fsTextures[idx] = reinterpret_cast<A830DirectMetalTexture *>(tex);
+    [_cmdBuf retainResourceIfNeeded:tex];
+}
+
+- (void)setFragmentTextures:(const id<MTLTexture> *)textures withRange:(NSRange)range {
+    for (NSUInteger i = 0; i < range.length; ++i) {
+        [self setFragmentTexture:textures[i] atIndex:range.location + i];
+    }
+}
+
+- (void)setVertexSamplerState:(id<MTLSamplerState>)sampler atIndex:(NSUInteger)idx {
+    if (_ended || idx >= 16) return;
+    _vsSamplers[idx] = reinterpret_cast<A830DirectMetalSampler *>(sampler);
+    [_cmdBuf retainResourceIfNeeded:sampler];
+}
+
+- (void)setFragmentSamplerState:(id<MTLSamplerState>)sampler atIndex:(NSUInteger)idx {
+    if (_ended || idx >= 16) return;
+    _fsSamplers[idx] = reinterpret_cast<A830DirectMetalSampler *>(sampler);
+    [_cmdBuf retainResourceIfNeeded:sampler];
+}
+
+- (void)setFragmentSamplerStates:(const id<MTLSamplerState> *)samplers withRange:(NSRange)range {
+    for (NSUInteger i = 0; i < range.length; ++i) {
+        [self setFragmentSamplerState:samplers[i] atIndex:range.location + i];
+    }
 }
 
 - (void)textureBarrier {
-    if (!_ended) _enc.textureBarrier();
+    if (!_ended) _batch.barrier(0xFu);
+}
+
+- (void)prepareDrawState {
+    if (!_pipeline || !_pipeline->_hasRealShaders) return;
+    if (!_pipeBound) {
+        _batch.bindRenderPipeline(_pipeline->_pipeBundle);
+        if (_pipeline->_vsConstsUboIdx >= 0 && _pipeline->_vsConstDataSize > 0u) {
+            _batch.setShaderUbo(0u /* VS */, static_cast<uint32_t>(_pipeline->_vsConstsUboIdx),
+                                _pipeline->_vsBo.iova + _pipeline->_vsConstDataOffset,
+                                _pipeline->_vsConstDataSize);
+        }
+        if (!_pipeline->_vsImmWords.empty()) {
+            _batch.setGraphicsConstants(0u /* VS */, _pipeline->_vsImmOffsetVec4,
+                                        _pipeline->_vsImmWords.data(),
+                                        static_cast<uint32_t>(_pipeline->_vsImmWords.size()));
+        }
+        if (_pipeline->_fsConstsUboIdx >= 0 && _pipeline->_fsConstDataSize > 0u) {
+            _batch.setShaderUbo(4u /* FS */, static_cast<uint32_t>(_pipeline->_fsConstsUboIdx),
+                                _pipeline->_fsBo.iova + _pipeline->_fsConstDataOffset,
+                                _pipeline->_fsConstDataSize);
+        }
+        if (!_pipeline->_fsImmWords.empty()) {
+            _batch.setGraphicsConstants(4u /* FS */, _pipeline->_fsImmOffsetVec4,
+                                        _pipeline->_fsImmWords.data(),
+                                        static_cast<uint32_t>(_pipeline->_fsImmWords.size()));
+        }
+        _pipeBound = YES;
+    }
+    if (_vpDirty) {
+        _batch.setViewportScissor(_vpScissor);
+        _vpDirty = NO;
+    }
+
+    auto packStageBindless = [&](uint32_t descSet,
+                                 const std::vector<NmAirBinding> &bindings,
+                                 const std::vector<NmAirInlineSamplerInfo> &inlineSmps,
+                                 uint32_t maxSlot,
+                                 const uint64_t bufIovas[32],
+                                 const uint64_t bufSizes[32],
+                                 A830DirectMetalTexture *const textures[32],
+                                 A830DirectMetalSampler *const samplers[16]) {
+        if (bindings.empty() && inlineSmps.empty()) return;
+        const uint32_t numSlots = (maxSlot + 1u) < 32u ? 32u : (maxSlot + 1u);
+        void *slabCpu = nullptr;
+        const uint64_t slabIova = [_cmdBuf->_queue allocScratchSlab:(numSlots * 64u) outCpuPtr:&slabCpu];
+        if (!slabIova || !slabCpu) return;
+        auto *slots = reinterpret_cast<uint32_t *>(slabCpu);
+
+        for (const auto &b : bindings) {
+            if (b.desc_set != descSet || b.desc_slot >= numSlots) continue;
+            uint32_t *dstDw = slots + b.desc_slot * 16u;
+            if (b.kind == NM_AIR_BIND_BUFFER_CONSTANT && b.metal_index < 32u) {
+                const uint64_t va = bufIovas[b.metal_index];
+                uint64_t sz = bufSizes[b.metal_index];
+                if (va) {
+                    if (sz == 0ULL) sz = b.buffer_size ? b.buffer_size : 16ULL;
+                    (void)nm_a830_pack_ubo_descriptor(va, sz, dstDw);
+                }
+            } else if (b.kind == NM_AIR_BIND_BUFFER_DEVICE && b.metal_index < 32u) {
+                const uint64_t va = bufIovas[b.metal_index];
+                uint64_t sz = bufSizes[b.metal_index];
+                if (va) {
+                    if (sz == 0ULL) sz = b.buffer_size ? b.buffer_size : 16ULL;
+                    (void)nm_a830_pack_buffer_descriptor(va, sz, dstDw);
+                }
+            } else if (b.kind == NM_AIR_BIND_TEXTURE && b.metal_index < 32u) {
+                A830DirectMetalTexture *t = textures[b.metal_index];
+                if (t) {
+                    [t a830PackTextureDescriptor:dstDw];
+                } else {
+                    (void)nm_a830_pack_null_texture_descriptor(dstDw);
+                }
+            } else if (b.kind == NM_AIR_BIND_SAMPLER && b.metal_index < 16u) {
+                A830DirectMetalSampler *s = samplers[b.metal_index];
+                if (s) {
+                    std::memcpy(dstDw, s->_hwDesc, sizeof(uint32_t) * 16u);
+                } else {
+                    NmA830SamplerDescParams defS{};
+                    defS.min_filter = 1u; defS.mag_filter = 1u; defS.max_anisotropy = 1u;
+                    defS.addr_s = 1u; defS.addr_t = 1u; defS.addr_r = 1u; defS.lod_max_clamp = 16.0f;
+                    (void)nm_a830_pack_sampler_descriptor(&defS, dstDw);
+                }
+            }
+        }
+        for (const auto &is : inlineSmps) {
+            if (is.desc_set != descSet || is.desc_slot >= numSlots) continue;
+            NmA830SamplerDescParams sp{};
+            sp.min_filter          = is.min_filter;
+            sp.mag_filter          = is.mag_filter;
+            sp.mip_filter          = is.mip_filter;
+            sp.max_anisotropy      = is.max_anisotropy ? is.max_anisotropy : 1u;
+            sp.addr_s              = is.address_s;
+            sp.addr_t              = is.address_t;
+            sp.addr_r              = is.address_r;
+            sp.compare_enable      = (is.compare_func < 8u) ? 1u : 0u;
+            sp.compare_func        = is.compare_func;
+            sp.unnormalized_coords = is.unnormalized_coords;
+            sp.border_color        = is.border_color;
+            sp.lod_min_clamp       = is.lod_min;
+            sp.lod_max_clamp       = is.lod_max;
+            (void)nm_a830_pack_sampler_descriptor(&sp, slots + is.desc_slot * 16u);
+        }
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        _batch.setGraphicsBindless(descSet, slabIova);
+    };
+
+    packStageBindless(0u, _pipeline->_vsBindings, _pipeline->_vsInlineSamplers,
+                      _pipeline->_vsMaxDescSlot, _vsBufIovas, _vsBufSizes, _vsTextures, _vsSamplers);
+    packStageBindless(1u, _pipeline->_fsBindings, _pipeline->_fsInlineSamplers,
+                      _pipeline->_fsMaxDescSlot, _fsBufIovas, _fsBufSizes, _fsTextures, _fsSamplers);
+
+    // Emit VFD vertex buffers + attribute fetch descriptors if PSO uses [[stage_in]] vertexDescriptor
+    if (!_pipeline->_vfdAttrs.empty() && !_pipeline->_vfdBindings.empty()) {
+        NmVertexInputPayload vi{};
+        const uint32_t bc = static_cast<uint32_t>(std::min<size_t>(_pipeline->_vfdBindings.size(), 16u));
+        const uint32_t ac = static_cast<uint32_t>(std::min<size_t>(_pipeline->_vfdAttrs.size(), 16u));
+        bool allBound = true;
+        for (uint32_t i = 0u; i < bc; ++i) {
+            const auto &bs = _pipeline->_vfdBindings[i];
+            const uint64_t va = (bs.metalBufferIndex < 32u) ? _vsBufIovas[bs.metalBufferIndex] : 0ULL;
+            const uint64_t sz = (bs.metalBufferIndex < 32u) ? _vsBufSizes[bs.metalBufferIndex] : 0ULL;
+            if (va == 0ULL) { allBound = false; break; }
+            vi.bindings[i].va            = va;
+            vi.bindings[i].size_bytes    = sz ? sz : 4096ULL;
+            vi.bindings[i].stride        = bs.stride;
+            vi.bindings[i].step_function = bs.stepFunction;
+        }
+        if (allBound) {
+            vi.binding_count = bc;
+            vi.attr_count    = ac;
+            for (uint32_t i = 0u; i < ac; ++i) {
+                const auto &as = _pipeline->_vfdAttrs[i];
+                vi.attrs[i].buffer_index  = as.bindingSlot;
+                vi.attrs[i].offset        = as.offset;
+                vi.attrs[i].vertex_format = as.nmFormat;
+                vi.attrs[i].dst_regid     = as.dstRegid;
+            }
+            _batch.setVertexBuffers(vi);
+        }
+    }
 }
 
 - (void)drawPrimitives:(MTLPrimitiveType)type vertexStart:(NSUInteger)start vertexCount:(NSUInteger)count {
-    (void)start;
-    if (_ended) return;
-    a830::pm4::PrimType pt = (type == MTLPrimitiveTypeTriangleStrip) ? a830::pm4::kPrimTriStrip : a830::pm4::kPrimTriList;
-    _enc.drawPrimitives(pt, static_cast<uint32_t>(count), 1u);
+    [self drawPrimitives:type vertexStart:start vertexCount:count instanceCount:1 baseInstance:0];
+}
+
+- (void)drawPrimitives:(MTLPrimitiveType)type vertexStart:(NSUInteger)start vertexCount:(NSUInteger)count instanceCount:(NSUInteger)instCount {
+    [self drawPrimitives:type vertexStart:start vertexCount:count instanceCount:instCount baseInstance:0];
+}
+
+- (void)drawPrimitives:(MTLPrimitiveType)type vertexStart:(NSUInteger)start vertexCount:(NSUInteger)count instanceCount:(NSUInteger)instCount baseInstance:(NSUInteger)baseInst {
+    if (_ended || !_pipeline || !_pipeline->_hasRealShaders || count == 0 || instCount == 0) return;
+    [self prepareDrawState];
+    _batch.drawPrimitives(a830::pm4::mtlPrimTypeToNm(static_cast<uint32_t>(type)),
+                          static_cast<uint32_t>(start),
+                          static_cast<uint32_t>(count),
+                          static_cast<uint32_t>(instCount),
+                          static_cast<uint32_t>(baseInst));
+    _hasDraws = YES;
+}
+
+- (void)drawIndexedPrimitives:(MTLPrimitiveType)type
+                   indexCount:(NSUInteger)indexCount
+                    indexType:(MTLIndexType)indexType
+                  indexBuffer:(id<MTLBuffer>)indexBuffer
+            indexBufferOffset:(NSUInteger)indexBufferOffset {
+    [self drawIndexedPrimitives:type indexCount:indexCount indexType:indexType
+                    indexBuffer:indexBuffer indexBufferOffset:indexBufferOffset
+                  instanceCount:1 baseVertex:0 baseInstance:0];
+}
+
+- (void)drawIndexedPrimitives:(MTLPrimitiveType)type
+                   indexCount:(NSUInteger)indexCount
+                    indexType:(MTLIndexType)indexType
+                  indexBuffer:(id<MTLBuffer>)indexBuffer
+            indexBufferOffset:(NSUInteger)indexBufferOffset
+                instanceCount:(NSUInteger)instCount
+                   baseVertex:(NSInteger)baseVertex
+                 baseInstance:(NSUInteger)baseInstance {
+    if (_ended || !_pipeline || !_pipeline->_hasRealShaders || !indexBuffer || indexCount == 0 || instCount == 0) return;
+    A830DirectMetalBuffer *ib = reinterpret_cast<A830DirectMetalBuffer *>(indexBuffer);
+    [_cmdBuf retainResourceIfNeeded:ib];
+    [self prepareDrawState];
+    const uint64_t va = [ib a830Iova] + indexBufferOffset;
+    const uint64_t sz = (ib->_length > indexBufferOffset) ? (ib->_length - indexBufferOffset) : 0ULL;
+    _batch.drawIndexedPrimitives(va, sz,
+                                 a830::pm4::mtlPrimTypeToNm(static_cast<uint32_t>(type)),
+                                 (indexType == MTLIndexTypeUInt32) ? NM_INDEX_TYPE_UINT32 : NM_INDEX_TYPE_UINT16,
+                                 static_cast<uint32_t>(indexCount),
+                                 static_cast<uint32_t>(instCount),
+                                 static_cast<int32_t>(baseVertex),
+                                 static_cast<uint32_t>(baseInstance));
+    _hasDraws = YES;
 }
 
 - (void)endEncoding {
     if (_ended) return;
     _ended = YES;
-    auto pass = _enc.endEncoding();
-    if (pass.valid) {
-        A830RecordedIb rec{};
-        rec.ib1Iova   = pass.ib1Iova;
-        rec.ib1Dwords = pass.ib1Dwords;
-        rec.ib2Iova   = pass.ib2Iova;
-        rec.ib2Dwords = pass.ib2Dwords;
-        [_cmdBuf appendIb:rec];
+    _batch.endRenderPass();
+
+    if (!_batch.empty()) {
+        std::vector<uint8_t> batchBytes;
+        _batch.build(batchBytes, false);
+
+        NmPm4EmitConfig cfg{};
+        cfg.max_dwords_per_ib  = 65536u;
+        cfg.max_bo_refs_per_ib = 512u;
+        cfg.max_relocs_per_ib  = 512u;
+        cfg.max_segments       = 16u;
+        cfg.chip_id            = NM_ADRENO830_CHIP_ID;
+        cfg.flags              = NM_PM4_EMIT_FLAG_GMEM_IB2 | NM_PM4_EMIT_FLAG_NO_RELOC_TABLES;
+
+        NmPm4SegmentedResult res{};
+        const NmEmitStatus st = nm_pm4_a830_emit_batch_inprocess_borrowed(
+            batchBytes.data(), batchBytes.size(), 1ULL, &cfg, &res);
+        if (st == NM_EMIT_OK && res.words && res.word_count > 0u) {
+            uint64_t ib2BaseIova = 0ULL;
+            if (res.ib2_words && res.ib2_word_count > 0u) {
+                auto ib2Slice = [_cmdBuf->_queue allocIbSlice:res.ib2_word_count];
+                if (ib2Slice.valid()) {
+                    std::memcpy(ib2Slice.cpuPtr, res.ib2_words, res.ib2_word_count * sizeof(uint32_t));
+                    ib2BaseIova = ib2Slice.iova;
+                }
+            }
+            for (uint32_t si = 0u; si < res.segment_count; ++si) {
+                const auto &seg = res.segments[si];
+                if (seg.word_count == 0u) continue;
+                auto ib1Slice = [_cmdBuf->_queue allocIbSlice:seg.word_count];
+                if (!ib1Slice.valid()) continue;
+                std::memcpy(ib1Slice.cpuPtr, res.words + seg.word_offset, seg.word_count * sizeof(uint32_t));
+                // Patch any IB2 references falling within this segment
+                if (ib2BaseIova != 0ULL && res.ib2_patches && res.ib2_patch_count > 0u) {
+                    for (uint32_t pi = 0u; pi < res.ib2_patch_count; ++pi) {
+                        const auto &p = res.ib2_patches[pi];
+                        if (p.segment_index != si) continue;
+                        if (p.ib1_word_offset >= seg.word_offset &&
+                            (p.ib1_word_offset - seg.word_offset + 1u) < seg.word_count) {
+                            const uint32_t localOff = p.ib1_word_offset - seg.word_offset;
+                            const uint64_t target = ib2BaseIova + static_cast<uint64_t>(p.ib2_word_offset) * 4ULL;
+                            ib1Slice.cpuPtr[localOff + 0u] = static_cast<uint32_t>(target & 0xFFFFFFFFULL);
+                            ib1Slice.cpuPtr[localOff + 1u] = static_cast<uint32_t>(target >> 32);
+                        }
+                    }
+                }
+                A830RecordedIb rec{};
+                rec.ib1Iova   = ib1Slice.iova;
+                rec.ib1Dwords = seg.word_count;
+                [_cmdBuf appendIb:rec];
+            }
+        } else {
+            fprintf(stderr, "[A830DirectMetal] pm4-a830 emit failed st=%d detail=%s\n",
+                    static_cast<int>(st), nm_pm4_a830_last_error_detail() ? nm_pm4_a830_last_error_detail() : "(null)");
+        }
+        nm_pm4_a830_release_borrowed();
     }
     [super endEncoding];
 }
@@ -1688,15 +2364,82 @@ struct A830RecordedIb {
 
 - (id<MTLSamplerState>)newSamplerStateWithDescriptor:(MTLSamplerDescriptor *)desc {
     A830DirectMetalSampler *s = [[A830DirectMetalSampler alloc] initWithDevice:reinterpret_cast<id<MTLDevice>>(self) samplerDescriptor:desc];
-    if (s) s->_device = self;
+    if (s) {
+        s->_device = self;
+        NmA830SamplerDescParams sp{};
+        auto mapAddr = [](MTLSamplerAddressMode m) -> uint32_t {
+            switch (m) {
+            case MTLSamplerAddressModeRepeat:              return 2u;
+            case MTLSamplerAddressModeMirrorRepeat:        return 3u;
+            case MTLSamplerAddressModeClampToZero:         return 0u;
+            default:                                       return 1u; // ClampToEdge
+            }
+        };
+        sp.min_filter          = (desc.minFilter == MTLSamplerMinMagFilterLinear) ? 1u : 0u;
+        sp.mag_filter          = (desc.magFilter == MTLSamplerMinMagFilterLinear) ? 1u : 0u;
+        sp.mip_filter          = (desc.mipFilter == MTLSamplerMipFilterLinear) ? 2u :
+                                 (desc.mipFilter == MTLSamplerMipFilterNearest) ? 1u : 0u;
+        sp.max_anisotropy      = desc.maxAnisotropy ? static_cast<uint32_t>(desc.maxAnisotropy) : 1u;
+        sp.addr_s              = mapAddr(desc.sAddressMode);
+        sp.addr_t              = mapAddr(desc.tAddressMode);
+        sp.addr_r              = mapAddr(desc.rAddressMode);
+        sp.compare_enable      = (desc.compareFunction != MTLCompareFunctionNever) ? 1u : 0u;
+        sp.compare_func        = a830::pm4::mtlCompareFuncToNm(static_cast<uint32_t>(desc.compareFunction));
+        sp.unnormalized_coords = desc.normalizedCoordinates ? 0u : 1u;
+        sp.lod_min_clamp       = desc.lodMinClamp;
+        sp.lod_max_clamp       = desc.lodMaxClamp;
+        s->_params = sp;
+        (void)nm_a830_pack_sampler_descriptor(&sp, s->_hwDesc);
+    }
     return reinterpret_cast<id<MTLSamplerState>>(s);
 }
 
 - (id<MTLDepthStencilState>)newDepthStencilStateWithDescriptor:(MTLDepthStencilDescriptor *)desc {
     A830DirectMetalDepthStencilState *ds = [[A830DirectMetalDepthStencilState alloc] initWithDevice:reinterpret_cast<id<MTLDevice>>(self) depthStencilDescriptor:desc];
-    if (ds) {
+    if (ds && desc) {
         ds->_device      = self;
         ds->_writesDepth = desc.depthWriteEnabled;
+        ds->_payload = NmDepthStencilPayload{};
+        ds->_payload.depth_test_enable  = (desc.depthCompareFunction != MTLCompareFunctionAlways || desc.depthWriteEnabled) ? 1u : 0u;
+        ds->_payload.depth_write_enable = desc.depthWriteEnabled ? 1u : 0u;
+        ds->_payload.depth_compare_func = a830::pm4::mtlCompareFuncToNm(static_cast<uint32_t>(desc.depthCompareFunction));
+
+        MTLStencilDescriptor *front = desc.frontFaceStencil;
+        MTLStencilDescriptor *back  = desc.backFaceStencil;
+        const bool hasFront = (front != nil &&
+                               (front.stencilCompareFunction != MTLCompareFunctionAlways ||
+                                front.stencilFailureOperation != MTLStencilOperationKeep ||
+                                front.depthFailureOperation != MTLStencilOperationKeep ||
+                                front.depthStencilPassOperation != MTLStencilOperationKeep));
+        const bool hasBack  = (back != nil &&
+                               (back.stencilCompareFunction != MTLCompareFunctionAlways ||
+                                back.stencilFailureOperation != MTLStencilOperationKeep ||
+                                back.depthFailureOperation != MTLStencilOperationKeep ||
+                                back.depthStencilPassOperation != MTLStencilOperationKeep));
+        if (hasFront || hasBack) {
+            ds->_payload.stencil_enable = 1u;
+            uint32_t fRead = 0xFFu, fWrite = 0xFFu, bRead = 0xFFu, bWrite = 0xFFu;
+            if (front) {
+                ds->_payload.stencil_front_word = a830::pm4::packNmStencilWord(
+                    a830::pm4::mtlCompareFuncToNm(static_cast<uint32_t>(front.stencilCompareFunction)),
+                    static_cast<uint32_t>(front.stencilFailureOperation),
+                    static_cast<uint32_t>(front.depthStencilPassOperation),
+                    static_cast<uint32_t>(front.depthFailureOperation));
+                fRead  = front.readMask & 0xFFu;
+                fWrite = front.writeMask & 0xFFu;
+            }
+            if (back) {
+                ds->_payload.stencil_back_word = a830::pm4::packNmStencilWord(
+                    a830::pm4::mtlCompareFuncToNm(static_cast<uint32_t>(back.stencilCompareFunction)),
+                    static_cast<uint32_t>(back.stencilFailureOperation),
+                    static_cast<uint32_t>(back.depthStencilPassOperation),
+                    static_cast<uint32_t>(back.depthFailureOperation));
+                bRead  = back.readMask & 0xFFu;
+                bWrite = back.writeMask & 0xFFu;
+            }
+            ds->_payload.stencil_read_write_mask =
+                fRead | (bRead << 8u) | (fWrite << 16u) | (bWrite << 24u);
+        }
     }
     return reinterpret_cast<id<MTLDepthStencilState>>(ds);
 }
@@ -2002,16 +2745,123 @@ struct A830RecordedIb {
     pso->_linkage    = linkage;
     pso->_vsCacheHit = vsCacheHit ? YES : NO;
     pso->_fsCacheHit = fsCacheHit ? YES : NO;
+    pso->_vsConstsUboIdx = -1;
+    pso->_fsConstsUboIdx = -1;
 
     if (_boConn && _boCtxHandle) {
         if (hasVs && a830AllocBo(_boConn, _boCtxHandle, vsShader.ir3_byte_count, A830_BO_CPU_MAP, pso->_vsBo)) {
             std::memcpy(pso->_vsBo.cpuPtr, vsShader.ir3_bytes, vsShader.ir3_byte_count);
             pso->_vsIr3Bytes = static_cast<uint32_t>(vsShader.ir3_byte_count);
+            const auto &vr = vsShader.reflection;
+            pso->_vsConstsUboIdx    = vr.consts_ubo_idx;
+            pso->_vsConstDataOffset = vr.constant_data_offset;
+            pso->_vsConstDataSize   = vr.constant_data_size;
+            pso->_vsImmOffsetVec4   = vr.imm_const_offset_vec4;
+            if (vr.imm_words && vr.imm_word_count > 0u) {
+                pso->_vsImmWords.assign(vr.imm_words, vr.imm_words + vr.imm_word_count);
+            }
+            if (vr.bindings && vr.binding_count > 0u) {
+                pso->_vsBindings.assign(vr.bindings, vr.bindings + vr.binding_count);
+                for (const auto &b : pso->_vsBindings) {
+                    if (b.desc_set == 0u && b.desc_slot > pso->_vsMaxDescSlot) pso->_vsMaxDescSlot = b.desc_slot;
+                }
+            }
+            if (vr.inline_samplers && vr.inline_sampler_count > 0u) {
+                pso->_vsInlineSamplers.assign(vr.inline_samplers, vr.inline_samplers + vr.inline_sampler_count);
+                for (const auto &is : pso->_vsInlineSamplers) {
+                    if (is.desc_set == 0u && is.desc_slot > pso->_vsMaxDescSlot) pso->_vsMaxDescSlot = is.desc_slot;
+                }
+            }
+            // Capture MTLVertexDescriptor -> compact VFD bindings + attributes matching ir3 VS inputs
+            if (desc.vertexDescriptor && vr.inputs && vr.input_count > 0u) {
+                MTLVertexDescriptor *vd = desc.vertexDescriptor;
+                int32_t metalToBinding[32];
+                for (int i = 0; i < 32; ++i) metalToBinding[i] = -1;
+                for (uint32_t ii = 0u; ii < vr.input_count; ++ii) {
+                    const auto &inSlot = vr.inputs[ii];
+                    if (inSlot.sysval || inSlot.regid == NM_AIR_INVALID_REGID || inSlot.location >= 31u) continue;
+                    MTLVertexAttributeDescriptor *ad = vd.attributes[inSlot.location];
+                    if (!ad || ad.format == MTLVertexFormatInvalid || ad.bufferIndex >= 31u) continue;
+                    const uint32_t nmFmt = a830::pm4::mtlVertexFormatToNm(static_cast<uint32_t>(ad.format));
+                    if (nmFmt == NM_VTX_FMT_NONE) continue;
+                    const uint32_t mb = static_cast<uint32_t>(ad.bufferIndex);
+                    if (metalToBinding[mb] < 0) {
+                        if (pso->_vfdBindings.size() >= 16u) continue;
+                        MTLVertexBufferLayoutDescriptor *ld = vd.layouts[mb];
+                        A830VfdBindingSpec bs{};
+                        bs.metalBufferIndex = mb;
+                        bs.stride           = ld ? static_cast<uint32_t>(ld.stride) : 0u;
+                        bs.stepFunction     = (ld && ld.stepFunction == MTLVertexStepFunctionPerInstance) ? 1u : 0u;
+                        metalToBinding[mb]  = static_cast<int32_t>(pso->_vfdBindings.size());
+                        pso->_vfdBindings.push_back(bs);
+                    }
+                    if (pso->_vfdAttrs.size() < 16u) {
+                        A830VfdAttrSpec as{};
+                        as.bindingSlot = static_cast<uint32_t>(metalToBinding[mb]);
+                        as.offset      = static_cast<uint32_t>(ad.offset);
+                        as.nmFormat    = nmFmt;
+                        as.dstRegid    = inSlot.regid;
+                        pso->_vfdAttrs.push_back(as);
+                    }
+                }
+            }
         }
         if (hasFs && a830AllocBo(_boConn, _boCtxHandle, fsShader.ir3_byte_count, A830_BO_CPU_MAP, pso->_fsBo)) {
             std::memcpy(pso->_fsBo.cpuPtr, fsShader.ir3_bytes, fsShader.ir3_byte_count);
             pso->_fsIr3Bytes = static_cast<uint32_t>(fsShader.ir3_byte_count);
+            const auto &fr = fsShader.reflection;
+            pso->_fsConstsUboIdx    = fr.consts_ubo_idx;
+            pso->_fsConstDataOffset = fr.constant_data_offset;
+            pso->_fsConstDataSize   = fr.constant_data_size;
+            pso->_fsImmOffsetVec4   = fr.imm_const_offset_vec4;
+            if (fr.imm_words && fr.imm_word_count > 0u) {
+                pso->_fsImmWords.assign(fr.imm_words, fr.imm_words + fr.imm_word_count);
+            }
+            if (fr.bindings && fr.binding_count > 0u) {
+                pso->_fsBindings.assign(fr.bindings, fr.bindings + fr.binding_count);
+                for (const auto &b : pso->_fsBindings) {
+                    if (b.desc_set == 1u && b.desc_slot > pso->_fsMaxDescSlot) pso->_fsMaxDescSlot = b.desc_slot;
+                }
+            }
+            if (fr.inline_samplers && fr.inline_sampler_count > 0u) {
+                pso->_fsInlineSamplers.assign(fr.inline_samplers, fr.inline_samplers + fr.inline_sampler_count);
+                for (const auto &is : pso->_fsInlineSamplers) {
+                    if (is.desc_set == 1u && is.desc_slot > pso->_fsMaxDescSlot) pso->_fsMaxDescSlot = is.desc_slot;
+                }
+            }
         }
+
+        if (hasVs && pso->_vsBo.iova != 0ULL) {
+            NmRenderPipelineMrtState mrts[8]{};
+            uint32_t mrtCount = 0u;
+            for (NSUInteger i = 0; i < 8; ++i) {
+                MTLRenderPipelineColorAttachmentDescriptor *ca = desc.colorAttachments[i];
+                if (!ca || ca.pixelFormat == MTLPixelFormatInvalid) continue;
+                mrts[i].pixel_format     = a830::pm4::mtlPixelFormatToNm(static_cast<uint32_t>(ca.pixelFormat));
+                mrts[i].color_write_mask = static_cast<uint8_t>(ca.writeMask & 0xFu);
+                mrts[i].blend_enable     = ca.blendingEnabled ? 1u : 0u;
+                mrts[i].src_rgb_factor   = static_cast<uint8_t>(a830::pm4::mtlBlendFactorToNm(static_cast<uint32_t>(ca.sourceRGBBlendFactor)));
+                mrts[i].dst_rgb_factor   = static_cast<uint8_t>(a830::pm4::mtlBlendFactorToNm(static_cast<uint32_t>(ca.destinationRGBBlendFactor)));
+                mrts[i].rgb_blend_op     = static_cast<uint8_t>(a830::pm4::mtlBlendOpToNm(static_cast<uint32_t>(ca.rgbBlendOperation)));
+                mrts[i].src_alpha_factor = static_cast<uint8_t>(a830::pm4::mtlBlendFactorToNm(static_cast<uint32_t>(ca.sourceAlphaBlendFactor)));
+                mrts[i].dst_alpha_factor = static_cast<uint8_t>(a830::pm4::mtlBlendFactorToNm(static_cast<uint32_t>(ca.destinationAlphaBlendFactor)));
+                mrts[i].alpha_blend_op   = static_cast<uint8_t>(a830::pm4::mtlBlendOpToNm(static_cast<uint32_t>(ca.alphaBlendOperation)));
+                mrtCount = static_cast<uint32_t>(i + 1u);
+            }
+            if (mrtCount == 0u) {
+                mrts[0].pixel_format = NM_FMT_BGRA8_UNORM;
+                mrts[0].color_write_mask = 0xFu;
+                mrtCount = 1u;
+            }
+            pso->_pipeBundle = a830::pm4::buildNmRenderPipelineBundle(
+                pso->_vsBo.iova, vsShader.reflection,
+                hasFs ? pso->_fsBo.iova : 0ULL, hasFs ? &fsShader.reflection : nullptr,
+                (hasVs && hasFs) ? &linkage : nullptr,
+                static_cast<uint32_t>(desc.rasterSampleCount ? desc.rasterSampleCount : 1),
+                mrtCount, mrts);
+            pso->_hasRealShaders = YES;
+        }
+
         if (a830AllocBo(_boConn, _boCtxHandle, 4096ULL, A830_BO_CPU_MAP | A830_BO_IB1, pso->_pm4Bo)) {
             a830::pm4::Pm4Writer pw(reinterpret_cast<uint32_t *>(pso->_pm4Bo.cpuPtr), 1024u);
             // Bake mandatory A830 32768 degenerate triangle erratum (`PC_DGEN_RAST_CNTL = 1`)
