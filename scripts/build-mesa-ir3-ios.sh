@@ -350,6 +350,8 @@ print("[a830-ir3] exported Mesa compiler headers to", dst_inc)
 PY
 
 cat > "$OUT_DIR/mesa_ir3_cflags.txt" <<EOF
+-DHAVE_FUNC_ATTRIBUTE_PACKED=1
+-DNDEBUG
 -I${OUT_DIR}/include/include
 -I${OUT_DIR}/include/src
 -I${OUT_DIR}/include/src/util

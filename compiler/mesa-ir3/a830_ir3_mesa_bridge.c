@@ -6,6 +6,10 @@
  * Compiled ONLY against our pure static Mesa ir3 archive produced by
  * `scripts/build-mesa-ir3-ios.sh` (ZERO Gallium, ZERO Vulkan, ZERO libLLVM).
  */
+#ifndef HAVE_FUNC_ATTRIBUTE_PACKED
+#define HAVE_FUNC_ATTRIBUTE_PACKED 1
+#endif
+
 #include "a830_ir3_mesa_bridge.h"
 
 #include "compiler/nir/nir.h"
@@ -15,6 +19,9 @@
 #include "freedreno/ir3/ir3_nir.h"
 #include "freedreno/ir3/ir3_shader.h"
 #include "util/ralloc.h"
+
+_Static_assert(sizeof(nir_instr_type) == 1,
+               "Mesa libnir.a requires HAVE_FUNC_ATTRIBUTE_PACKED=1 so ENUM_PACKED matches 1-byte enum ABI");
 
 #include <stdlib.h>
 #include <string.h>
