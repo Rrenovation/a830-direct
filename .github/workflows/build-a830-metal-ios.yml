@@ -1,0 +1,165 @@
+name: Build A830Direct M2 Static Mesa ir3 & iOS arm64e Metal Stack
+
+on:
+  workflow_dispatch:
+    inputs:
+      mesa_ref:
+        description: "Pinned Mesa git tag/branch for pure static ir3 + nir"
+        required: false
+        default: "mesa-26.3.3"
+        type: string
+      runner:
+        description: "GitHub macOS runner label"
+        required: false
+        default: "macos-15-intel"
+        type: string
+      clean_cache:
+        description: "Ignore cached static Mesa ir3 archives"
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: a830-metal-m2-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-m2-ir3-and-metal:
+    runs-on: ${{ inputs.runner || 'macos-15-intel' }}
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout A830Direct
+        uses: actions/checkout@v4
+
+      - name: Select Xcode with iPhoneOS SDK & Install Build Tools
+        run: |
+          uname -a
+          SELECTED=""
+          for x in $(ls -d /Applications/Xcode*.app | sort -rV); do
+            if [ -d "$x/Contents/Developer/Platforms/iPhoneOS.platform/Developer/SDKs" ]; then
+              SELECTED="$x"
+              break
+            fi
+          done
+          if [ -z "$SELECTED" ]; then
+            echo "ERROR: No Xcode with iPhoneOS SDK found" >&2
+            exit 1
+          fi
+          sudo xcode-select -s "$SELECTED/Contents/Developer"
+          xcodebuild -version
+          xcrun --sdk iphoneos --show-sdk-path
+
+          BREW_PREFIX="$(brew --prefix)"
+          export PATH="$BREW_PREFIX/bin:$PATH"
+          for pkg in meson ninja bison flex pkg-config; do
+            brew list "$pkg" >/dev/null 2>&1 || brew install "$pkg"
+          done
+          # Prefer GNU bison (macOS /usr/bin/bison 2.3 lacks -Wcounterexamples)
+          echo "$BREW_PREFIX/opt/bison/bin" >> "$GITHUB_PATH"
+          echo "$BREW_PREFIX/opt/flex/bin" >> "$GITHUB_PATH"
+          echo "$BREW_PREFIX/bin" >> "$GITHUB_PATH"
+
+          python3 -m pip install --user --quiet mako pyyaml || python3 -m pip install --break-system-packages --quiet mako pyyaml
+          python3 -c "import mako, yaml; print('Python mako+yaml ready')"
+          "$BREW_PREFIX/opt/bison/bin/bison" --version | head -n 1
+
+      - name: Compute Static Mesa ir3 Cache Keys
+        id: cachekey
+        env:
+          MESA_REF: ${{ inputs.mesa_ref || 'mesa-26.3.3' }}
+        run: |
+          HOST_ARCH="$(uname -m)"
+          XCODE_VER="$(xcodebuild -version | tr '\n' '-' | tr ' ' '_' | tr -cd 'A-Za-z0-9._-')"
+          SCRIPT_HASH="$(shasum -a 256 scripts/build-mesa-ir3-ios.sh | cut -c1-12)"
+          echo "key=a830-mesa-ir3-${MESA_REF}-${HOST_ARCH}-${XCODE_VER}-${SCRIPT_HASH}" >> "$GITHUB_OUTPUT"
+
+      - name: Restore Cached Static Mesa ir3 Archives (host + ios-arm64e)
+        if: ${{ inputs.clean_cache != true }}
+        uses: actions/cache@v4
+        with:
+          path: |
+            build/mesa-ir3-host
+            build/mesa-ir3-ios-arm64e
+          key: ${{ steps.cachekey.outputs.key }}
+
+      - name: Build Pure Static Mesa ir3 + nir (Host macOS + iOS arm64e)
+        env:
+          MESA_REF: ${{ inputs.mesa_ref || 'mesa-26.3.3' }}
+        run: |
+          chmod +x scripts/build-mesa-ir3-ios.sh
+          if [ ! -f build/mesa-ir3-host/lib/liba830_ir3_static.a ]; then
+            ./scripts/build-mesa-ir3-ios.sh --target host --mesa-ref "$MESA_REF" --out build/mesa-ir3-host
+          else
+            echo "Reusing cached build/mesa-ir3-host/lib/liba830_ir3_static.a"
+          fi
+          if [ ! -f build/mesa-ir3-ios-arm64e/lib/liba830_ir3_static.a ]; then
+            ./scripts/build-mesa-ir3-ios.sh --target ios-arm64e --mesa-ref "$MESA_REF" --out build/mesa-ir3-ios-arm64e
+          else
+            echo "Reusing cached build/mesa-ir3-ios-arm64e/lib/liba830_ir3_static.a"
+          fi
+
+      - name: Compile & Run Real Adreno 830v2 Static ir3 Smoke Test (Host)
+        run: |
+          mkdir -p dist-m2-metal
+          HOST_CFLAGS="$(tr '\n' ' ' < build/mesa-ir3-host/mesa_ir3_cflags.txt)"
+          clang -std=gnu11 -O2 -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare -Wno-missing-field-initializers -Werror \
+            -Icompiler/mesa-ir3 $HOST_CFLAGS \
+            -c compiler/mesa-ir3/a830_ir3_mesa_bridge.c -o dist-m2-metal/a830_ir3_mesa_bridge_host.o
+          clang -std=c11 -O2 -Wall -Wextra -Werror \
+            -Icompiler/mesa-ir3 \
+            -c compiler/mesa-ir3/a830_ir3_smoke_tool.c -o dist-m2-metal/a830_ir3_smoke_tool_host.o
+          clang++ -O2 \
+            dist-m2-metal/a830_ir3_mesa_bridge_host.o \
+            dist-m2-metal/a830_ir3_smoke_tool_host.o \
+            build/mesa-ir3-host/lib/liba830_ir3_static.a \
+            -lz -lm \
+            -o dist-m2-metal/a830-ir3-smoke-host
+          rm -f dist-m2-metal/*.o
+          otool -L dist-m2-metal/a830-ir3-smoke-host
+          ./dist-m2-metal/a830-ir3-smoke-host | tee dist-m2-metal/a830-smoke-disasm.txt
+
+      - name: Cross-Compile iOS arm64e Static ir3 Smoke Binary
+        run: |
+          IOS_SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
+          IOS_CFLAGS="$(tr '\n' ' ' < build/mesa-ir3-ios-arm64e/mesa_ir3_cflags.txt)"
+          xcrun --sdk iphoneos clang \
+            -arch arm64e -isysroot "$IOS_SDK" -mios-version-min=17.0 \
+            -std=gnu11 -O2 -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare -Wno-missing-field-initializers -Werror \
+            -Icompiler/mesa-ir3 $IOS_CFLAGS \
+            -c compiler/mesa-ir3/a830_ir3_mesa_bridge.c -o dist-m2-metal/a830_ir3_mesa_bridge_ios.o
+          xcrun --sdk iphoneos clang \
+            -arch arm64e -isysroot "$IOS_SDK" -mios-version-min=17.0 \
+            -std=c11 -O2 -Wall -Wextra -Werror \
+            -Icompiler/mesa-ir3 \
+            -c compiler/mesa-ir3/a830_ir3_smoke_tool.c -o dist-m2-metal/a830_ir3_smoke_tool_ios.o
+          xcrun --sdk iphoneos clang++ \
+            -arch arm64e -isysroot "$IOS_SDK" -mios-version-min=17.0 \
+            dist-m2-metal/a830_ir3_mesa_bridge_ios.o \
+            dist-m2-metal/a830_ir3_smoke_tool_ios.o \
+            build/mesa-ir3-ios-arm64e/lib/liba830_ir3_static.a \
+            -lz -lm \
+            -o dist-m2-metal/a830-ir3-smoke-arm64e
+          rm -f dist-m2-metal/*.o
+          codesign -f -s - dist-m2-metal/a830-ir3-smoke-arm64e
+          file dist-m2-metal/a830-ir3-smoke-arm64e
+          otool -L dist-m2-metal/a830-ir3-smoke-arm64e
+
+          # Hard gate: ZERO libLLVM, libgallium, libvulkan, libannibaleair
+          if otool -L dist-m2-metal/a830-ir3-smoke-arm64e | grep -iE "llvm|gallium|vulkan|annibaleair"; then
+            echo "ERROR: Forbidden dynamic dependency detected!" >&2
+            exit 1
+          fi
+
+      - name: Package & Upload M2 Static ir3 Artifact
+        run: |
+          cp build/mesa-ir3-ios-arm64e/BUILD_INFO.txt dist-m2-metal/
+          cp build/mesa-ir3-ios-arm64e/lib/liba830_ir3_static.a dist-m2-metal/
+          ls -lh dist-m2-metal/
+
+      - name: Upload M2 Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: a830-m2-static-ir3-arm64e-${{ github.run_number }}
+          path: dist-m2-metal/
+          retention-days: 14
