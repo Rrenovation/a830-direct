@@ -121,17 +121,22 @@ static void test_k90_dual_pipe_x603_seam_plan() {
     CHECK(p0.regYStride0 == 4864u && p1.regYStride0 == 4864u);
     CHECK(p0.regYStride1 == 128u  && p1.regYStride1 == 128u);
 
-    // Verify UBWC fetch type & static ctrl encoding
+    // Verify UBWC fetch type, BWC_EN/PE_OVERRIDE, fetch config & static ctrl encoding
     CHECK((p0.regSrcFormat & sspp::kFmtFetchTypeMask) == sspp::kFmtFetchTypeUbwc);
     CHECK((p0.regSrcFormat & sspp::kFmtDxBit) == 0u);
-    CHECK(p0.regUbwcStaticCtrl == packSm8750Ubwc5StaticCtrl(16u, 32u, 0x7u));
+    CHECK((p0.regOpMode & (sspp::kOpModeBwcEn | sspp::kOpModePeOverride)) ==
+          (sspp::kOpModeBwcEn | sspp::kOpModePeOverride));
+    CHECK(p0.regUbwcStaticCtrl == packSm8750Ubwc5StaticCtrl(false));
+    CHECK(p0.regFetchConfig == packSm8750FetchConfig(16u));
+    CHECK(p1.regSwPixExtLr == 0u && p1.regSwPixExtTb == 0u && p1.regSwPixExtReq == p1.regSrcSize);
 
-    // Verify 10-bit BGR10A2 ('l10r') sets DX_BIT
+    // Verify 10-bit BGR10A2 ('l10r') sets DX_BIT and UBWC 5.0 DX static ctrl (BIT(30) only)
     const auto req10 = makeK90Req(201u, 0x21ULL, 1u);
     const auto geom10 = validateUbwc5ScanoutReq(req10, lay.totalBytes, dpuIova);
     const auto plan10 = planDualPipeUbwc5Scanout(
         geom10, kK90PanelW0, kK90PanelW1, kK90PanelH, bootFmt, 0u, 0u);
     CHECK(plan10.valid && (plan10.pipe[0].regSrcFormat & sspp::kFmtDxBit) != 0u);
+    CHECK(plan10.pipe[0].regUbwcStaticCtrl == packSm8750Ubwc5StaticCtrl(true));
 
     printf("  [PASS] test_k90_dual_pipe_x603_seam_plan (VIG1 tileStart=%u skip=%u, shared base IOVA=0x%x)\n",
            p1.ubwcTileStartX, p1.ubwcLeftSkipPx, p1.regSrc0Addr);

@@ -65,10 +65,18 @@ inline constexpr uint32_t kYStride1                 = 0x028u; // Meta plane stri
 inline constexpr uint32_t kSrcFormat                = 0x030u;
 inline constexpr uint32_t kSrcUnpackPattern         = 0x034u;
 inline constexpr uint32_t kOpMode                   = 0x038u;
+inline constexpr uint32_t kUbwcStaticCtrl           = 0x044u; // Linux dpu_hw_sspp.c: SSPP_UBWC_STATIC_CTRL
+inline constexpr uint32_t kFetchConfig              = 0x048u; // Linux dpu_hw_sspp.c: SSPP_FETCH_CONFIG
 inline constexpr uint32_t kSwPixExtC0Lr             = 0x100u;
 inline constexpr uint32_t kSwPixExtC0Tb             = 0x104u;
 inline constexpr uint32_t kSwPixExtC0Req            = 0x108u;
-inline constexpr uint32_t kUbwcStaticCtrl           = 0x144u;
+inline constexpr uint32_t kSwPixExtC1C2Lr           = 0x110u;
+inline constexpr uint32_t kSwPixExtC1C2Tb           = 0x114u;
+inline constexpr uint32_t kSwPixExtC1C2Req          = 0x118u;
+inline constexpr uint32_t kSwPixExtC3Lr             = 0x120u;
+inline constexpr uint32_t kSwPixExtC3Tb             = 0x124u;
+inline constexpr uint32_t kSwPixExtC3Req            = 0x128u;
+inline constexpr uint32_t kUbwcErrorStatus          = 0x138u; // Write BIT(31) to clear; [30:0] error bits
 inline constexpr uint32_t kQseed3Offset             = 0xA00u;
 
 // SRC_FORMAT bits (SM8750 DPU 12.0)
@@ -78,8 +86,13 @@ inline constexpr uint32_t kFmtFetchTypeMask         = (3u << 30);
 inline constexpr uint32_t kFmtFetchTypeLinear       = (0u << 30);
 inline constexpr uint32_t kFmtFetchTypeUbwc         = (2u << 30); // DPU_FETCH_UBWC
 
-// OP_MODE bits
+// OP_MODE bits (Linux dpu_hw_sspp.c + K90 MiniFramebufferDpuScale.inc)
+inline constexpr uint32_t kOpModeBwcEn              = (1u << 0);  // MDSS_MDP_OP_BWC_EN (UBWC enable)
 inline constexpr uint32_t kOpModeSplitOrder         = (1u << 4);  // Right pipe in dual-pipe split
+inline constexpr uint32_t kOpModePeOverride         = (1u << 31); // MDSS_MDP_OP_PE_OVERRIDE
+
+// FETCH_CONFIG reset value (Linux dpu_hw_sspp.c)
+inline constexpr uint32_t kFetchConfigReset         = 0x00000087u;
 
 // QSEED3LITE phase constants
 inline constexpr uint32_t kQseedPhaseShift          = 21u;
@@ -91,20 +104,25 @@ inline constexpr uint32_t kQseedPhaseInitMask       = 0x001FFFFFu;
 } // namespace sspp
 
 // =========================================================================
-// 2. SM8750 UBWC 5.0 Static Control Word Packing
-//    Matches Linux `dpu_hw_sspp.c` / Qualcomm SM8750 UBWC 5.0:
-//      - UBWC version 5.0, highest_bank_bit = 16, min_access_length = 32B
+// 2. SM8750 UBWC 5.0 Static Control & Fetch Config Packing
+//    Verified verbatim against mainline Linux 6.18 `dpu_hw_sspp.c`
+//    (commit 258b080dc280) + `drivers/soc/qcom/ubwc_config.c` (`sm8750_data`):
+//      - SSPP_UBWC_STATIC_CTRL (+0x44) for UBWC 5.0 RGB:
+//          * 8-bit RGB (BGRA8):    BIT(30) | BIT(31) = 0xC0000000
+//          * 10-bit DX (BGR10A2):  BIT(30)           = 0x40000000
+//      - SSPP_FETCH_CONFIG (+0x48):
+//          * DPU_FETCH_CONFIG_RESET_VALUE (0x87) | ((HBB - 13) << 18)
+//          * SM8750 HBB = 16 -> hbbEnc = 3 -> 0x000C0087
 // =========================================================================
-inline constexpr uint32_t packSm8750Ubwc5StaticCtrl(uint32_t highestBankBit = 16u,
-                                                    uint32_t minAccessLen = 32u,
-                                                    uint32_t swizzle = 0x7u) {
-    // HBB encoding: 13->0, 14->1, 15->2, 16->3, 17->4
+inline constexpr uint32_t packSm8750Ubwc5StaticCtrl(bool is10BitDx = false) {
+    return is10BitDx ? (1u << 30) : ((1u << 30) | (1u << 31));
+}
+
+inline constexpr uint32_t packSm8750FetchConfig(uint32_t highestBankBit = 16u) {
     const uint32_t hbbEnc = (highestBankBit >= 13u && highestBankBit <= 17u)
                                 ? (highestBankBit - 13u)
                                 : 3u;
-    const uint32_t malBit = (minAccessLen >= 64u) ? (1u << 12) : 0u;
-    // bits [2:0] swizzle | bits [10:8] hbb | bit 12 mal | bit 30 ubwc5 enable
-    return (swizzle & 0x7u) | ((hbbEnc & 0x7u) << 8) | malBit | (1u << 30);
+    return sspp::kFetchConfigReset | ((hbbEnc & 0x7u) << 18);
 }
 
 // =========================================================================
@@ -226,11 +244,13 @@ struct PipeUbwc5RegPlan {
     uint32_t regYStride0       = 0u;   // Pixel stride
     uint32_t regYStride1       = 0u;   // Meta stride
     uint32_t regSrcFormat      = 0u;   // FETCH_TYPE=UBWC + UNPACK_TIGHT + optional DX_BIT
-    uint32_t regOpMode         = 0u;   // SPLIT_ORDER clear on VIG0, set on VIG1
-    uint32_t regUbwcStaticCtrl = 0u;   // SM8750 UBWC 5.0 static ctrl
-    uint32_t regSwPixExtLr     = 0u;   // [31:16]=right_overfetch | [15:0]=left_overfetch
-    uint32_t regSwPixExtTb     = 0u;   // [31:16]=bot_overfetch   | [15:0]=top_overfetch
-    uint32_t regSwPixExtReq    = 0u;   // [31:16]=req_height      | [15:0]=req_width
+    uint32_t regOpMode         = 0u;   // BWC_EN | PE_OVERRIDE (+ SPLIT_ORDER on VIG1)
+    uint32_t regUbwcStaticCtrl = 0u;   // SM8750 UBWC 5.0 static ctrl (+0x44)
+    uint32_t regFetchConfig    = 0u;   // SM8750 HBB=16 fetch config (+0x48)
+    uint32_t regSwPixExtLr     = 0u;   // 0 (no artificial edge repeat/overfetch shift)
+    uint32_t regSwPixExtTb     = 0u;   // 0
+    uint32_t regSwPixExtReq    = 0u;   // Exact ROI [31:16]=srcH | [15:0]=srcW
+    bool     is10BitDx         = false;
 
     // QSEED3LITE horizontal/vertical scaler parameters
     bool     scaleEnable       = false;
@@ -310,7 +330,8 @@ inline DualPipeUbwc5Plan planDualPipeUbwc5Scanout(const Ubwc5ValidatedGeometry &
                             sspp::kFmtFetchTypeUbwc |
                             sspp::kFmtUnpackTight |
                             (is10Bit ? sspp::kFmtDxBit : 0u);
-    const uint32_t ubwcCtrl = packSm8750Ubwc5StaticCtrl();
+    const uint32_t ubwcCtrl  = packSm8750Ubwc5StaticCtrl(is10Bit);
+    const uint32_t fetchCfg  = packSm8750FetchConfig(16u);
 
     // CRITICAL UBWC 5.0 RULE: identical base addresses for BOTH VIG0 and VIG1!
     const uint32_t pixelBaseIova = geom.dpuIova + geom.pixelOffset;
@@ -323,13 +344,12 @@ inline DualPipeUbwc5Plan planDualPipeUbwc5Scanout(const Ubwc5ValidatedGeometry &
     const uint32_t bases[2]   = { kVig0Base, kVig1Base };
     const uint32_t flushes[2] = { kVig0FlushBit, kVig1FlushBit };
     const uint32_t opModes[2] = {
-        bootOpMode0 & ~sspp::kOpModeSplitOrder,
-        bootOpMode1 |  sspp::kOpModeSplitOrder
+        (bootOpMode0 & ~sspp::kOpModeSplitOrder) | sspp::kOpModeBwcEn | sspp::kOpModePeOverride,
+        (bootOpMode1 |  sspp::kOpModeSplitOrder) | sspp::kOpModeBwcEn | sspp::kOpModePeOverride
     };
     const uint32_t initXs[2]  = { 0u, initX1 & sspp::kQseedPhaseInitMask };
 
     constexpr uint32_t kUbwcBlockW = 16u;
-    constexpr uint32_t kUbwcBlockH = 4u;
 
     for (uint32_t i = 0u; i < 2u; ++i) {
         PipeUbwc5RegPlan &p = out.pipe[i];
@@ -361,15 +381,16 @@ inline DualPipeUbwc5Plan planDualPipeUbwc5Scanout(const Ubwc5ValidatedGeometry &
         p.regSrcFormat      = srcFmt;
         p.regOpMode         = opModes[i];
         p.regUbwcStaticCtrl = ubwcCtrl;
+        p.regFetchConfig    = fetchCfg;
+        p.is10BitDx         = is10Bit;
 
-        // SW pixel extension: request tile-aligned horizontal span & 4-row UBWC vertical span
-        // so the SSPP UBWC fetcher decodes clean full tiles across the x=603 seam.
-        const uint32_t reqW = p.ubwcTileEndX - p.ubwcTileStartX;
-        const uint32_t reqH = pm4::alignUp32(p.srcH, kUbwcBlockH);
-        const uint32_t botPad = reqH - p.srcH;
-        p.regSwPixExtLr     = (p.ubwcLeftSkipPx & 0xFFFFu) | ((p.ubwcRightPadPx & 0xFFFFu) << 16);
-        p.regSwPixExtTb     = (0u) | ((botPad & 0xFFFFu) << 16);
-        p.regSwPixExtReq    = (reqW & 0xFFFFu) | ((reqH & 0xFFFFu) << 16);
+        // Verified against Linux dpu_hw_sspp.c & K90 MiniFramebufferDpuScale.inc:
+        // SW_PIX_EXT LR/TB must remain 0 (non-zero LR sets left_rpt/left_ftch and
+        // shifts the seam!); REQ equals exact pipe ROI. DPU 12.0 UBWC fetcher
+        // internally aligns SRC_XY (x=603) down to 16px tile x=592.
+        p.regSwPixExtLr     = 0u;
+        p.regSwPixExtTb     = 0u;
+        p.regSwPixExtReq    = p.regSrcSize;
 
         p.scaleEnable       = scaleEnable;
         p.phaseStepH        = stepH & sspp::kQseedPhaseStepMask;

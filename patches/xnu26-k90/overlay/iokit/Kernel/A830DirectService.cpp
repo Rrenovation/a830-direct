@@ -44,6 +44,12 @@ bool a830_dpu_try_flip_ubwc5(uint32_t iosurface_id,
                              uint32_t boot_src_format,
                              uint32_t boot_op0,
                              uint32_t boot_op1);
+void a830_dpu_log_ubwc5_latch(uint32_t iosurface_id,
+                              bool taken,
+                              uint32_t frames_before,
+                              uint32_t frames_after,
+                              uint32_t dpu_fsr,
+                              uint64_t fault_iova);
 
 /* Existing K90 GPU / BO / SMMU C exports (bsd/dev/annibale/annibale_gpu_dispatch.c) */
 bool     annibale_gpu_ready(void);
@@ -1059,12 +1065,31 @@ IOReturn A830DirectUserClient::handleBindScanoutUbwc5(IOExternalMethodArguments 
         return kIOReturnBadArgument;
     }
     const auto *req = static_cast<const A830BindScanoutUbwc5Req *>(args->structureInput);
-    const auto lay = a830::pm4::computeA830Ubwc5Layout(
-        req->width, req->height,
-        req->format == 0u ? a830::pm4::Ubwc5Format::Bgra8Unorm
-                          : a830::pm4::Ubwc5Format::Rgba10A2);
-    const auto err = gUbwc5Sidecar.bind(*req, lay.totalBytes, a830::scanout::kDpuIovaBase,
-                                        0x000236FFu, 0u, 0u);
+    if (req->width == 0u && req->height == 0u) {
+        gUbwc5Sidecar.unbind(req->iosurface_id);
+        IOLog("a830: ubwc5 unbind sid=%u\n", req->iosurface_id);
+        return kIOReturnSuccess;
+    }
+    MiniIOSurface *s = MiniIOSurfaceCopy(req->iosurface_id);
+    if (!s) {
+        IOLog("a830: ubwc5 bind sid=%u failed: surface not found\n", req->iosurface_id);
+        return kIOReturnNotFound;
+    }
+    uint64_t boBytes = s->info.allocSize;
+    if (s->memory) {
+        const uint64_t cap = s->memory->getCapacity();
+        if (cap > PAGE_SIZE && (cap - PAGE_SIZE) > boBytes) {
+            boBytes = cap - PAGE_SIZE;
+        }
+    }
+    MiniIOSurfaceDrop(s);
+
+    const auto err = gUbwc5Sidecar.bind(*req, boBytes, a830::scanout::kDpuIovaBase,
+                                        0x000237FFu, 0x80000000u, 0x80000000u);
+    IOLog("a830: ubwc5 bind sid=%u %ux%u fmt=%u pixOff=%u pixStride=%u metaStride=%u boBytes=%llu -> err=%u\n",
+          req->iosurface_id, req->width, req->height, req->format,
+          req->pixel_offset, req->pixel_stride, req->meta_stride,
+          static_cast<unsigned long long>(boBytes), static_cast<uint32_t>(err));
     return (err == a830::scanout::ValidateError::Ok) ? kIOReturnSuccess : kIOReturnBadArgument;
 }
 
@@ -1173,5 +1198,51 @@ extern "C" bool a830_dpu_try_flip_ubwc5(uint32_t iosurface_id,
         return false;
     }
     a830::hw::Sm8750DpuUbwc5Hw<K90DpuMmio> dpuHw(gDpuMmio);
-    return dpuHw.programDualPipeFlip(plan);
+    const bool ok = dpuHw.programDualPipeFlip(plan);
+    static uint32_t sFlipLogs = 0u;
+    if (ok && sFlipLogs < 8u) {
+        ++sFlipLogs;
+        IOLog("a830: ubwc5 flip #%u sid=%u iova=%#x splitX=%u "
+              "vig0(src0=%#x src2=%#x xy=%#x sz=%#x fmt=%#x op=%#x ctrl=%#x fetch=%#x str=%u/%u) "
+              "vig1(src0=%#x src2=%#x xy=%#x sz=%#x fmt=%#x op=%#x skip=%u)\n",
+              sFlipLogs, iosurface_id, dpu_iova, plan.splitX,
+              plan.pipe[0].regSrc0Addr, plan.pipe[0].regSrc2Addr,
+              plan.pipe[0].regSrcXy, plan.pipe[0].regSrcSize,
+              plan.pipe[0].regSrcFormat, plan.pipe[0].regOpMode,
+              plan.pipe[0].regUbwcStaticCtrl, plan.pipe[0].regFetchConfig,
+              plan.pipe[0].regYStride0, plan.pipe[0].regYStride1,
+              plan.pipe[1].regSrc0Addr, plan.pipe[1].regSrc2Addr,
+              plan.pipe[1].regSrcXy, plan.pipe[1].regSrcSize,
+              plan.pipe[1].regSrcFormat, plan.pipe[1].regOpMode,
+              plan.pipe[1].ubwcLeftSkipPx);
+    }
+    return ok;
+}
+
+extern "C" void a830_dpu_log_ubwc5_latch(uint32_t iosurface_id,
+                                         bool taken,
+                                         uint32_t frames_before,
+                                         uint32_t frames_after,
+                                         uint32_t dpu_fsr,
+                                         uint64_t fault_iova) {
+    if (!gDpuMmio.ensureMapped()) {
+        return;
+    }
+    const uint32_t b0 = a830::scanout::kMdpOffset + a830::scanout::kVig0Base;
+    const uint32_t b1 = a830::scanout::kMdpOffset + a830::scanout::kVig1Base;
+    const uint32_t err0 = gDpuMmio.read32(a830::hw::MmioRegion::Mdss, b0 + a830::scanout::sspp::kUbwcErrorStatus);
+    const uint32_t err1 = gDpuMmio.read32(a830::hw::MmioRegion::Mdss, b1 + a830::scanout::sspp::kUbwcErrorStatus);
+    const uint32_t fmt0 = gDpuMmio.read32(a830::hw::MmioRegion::Mdss, b0 + a830::scanout::sspp::kSrcFormat);
+    const uint32_t op0  = gDpuMmio.read32(a830::hw::MmioRegion::Mdss, b0 + a830::scanout::sspp::kOpMode);
+    const uint32_t op1  = gDpuMmio.read32(a830::hw::MmioRegion::Mdss, b1 + a830::scanout::sspp::kOpMode);
+    const uint32_t ctl0 = gDpuMmio.read32(a830::hw::MmioRegion::Mdss, b0 + a830::scanout::sspp::kUbwcStaticCtrl);
+    const uint32_t fch0 = gDpuMmio.read32(a830::hw::MmioRegion::Mdss, b0 + a830::scanout::sspp::kFetchConfig);
+    const uint32_t flsh = gDpuMmio.read32(a830::hw::MmioRegion::Mdss, a830::scanout::kMdpOffset + 0x15000u + a830::hw::dpu_reg::kCtlFlush);
+    IOLog("a830: ubwc5 latch sid=%u taken=%u intf1=%u->%u(+%u) "
+          "vig0_ubwc_err=%#x vig1_ubwc_err=%#x dpu_fsr=%#x fault=%#llx "
+          "rb(fmt=%#x op0=%#x op1=%#x ctrl=%#x fetch=%#x ctl_flush=%#x)\n",
+          iosurface_id, taken ? 1u : 0u, frames_before, frames_after,
+          frames_after - frames_before, err0, err1, dpu_fsr,
+          static_cast<unsigned long long>(fault_iova),
+          fmt0, op0, op1, ctl0, fch0, flsh);
 }

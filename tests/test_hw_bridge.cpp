@@ -256,8 +256,14 @@ static void test_dpu_ubwc5_dual_pipe_flip() {
     CHECK(mmio.read32(MmioRegion::Mdss, v0 + sspp::kSrc2Addr) == 0x82000000u);
     CHECK(mmio.read32(MmioRegion::Mdss, v1 + sspp::kSrc2Addr) == 0x82000000u);
     CHECK(mmio.read32(MmioRegion::Mdss, v1 + sspp::kSrcXy) == 603u);
-    CHECK((mmio.read32(MmioRegion::Mdss, v1 + sspp::kOpMode) & sspp::kOpModeSplitOrder) != 0u);
-    CHECK((mmio.read32(MmioRegion::Mdss, v1 + sspp::kSwPixExtC0Lr) & 0xFFFFu) == 11u);
+    CHECK((mmio.read32(MmioRegion::Mdss, v1 + sspp::kOpMode) &
+           (sspp::kOpModeSplitOrder | sspp::kOpModeBwcEn | sspp::kOpModePeOverride)) ==
+          (sspp::kOpModeSplitOrder | sspp::kOpModeBwcEn | sspp::kOpModePeOverride));
+    CHECK(mmio.read32(MmioRegion::Mdss, v1 + sspp::kUbwcStaticCtrl) == packSm8750Ubwc5StaticCtrl(false));
+    CHECK(mmio.read32(MmioRegion::Mdss, v1 + sspp::kFetchConfig) == packSm8750FetchConfig(16u));
+    CHECK(mmio.read32(MmioRegion::Mdss, v1 + sspp::kSwPixExtC0Lr) == 0u);
+    CHECK(mmio.read32(MmioRegion::Mdss, v1 + sspp::kSwPixExtC1C2Req) == plan.pipe[1].regSrcSize);
+    CHECK(mmio.read32(MmioRegion::Mdss, v1 + sspp::kSwPixExtC3Req) == plan.pipe[1].regSrcSize);
     CHECK(mmio.read32(MmioRegion::Mdss, kMdpOffset + 0x15000u + dpu_reg::kCtlFlush) ==
           (kVig0FlushBit | kVig1FlushBit | dpu_reg::kCtlFlushCtlBit));
 

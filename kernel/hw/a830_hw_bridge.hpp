@@ -106,20 +106,28 @@ inline constexpr uint32_t kTcsIdle                 = (1u << 0);
 inline constexpr uint32_t tcsStatus(uint32_t n)    { return 4u * (0x34Au + 0xA8u * n); }
 } // namespace rscc_reg
 
-// DPU 12.0 CTL/QSEED3 offsets (complementing a830_scanout_ubwc5.hpp)
+// DPU 12.0 CTL/QSEED3 offsets (complementing a830_scanout_ubwc5.hpp & K90 MiniFramebufferDpuScale.inc)
 namespace dpu_reg {
 inline constexpr uint32_t kCtlFlush                = 0x018u;
+inline constexpr uint32_t kCtlStart                = 0x01Cu;
 inline constexpr uint32_t kCtlFlushCtlBit          = (1u << 17);
 inline constexpr uint32_t kQseedOpMode             = 0x004u;
 inline constexpr uint32_t kQseedPhaseStepYh        = 0x010u;
 inline constexpr uint32_t kQseedPhaseStepYv        = 0x014u;
 inline constexpr uint32_t kQseedPhaseStepUvh       = 0x018u;
 inline constexpr uint32_t kQseedPhaseStepUvv       = 0x01Cu;
+inline constexpr uint32_t kQseedPreload            = 0x020u;
 inline constexpr uint32_t kQseedSrcSizeY           = 0x040u;
+inline constexpr uint32_t kQseedSrcSizeUv          = 0x044u;
 inline constexpr uint32_t kQseedDstSize            = 0x048u;
 inline constexpr uint32_t kQseedPhaseInitYh        = 0x090u;
 inline constexpr uint32_t kQseedPhaseInitYv        = 0x094u;
-inline constexpr uint32_t kQseedOpBilinear         = (1u << 0) | (1u << 10) | (3u << 16) | (1u << 29);
+inline constexpr uint32_t kQseedPhaseInitUvh       = 0x098u;
+inline constexpr uint32_t kQseedPhaseInitUvv       = 0x09Cu;
+inline constexpr uint32_t kQseedPreloadQseed4      = (4u << 0) | (2u << 8) | (4u << 16) | (2u << 24);
+inline constexpr uint32_t kQseedOpAlphaBase        = (1u << 10) | (1u << 29); // ALPHA_EN | ALPHA_BIL
+inline constexpr uint32_t kQseedOp8Bit             = (1u << 14);
+inline constexpr uint32_t kQseedOpBilinear         = (1u << 0) | (1u << 10) | (3u << 16) | (1u << 29) | (1u << 31);
 } // namespace dpu_reg
 
 // Helper: bounded register mask polling
@@ -439,34 +447,49 @@ public:
             const auto &p = plan.pipe[i];
             const uint32_t base = scanout::kMdpOffset + p.pipeBase;
 
-            mmio_.write32(MmioRegion::Mdss, base + scanout::sspp::kSrcSize,        p.regSrcSize);
-            mmio_.write32(MmioRegion::Mdss, base + scanout::sspp::kSrcXy,          p.regSrcXy);
-            mmio_.write32(MmioRegion::Mdss, base + scanout::sspp::kOutSize,        p.regOutSize);
-            mmio_.write32(MmioRegion::Mdss, base + scanout::sspp::kOutXy,          p.regOutXy);
-            mmio_.write32(MmioRegion::Mdss, base + scanout::sspp::kSrc0Addr,       p.regSrc0Addr);
-            mmio_.write32(MmioRegion::Mdss, base + scanout::sspp::kSrc2Addr,       p.regSrc2Addr);
-            mmio_.write32(MmioRegion::Mdss, base + scanout::sspp::kYStride0,       p.regYStride0);
-            mmio_.write32(MmioRegion::Mdss, base + scanout::sspp::kYStride1,       p.regYStride1);
-            mmio_.write32(MmioRegion::Mdss, base + scanout::sspp::kSrcFormat,      p.regSrcFormat);
-            mmio_.write32(MmioRegion::Mdss, base + scanout::sspp::kOpMode,         p.regOpMode);
-            mmio_.write32(MmioRegion::Mdss, base + scanout::sspp::kUbwcStaticCtrl, p.regUbwcStaticCtrl);
-            mmio_.write32(MmioRegion::Mdss, base + scanout::sspp::kSwPixExtC0Lr,   p.regSwPixExtLr);
-            mmio_.write32(MmioRegion::Mdss, base + scanout::sspp::kSwPixExtC0Tb,   p.regSwPixExtTb);
-            mmio_.write32(MmioRegion::Mdss, base + scanout::sspp::kSwPixExtC0Req,  p.regSwPixExtReq);
+            mmio_.write32(MmioRegion::Mdss, base + scanout::sspp::kSrcSize,         p.regSrcSize);
+            mmio_.write32(MmioRegion::Mdss, base + scanout::sspp::kSrcXy,           p.regSrcXy);
+            mmio_.write32(MmioRegion::Mdss, base + scanout::sspp::kOutSize,         p.regOutSize);
+            mmio_.write32(MmioRegion::Mdss, base + scanout::sspp::kOutXy,           p.regOutXy);
+            mmio_.write32(MmioRegion::Mdss, base + scanout::sspp::kSrc0Addr,        p.regSrc0Addr);
+            mmio_.write32(MmioRegion::Mdss, base + scanout::sspp::kSrc2Addr,        p.regSrc2Addr);
+            mmio_.write32(MmioRegion::Mdss, base + scanout::sspp::kYStride0,        p.regYStride0);
+            mmio_.write32(MmioRegion::Mdss, base + scanout::sspp::kYStride1,        p.regYStride1);
+            mmio_.write32(MmioRegion::Mdss, base + scanout::sspp::kFetchConfig,     p.regFetchConfig);
+            mmio_.write32(MmioRegion::Mdss, base + scanout::sspp::kUbwcStaticCtrl,  p.regUbwcStaticCtrl);
+            mmio_.write32(MmioRegion::Mdss, base + scanout::sspp::kSrcFormat,       p.regSrcFormat);
+            mmio_.write32(MmioRegion::Mdss, base + scanout::sspp::kOpMode,          p.regOpMode);
+            mmio_.write32(MmioRegion::Mdss, base + scanout::sspp::kUbwcErrorStatus, (1u << 31));
+            mmio_.write32(MmioRegion::Mdss, base + scanout::sspp::kSwPixExtC0Lr,    p.regSwPixExtLr);
+            mmio_.write32(MmioRegion::Mdss, base + scanout::sspp::kSwPixExtC0Tb,    p.regSwPixExtTb);
+            mmio_.write32(MmioRegion::Mdss, base + scanout::sspp::kSwPixExtC0Req,   p.regSwPixExtReq);
+            mmio_.write32(MmioRegion::Mdss, base + scanout::sspp::kSwPixExtC1C2Lr,  p.regSwPixExtLr);
+            mmio_.write32(MmioRegion::Mdss, base + scanout::sspp::kSwPixExtC1C2Tb,  p.regSwPixExtTb);
+            mmio_.write32(MmioRegion::Mdss, base + scanout::sspp::kSwPixExtC1C2Req, p.regSwPixExtReq);
+            mmio_.write32(MmioRegion::Mdss, base + scanout::sspp::kSwPixExtC3Lr,    p.regSwPixExtLr);
+            mmio_.write32(MmioRegion::Mdss, base + scanout::sspp::kSwPixExtC3Tb,    p.regSwPixExtTb);
+            mmio_.write32(MmioRegion::Mdss, base + scanout::sspp::kSwPixExtC3Req,   p.regSwPixExtReq);
 
             const uint32_t q = base + scanout::sspp::kQseed3Offset;
+            const uint32_t qOpBase = dpu_reg::kQseedOpAlphaBase |
+                                     (p.is10BitDx ? 0u : dpu_reg::kQseedOp8Bit);
             if (p.scaleEnable) {
+                mmio_.write32(MmioRegion::Mdss, q + dpu_reg::kQseedPhaseInitYh,  p.initPhaseX);
+                mmio_.write32(MmioRegion::Mdss, q + dpu_reg::kQseedPhaseInitYv,  p.initPhaseY);
+                mmio_.write32(MmioRegion::Mdss, q + dpu_reg::kQseedPhaseInitUvh, p.initPhaseX);
+                mmio_.write32(MmioRegion::Mdss, q + dpu_reg::kQseedPhaseInitUvv, p.initPhaseY);
                 mmio_.write32(MmioRegion::Mdss, q + dpu_reg::kQseedPhaseStepYh,  p.phaseStepH);
                 mmio_.write32(MmioRegion::Mdss, q + dpu_reg::kQseedPhaseStepYv,  p.phaseStepV);
                 mmio_.write32(MmioRegion::Mdss, q + dpu_reg::kQseedPhaseStepUvh, p.phaseStepH);
                 mmio_.write32(MmioRegion::Mdss, q + dpu_reg::kQseedPhaseStepUvv, p.phaseStepV);
-                mmio_.write32(MmioRegion::Mdss, q + dpu_reg::kQseedPhaseInitYh,  p.initPhaseX);
-                mmio_.write32(MmioRegion::Mdss, q + dpu_reg::kQseedPhaseInitYv,  p.initPhaseY);
+                mmio_.write32(MmioRegion::Mdss, q + dpu_reg::kQseedPreload,      dpu_reg::kQseedPreloadQseed4);
                 mmio_.write32(MmioRegion::Mdss, q + dpu_reg::kQseedSrcSizeY,     p.regSrcSize);
+                mmio_.write32(MmioRegion::Mdss, q + dpu_reg::kQseedSrcSizeUv,    p.regSrcSize);
                 mmio_.write32(MmioRegion::Mdss, q + dpu_reg::kQseedDstSize,      p.regOutSize);
-                mmio_.write32(MmioRegion::Mdss, q + dpu_reg::kQseedOpMode,       dpu_reg::kQseedOpBilinear);
+                mmio_.write32(MmioRegion::Mdss, q + dpu_reg::kQseedOpMode,
+                              dpu_reg::kQseedOpBilinear | (p.is10BitDx ? 0u : dpu_reg::kQseedOp8Bit));
             } else {
-                mmio_.write32(MmioRegion::Mdss, q + dpu_reg::kQseedOpMode, 0u);
+                mmio_.write32(MmioRegion::Mdss, q + dpu_reg::kQseedOpMode, qOpBase);
             }
         }
         mmio_.barrier();

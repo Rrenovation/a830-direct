@@ -145,6 +145,12 @@ clang++ -std=c++20 -Wall -Wextra -Werror -fsyntax-only \
   -I"$ROOT/metal/pm4" \
   -I"$ROOT/bench" \
   "$ROOT/bench/sop_latency_probe_ios.cpp"
+clang++ -std=c++20 -Wall -Wextra -Werror -fsyntax-only \
+  -I"$ROOT/abi" \
+  -I"$ROOT/metal/pm4" \
+  -I"$ROOT/kernel/scanout" \
+  -I"$ROOT/bench" \
+  "$ROOT/bench/ubwc5_dpu_probe_ios.cpp"
 
 echo "==> [14/16] C++20 M2 CPU Recording Microbenchmark (-O3)"
 clang++ -std=c++20 -Wall -Wextra -Werror -O3 \

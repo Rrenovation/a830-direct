@@ -28,6 +28,11 @@ on:
         required: false
         default: false
         type: boolean
+      runner:
+        description: "GitHub macOS arm64 runner label (e.g. macos-15 or macos-14)"
+        required: false
+        default: "macos-15"
+        type: string
 
 concurrency:
   group: k90-xnu-build-${{ github.ref }}
@@ -35,7 +40,7 @@ concurrency:
 
 jobs:
   build-xnu-arm64:
-    runs-on: macos-15
+    runs-on: ${{ inputs.runner || 'macos-15' }}
     timeout-minutes: 90
 
     steps:
@@ -142,7 +147,7 @@ jobs:
         run: |
           bash xnu26/build-macos.sh
 
-      - name: Build On-Device iOS arm64 & arm64e Stage 2 Latency Probe
+      - name: Build On-Device iOS arm64 & arm64e Stage 2 & Stage 4 Probes
         run: |
           mkdir -p dist-k90-kernel
           IOS_SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
@@ -160,6 +165,20 @@ jobs:
             codesign -f -s - "$BIN"
             file "$BIN"
             otool -L "$BIN"
+
+            UBIN="dist-k90-kernel/a830-ubwc5-probe-${ARCH}"
+            xcrun --sdk iphoneos clang++ \
+              -arch "$ARCH" \
+              -isysroot "$IOS_SDK" \
+              -mios-version-min=17.0 \
+              -std=c++20 -O2 -Wall -Wextra -Werror \
+              -Iabi -Imetal/pm4 -Ikernel/scanout -Ibench \
+              bench/ubwc5_dpu_probe_ios.cpp \
+              -framework CoreFoundation \
+              -o "$UBIN"
+            codesign -f -s - "$UBIN"
+            file "$UBIN"
+            otool -L "$UBIN"
           done
 
       - name: Package Kernel Artifact & Bring-Up Metadata
@@ -172,7 +191,7 @@ jobs:
             exit 1
           fi
           cp "$KERNEL" "$OUT/mach.development.bcm2837"
-          (cd "$OUT" && shasum -a 256 mach.development.bcm2837 a830-sop-probe-arm64 a830-sop-probe-arm64e > SHA256SUMS)
+          (cd "$OUT" && shasum -a 256 mach.development.bcm2837 a830-sop-probe-arm64 a830-sop-probe-arm64e a830-ubwc5-probe-arm64 a830-ubwc5-probe-arm64e > SHA256SUMS)
           (cd "$OUT" && shasum -a 256 mach.development.bcm2837 > mach.development.bcm2837.sha256)
           file "$OUT/mach.development.bcm2837" | tee "$OUT/build-info.txt"
           {
