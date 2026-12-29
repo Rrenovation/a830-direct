@@ -98,9 +98,10 @@ jobs:
           DEPS_HASH="$(shasum -a 256 k90-xnu/xnu26/deps-macos.sh k90-xnu/xnu26/apply.sh | shasum -a 256 | cut -c1-16)"
           PATCH_HASH="$(shasum -a 256 k90-xnu/xnu26/patches/series k90-xnu/xnu26/patches/30-iokit%conf%files.patch | shasum -a 256 | cut -c1-16)"
           XCODE_VER="$(xcodebuild -version | tr '\n' '-' | tr ' ' '_' | tr -cd 'A-Za-z0-9._-')"
-          echo "deps_key=k90-xnu26-deps-${XCODE_VER}-${DEPS_HASH}" >> "$GITHUB_OUTPUT"
-          echo "obj_key=k90-xnu26-obj-${XCODE_VER}-${{ env.K90_SHA }}-${PATCH_HASH}-${{ github.sha }}" >> "$GITHUB_OUTPUT"
-          echo "obj_restore=k90-xnu26-obj-${XCODE_VER}-${{ env.K90_SHA }}-${PATCH_HASH}-" >> "$GITHUB_OUTPUT"
+          HOST_ARCH="$(uname -m)"
+          echo "deps_key=k90-xnu26-deps-${HOST_ARCH}-${XCODE_VER}-${DEPS_HASH}" >> "$GITHUB_OUTPUT"
+          echo "obj_key=k90-xnu26-obj-${HOST_ARCH}-${XCODE_VER}-${{ env.K90_SHA }}-${PATCH_HASH}-${{ github.sha }}" >> "$GITHUB_OUTPUT"
+          echo "obj_restore=k90-xnu26-obj-${HOST_ARCH}-${XCODE_VER}-${{ env.K90_SHA }}-${PATCH_HASH}-" >> "$GITHUB_OUTPUT"
 
       - name: Restore XNU26 Dependencies & SDK Cache
         if: ${{ inputs.clean_cache != true }}

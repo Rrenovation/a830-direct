@@ -169,12 +169,16 @@ index 3d7deed..5ee179e 100644
  	if (adreno8_gpu8_ifpc) {
  		adreno8_gpu_oob_release();
 diff --git a/xnu/files/iokit/Kernel/AnnibaleGPU.cpp b/xnu/files/iokit/Kernel/AnnibaleGPU.cpp
+index e77b2b8..62c3474 100644
 --- a/xnu/files/iokit/Kernel/AnnibaleGPU.cpp
 +++ b/xnu/files/iokit/Kernel/AnnibaleGPU.cpp
-@@ -1197,3 +1197,17 @@
+@@ -1197,3 +1197,22 @@ AnnibaleGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArgumen
  	}
  	return ret;
  }
++
++extern "C" void AnnibaleGPULock(void);
++extern "C" void AnnibaleGPUUnlock(void);
 +
 +extern "C" void
 +AnnibaleGPULock(void)

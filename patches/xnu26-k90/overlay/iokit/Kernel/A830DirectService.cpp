@@ -1066,7 +1066,7 @@ IOReturn A830DirectUserClient::handleBindScanoutUbwc5(IOExternalMethodArguments 
     }
     const auto *req = static_cast<const A830BindScanoutUbwc5Req *>(args->structureInput);
     if (req->width == 0u && req->height == 0u) {
-        gUbwc5Sidecar.unbind(req->iosurface_id);
+        gUbwc5Sidecar.unbindBySurface(req->iosurface_id);
         IOLog("a830: ubwc5 unbind sid=%u\n", req->iosurface_id);
         return kIOReturnSuccess;
     }
