@@ -33,6 +33,10 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Select Xcode with iPhoneOS SDK & Install Build Tools
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: "1"
+          HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK: "1"
+          HOMEBREW_NO_INSTALL_CLEANUP: "1"
         run: |
           uname -a
           SELECTED=""
@@ -50,19 +54,31 @@ jobs:
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-path
 
+          # Install meson, ninja, mako, pyyaml via pip (~5s, zero Homebrew cascade!)
+          python3 -m pip install --user --quiet meson ninja mako pyyaml || \
+            python3 -m pip install --break-system-packages --quiet meson ninja mako pyyaml
+          PY_USER_BIN="$(python3 -m site --user-base)/bin"
+          echo "$PY_USER_BIN" >> "$GITHUB_PATH"
+          export PATH="$PY_USER_BIN:$PATH"
+
           BREW_PREFIX="$(brew --prefix)"
-          export PATH="$BREW_PREFIX/bin:$PATH"
-          for pkg in meson ninja bison flex pkg-config; do
-            brew list "$pkg" >/dev/null 2>&1 || brew install "$pkg"
-          done
-          # Prefer GNU bison (macOS /usr/bin/bison 2.3 lacks -Wcounterexamples)
+          export PATH="$BREW_PREFIX/opt/bison/bin:$BREW_PREFIX/bin:$PATH"
+          # Only install GNU bison if missing (macOS /usr/bin/bison 2.3 lacks -Wcounterexamples)
+          if [ ! -x "$BREW_PREFIX/opt/bison/bin/bison" ]; then
+            brew install --quiet bison
+          fi
+          if ! command -v pkg-config >/dev/null 2>&1; then
+            brew install --quiet pkg-config
+          fi
           echo "$BREW_PREFIX/opt/bison/bin" >> "$GITHUB_PATH"
-          echo "$BREW_PREFIX/opt/flex/bin" >> "$GITHUB_PATH"
           echo "$BREW_PREFIX/bin" >> "$GITHUB_PATH"
 
-          python3 -m pip install --user --quiet mako pyyaml || python3 -m pip install --break-system-packages --quiet mako pyyaml
+          meson --version
+          ninja --version
+          bison --version | head -n 1
+          flex --version | head -n 1
+          pkg-config --version
           python3 -c "import mako, yaml; print('Python mako+yaml ready')"
-          "$BREW_PREFIX/opt/bison/bin/bison" --version | head -n 1
 
       - name: Compute Static Mesa ir3 Cache Keys
         id: cachekey
