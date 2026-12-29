@@ -108,6 +108,7 @@ jobs:
           MESA_REF: ${{ inputs.mesa_ref || 'mesa-26.3.3' }}
         run: |
           chmod +x scripts/build-mesa-ir3-ios.sh
+          export MESA_SRC="$(pwd)/build/mesa-src-shared"
           if [ ! -f build/mesa-ir3-host/lib/liba830_ir3_static.a ]; then
             ./scripts/build-mesa-ir3-ios.sh --target host --mesa-ref "$MESA_REF" --out build/mesa-ir3-host
           else
@@ -126,7 +127,7 @@ jobs:
           clang -std=gnu11 -O2 -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare -Wno-missing-field-initializers -Werror \
             -Icompiler/mesa-ir3 $HOST_CFLAGS \
             -c compiler/mesa-ir3/a830_ir3_mesa_bridge.c -o dist-m2-metal/a830_ir3_mesa_bridge_host.o
-          clang++ -std=c++20 -O2 -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare -Wno-missing-field-initializers -Werror \
+          clang++ -std=c++20 -O2 -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare -Wno-missing-field-initializers -Wno-c99-designator -Wno-reorder-init-list -Wno-gnu-anonymous-struct -Wno-nested-anon-types -Werror \
             -Imetal/pm4 -Icompiler/pso-baker -Icompiler/mesa-ir3 -Icompiler/air2nir $HOST_CFLAGS \
             -c compiler/air2nir/a830_air_to_nir.cpp -o dist-m2-metal/a830_air_to_nir_host.o
           clang -std=c11 -O2 -Wall -Wextra -Werror \
@@ -177,7 +178,7 @@ jobs:
             -c compiler/mesa-ir3/a830_ir3_mesa_bridge.c -o dist-m2-metal/a830_ir3_mesa_bridge_ios.o
           xcrun --sdk iphoneos clang++ \
             -arch arm64e -isysroot "$IOS_SDK" -mios-version-min=17.0 \
-            -std=c++20 -O2 -fPIC -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare -Wno-missing-field-initializers -Werror \
+            -std=c++20 -O2 -fPIC -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare -Wno-missing-field-initializers -Wno-c99-designator -Wno-reorder-init-list -Wno-gnu-anonymous-struct -Wno-nested-anon-types -Werror \
             -Imetal/pm4 -Icompiler/pso-baker -Icompiler/mesa-ir3 -Icompiler/air2nir $IOS_CFLAGS \
             -c compiler/air2nir/a830_air_to_nir.cpp -o dist-m2-metal/a830_air_to_nir_ios.o
 

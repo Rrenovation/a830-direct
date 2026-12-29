@@ -9,6 +9,24 @@
 #ifndef HAVE_FUNC_ATTRIBUTE_PACKED
 #define HAVE_FUNC_ATTRIBUTE_PACKED 1
 #endif
+#ifndef MESA_DEBUG
+#define MESA_DEBUG 0
+#endif
+#ifndef UTIL_ARCH_LITTLE_ENDIAN
+#define UTIL_ARCH_LITTLE_ENDIAN 1
+#endif
+#ifndef UTIL_ARCH_BIG_ENDIAN
+#define UTIL_ARCH_BIG_ENDIAN 0
+#endif
+#ifndef HAVE_PTHREAD
+#define HAVE_PTHREAD 1
+#endif
+#ifndef HAVE_TIMESPEC_GET
+#define HAVE_TIMESPEC_GET 1
+#endif
+#ifndef HAVE_STRUCT_TIMESPEC
+#define HAVE_STRUCT_TIMESPEC 1
+#endif
 
 #include "a830_ir3_mesa_bridge.h"
 

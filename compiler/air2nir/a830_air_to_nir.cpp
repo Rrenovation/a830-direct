@@ -11,16 +11,33 @@
 #ifndef HAVE_FUNC_ATTRIBUTE_PACKED
 #define HAVE_FUNC_ATTRIBUTE_PACKED 1
 #endif
+#ifndef MESA_DEBUG
+#define MESA_DEBUG 0
+#endif
+#ifndef UTIL_ARCH_LITTLE_ENDIAN
+#define UTIL_ARCH_LITTLE_ENDIAN 1
+#endif
+#ifndef UTIL_ARCH_BIG_ENDIAN
+#define UTIL_ARCH_BIG_ENDIAN 0
+#endif
+#ifndef HAVE_PTHREAD
+#define HAVE_PTHREAD 1
+#endif
+#ifndef HAVE_TIMESPEC_GET
+#define HAVE_TIMESPEC_GET 1
+#endif
+#ifndef HAVE_STRUCT_TIMESPEC
+#define HAVE_STRUCT_TIMESPEC 1
+#endif
 
 #include "a830_air_to_nir.h"
 #include "a830_air_bitcode.hpp"
 
-extern "C" {
+#include "compiler/glsl_types.h"
 #include "compiler/nir/nir.h"
 #include "compiler/nir/nir_builder.h"
 #include "freedreno/ir3/ir3_compiler.h"
 #include "util/ralloc.h"
-}
 
 static_assert(sizeof(nir_instr_type) == 1,
               "Mesa libnir.a requires HAVE_FUNC_ATTRIBUTE_PACKED=1 so ENUM_PACKED matches 1-byte enum ABI");

@@ -21,6 +21,7 @@
 #import <objc/runtime.h>
 #import <mach/mach.h>
 #import <mach/mach_time.h>
+#include <sched.h>
 
 #include "a830_ring_abi.h"
 #include "pm4_a830.hpp"

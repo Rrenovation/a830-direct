@@ -115,6 +115,8 @@ EOF
 [binaries]
 c = '${IOS_CC}'
 cpp = '${IOS_CXX}'
+objc = '${IOS_CC}'
+objcpp = '${IOS_CXX}'
 ar = '${IOS_AR}'
 strip = '${IOS_STRIP}'
 pkgconfig = 'pkg-config'
@@ -122,8 +124,12 @@ pkgconfig = 'pkg-config'
 [built-in options]
 c_args = ['-arch', '${ARCH}', '-isysroot', '${IOS_SDK}', '-mios-version-min=${IOS_MIN_VER}', '-fPIC', '-Wno-deprecated-declarations']
 cpp_args = ['-arch', '${ARCH}', '-isysroot', '${IOS_SDK}', '-mios-version-min=${IOS_MIN_VER}', '-fPIC', '-Wno-deprecated-declarations']
+objc_args = ['-arch', '${ARCH}', '-isysroot', '${IOS_SDK}', '-mios-version-min=${IOS_MIN_VER}', '-fPIC', '-Wno-deprecated-declarations']
+objcpp_args = ['-arch', '${ARCH}', '-isysroot', '${IOS_SDK}', '-mios-version-min=${IOS_MIN_VER}', '-fPIC', '-Wno-deprecated-declarations']
 c_link_args = ['-arch', '${ARCH}', '-isysroot', '${IOS_SDK}', '-mios-version-min=${IOS_MIN_VER}']
 cpp_link_args = ['-arch', '${ARCH}', '-isysroot', '${IOS_SDK}', '-mios-version-min=${IOS_MIN_VER}']
+objc_link_args = ['-arch', '${ARCH}', '-isysroot', '${IOS_SDK}', '-mios-version-min=${IOS_MIN_VER}']
+objcpp_link_args = ['-arch', '${ARCH}', '-isysroot', '${IOS_SDK}', '-mios-version-min=${IOS_MIN_VER}']
 
 [properties]
 sys_root = '${IOS_SDK}'
