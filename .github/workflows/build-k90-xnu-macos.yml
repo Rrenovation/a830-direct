@@ -66,14 +66,15 @@ jobs:
           sudo xcode-select -s "$SELECTED/Contents/Developer"
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-path
+          BREW_PREFIX="$(brew --prefix)"
           brew list make >/dev/null 2>&1 || brew install make
           if ! command -v nproc >/dev/null 2>&1; then
-            printf '#!/bin/sh\nexec /usr/sbin/sysctl -n hw.logicalcpu\n' > /opt/homebrew/bin/nproc
-            chmod +x /opt/homebrew/bin/nproc
+            printf '#!/bin/sh\nexec /usr/sbin/sysctl -n hw.logicalcpu\n' > "$BREW_PREFIX/bin/nproc"
+            chmod +x "$BREW_PREFIX/bin/nproc"
           fi
-          echo "nproc=$(/opt/homebrew/bin/nproc)"
-          echo "/opt/homebrew/opt/make/libexec/gnubin" >> "$GITHUB_PATH"
-          echo "/opt/homebrew/bin" >> "$GITHUB_PATH"
+          echo "nproc=$("$BREW_PREFIX/bin/nproc")"
+          echo "$BREW_PREFIX/opt/make/libexec/gnubin" >> "$GITHUB_PATH"
+          echo "$BREW_PREFIX/bin" >> "$GITHUB_PATH"
 
       - name: Clone K90 XNU Kernel Repository
         env:
