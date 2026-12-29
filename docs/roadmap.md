@@ -25,8 +25,8 @@
 
 | 模块 | 路径 | 状态 | 验证方式 |
 | --- | --- | :---: | --- |
-| Gen8 专用 PM4 编码 / 12MiB GMEM 分块 / CCHE / UBWC 5.0 | `metal/pm4/pm4_a830.hpp` | 🔧 开发中 | 宿主 PM4 字节级 + 奇偶校验 + GMEM 分块单测 |
-| Epoch 批量延迟回收池（零热路径 ARC） | `metal/runtime/epoch_pool.hpp` | 🔧 开发中 | 宿主 ASan/UBSan 生命周期与并发回收单测 |
+| Gen8 专用 PM4 编码 / 12MiB GMEM 分块 / CCHE / UBWC 5.0 | `metal/pm4/pm4_a830.hpp` | ✅ 宿主通过 | `test_m2_pm4_and_epoch` (奇偶校验、CCHE 屏障、K90 1×2 分块、UBWC 5.0、PSO 勘误) |
+| Epoch 批量延迟回收池（零热路径 ARC） | `metal/runtime/epoch_pool.hpp` | ✅ 宿主通过 | `test_epoch_reclaim_pool` (ASan/UBSan 回绕与批量回收) |
 | Inline Render / Compute Encoder | `metal/runtime/` | ⏳ 待开始 | 宿主微基准测 CPU 录制耗时 (`bench/draw_overhead_bench`) |
 | 纯静态 Mesa `ir3` 编译库（零 Gallium） | `compiler/mesa-ir3/` | ⏳ 待开始 | 静态链接校验 (`otool -L` 零 Gallium/Vulkan/LLVM 依赖) |
 | 零 `libLLVM` AIR→NIR + PSO 预烘焙缓存 | `compiler/air2nir/`, `compiler/pso-baker/` | ⏳ 待开始 | 宿主着色器回归 + 沙箱 `MetalPackStore` 命中 0 编译 |
