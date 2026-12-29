@@ -142,6 +142,26 @@ jobs:
         run: |
           bash xnu26/build-macos.sh
 
+      - name: Build On-Device iOS arm64 & arm64e Stage 2 Latency Probe
+        run: |
+          mkdir -p dist-k90-kernel
+          IOS_SDK="$(xcrun --sdk iphoneos --show-sdk-path)"
+          for ARCH in arm64 arm64e; do
+            BIN="dist-k90-kernel/a830-sop-probe-${ARCH}"
+            xcrun --sdk iphoneos clang++ \
+              -arch "$ARCH" \
+              -isysroot "$IOS_SDK" \
+              -mios-version-min=17.0 \
+              -std=c++20 -O2 -Wall -Wextra -Werror \
+              -Iabi -Imetal/pm4 -Ibench \
+              bench/sop_latency_probe_ios.cpp \
+              -framework CoreFoundation \
+              -o "$BIN"
+            codesign -f -s - "$BIN"
+            file "$BIN"
+            otool -L "$BIN"
+          done
+
       - name: Package Kernel Artifact & Bring-Up Metadata
         run: |
           OUT="dist-k90-kernel"
@@ -152,6 +172,7 @@ jobs:
             exit 1
           fi
           cp "$KERNEL" "$OUT/mach.development.bcm2837"
+          (cd "$OUT" && shasum -a 256 mach.development.bcm2837 a830-sop-probe-arm64 a830-sop-probe-arm64e > SHA256SUMS)
           (cd "$OUT" && shasum -a 256 mach.development.bcm2837 > mach.development.bcm2837.sha256)
           file "$OUT/mach.development.bcm2837" | tee "$OUT/build-info.txt"
           {

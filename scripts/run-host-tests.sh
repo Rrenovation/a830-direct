@@ -129,7 +129,7 @@ clang++ -std=c++20 -Wall -Wextra -Werror -O2 -fsanitize=address,undefined \
   -o "$OUT/test_xnu_service"
 "$OUT/test_xnu_service"
 
-echo "==> [13/16] C++20 M1/M4 sop-sub Hardware Latency Probe (ASan + UBSan)"
+echo "==> [13/16] C++20 M1/M4 sop-sub Hardware Latency Probe (ASan + UBSan) + iOS Probe syntax check"
 clang++ -std=c++20 -Wall -Wextra -Werror -O2 -fsanitize=address,undefined \
   -I"$ROOT/abi" \
   -I"$ROOT/kernel/smmu" \
@@ -140,6 +140,11 @@ clang++ -std=c++20 -Wall -Wextra -Werror -O2 -fsanitize=address,undefined \
   "$ROOT/bench/sop_latency_probe.cpp" \
   -o "$OUT/sop_latency_probe"
 "$OUT/sop_latency_probe"
+clang++ -std=c++20 -Wall -Wextra -Werror -fsyntax-only \
+  -I"$ROOT/abi" \
+  -I"$ROOT/metal/pm4" \
+  -I"$ROOT/bench" \
+  "$ROOT/bench/sop_latency_probe_ios.cpp"
 
 echo "==> [14/16] C++20 M2 CPU Recording Microbenchmark (-O3)"
 clang++ -std=c++20 -Wall -Wextra -Werror -O3 \

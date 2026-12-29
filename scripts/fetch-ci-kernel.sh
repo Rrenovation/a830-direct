@@ -55,7 +55,9 @@ if [[ -z "$KERNEL" ]]; then
 fi
 
 KDIR="$(dirname "$KERNEL")"
-if [[ -f "$KDIR/mach.development.bcm2837.sha256" ]]; then
+if [[ -f "$KDIR/SHA256SUMS" ]]; then
+  (cd "$KDIR" && sha256sum -c SHA256SUMS)
+elif [[ -f "$KDIR/mach.development.bcm2837.sha256" ]]; then
   (cd "$KDIR" && sha256sum -c mach.development.bcm2837.sha256)
 fi
 
@@ -70,6 +72,10 @@ print(f"OK: verified 64-bit ARM64 Mach-O kernel ({sys.argv[1]})")
 PY
 
 echo ""
+echo "Downloaded artifacts in $KDIR:"
+ls -lh "$KDIR"
+echo ""
 echo "Ready for USB fastboot RAM boot via K90 xl:"
-echo "  cp \"$KERNEL\" /path/to/k90-xnu/xnu-src/xnu-12377.121.6/BUILD/obj/DEVELOPMENT_ARM64_BCM2837/mach.development.bcm2837"
 echo "  XL_CMDLINE=\"-v adreno_keep=1 a830_llcc=1 a830_direct=1\" ./xl run"
+echo "Then run on K90 iOS 26 (push a830-sop-probe-arm64 or a830-sop-probe-arm64e):"
+echo "  ./a830-sop-probe-arm64 --iters 1000 --sleep-test"

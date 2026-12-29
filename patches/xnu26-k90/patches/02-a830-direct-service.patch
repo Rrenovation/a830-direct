@@ -1,3 +1,146 @@
+diff --git a/xnu/files/bsd/dev/adreno8/adreno8_context.c b/xnu/files/bsd/dev/adreno8/adreno8_context.c
+index 4f17091..8395a94 100644
+--- a/xnu/files/bsd/dev/adreno8/adreno8_context.c
++++ b/xnu/files/bsd/dev/adreno8/adreno8_context.c
+@@ -1116,3 +1116,110 @@ adreno8_context_rebind_for_recovery(void)
+ 	}
+ 	return true;
+ }
++
++/* Stage 2 zero-lock HWSCHED bridge for parallel A830DirectService (a830_direct=1). */
++bool
++a830_k90_slot_acquire(bool is_compositor, int pid, struct a830_k90_slot_hw *out)
++{
++	if (!out || !context_health())
++		return false;
++	int32_t slot = adreno8_context_acquire(is_compositor ? 0u : 1u, is_compositor, pid);
++	if (slot < 0 || (uint32_t)slot >= context_slot_count())
++		return false;
++	if (!context_register_slot((uint32_t)slot)) {
++		if (slot >= 2)
++			adreno8_context_release((uint32_t)slot);
++		return false;
++	}
++	struct adreno8_context_slot *s = &context_slots[slot];
++	if (!s->queue || !s->timestamps || !s->queue_view || !s->timestamp_view)
++		return false;
++	out->slot = (uint32_t)slot;
++	out->hw_ctx_id = s->id;
++	out->doorbell_bit = s->doorbell_bit;
++	out->queue_gmu_addr = s->queue->gmu_address;
++	out->timestamps_phys = kvtophys(s->timestamps->memory);
++	out->timestamp_view = (uint64_t)s->timestamp_view;
++	out->queue_view = (uint64_t)s->queue_view;
++	out->last_hw_ts = s->last;
++	return out->timestamps_phys != 0;
++}
++
++void
++a830_k90_slot_release(uint32_t slot)
++{
++	if (slot >= 2u)
++		adreno8_context_release(slot);
++}
++
++uint32_t
++a830_k90_slot_publish_nodb(uint32_t slot, const uint64_t *iovas, const uint32_t *dwords,
++    uint32_t count, bool notify_irq, uint32_t *out_doorbell_bit)
++{
++	if (context_failed || slot >= context_slot_count() ||
++	    !iovas || !dwords || count == 0u || count > 2u || !out_doorbell_bit)
++		return 0u;
++	struct adreno8_context_slot *s = &context_slots[slot];
++	if (s->state != CONTEXT_REGISTERED || !s->queue_view)
++		return 0u;
++	uint32_t read = adreno8_rd(s->queue_view + 20);
++	uint32_t write = adreno8_rd(s->queue_view + 24);
++	if (read >= CONTEXT_QUEUE_WORDS || write >= CONTEXT_QUEUE_WORDS || ((read | write) & 3u))
++		return 0u;
++	uint32_t length = 8u + count * 3u;
++	uint32_t aligned = (length + 3u) & ~3u;
++	uint32_t empty = write >= read ? (CONTEXT_QUEUE_WORDS - (write - read)) : (read - write);
++	if (empty <= aligned)
++		return 0u;
++
++	uint32_t ts = context_next_ts(s->last);
++	s->sequence = (s->sequence + 1u) & 0xfffu;
++	uint32_t msg[8 + 2 * 3] = {0};
++	msg[0] = 130u | (length << 8) | (s->sequence << 20);
++	msg[1] = s->id;
++	msg[2] = notify_irq ? CONTEXT_NOTIFY : 0u;
++	msg[3] = ts;
++	msg[6] = count;
++	for (uint32_t i = 0; i < count; i++) {
++		msg[8 + i * 3] = (uint32_t)iovas[i];
++		msg[9 + i * 3] = (uint32_t)(iovas[i] >> 32);
++		msg[10 + i * 3] = dwords[i] * 4u;
++	}
++	adreno8_reset_required = true;
++	for (uint32_t i = 0; i < aligned; i++) {
++		adreno8_wr(s->queue_view + CONTEXT_HEADER_WORDS * 4 + write * 4,
++		    i < length ? msg[i] : 0xfafafafa);
++		write = (write + 1u) % CONTEXT_QUEUE_WORDS;
++	}
++	adreno8_settle();
++	adreno8_wr(s->queue_view + 24, write);
++	s->last = ts;
++	*out_doorbell_bit = s->doorbell_bit;
++	return ts;
++}
++
++void
++a830_k90_ring_doorbell(uint32_t doorbell_mask)
++{
++	if (!doorbell_mask || adreno8_gmu.base == 0)
++		return;
++	adreno8_settle();
++	(void)adreno8_unit_wake();
++	adreno8_wr(adreno8_gmu.base + GMU_HOST2GMU_SET, doorbell_mask);
++}
++
++uint64_t
++a830_k90_read_ao_ts(void)
++{
++	if (adreno8_gmu.base == 0)
++		return 0;
++	for (uint32_t tries = 0; tries < 4u; tries++) {
++		uint32_t hi1 = adreno8_rd(adreno8_gmu.base + GMU_ALWAYS_ON_HI);
++		uint32_t lo = adreno8_rd(adreno8_gmu.base + GMU_ALWAYS_ON_LO);
++		uint32_t hi2 = adreno8_rd(adreno8_gmu.base + GMU_ALWAYS_ON_HI);
++		if (hi1 == hi2)
++			return ((uint64_t)hi1 << 32) | lo;
++	}
++	return ((uint64_t)adreno8_rd(adreno8_gmu.base + GMU_ALWAYS_ON_HI) << 32) |
++	    adreno8_rd(adreno8_gmu.base + GMU_ALWAYS_ON_LO);
++}
+diff --git a/xnu/files/bsd/dev/adreno8/adreno8_context_private.h b/xnu/files/bsd/dev/adreno8/adreno8_context_private.h
+index 4bba978..871386c 100644
+--- a/xnu/files/bsd/dev/adreno8/adreno8_context_private.h
++++ b/xnu/files/bsd/dev/adreno8/adreno8_context_private.h
+@@ -63,4 +63,23 @@ bool adreno8_context_wait_idle(const char *what);
+ uint32_t adreno8_context_pending_fence(void);
+ bool adreno8_context_drained(const char *what, uint32_t limit_us);
+ 
++
++/* Stage 2 zero-lock HWSCHED bridge for parallel A830DirectService (a830_direct=1). */
++struct a830_k90_slot_hw {
++	uint32_t slot;
++	uint32_t hw_ctx_id;
++	uint32_t doorbell_bit;
++	uint32_t queue_gmu_addr;
++	uint64_t timestamps_phys;
++	uint64_t timestamp_view;
++	uint64_t queue_view;
++	uint32_t last_hw_ts;
++};
++bool a830_k90_slot_acquire(bool is_compositor, int pid, struct a830_k90_slot_hw *out);
++void a830_k90_slot_release(uint32_t slot);
++uint32_t a830_k90_slot_publish_nodb(uint32_t slot, const uint64_t *iovas, const uint32_t *dwords,
++    uint32_t count, bool notify_irq, uint32_t *out_doorbell_bit);
++void a830_k90_ring_doorbell(uint32_t doorbell_mask);
++uint64_t a830_k90_read_ao_ts(void);
++
+ #endif
 diff --git a/xnu/files/bsd/dev/annibale/annibale_gpu_dispatch.c b/xnu/files/bsd/dev/annibale/annibale_gpu_dispatch.c
 index 3d7deed..5ee179e 100644
 --- a/xnu/files/bsd/dev/annibale/annibale_gpu_dispatch.c
