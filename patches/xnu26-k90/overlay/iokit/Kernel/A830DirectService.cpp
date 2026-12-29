@@ -13,6 +13,7 @@
 #define XNU_KERNEL_PRIVATE 1
 
 #include <IOKit/IOLib.h>
+#include <IOKit/IOPlatformExpert.h>
 #include <IOKit/IOService.h>
 #include <IOKit/IOUserClient.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
@@ -45,8 +46,9 @@ struct K90PlatformOps {
         return annibale_rpmh_arc_request(0u, rail, level);
     }
     bool sendHfi128(const a830::smmu::Hfi128RegisterContext &reg) {
+        const uint64_t ttbr0 = (static_cast<uint64_t>(reg.words[3]) << 32) | reg.words[2];
         IOLog("a830: HFI 128 register ctx=%u asid=%u ttbr0=%#llx\n",
-              reg.hwCtxId, reg.asid, static_cast<unsigned long long>(reg.ttbr0Pa));
+              reg.words[0], reg.words[4], static_cast<unsigned long long>(ttbr0));
         return true;
     }
     bool restartGmuAndCore() {
@@ -168,9 +170,11 @@ IOReturn A830DirectUserClient::externalMethod(uint32_t selector,
 
 extern "C" bool A830DirectServiceStart(void) {
     if (gServiceStarted) return true;
+    IOService *provider = IOService::getPlatform();
+    if (!provider) return false;
     A830DirectService *svc = OSTypeAlloc(A830DirectService);
     if (!svc) return false;
-    if (!svc->init() || !svc->attach(IOService::getPlatform()) || !svc->start(IOService::getPlatform())) {
+    if (!svc->init() || !svc->attach(provider) || !svc->start(provider)) {
         svc->release();
         return false;
     }
