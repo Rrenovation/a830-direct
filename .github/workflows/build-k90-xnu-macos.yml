@@ -62,6 +62,11 @@ jobs:
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-path
           brew list make >/dev/null 2>&1 || brew install make
+          if ! command -v nproc >/dev/null 2>&1; then
+            printf '#!/bin/sh\nexec /usr/sbin/sysctl -n hw.logicalcpu\n' > /opt/homebrew/bin/nproc
+            chmod +x /opt/homebrew/bin/nproc
+          fi
+          echo "nproc=$(/opt/homebrew/bin/nproc)"
           echo "/opt/homebrew/opt/make/libexec/gnubin" >> "$GITHUB_PATH"
           echo "/opt/homebrew/bin" >> "$GITHUB_PATH"
 
