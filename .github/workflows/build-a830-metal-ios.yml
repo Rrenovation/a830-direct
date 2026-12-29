@@ -54,9 +54,13 @@ jobs:
           xcodebuild -version
           xcrun --sdk iphoneos --show-sdk-path
 
-          # Install meson, ninja, mako, pyyaml via pip (~5s, zero Homebrew cascade!)
-          python3 -m pip install --user --quiet meson ninja mako pyyaml || \
-            python3 -m pip install --break-system-packages --quiet meson ninja mako pyyaml
+          # Install meson, ninja, mako, pyyaml, packaging into active python3 (and /usr/local/bin/python3 if distinct)
+          for PY in "$(command -v python3)" /usr/local/bin/python3; do
+            if [ -x "$PY" ]; then
+              "$PY" -m pip install --user --quiet meson ninja mako pyyaml packaging 2>/dev/null || \
+                "$PY" -m pip install --break-system-packages --quiet meson ninja mako pyyaml packaging 2>/dev/null || true
+            fi
+          done
           PY_USER_BIN="$(python3 -m site --user-base)/bin"
           echo "$PY_USER_BIN" >> "$GITHUB_PATH"
           export PATH="$PY_USER_BIN:$PATH"
@@ -78,7 +82,7 @@ jobs:
           bison --version | head -n 1
           flex --version | head -n 1
           pkg-config --version
-          python3 -c "import mako, yaml; print('Python mako+yaml ready')"
+          python3 -c "import mako, yaml, packaging; print('Python mako+yaml+packaging ready:', __import__('sys').executable)"
 
       - name: Compute Static Mesa ir3 Cache Keys
         id: cachekey
