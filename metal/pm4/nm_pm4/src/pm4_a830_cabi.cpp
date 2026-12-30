@@ -4136,9 +4136,11 @@ static NmEmitStatus emit_batch_impl(const uint8_t *batch_bytes, size_t batch_len
                         }();
                         const uint64_t render_pixels =
                             static_cast<uint64_t>(rp.render_width) * static_cast<uint64_t>(rp.render_height);
+                        // Adreno 830 has 12 MiB GMEM (K90 1206x2622 = 3.16 MP fits in only 2 bins!).
+                        // Reserve SYSMEM fb-fetch bypass strictly for >= 4 MP (> 16 MiB) multi-bin targets.
                         const bool fbf_route_sysmem =
                             has_fb_fetch && sLargeLinearFbfSysmem && all_color_linear &&
-                            (render_pixels >= 2000000ULL);
+                            (render_pixels >= 4000000ULL);
                         const bool keep_gmem_for_fbf = has_fb_fetch && !fbf_route_sysmem;
                         if (sFlexLegacyLlcc) {
                             constexpr uint64_t kLlccHotBytes = 5ULL * 512ULL * 1024ULL; /* 2.5 MiB */
@@ -4180,8 +4182,10 @@ static NmEmitStatus emit_batch_impl(const uint8_t *batch_bytes, size_t batch_len
                              * - Large multi-tile Linear RTs (>= 4 MiB, e.g. 3200x2136 20-bin scanout)
                              *   require enough draws (>= 16, or >= 8 blended clears) to amortize 20x
                              *   tile geometry replay without HW VSC. */
+                            // On Adreno 830 (12 MiB GMEM), 1206x2622 BGRA8 (12.6 MiB) is only 2 bins;
+                            // reserve the high 16-draw SYSMEM gate for > 16 MiB (e.g. 3200x2136 27 MiB) targets.
                             const bool large_linear = sLinearMultiTileSysmem && all_color_linear &&
-                                                      (target_bytes >= (4ULL << 20));
+                                                      (target_bytes > (16ULL << 20));
                             const bool keep_gmem = keep_gmem_for_fbf ||
                                 (large_linear
                                      ? (pass_draws >= 16u || (any_clear && pass_uses_blend && pass_draws >= 8u))
@@ -4191,12 +4195,11 @@ static NmEmitStatus emit_batch_impl(const uint8_t *batch_bytes, size_t batch_len
                                 gFlexStats.by_small_rt.fetch_add(1ULL, std::memory_order_relaxed);
                             }
                         } else {
-                            /* Load+Store passes: without HW VSC/UBWC4, large (>= 4 MiB) Linear
-                             * scanout targets (3200x2136 = 27.3 MiB, 20 bins) pay 54.7 MiB full-screen
-                             * DDR Load+Store plus 20x replay in GMEM; require >= 24 draws to enter
-                             * GMEM while keeping smaller/tiled RTs at >= 16 draws. */
+                            /* Load+Store passes: on Adreno 830's 12 MiB GMEM, <= 16 MiB targets
+                             * fit in 1-2 bins so >= 4 blended / >= 8 draws win in GMEM; keep the
+                             * 24-draw gate only for > 16 MiB (20-bin) Linear targets. */
                             const bool large_linear = sLinearMultiTileSysmem && all_color_linear &&
-                                                      (target_bytes >= (4ULL << 20));
+                                                      (target_bytes > (16ULL << 20));
                             const bool keep_gmem = keep_gmem_for_fbf ||
                                 (large_linear
                                      ? (pass_draws >= 24u)
@@ -4923,8 +4926,15 @@ static NmEmitStatus emit_batch_impl(const uint8_t *batch_bytes, size_t batch_len
                 ss.tiled = (src_layout == NM_LAYOUT_TILED_6_3) ? 1u : 0u;
                 ds.bo = &dbo; ds.width = w; ds.height = h; ds.stride_bytes = static_cast<uint32_t>(cmd.inline_args[3] >> 32u); ds.format = dpf; ds.sample_count = 1u;
                 ds.tiled = (dst_layout == NM_LAYOUT_TILED_6_3) ? 1u : 0u;
-                nmv2_rect_t r{0u, 0u, w, h};
-                const nmv2_status_t st = nmv2_pm4_emit_blit_2d_surfaces(&ctx.stream, &ss, &r, &ds, &r, false);
+                nmv2_rect_t sr{0u, 0u, w, h};
+                nmv2_rect_t dr{0u, 0u, w, h};
+                if (cmd.payload_bytes >= 32u && payload_base != nullptr) {
+                    uint32_t re[8]{};
+                    std::memcpy(re, payload_base + cmd.payload_offset, sizeof(re));
+                    sr.x = re[0]; sr.y = re[1]; ss.width = re[2]; ss.height = re[3];
+                    dr.x = re[4]; dr.y = re[5]; ds.width = re[6]; ds.height = re[7];
+                }
+                const nmv2_status_t st = nmv2_pm4_emit_blit_2d_surfaces(&ctx.stream, &ss, &sr, &ds, &dr, false);
                 if (st != NMV2_OK) return fail_at(map_nmv2_status(st), __FILE__, __LINE__, ci, cmd.opcode, "copy_tex");
                 ctx.ccu_or_a2d_dirty = true;
                 ctx.a2d_uche_sync_needed = true;

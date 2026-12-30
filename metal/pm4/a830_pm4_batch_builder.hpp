@@ -632,6 +632,30 @@ public:
         commands_.push_back(rec);
     }
 
+    void blitCopyTextureRect(uint64_t srcVa, uint64_t dstVa,
+                             uint32_t srcX, uint32_t srcY, uint32_t srcW, uint32_t srcH,
+                             uint32_t dstX, uint32_t dstY, uint32_t dstW, uint32_t dstH,
+                             uint32_t copyW, uint32_t copyH,
+                             uint32_t srcStride, uint32_t dstStride,
+                             uint16_t srcFmt, uint16_t dstFmt,
+                             uint16_t srcLayout, uint16_t dstLayout) {
+        const uint32_t rectExt[8] = { srcX, srcY, srcW, srcH, dstX, dstY, dstW, dstH };
+        NmCommandRecord rec{};
+        rec.opcode         = NM_CMD_BLIT_COPY_TEXTURE;
+        rec.flags          = NM_CMD_FLAG_SAFE_SPLIT_POINT;
+        rec.inline_args[0] = srcVa;
+        rec.inline_args[1] = dstVa;
+        rec.inline_args[2] = static_cast<uint64_t>(copyW) | (static_cast<uint64_t>(copyH) << 32u);
+        rec.inline_args[3] = static_cast<uint64_t>(srcStride) | (static_cast<uint64_t>(dstStride) << 32u);
+        rec.inline_args[4] = static_cast<uint64_t>(srcFmt) |
+                             (static_cast<uint64_t>(dstFmt) << 16u) |
+                             (static_cast<uint64_t>(srcLayout) << 32u) |
+                             (static_cast<uint64_t>(dstLayout) << 48u);
+        rec.payload_offset = appendPayload(rectExt, sizeof(rectExt));
+        rec.payload_bytes  = sizeof(rectExt);
+        commands_.push_back(rec);
+    }
+
     void blitCopyBufferToTexture(const NmBufferTextureCopyPayload &p) {
         NmCommandRecord rec{};
         rec.opcode         = NM_CMD_BLIT_COPY_BUFFER_TO_TEXTURE;
