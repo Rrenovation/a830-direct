@@ -133,6 +133,26 @@ static NSString *const kPixelRegShaders = @
 "        acc += src[base + k] * p.scale;\n"
 "    }\n"
 "    dst[gid] = acc + p.bias;\n"
+"}\n"
+"\n"
+"struct IbPixel {\n"
+"    float4 rgba;\n"
+"};\n"
+"\n"
+"kernel void c_imageblock_roundtrip(\n"
+"    imageblock<IbPixel, imageblock_layout_explicit> imgBlk,\n"
+"    texture2d<float, access::write> dstTex [[texture(0)]],\n"
+"    device float4 *outBuf [[buffer(0)]],\n"
+"    ushort2 tid [[thread_position_in_threadgroup]]) {\n"
+"    const ushort w = imgBlk.get_width();\n"
+"    const ushort h = imgBlk.get_height();\n"
+"    threadgroup_imageblock IbPixel *me = imgBlk.data(tid);\n"
+"    me->rgba = float4(float(tid.x) / float(w), float(tid.y) / float(h), float(w) / 16.0f, 1.0f);\n"
+"    threadgroup_barrier(mem_flags::mem_threadgroup_imageblock);\n"
+"    const ushort2 peer = ushort2((w - 1) - tid.x, (h - 1) - tid.y);\n"
+"    const float4 peerVal = imgBlk.data(peer)->rgba;\n"
+"    outBuf[uint(tid.y) * uint(w) + uint(tid.x)] = peerVal;\n"
+"    dstTex.write(imgBlk.slice(me->rgba), ushort2(0, 0));\n"
 "}\n";
 
 static id<MTLTexture> makeTex2D(id<MTLDevice> dev, NSUInteger w, NSUInteger h,
@@ -1013,6 +1033,123 @@ int main() {
             [dstShared getBytes:px.data() bytesPerRow:64 * 4 fromRegion:MTLRegionMake2D(0, 0, 64, 64) mipmapLevel:0];
             bool ok = checkBgraPx(px, 64, 32, 32, 64, 128, 191, 255, 3);
             report("25_blit_copy_slice_level_and_whole_tex", ok);
+        }
+
+        // 26: Phase 9.2 PSO CP_SET_DRAW_STATE multi-PSO switch pixel parity (verifies SDS never wipes constants)
+        {
+            MTLRenderPipelineDescriptor *bd = [MTLRenderPipelineDescriptor new];
+            bd.vertexFunction = [lib newFunctionWithName:@"v_quad"];
+            bd.fragmentFunction = [lib newFunctionWithName:@"f_solid"];
+            bd.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+            bd.colorAttachments[0].blendingEnabled = YES;
+            bd.colorAttachments[0].sourceRGBBlendFactor = MTLBlendFactorSourceAlpha;
+            bd.colorAttachments[0].destinationRGBBlendFactor = MTLBlendFactorOneMinusSourceAlpha;
+            bd.colorAttachments[0].sourceAlphaBlendFactor = MTLBlendFactorOne;
+            bd.colorAttachments[0].destinationAlphaBlendFactor = MTLBlendFactorZero;
+            NSError *bErr = nil;
+            id<MTLRenderPipelineState> psoBlend = [dev newRenderPipelineStateWithDescriptor:bd error:&bErr];
+            id<MTLTexture> rt = makeTex2D(dev, 64, 64, MTLPixelFormatBGRA8Unorm, MTLStorageModeShared,
+                                          MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
+            bool ok = (psoSolid && psoGrad && psoBlend && rt);
+            if (ok) {
+                id<MTLCommandBuffer> cb = [q commandBuffer];
+                MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+                rp.colorAttachments[0].texture = rt;
+                rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+                rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+                rp.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
+                id<MTLRenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor:rp];
+                const float cRed[4]   = { 0.8f, 0.0f, 0.0f, 1.0f };
+                const float cBlue[4]  = { 0.0f, 0.0f, 0.8f, 0.5f };
+                const float cGreen[4] = { 0.0f, 0.9f, 0.2f, 1.0f };
+                [re setScissorRect:MTLScissorRect{0, 0, 32, 64}];
+                [re setRenderPipelineState:psoSolid];
+                [re setFragmentBytes:cRed length:sizeof(cRed) atIndex:0];
+                [re drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+                [re setScissorRect:MTLScissorRect{32, 0, 32, 64}];
+                [re setRenderPipelineState:psoGrad];
+                [re drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+                [re setScissorRect:MTLScissorRect{0, 0, 32, 32}];
+                [re setRenderPipelineState:psoBlend];
+                [re setFragmentBytes:cBlue length:sizeof(cBlue) atIndex:0];
+                [re drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+                [re setScissorRect:MTLScissorRect{32, 32, 32, 32}];
+                [re setRenderPipelineState:psoSolid];
+                [re setFragmentBytes:cGreen length:sizeof(cGreen) atIndex:0];
+                [re drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+                [re endEncoding];
+                [cb commit];
+                [cb waitUntilCompleted];
+                px.assign(64 * 64 * 4, 0);
+                [rt getBytes:px.data() bytesPerRow:64 * 4 fromRegion:MTLRegionMake2D(0, 0, 64, 64) mipmapLevel:0];
+                ok = checkBgraPx(px, 64, 16, 16, 102, 0, 102, 128, 8) &&
+                     checkBgraPx(px, 64, 16, 48, 204, 0, 0, 255, 4) &&
+                     checkBgraPx(px, 64, 48, 48, 0, 230, 51, 255, 4) &&
+                     px[(16 * 64 + 48) * 4 + 2] > 140;
+            }
+            report("26_pso_sds_multi_pipeline_switch_parity", ok);
+        }
+
+        // 27: Phase 9.3 Compute imageblock<T, imageblock_layout_explicit> (cameracaptured imgBlk)
+        {
+            NSError *ibErr = nil;
+            MTLAutoreleasedComputePipelineReflection ibRefl = nil;
+            id<MTLFunction> fnIb = [lib newFunctionWithName:@"c_imageblock_roundtrip"];
+            id<MTLComputePipelineState> cpsIb = fnIb
+                ? [dev newComputePipelineStateWithFunction:fnIb
+                                                   options:MTLPipelineOptionArgumentInfo
+                                                reflection:&ibRefl
+                                                     error:&ibErr] : nil;
+            bool ok = (cpsIb != nil && ibRefl != nil && ibRefl.bindings != nil && ibRefl.bindings.count >= 2);
+            if (ok) {
+                const NSUInteger memLen = [cpsIb imageblockMemoryLengthForDimensions:MTLSizeMake(8, 8, 1)];
+                ok = (memLen == 8 * 8 * 16);
+                id<MTLTexture> dstTex = makeTex2D(dev, 8, 8, MTLPixelFormatRGBA32Float, MTLStorageModeShared,
+                                                  MTLTextureUsageShaderWrite | MTLTextureUsageShaderRead);
+                id<MTLBuffer> outBuf = [dev newBufferWithLength:(8 * 8 * sizeof(float) * 4)
+                                                        options:MTLResourceStorageModeShared];
+                if (ok && dstTex && outBuf) {
+                    std::memset([outBuf contents], 0, 8 * 8 * sizeof(float) * 4);
+                    id<MTLCommandBuffer> cb = [q commandBuffer];
+                    id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
+                    [ce setComputePipelineState:cpsIb];
+                    [ce setImageblockWidth:8 height:8];
+                    [ce setTexture:dstTex atIndex:0];
+                    [ce setBuffer:outBuf offset:0 atIndex:0];
+                    [ce dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(8, 8, 1)];
+                    [ce endEncoding];
+                    [cb commit];
+                    [cb waitUntilCompleted];
+                    const float *bufF = reinterpret_cast<const float *>([outBuf contents]);
+                    std::vector<float> texF(8 * 8 * 4, 0.0f);
+                    [dstTex getBytes:texF.data() bytesPerRow:8 * 16 fromRegion:MTLRegionMake2D(0, 0, 8, 8) mipmapLevel:0];
+                    const size_t bi = (2 * 8 + 1) * 4;
+                    const size_t ti = (5 * 8 + 6) * 4;
+                    const bool bufOk = std::fabs(bufF[bi + 0] - 0.75f) < 0.01f &&
+                                       std::fabs(bufF[bi + 1] - 0.625f) < 0.01f &&
+                                       std::fabs(bufF[bi + 2] - 0.50f) < 0.01f &&
+                                       std::fabs(bufF[bi + 3] - 1.00f) < 0.01f;
+                    const bool texOk = std::fabs(texF[ti + 0] - 0.75f) < 0.01f &&
+                                       std::fabs(texF[ti + 1] - 0.625f) < 0.01f &&
+                                       std::fabs(texF[ti + 2] - 0.50f) < 0.01f &&
+                                       std::fabs(texF[ti + 3] - 1.00f) < 0.01f;
+                    ok = bufOk && texOk;
+                    if (!ok) {
+                        std::fprintf(stderr, "    imgBlk memLen=%lu buf=(%.3f,%.3f,%.3f,%.3f) tex=(%.3f,%.3f,%.3f,%.3f)\n",
+                                     (unsigned long)memLen,
+                                     bufF[bi+0], bufF[bi+1], bufF[bi+2], bufF[bi+3],
+                                     texF[ti+0], texF[ti+1], texF[ti+2], texF[ti+3]);
+                    }
+                } else {
+                    ok = false;
+                }
+            } else {
+                std::fprintf(stderr, "    imgBlk PSO compile err: %s (cps=%p refl=%p bcnt=%lu)\n",
+                             ibErr ? [[ibErr localizedDescription] UTF8String] : "(null)",
+                             (__bridge void *)cpsIb, (__bridge void *)ibRefl,
+                             (unsigned long)(ibRefl ? ibRefl.bindings.count : 0));
+            }
+            report("27_compute_imageblock_slm_and_slice_write", ok);
         }
 
         std::printf("[a830-pixel-regression] SUMMARY: %d/%d PASSED (%d FAILED)\n",

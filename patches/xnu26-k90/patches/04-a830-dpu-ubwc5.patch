@@ -1,23 +1,24 @@
 diff --git a/xnu/files/iokit/Kernel/MiniFramebufferDirect.inc b/xnu/files/iokit/Kernel/MiniFramebufferDirect.inc
-index b6f83eb..13ecc7b 100644
+index b6f83eb..1d5d0d8 100644
 --- a/xnu/files/iokit/Kernel/MiniFramebufferDirect.inc
 +++ b/xnu/files/iokit/Kernel/MiniFramebufferDirect.inc
-@@ -38,6 +38,14 @@
+@@ -38,6 +38,15 @@
  #define FBD_MIRROR_ROWS         64u
  #ifndef FB_DIRECT_HOST_TEST
  static TUNABLE(uint32_t, gFbPlanes, "fb_planes", 0);
 +static TUNABLE(uint32_t, gA830Ubwc5, "a830_ubwc5", 0);
 +static bool gA830Ubwc5Active = false;
-+static uint32_t gA830Ubwc5LatchLogs = 0;
++static uint32_t gA830Ubwc5FlipCount = 0;
 +extern "C" bool a830_dpu_try_flip_ubwc5(uint32_t iosurface_id, uint32_t dpu_iova,
 +    uint32_t width, uint32_t height, uint32_t boot_src_format,
 +    uint32_t boot_op0, uint32_t boot_op1);
 +extern "C" void a830_dpu_log_ubwc5_latch(uint32_t iosurface_id, bool taken,
 +    uint32_t frames_before, uint32_t frames_after, uint32_t dpu_fsr, uint64_t fault_iova);
++extern "C" void a830_dpu_restore_linear_after_ubwc5(void);
  #endif
  #define FBD_SEL_DMA(n)          (0x00u | (n))
  #define FBD_CTL_DMA_FETCH_BIT(n) (1u << (n))
-@@ -757,9 +765,49 @@ static bool
+@@ -757,6 +766,48 @@ static bool
  fbd_flip(MiniIOSurface * s, int32_t sw, int32_t sh, uint32_t swap_id, uint64_t now)
  {
  	uint32_t base = fbd_source(s, now);
@@ -29,7 +30,10 @@ index b6f83eb..13ecc7b 100644
 +		dpuScale.active = false;
 +		gA830Ubwc5Active = true;
 +		fbd.liveBase = base;
-+		uint32_t frames_before = (flip.intf >= 1 && flip.intf <= 2) ?
++		gA830Ubwc5FlipCount++;
++		const uint32_t flipNo = gA830Ubwc5FlipCount;
++		const bool wantLog = (flipNo == 1u || flipNo == 120u || flipNo == 600u);
++		uint32_t frames_before = (wantLog && flip.intf >= 1 && flip.intf <= 2) ?
 +		    flip_rd(FLIP_INTF(flip.intf) + FLIP_INTF_FRAME_COUNT) : 0;
 +		if (flip.needStart) {
 +			flip_wr(FLIP_CTL(flip.ctl) + FLIP_CTL_START, 1);
@@ -45,10 +49,8 @@ index b6f83eb..13ecc7b 100644
 +		fbd.current = s;
 +		fbd.shown++;
 +		fbd.frames++;
-+		if (gA830Ubwc5LatchLogs < 8u) {
-+			gA830Ubwc5LatchLogs++;
-+			bool taken = flip_taken(25000, true);
-+			IOSleep(16);
++		if (wantLog) {
++			bool taken = (flipNo == 1u) ? flip_taken(25000, true) : true;
 +			uint32_t frames_after = (flip.intf >= 1 && flip.intf <= 2) ?
 +			    flip_rd(FLIP_INTF(flip.intf) + FLIP_INTF_FRAME_COUNT) : 0;
 +			uint64_t fault_at = 0;
@@ -57,17 +59,28 @@ index b6f83eb..13ecc7b 100644
 +		}
 +		return true;
 +	}
++	if (gA830Ubwc5Active) {
++		a830_dpu_restore_linear_after_ubwc5();
++		gA830Ubwc5Active = false;
++	}
 +#endif
  	if (!base || !flip_config_scale((uint32_t) sw, (uint32_t) sh, s->info.bytesPerRow, s->info.pixelFormat)) {
  		return false;
  	}
-+#ifndef FB_DIRECT_HOST_TEST
-+	gA830Ubwc5Active = false;
-+#endif
+@@ -773,6 +824,12 @@ fbd_leave(void)
+ 		return;
+ 	}
  	fbd_planes_disable();
- 	fbd_submit(s, base, swap_id);
- 	return true;
-@@ -931,6 +979,9 @@ fbd_quiesce(bool poweroff)
++#ifndef FB_DIRECT_HOST_TEST
++	if (gA830Ubwc5Active) {
++		a830_dpu_restore_linear_after_ubwc5();
++		gA830Ubwc5Active = false;
++	}
++#endif
+ 	fbd.liveBase = 0;
+ 	fbd.previous = fbd.current;
+ 	fbd.current = NULL;
+@@ -931,6 +988,9 @@ fbd_quiesce(bool poweroff)
  	}
  	if (!poweroff && s != NULL && boot_base != NULL && boot_stride >= fbd.panelW * 4u &&
  	    (uint64_t) fbd.panelH * boot_stride <= flip.bytes && s->kbase != NULL &&
@@ -77,17 +90,60 @@ index b6f83eb..13ecc7b 100644
  	    dpuScale.src_w != 0 && dpuScale.src_h != 0 && dpuScale.stride != 0) {
  		const uint8_t * pixels = s->pixels();
  		bool l10r = dpuScale.fmt == FLIP_FOURCC_L10R;
-@@ -957,6 +1008,13 @@ fbd_quiesce(bool poweroff)
+@@ -957,6 +1017,12 @@ fbd_quiesce(bool poweroff)
  	}
  	fbd_planes_disable();
  	fbd.liveBase = 0;
 +#ifndef FB_DIRECT_HOST_TEST
 +	if (gA830Ubwc5Active) {
-+		dpu_pipe_restore(0, &dpuScale.boot[0]);
-+		dpu_pipe_restore(1, &dpuScale.boot[1]);
++		a830_dpu_restore_linear_after_ubwc5();
 +		gA830Ubwc5Active = false;
 +	}
 +#endif
  	flip_restore_boot_scale();
  	flip_program(0);
  	if (!flip_taken(40000, false)) {
+diff --git a/xnu/files/iokit/Kernel/MiniIOSurface.cpp b/xnu/files/iokit/Kernel/MiniIOSurface.cpp
+index 706ba12..0666921 100644
+--- a/xnu/files/iokit/Kernel/MiniIOSurface.cpp
++++ b/xnu/files/iokit/Kernel/MiniIOSurface.cpp
+@@ -28,6 +28,9 @@
+ #include <sys/systm.h>
+ #include <sys/proc.h>
+ 
++extern "C" uint32_t a830_ubwc5_scanout_backing_bytes(uint32_t width, uint32_t height, uint32_t format);
++extern "C" void a830_ubwc5_unbind_surface(uint32_t iosurface_id);
++
+ #include "MiniIOSurface.h"
+ 
+ static_assert(sizeof(struct minisurf_plane) == 0x80, "plane layout");
+@@ -140,6 +143,7 @@ MiniIOSurface::free(void)
+ 		traceLine("MiniIOSurface: surface %u (%ux%u) goes: of every 64 bytes %u of %u begin with a pixel that is not 0, one in "
+ 		    "the middle %#010x\n", sid, info.width, info.height, nonzero, info.allocSize / 64, middle);
+ 	}
++	if (sid != 0u) a830_ubwc5_unbind_surface(sid);
+ 
+ 	OSSafeReleaseNULL(values);
+ 	OSSafeReleaseNULL(clientMap);
+@@ -534,10 +538,18 @@ surfaceCreate(OSDictionary * props, IOReturn * error, MiniIOSurface * parent = N
+ 	}
+ 
+ 	/* IOSurfaceGetAllocSize reports the buffer size; its owned backing remains page-aligned. */
+-	s->memory = surfaceMemory(parent != NULL ? PAGE_SIZE :
+-	    (vm_size_t) PAGE_SIZE + (wrapped ? 0 : alignUp(alloc, (uint32_t) PAGE_SIZE)),
+-	    parent == NULL && wrapped == NULL && surfaceForDisplay(props) &&
++	bool isDisplayContig = (parent == NULL && wrapped == NULL && surfaceForDisplay(props) &&
+ 	    MiniIOMobileFramebufferWantsContinuous(width, height));
++	uint32_t backingAlloc = wrapped ? alloc : alignUp(alloc, (uint32_t) PAGE_SIZE);
++	if (isDisplayContig) {
++		uint32_t ubwcBytes = a830_ubwc5_scanout_backing_bytes(width, height, format);
++		if (ubwcBytes > backingAlloc && ubwcBytes <= (15u << 20)) {
++			backingAlloc = alignUp(ubwcBytes, (uint32_t) PAGE_SIZE);
++			s->backingLength = backingAlloc;
++		}
++	}
++	s->memory = surfaceMemory(parent != NULL ? PAGE_SIZE :
++	    (vm_size_t) PAGE_SIZE + (wrapped ? 0 : backingAlloc), isDisplayContig);
+ 	if (s->memory == NULL) {
+ 		IOLog("MiniIOSurface: no memory for %u bytes (%u surfaces, %llu MB in use)\n", alloc, gSurfaceCount,
+ 		    gSurfaceBytes >> 20);

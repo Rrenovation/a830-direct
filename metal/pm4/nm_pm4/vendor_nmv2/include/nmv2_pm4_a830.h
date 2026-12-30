@@ -298,6 +298,16 @@ nmv2_status_t nmv2_pm4_emit_draw_with_cabi_state(nmv2_pm4_stream_t *stream,
                                                  const nmv2_draw_desc_t *draw,
                                                  const nmv2_pm4_cabi_draw_state_t *cabi);
 
+/* Phase 9.2: Emit the exact immutable PSO register block (SP VS/FS shaders + PVT_MEM +
+ * VPC/SP/PC/GRAS/RB linkage & MRT output mapping, strictly excluding SP_UPDATE_CNTL and
+ * SP_*_CONST_CONFIG) for pre-baking into CP_SET_DRAW_STATE group 0. */
+nmv2_status_t nmv2_pm4_emit_pso_immutable_a830(nmv2_pm4_stream_t *stream,
+                                               const nmv2_ir3_shader_t *vs,
+                                               const nmv2_ir3_shader_t *fs,
+                                               uint64_t vs_iova,
+                                               uint64_t fs_iova,
+                                               const nmv2_pm4_cabi_draw_state_t *cabi);
+
 /* fix5 thin wrapper: build the fb_fetch texture descriptor for render-pass RT rt_idx
  * (looks up rt_info[NMV2_MAX_COLOR_RTS] + eff_samples internally, then calls
  * nmv2_pm4_build_fbfetch_tex_desc). Lets checkpoint-2 pm4_a830_cabi.cpp call it

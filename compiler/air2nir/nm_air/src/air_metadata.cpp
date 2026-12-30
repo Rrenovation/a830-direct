@@ -254,6 +254,23 @@ AirArgMeta parse_arg_node(const AirModule &mod, const AirMetadata &node) {
             arg.kind = AirArgKind::AmplificationId;
         } else if (key == "air.amplification_count" || key == "amp_count") {
             arg.kind = AirArgKind::AmplificationCount;
+        } else if (key == "air.imageblock") {
+            arg.kind = AirArgKind::Imageblock;
+            std::string layout_tag;
+            if (i < node.operands.size() && md_is_string(mod, node.operands[i], layout_tag)) {
+                if (layout_tag == "implicit") {
+                    arg.imageblock_implicit = true;
+                    ++i;
+                } else if (layout_tag == "explicit") {
+                    arg.imageblock_implicit = false;
+                    ++i;
+                }
+            }
+        } else if (key == "air.imageblock_data_size") {
+            if (i < node.operands.size() && md_is_uint(mod, node.operands[i], v)) {
+                arg.imageblock_data_size = static_cast<uint32_t>(v);
+                ++i;
+            }
         } else if (key == "air.render_target") {
             arg.kind = AirArgKind::RenderTargetInput;
             uint32_t gvid = UINT32_MAX;

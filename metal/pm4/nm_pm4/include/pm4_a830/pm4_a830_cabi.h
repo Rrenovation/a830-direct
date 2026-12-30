@@ -151,6 +151,17 @@ NmEmitStatus nm_pm4_a830_emit_batch_inprocess_borrowed(const uint8_t *batch_byte
                                                        uint64_t expected_as_generation,
                                                        const NmPm4EmitConfig *config,
                                                        NmPm4SegmentedResult *out_result);
+/* Phase 9.2: Zero-copy in-process borrowed emitter directly consuming NmCommandRecord[] + payload[]
+ * (skips flat NmCommandBatch serialization copy + header validation). */
+NmEmitStatus nm_pm4_a830_emit_records_inprocess_borrowed(const NmCommandRecord *commands,
+                                                         uint32_t command_count,
+                                                         const uint8_t *payload,
+                                                         size_t payload_bytes,
+                                                         uint32_t batch_flags,
+                                                         uint64_t expected_as_generation,
+                                                         uint64_t batch_id,
+                                                         const NmPm4EmitConfig *config,
+                                                         NmPm4SegmentedResult *out_result);
 NmEmitStatus nm_pm4_a830_emit_batch_with_oq(const uint8_t *batch_bytes, size_t batch_len,
                                             uint64_t expected_as_generation,
                                             const NmPm4EmitConfig *config,

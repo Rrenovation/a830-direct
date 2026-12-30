@@ -103,6 +103,7 @@ typedef enum NmAirBindingKind {
     NM_AIR_BIND_VISIBLE_FN_TABLE   = 9,  /* Metal visible_function_table at [[buffer(N)]] */
     NM_AIR_BIND_ARGBUF_TP_PTR      = 10, /* Promoted read-only Tier-2 argbuf 64-bit buffer ptr -> TP L1 descriptor (slots 200..231) */
     NM_AIR_BIND_TEX_MIP_TABLE      = 11, /* Per-mip image-store descriptor table (slots 232..247); metal_index=T, buffer_size=slot_count */
+    NM_AIR_BIND_IMAGEBLOCK         = 12, /* Explicit compute imageblock<T, layout_explicit> backed by SLM (type_size = pixel bytes) */
 } NmAirBindingKind;
 
 typedef enum NmAirAccessFlags {

@@ -239,6 +239,7 @@ enum class AirArgKind : uint8_t {
     VisibleFunctionTable,
     AmplificationId,
     AmplificationCount,
+    Imageblock,
 };
 
 enum class AirInterpMode : uint8_t {
@@ -279,6 +280,8 @@ struct AirArgMeta {
     uint32_t type_size = 0;
     uint32_t type_align = 0;
     uint32_t buffer_size = 0;
+    uint32_t imageblock_data_size = 0;
+    bool imageblock_implicit = false;
     bool unused = false;
     AirInterpMode interp = AirInterpMode::Smooth;
     bool sample_interp = false;

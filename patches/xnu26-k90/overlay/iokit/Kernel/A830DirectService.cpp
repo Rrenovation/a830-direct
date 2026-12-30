@@ -55,6 +55,9 @@ void a830_dpu_log_ubwc5_latch(uint32_t iosurface_id,
                               uint32_t frames_after,
                               uint32_t dpu_fsr,
                               uint64_t fault_iova);
+void a830_dpu_restore_linear_after_ubwc5(void);
+uint32_t a830_ubwc5_scanout_backing_bytes(uint32_t width, uint32_t height, uint32_t format);
+void a830_ubwc5_unbind_surface(uint32_t iosurface_id);
 
 /* Existing K90 GPU / BO / SMMU C exports (bsd/dev/annibale/annibale_gpu_dispatch.c) */
 bool     annibale_gpu_ready(void);
@@ -1644,7 +1647,13 @@ IOReturn A830DirectUserClient::handleImportIOSurface(IOExternalMethodArguments *
         return kIOReturnUnsupported;
     }
 
-    const uint64_t size = round_page_64(s->info.allocSize);
+    uint64_t size = round_page_64(s->info.allocSize);
+    if (s->backing == nullptr && s->memory != nullptr) {
+        const uint64_t cap = s->memory->getCapacity();
+        if (cap > PAGE_SIZE && (cap - PAGE_SIZE) > size) {
+            size = round_page_64(cap - PAGE_SIZE);
+        }
+    }
     const uint64_t pixOff = (s->info.offset < size) ? static_cast<uint64_t>(s->info.offset) : 0ULL;
     const bool readOnly = (req->flags & A830_BO_READ_ONLY) != 0u;
     const uint32_t curSeed = s->shared() ? __atomic_load_n(&s->shared()->seed, __ATOMIC_ACQUIRE) : 0u;
@@ -2007,6 +2016,55 @@ extern "C" bool a830_dpu_try_flip_ubwc5(uint32_t iosurface_id,
               plan.pipe[1].ubwcLeftSkipPx);
     }
     return ok;
+}
+
+extern "C" uint32_t a830_ubwc5_scanout_backing_bytes(uint32_t width, uint32_t height, uint32_t format) {
+    static int32_t sUbwc5BootArg = -1;
+    if (sUbwc5BootArg < 0) {
+        uint32_t argVal = 0u;
+        sUbwc5BootArg = (PE_parse_boot_argn("a830_ubwc5", &argVal, sizeof(argVal)) && argVal == 1u) ? 1 : 0;
+    }
+    if (sUbwc5BootArg == 0 || width < 64u || height < 64u) {
+        return 0u;
+    }
+    a830::pm4::Ubwc5Format fmt;
+    if (format == 0x42475241u /* 'BGRA' */) {
+        fmt = a830::pm4::Ubwc5Format::Bgra8Unorm;
+    } else if (format == 0x6C313072u /* 'l10r' */) {
+        fmt = a830::pm4::Ubwc5Format::Rgba10A2;
+    } else {
+        return 0u;
+    }
+    const auto lay = a830::pm4::computeA830Ubwc5Layout(width, height, fmt);
+    if (!lay.valid || lay.totalBytes == 0u || lay.totalBytes > (15u << 20)) {
+        return 0u;
+    }
+    return lay.totalBytes;
+}
+
+extern "C" void a830_ubwc5_unbind_surface(uint32_t iosurface_id) {
+    if (iosurface_id != 0u) {
+        gUbwc5Sidecar.unbindBySurface(iosurface_id);
+    }
+}
+
+extern "C" void a830_dpu_restore_linear_after_ubwc5(void) {
+    if (!gDpuMmio.ensureMapped()) {
+        return;
+    }
+    const uint32_t bases[2] = {
+        a830::scanout::kMdpOffset + a830::scanout::kVig0Base,
+        a830::scanout::kMdpOffset + a830::scanout::kVig1Base,
+    };
+    for (uint32_t i = 0u; i < 2u; ++i) {
+        gDpuMmio.write32(a830::hw::MmioRegion::Mdss, bases[i] + a830::scanout::sspp::kYStride1, 0u);
+        gDpuMmio.write32(a830::hw::MmioRegion::Mdss, bases[i] + a830::scanout::sspp::kUbwcStaticCtrl, 0u);
+        gDpuMmio.write32(a830::hw::MmioRegion::Mdss, bases[i] + a830::scanout::sspp::kFetchConfig,
+                         a830::scanout::sspp::kFetchConfigReset);
+        gDpuMmio.write32(a830::hw::MmioRegion::Mdss, bases[i] + a830::scanout::sspp::kUbwcErrorStatus,
+                         (1u << 31));
+    }
+    gDpuMmio.barrier();
 }
 
 extern "C" void a830_dpu_log_ubwc5_latch(uint32_t iosurface_id,

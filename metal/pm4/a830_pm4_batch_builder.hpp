@@ -442,10 +442,18 @@ public:
         sepStencilPayloadOff_ = UINT32_MAX;
         commands_.clear();
         payload_.clear();
+        if (commands_.capacity() < 128u) commands_.reserve(128u);
+        if (payload_.capacity() < 16384u) payload_.reserve(16384u);
     }
 
     bool empty() const { return commands_.empty(); }
     size_t commandCount() const { return commands_.size(); }
+    const NmCommandRecord *commandsData() const { return commands_.empty() ? nullptr : commands_.data(); }
+    const uint8_t *payloadData() const { return payload_.empty() ? nullptr : payload_.data(); }
+    size_t payloadBytes() const { return payload_.size(); }
+    uint32_t batchFlags() const { return batchFlags_; }
+    uint64_t asGen() const { return asGen_; }
+    uint64_t batchId() const { return batchId_; }
 
     void blitClearTexture(uint64_t dstVa, uint32_t width, uint32_t height,
                           uint32_t strideBytes, uint16_t nmFormat, uint16_t layout,
@@ -548,23 +556,29 @@ public:
         inPass_ = false;
     }
 
-    void bindRenderPipeline(const NmRenderPipelineBundle &b) {
-        uint8_t packed[sizeof(NmRenderPipelinePayload) +
-                       sizeof(NmRenderPipelineMrtExtPayload) +
-                       sizeof(NmRenderPipelineLinkageExtPayload) +
-                       sizeof(NmRenderPipelineExt2Payload)]{};
+    void bindRenderPipeline(const NmRenderPipelineBundle &b,
+                            uint64_t sdsVa = 0ULL,
+                            uint32_t sdsDwords = 0u) {
+        constexpr size_t kTotal = sizeof(NmRenderPipelinePayload) +
+                                  sizeof(NmRenderPipelineMrtExtPayload) +
+                                  sizeof(NmRenderPipelineLinkageExtPayload) +
+                                  sizeof(NmRenderPipelineExt2Payload);
+        const uint32_t baseOff = reserveAlignedPayload(kTotal);
+        uint8_t *dst = payload_.data() + baseOff;
         size_t off = 0u;
-        std::memcpy(packed + off, &b.pl,   sizeof(b.pl));   off += sizeof(b.pl);
-        std::memcpy(packed + off, &b.mrt,  sizeof(b.mrt));  off += sizeof(b.mrt);
-        std::memcpy(packed + off, &b.link, sizeof(b.link)); off += sizeof(b.link);
-        std::memcpy(packed + off, &b.ext2, sizeof(b.ext2)); off += sizeof(b.ext2);
+        std::memcpy(dst + off, &b.pl,   sizeof(b.pl));   off += sizeof(b.pl);
+        std::memcpy(dst + off, &b.mrt,  sizeof(b.mrt));  off += sizeof(b.mrt);
+        std::memcpy(dst + off, &b.link, sizeof(b.link)); off += sizeof(b.link);
+        std::memcpy(dst + off, &b.ext2, sizeof(b.ext2)); off += sizeof(b.ext2);
 
         NmCommandRecord rec{};
         rec.opcode         = NM_CMD_BIND_RENDER_PIPELINE;
         rec.flags          = inPass_ ? NM_CMD_FLAG_IN_UNSPLITTABLE_PASS : 0u;
         rec.pass_id        = passId_;
-        rec.payload_offset = appendPayload(packed, off);
+        rec.payload_offset = baseOff;
         rec.payload_bytes  = static_cast<uint32_t>(off);
+        rec.inline_args[2] = sdsVa;
+        rec.inline_args[3] = static_cast<uint64_t>(sdsDwords & 0xFFFFu);
         commands_.push_back(rec);
     }
 
@@ -745,8 +759,14 @@ public:
                               const uint32_t *words, uint32_t wordCount) {
         if (!words || wordCount == 0u) return;
         const uint32_t paddedWords = (wordCount + 3u) & ~3u;
-        std::vector<uint32_t> tmp(paddedWords, 0u);
-        std::memcpy(tmp.data(), words, wordCount * sizeof(uint32_t));
+        const size_t padBytes = static_cast<size_t>(paddedWords) * sizeof(uint32_t);
+        const uint32_t baseOff = reserveAlignedPayload(padBytes);
+        uint8_t *dst = payload_.data() + baseOff;
+        const size_t srcBytes = static_cast<size_t>(wordCount) * sizeof(uint32_t);
+        std::memcpy(dst, words, srcBytes);
+        if (padBytes > srcBytes) {
+            std::memset(dst + srcBytes, 0, padBytes - srcBytes);
+        }
 
         NmCommandRecord rec{};
         rec.opcode         = NM_CMD_SET_GRAPHICS_CONSTANTS;
@@ -754,8 +774,8 @@ public:
         rec.pass_id        = passId_;
         rec.inline_args[0] = stage;
         rec.inline_args[1] = dstVec4Off;
-        rec.payload_offset = appendPayload(tmp.data(), tmp.size() * sizeof(uint32_t));
-        rec.payload_bytes  = static_cast<uint32_t>(tmp.size() * sizeof(uint32_t));
+        rec.payload_offset = baseOff;
+        rec.payload_bytes  = static_cast<uint32_t>(padBytes);
         commands_.push_back(rec);
     }
 
@@ -857,13 +877,22 @@ public:
     }
 
 private:
+    uint32_t reserveAlignedPayload(size_t bytes) {
+        const size_t cur = payload_.size();
+        const size_t alignedOff = (cur + 7u) & ~size_t(7u);
+        payload_.resize(alignedOff + bytes);
+        if (alignedOff > cur) {
+            std::memset(payload_.data() + cur, 0, alignedOff - cur);
+        }
+        return static_cast<uint32_t>(alignedOff);
+    }
+
     uint32_t appendPayload(const void *src, size_t bytes) {
-        const size_t alignedOff = (payload_.size() + 7u) & ~size_t(7u);
-        payload_.resize(alignedOff + bytes, 0u);
+        const uint32_t alignedOff = reserveAlignedPayload(bytes);
         if (bytes > 0u && src) {
             std::memcpy(payload_.data() + alignedOff, src, bytes);
         }
-        return static_cast<uint32_t>(alignedOff);
+        return alignedOff;
     }
 
     uint64_t                     asGen_        = 1ULL;

@@ -5672,6 +5672,347 @@ static nmv2_status_t emit_cabi_pvtmem_a830(nmv2_pm4_stream_t *stream,
     return nmv2_pm4_emit_reg(stream, reg_stack, stack);
 }
 
+static nmv2_status_t emit_pso_sp_regs_a830(nmv2_pm4_stream_t *stream,
+                                           const nmv2_ir3_shader_t *vs,
+                                           const nmv2_ir3_shader_t *fs,
+                                           uint64_t vs_iova,
+                                           uint64_t fs_iova,
+                                           const nmv2_pm4_cabi_draw_state_t *cabi) {
+    nmv2_status_t st;
+    uint32_t vs_half_fp = (vs->max_half_reg >= 0) ? (uint32_t)(vs->max_half_reg + 1) : 0u;
+    uint32_t vs_full_fp = (vs->max_full_reg >= 0) ? (uint32_t)(vs->max_full_reg + 1) : 0u;
+    uint32_t vs_instrlen = vs->instrlen
+                               ? vs->instrlen
+                               : ((vs->code_dwords + 31u) / 32u);
+    if (vs_instrlen == 0u) vs_instrlen = 1u;
+
+    uint32_t vs_merged = cabi ? 1u : (vs->merged_regs ? 1u : 0u);
+    st = nmv2_pm4_emit_reg(stream, NMV2_REG_A6XX_SP_VS_CNTL_0,
+                           nmv2_a8xx_sp_vs_cntl_0(vs_half_fp, vs_full_fp,
+                                                  shader_branchstack_hw(vs), vs_merged,
+                                                  0u /* fix6: force early_preamble=0 */));
+    if (st != NMV2_OK) return st;
+    st = nmv2_pm4_emit_reg(stream, NMV2_REG_A6XX_SP_VS_INSTR_SIZE, vs_instrlen);
+    if (st != NMV2_OK) return st;
+    st = nmv2_pm4_emit_reg(stream, NMV2_REG_A6XX_SP_VS_PROGRAM_COUNTER_OFFSET, 0u);
+    if (st != NMV2_OK) return st;
+    st = nmv2_pm4_emit_reg64(stream, NMV2_REG_A6XX_SP_VS_BASE, vs_iova);
+    if (st != NMV2_OK) return st;
+    if (cabi && cabi->has_cabi_pvtmem) {
+        st = emit_cabi_pvtmem_a830(stream,
+                                   NMV2_REG_A6XX_SP_VS_PVT_MEM_PARAM,
+                                   NMV2_REG_A6XX_SP_VS_PVT_MEM_BASE,
+                                   NMV2_REG_A6XX_SP_VS_PVT_MEM_SIZE,
+                                   NMV2_REG_A6XX_SP_VS_PVT_MEM_STACK_OFFSET,
+                                   cabi->vs_pvtmem_va, cabi->vs_pvtmem_size_per_item,
+                                   cabi->vs_pvtmem_total_size, cabi->vs_pvtmem_per_wave);
+    } else {
+        st = emit_stage_pvtmem(stream,
+                               NMV2_REG_A6XX_SP_VS_PVT_MEM_PARAM,
+                               NMV2_REG_A6XX_SP_VS_PVT_MEM_BASE,
+                               NMV2_REG_A6XX_SP_VS_PVT_MEM_SIZE,
+                               NMV2_REG_A6XX_SP_VS_PVT_MEM_STACK_OFFSET,
+                               vs->pvtmem_size, vs->pvtmem_per_wave,
+                               NMV2_STAGE_VERTEX, 0ULL);
+    }
+    if (st != NMV2_OK) return st;
+    st = nmv2_pm4_emit_reg(stream, NMV2_REG_A7XX_SP_VS_VGS_CNTL, 0u);
+    if (st != NMV2_OK) return st;
+
+    if (fs) {
+        uint32_t fs_half_fp = (fs->max_half_reg >= 0) ? (uint32_t)(fs->max_half_reg + 1) : 0u;
+        uint32_t fs_full_fp = (fs->max_full_reg >= 0) ? (uint32_t)(fs->max_full_reg + 1) : 0u;
+        uint32_t fs_instrlen = fs->instrlen
+                                   ? fs->instrlen
+                                   : ((fs->code_dwords + 31u) / 32u);
+        if (fs_instrlen == 0u) fs_instrlen = 1u;
+
+        uint32_t non_pos_var = 0u;
+        for (uint32_t i = 0; i < fs->input_count && i < NMV2_MAX_IO; i++) {
+            if (!fs->inputs[i].sysval && fs->inputs[i].slot != NMV2_IR3_VARYING_SLOT_POS) {
+                non_pos_var++;
+            }
+        }
+        bool has_varyings = (cabi && cabi->has_cabi_linkage)
+                                ? (cabi->has_varyings != 0u)
+                                : ((non_pos_var > 0u) || (fs->total_in > 0u));
+        uint32_t fs_full_quad = (cabi && cabi->has_cabi_linkage)
+                                    ? (cabi->need_full_quad ? 1u : 0u)
+                                    : (fs->need_full_quad ? 1u : 0u);
+        uint32_t fs_pixlod    = (cabi && cabi->has_cabi_linkage)
+                                    ? (cabi->need_pixlod ? 1u : 0u)
+                                    : (fs->need_pixlod ? 1u : 0u);
+        uint32_t fs_merged    = cabi ? 1u : (fs->merged_regs ? 1u : 0u);
+
+        st = nmv2_pm4_emit_reg(stream, NMV2_REG_A6XX_SP_PS_CNTL_0,
+                               nmv2_a8xx_sp_ps_cntl_0(fs_half_fp, fs_full_fp,
+                                                      shader_branchstack_hw(fs), fs->double_threadsize,
+                                                      has_varyings ? 1u : 0u,
+                                                      fs_full_quad, fs_pixlod,
+                                                      0u /* fix6: force early_preamble=0 */,
+                                                      fs_merged));
+        if (st != NMV2_OK) return st;
+        st = nmv2_pm4_emit_reg(stream, NMV2_REG_A8XX_RB_PS_CNTL,
+                               (fs_pixlod ? 1u : 0u) |
+                               (fs_full_quad ? (1u << 1) : 0u));
+        if (st != NMV2_OK) return st;
+        st = nmv2_pm4_emit_reg(stream, NMV2_REG_A6XX_SP_PS_INSTR_SIZE, fs_instrlen);
+        if (st != NMV2_OK) return st;
+        st = nmv2_pm4_emit_reg(stream, NMV2_REG_A6XX_SP_PS_PROGRAM_COUNTER_OFFSET, 0u);
+        if (st != NMV2_OK) return st;
+        st = nmv2_pm4_emit_reg64(stream, NMV2_REG_A6XX_SP_PS_BASE, fs_iova);
+        if (st != NMV2_OK) return st;
+        if (cabi && cabi->has_cabi_pvtmem) {
+            st = emit_cabi_pvtmem_a830(stream,
+                                       NMV2_REG_A6XX_SP_PS_PVT_MEM_PARAM,
+                                       NMV2_REG_A6XX_SP_PS_PVT_MEM_BASE,
+                                       NMV2_REG_A6XX_SP_PS_PVT_MEM_SIZE,
+                                       NMV2_REG_A6XX_SP_PS_PVT_MEM_STACK_OFFSET,
+                                       cabi->fs_pvtmem_va, cabi->fs_pvtmem_size_per_item,
+                                       cabi->fs_pvtmem_total_size, cabi->fs_pvtmem_per_wave);
+        } else {
+            st = emit_stage_pvtmem(stream,
+                                   NMV2_REG_A6XX_SP_PS_PVT_MEM_PARAM,
+                                   NMV2_REG_A6XX_SP_PS_PVT_MEM_BASE,
+                                   NMV2_REG_A6XX_SP_PS_PVT_MEM_SIZE,
+                                   NMV2_REG_A6XX_SP_PS_PVT_MEM_STACK_OFFSET,
+                                   fs->pvtmem_size, fs->pvtmem_per_wave,
+                                   NMV2_STAGE_FRAGMENT, 0ULL);
+        }
+        if (st != NMV2_OK) return st;
+        st = nmv2_pm4_emit_reg(stream, NMV2_REG_A7XX_SP_SP_VGS_CNTL_PS, 0u);
+        if (st != NMV2_OK) return st;
+        st = nmv2_pm4_emit_reg(stream, NMV2_REG_A7XX_SP_RENDER_CNTL, 0u);
+        if (st != NMV2_OK) return st;
+    } else {
+        st = nmv2_pm4_emit_reg(stream, NMV2_REG_A6XX_SP_PS_CNTL_0, 0u);
+        if (st != NMV2_OK) return st;
+        st = nmv2_pm4_emit_reg(stream, NMV2_REG_A8XX_RB_PS_CNTL, 0u);
+        if (st != NMV2_OK) return st;
+        st = nmv2_pm4_emit_reg(stream, NMV2_REG_A7XX_SP_RENDER_CNTL, 1u /* fs_disable */);
+        if (st != NMV2_OK) return st;
+    }
+    return NMV2_OK;
+}
+
+static nmv2_status_t emit_pso_linkage_mrt_a830(nmv2_pm4_stream_t *stream,
+                                               const nmv2_ir3_shader_t *fs,
+                                               const nmv2_pm4_cabi_draw_state_t *cabi) {
+    nmv2_status_t st;
+    /* 4. Full A830 VS -> VPC -> PS Linkage from pre-packed NmRenderPipeline* payloads */
+    st = nmv2_pm4_emit_reg(stream, NMV2_REG_A8XX_VPC_SO_MAPPING_WPTR, 0u);
+    if (st != NMV2_OK) return st;
+    st = nmv2_pm4_emit_reg(stream, NMV2_REG_A8XX_VPC_SO_CNTL, 0u);
+    if (st != NMV2_OK) return st;
+    st = nmv2_pm4_emit_reg(stream, NMV2_REG_A8XX_PC_DGEN_SO_CNTL, 0u);
+    if (st != NMV2_OK) return st;
+
+    st = nmv2_pm4_emit_pkt4(stream, NMV2_REG_A8XX_VPC_VARYING_INTERP_MODE(0),
+                            cabi->vpc_interp_mode, 8u);
+    if (st != NMV2_OK) return st;
+    st = nmv2_pm4_emit_pkt4(stream, NMV2_REG_A8XX_VPC_VARYING_REPLACE_MODE(0),
+                            cabi->vpc_ps_repl_mode, 8u);
+    if (st != NMV2_OK) return st;
+
+    uint32_t sp_out_cnt = cabi->sp_out_reg_count;
+    if (sp_out_cnt == 0u) sp_out_cnt = 1u;
+    if (sp_out_cnt > 16u) sp_out_cnt = 16u;
+    uint32_t sp_dst_cnt = cabi->sp_vpc_dst_count;
+    if (sp_dst_cnt == 0u) sp_dst_cnt = 1u;
+    if (sp_dst_cnt > 8u) sp_dst_cnt = 8u;
+    st = nmv2_pm4_emit_pkt4(stream, NMV2_REG_A6XX_SP_VS_OUTPUT_REG(0),
+                            cabi->vs_out_reg, sp_out_cnt);
+    if (st != NMV2_OK) return st;
+    st = nmv2_pm4_emit_pkt4(stream, NMV2_REG_A6XX_SP_VS_VPC_DEST_REG(0),
+                            cabi->vs_vpc_dst, sp_dst_cnt);
+    if (st != NMV2_OK) return st;
+
+    uint32_t eff_stride = cabi->vpc_stride ? cabi->vpc_stride : 4u;
+    uint32_t eff_vs_out = cabi->vs_out_count ? cabi->vs_out_count : 1u;
+    uint32_t en_var     = (fs && cabi->has_varyings) ? 1u : 0u;
+
+    st = nmv2_pm4_emit_reg(stream, NMV2_REG_A8XX_VPC_VS_CNTL,
+                           (eff_stride & 0xFFu) |
+                           ((cabi->pos_loc & 0xFFu) << 8) |
+                           ((cabi->psize_loc & 0xFFu) << 16));
+    if (st != NMV2_OK) return st;
+    st = nmv2_pm4_emit_reg(stream, NMV2_REG_A8XX_VPC_VS_CLIP_CULL_CNTL,
+                           (cabi->clip_mask & 0xFFu) |
+                           ((cabi->clip_dist_03_loc & 0xFFu) << 8) |
+                           ((cabi->clip_dist_47_loc & 0xFFu) << 16));
+    if (st != NMV2_OK) return st;
+    st = nmv2_pm4_emit_reg(stream, NMV2_REG_A8XX_VPC_VS_SIV_CNTL,
+                           (cabi->layer_loc & 0xFFu) |
+                           ((cabi->viewport_loc & 0xFFu) << 8) |
+                           (0xFFu << 16));
+    if (st != NMV2_OK) return st;
+    st = nmv2_pm4_emit_reg(stream, NMV2_REG_A8XX_GRAS_SU_VS_SIV_CNTL,
+                           ((cabi->layer_loc != 255u) ? 1u : 0u) |
+                           ((cabi->viewport_loc != 255u) ? (1u << 1) : 0u));
+    if (st != NMV2_OK) return st;
+    st = nmv2_pm4_emit_reg(stream, NMV2_REG_A6XX_SP_VS_OUTPUT_CNTL, eff_vs_out & 0x3Fu);
+    if (st != NMV2_OK) return st;
+
+    st = nmv2_pm4_emit_reg(stream, NMV2_REG_A8XX_VPC_PS_CNTL,
+                           (cabi->num_nonpos_var & 0xFFu) |
+                           ((cabi->primid_loc & 0xFFu) << 8) |
+                           (en_var << 16) |
+                           ((cabi->viewid_loc & 0xFFu) << 24));
+    if (st != NMV2_OK) return st;
+    st = nmv2_pm4_emit_reg(stream, NMV2_REG_A8XX_PC_VS_CNTL,
+                           (eff_stride & 0xFFu) |
+                           (cabi->has_psize ? (1u << 8) : 0u) |
+                           ((cabi->layer_loc != 255u) ? (1u << 9) : 0u) |
+                           ((cabi->viewport_loc != 255u) ? (1u << 10) : 0u) |
+                           ((cabi->clip_mask & 0xFFu) << 16));
+    if (st != NMV2_OK) return st;
+    st = nmv2_pm4_emit_reg(stream, NMV2_REG_A8XX_PC_PS_CNTL,
+                           (cabi->primid_loc != 255u) ? 1u : 0u);
+    if (st != NMV2_OK) return st;
+
+    uint32_t vm[4] = { 0u, 0u, 0u, 0u };
+    if (cabi->has_varmask) {
+        vm[0] = cabi->varmask[0];
+        vm[1] = cabi->varmask[1];
+        vm[2] = cabi->varmask[2];
+        vm[3] = cabi->varmask[3];
+    } else {
+        uint32_t nvar = (cabi->num_nonpos_var < 128u) ? cabi->num_nonpos_var : 128u;
+        for (uint32_t k = 0u; k < nvar; k++) {
+            vm[k >> 5u] |= (1u << (k & 31u));
+        }
+    }
+    uint32_t lm_disable[4] = { ~vm[0], ~vm[1], ~vm[2], ~vm[3] };
+    st = nmv2_pm4_emit_pkt4(stream, NMV2_REG_A8XX_VPC_VARYING_LM_TRANSFER_CNTL(0), lm_disable, 4u);
+    if (st != NMV2_OK) return st;
+
+    uint32_t ij0 = cabi->ij_regid[0] & 0xFFu;
+    uint32_t ij1 = cabi->ij_regid[1] & 0xFFu;
+    uint32_t ij2 = cabi->ij_regid[2] & 0xFFu;
+    uint32_t ij3 = cabi->ij_regid[3] & 0xFFu;
+    uint32_t ij4 = cabi->ij_regid[4] & 0xFFu;
+    uint32_t ij5 = cabi->ij_regid[5] & 0xFFu;
+    uint32_t ij6 = cabi->ij_regid[6] & 0xFFu;
+    uint32_t face_r    = cabi->face_regid & 0xFFu;
+    uint32_t samp_r    = cabi->samp_id_regid & 0xFFu;
+    uint32_t smask_r   = cabi->smask_in_regid & 0xFFu;
+    uint32_t cxy_r     = cabi->coord_xy_regid & 0xFFu;
+    uint32_t czw_r     = cabi->coord_zw_regid & 0xFFu;
+
+    bool any_ij_valid = (ij0 != 0xFCu) || (ij1 != 0xFCu) || (ij2 != 0xFCu) ||
+                        (ij3 != 0xFCu) || (ij4 != 0xFCu) || (ij5 != 0xFCu) ||
+                        (ij6 != 0xFCu);
+    st = nmv2_pm4_emit_reg(stream, NMV2_REG_A6XX_SP_PS_INITIAL_TEX_LOAD_CNTL,
+                           nmv2_a8xx_sp_ps_initial_tex_load_cntl(
+                               0u, any_ij_valid ? 0u : 1u, 0u));
+    if (st != NMV2_OK) return st;
+    st = nmv2_pm4_emit_reg(stream, NMV2_REG_A7XX_SP_LB_PARAM_LIMIT, 0x7u);
+    if (st != NMV2_OK) return st;
+    st = nmv2_pm4_emit_reg(stream, NMV2_REG_A8XX_RB_LB_PARAM_LIMIT, 0x7u);
+    if (st != NMV2_OK) return st;
+
+    uint32_t prog_id[4] = {
+        nmv2_a8xx_sp_reg_prog_id_0(face_r, samp_r, smask_r, ij3),
+        nmv2_a8xx_sp_reg_prog_id_1(ij0, ij4, ij2, ij5),
+        nmv2_a8xx_sp_reg_prog_id_2(ij1, ij6, cxy_r, czw_r),
+        nmv2_a8xx_sp_reg_prog_id_3(0xFCu, 0xFCu)
+    };
+    st = nmv2_pm4_emit_pkt4(stream, NMV2_REG_A7XX_SP_REG_PROG_ID_0, prog_id, 4u);
+    if (st != NMV2_OK) return st;
+
+    st = nmv2_pm4_emit_reg(stream, NMV2_REG_A7XX_SP_PS_CNTL_1,
+                           nmv2_a8xx_sp_ps_cntl_1(cabi->ps_sysval_regs, 1u, 1u));
+    if (st != NMV2_OK) return st;
+    st = nmv2_pm4_emit_reg(stream, NMV2_REG_A8XX_SP_PS_WAVE_CNTL,
+                           nmv2_a8xx_sp_ps_wave_cntl(en_var));
+    if (st != NMV2_OK) return st;
+
+    uint32_t sample_sh   = (cabi->sample_shading || samp_r != 0xFCu || ij1 != 0xFCu || ij6 != 0xFCu) ? 1u : 0u;
+    uint32_t fcoord_mode = sample_sh ? 3u : 0u;
+    uint32_t faceness    = (cabi->frag_face || face_r != 0xFCu) ? 1u : 0u;
+    uint32_t sampleid_en = (samp_r != 0xFCu) ? 1u : 0u;
+    uint32_t smask_en    = (smask_r != 0xFCu) ? 1u : 0u;
+    uint32_t crhw_en     = (ij3 != 0xFCu) ? 1u : 0u;
+    uint32_t ij_pp       = (ij0 != 0xFCu) ? 1u : 0u;
+    uint32_t ij_pc       = (ij2 != 0xFCu) ? 1u : 0u;
+    uint32_t ij_ps       = (ij1 != 0xFCu) ? 1u : 0u;
+    uint32_t ij_lp       = ((ij4 != 0xFCu) || (crhw_en && !sample_sh)) ? 1u : 0u;
+    uint32_t ij_lc       = (ij5 != 0xFCu) ? 1u : 0u;
+    uint32_t ij_ls       = ((ij6 != 0xFCu) || (crhw_en && sample_sh)) ? 1u : 0u;
+    uint32_t fcmask      = cabi->fragcoord_compmask & 0xFu;
+
+    st = nmv2_pm4_emit_reg(stream, NMV2_REG_A8XX_GRAS_CL_INTERP_CNTL,
+                           nmv2_a8xx_gras_cl_interp_cntl(
+                               ij_pp, ij_pc, ij_ps, ij_lp, ij_lc, ij_ls,
+                               fcmask, faceness, crhw_en));
+    if (st != NMV2_OK) return st;
+    st = nmv2_pm4_emit_reg(stream, NMV2_REG_A6XX_RB_INTERP_CNTL,
+                           nmv2_a8xx_rb_interp_cntl(
+                               ij_pp, ij_pc, ij_ps, ij_lp, ij_lc, ij_ls,
+                               fcmask, en_var));
+    if (st != NMV2_OK) return st;
+    st = nmv2_pm4_emit_reg(stream, NMV2_REG_A6XX_RB_PS_INPUT_CNTL,
+                           nmv2_a8xx_rb_ps_input_cntl(
+                               smask_en, cabi->post_depth_cov ? 1u : 0u,
+                               faceness, sampleid_en, fcoord_mode, crhw_en, 0u));
+    if (st != NMV2_OK) return st;
+    st = nmv2_pm4_emit_reg(stream, NMV2_REG_A6XX_RB_PS_SAMPLEFREQ_CNTL, sample_sh);
+    if (st != NMV2_OK) return st;
+    st = nmv2_pm4_emit_reg(stream, NMV2_REG_A8XX_GRAS_LRZ_PS_INPUT_CNTL,
+                           nmv2_a8xx_gras_lrz_ps_input_cntl(sampleid_en, fcoord_mode));
+    if (st != NMV2_OK) return st;
+    st = nmv2_pm4_emit_reg(stream, NMV2_REG_A6XX_GRAS_LRZ_PS_SAMPLEFREQ_CNTL, sample_sh);
+    if (st != NMV2_OK) return st;
+
+    if (cabi->has_cabi_mrt) {
+        uint32_t d_reg = cabi->fs_depth_regid & 0xFFu;
+        uint32_t m_reg = cabi->fs_smask_regid & 0xFFu;
+        uint32_t s_reg = cabi->fs_stencilref_regid & 0xFFu;
+        st = nmv2_pm4_emit_reg(stream, NMV2_REG_A6XX_SP_PS_OUTPUT_CNTL,
+                               (cabi->fs_dual_src_blend ? 1u : 0u) |
+                               (d_reg << 8) | (m_reg << 16) | (s_reg << 24));
+        if (st != NMV2_OK) return st;
+        st = nmv2_pm4_emit_pkt4(stream, NMV2_REG_A6XX_SP_PS_OUTPUT_REG(0), cabi->frag_out_reg, 8u);
+        if (st != NMV2_OK) return st;
+        st = nmv2_pm4_emit_reg(stream, NMV2_REG_A6XX_SP_PS_OUTPUT_MASK, cabi->out_mask);
+        if (st != NMV2_OK) return st;
+        st = nmv2_pm4_emit_reg(stream, NMV2_REG_A7XX_SP_PS_OUTPUT_CONST_CNTL,
+                               (cabi->out_const_mask != 0u) ? 1u : 0u);
+        if (st != NMV2_OK) return st;
+        st = nmv2_pm4_emit_reg(stream, NMV2_REG_A7XX_SP_PS_OUTPUT_CONST_MASK, cabi->out_const_mask);
+        if (st != NMV2_OK) return st;
+        st = nmv2_pm4_emit_reg(stream, NMV2_REG_A6XX_RB_PS_OUTPUT_CNTL,
+                               (cabi->fs_dual_src_blend ? 1u : 0u) |
+                               ((d_reg != 0xFCu) ? (1u << 1) : 0u) |
+                               ((m_reg != 0xFCu) ? (1u << 2) : 0u) |
+                               ((s_reg != 0xFCu) ? (1u << 3) : 0u));
+        if (st != NMV2_OK) return st;
+        st = nmv2_pm4_emit_reg(stream, NMV2_REG_A6XX_RB_PS_OUTPUT_MASK, cabi->out_mask);
+        if (st != NMV2_OK) return st;
+        st = nmv2_pm4_emit_reg(stream, NMV2_REG_A6XX_SP_PS_MRT_CNTL, cabi->mrt_count & 0xFu);
+        if (st != NMV2_OK) return st;
+        st = nmv2_pm4_emit_reg(stream, NMV2_REG_A6XX_RB_PS_MRT_CNTL, cabi->mrt_count & 0xFu);
+        if (st != NMV2_OK) return st;
+    }
+    return NMV2_OK;
+}
+
+nmv2_status_t nmv2_pm4_emit_pso_immutable_a830(nmv2_pm4_stream_t *stream,
+                                               const nmv2_ir3_shader_t *vs,
+                                               const nmv2_ir3_shader_t *fs,
+                                               uint64_t vs_iova,
+                                               uint64_t fs_iova,
+                                               const nmv2_pm4_cabi_draw_state_t *cabi) {
+    if (!stream || !vs || !cabi) return NMV2_ERR_INVALID_ARG;
+    nmv2_status_t st = emit_pso_sp_regs_a830(stream, vs, fs, vs_iova, fs_iova, cabi);
+    if (st != NMV2_OK) return st;
+    if (cabi->has_cabi_linkage) {
+        st = emit_pso_linkage_mrt_a830(stream, fs, cabi);
+        if (st != NMV2_OK) return st;
+    }
+    return NMV2_OK;
+}
+
 nmv2_status_t nmv2_pm4_emit_draw_with_cabi_state(nmv2_pm4_stream_t *stream, const nmv2_draw_desc_t *draw, const nmv2_pm4_cabi_draw_state_t *cabi) {
     if (!draw || !draw->vs ||
         draw->vs_iova == 0u || (draw->vs_iova & (NMV2_A830_SHADER_IOVA_ALIGN - 1u)) != 0u) {
@@ -6084,121 +6425,9 @@ nmv2_status_t nmv2_pm4_emit_draw_with_cabi_state(nmv2_pm4_stream_t *stream, cons
         if (st != NMV2_OK) return st;
     }
 
-    uint32_t non_pos_var = 0u;
-    bool has_varyings = false;
     if (!skip_pso_imm) {
-        uint32_t vs_half_fp = (vs->max_half_reg >= 0) ? (uint32_t)(vs->max_half_reg + 1) : 0u;
-        uint32_t vs_full_fp = (vs->max_full_reg >= 0) ? (uint32_t)(vs->max_full_reg + 1) : 0u;
-        uint32_t vs_instrlen = vs->instrlen
-                                   ? vs->instrlen
-                                   : ((vs->code_dwords + 31u) / 32u);
-        if (vs_instrlen == 0u) vs_instrlen = 1u;
-
-        uint32_t vs_merged = cabi ? 1u : (vs->merged_regs ? 1u : 0u);
-        st = nmv2_pm4_emit_reg(stream, NMV2_REG_A6XX_SP_VS_CNTL_0,
-                               nmv2_a8xx_sp_vs_cntl_0(vs_half_fp, vs_full_fp,
-                                                      shader_branchstack_hw(vs), vs_merged,
-                                                      0u /* fix6: force early_preamble=0 */));
+        st = emit_pso_sp_regs_a830(stream, vs, fs, draw->vs_iova, draw->fs_iova, cabi);
         if (st != NMV2_OK) return st;
-        st = nmv2_pm4_emit_reg(stream, NMV2_REG_A6XX_SP_VS_INSTR_SIZE, vs_instrlen);
-        if (st != NMV2_OK) return st;
-        st = nmv2_pm4_emit_reg(stream, NMV2_REG_A6XX_SP_VS_PROGRAM_COUNTER_OFFSET, 0u);
-        if (st != NMV2_OK) return st;
-        st = nmv2_pm4_emit_reg64(stream, NMV2_REG_A6XX_SP_VS_BASE, draw->vs_iova);
-        if (st != NMV2_OK) return st;
-        if (cabi && cabi->has_cabi_pvtmem) {
-            st = emit_cabi_pvtmem_a830(stream,
-                                       NMV2_REG_A6XX_SP_VS_PVT_MEM_PARAM,
-                                       NMV2_REG_A6XX_SP_VS_PVT_MEM_BASE,
-                                       NMV2_REG_A6XX_SP_VS_PVT_MEM_SIZE,
-                                       NMV2_REG_A6XX_SP_VS_PVT_MEM_STACK_OFFSET,
-                                       cabi->vs_pvtmem_va, cabi->vs_pvtmem_size_per_item,
-                                       cabi->vs_pvtmem_total_size, cabi->vs_pvtmem_per_wave);
-        } else {
-            st = emit_stage_pvtmem(stream,
-                                   NMV2_REG_A6XX_SP_VS_PVT_MEM_PARAM,
-                                   NMV2_REG_A6XX_SP_VS_PVT_MEM_BASE,
-                                   NMV2_REG_A6XX_SP_VS_PVT_MEM_SIZE,
-                                   NMV2_REG_A6XX_SP_VS_PVT_MEM_STACK_OFFSET,
-                                   vs->pvtmem_size, vs->pvtmem_per_wave,
-                                   NMV2_STAGE_VERTEX, 0ULL);
-        }
-        if (st != NMV2_OK) return st;
-        st = nmv2_pm4_emit_reg(stream, NMV2_REG_A7XX_SP_VS_VGS_CNTL, 0u);
-        if (st != NMV2_OK) return st;
-
-        if (fs) {
-            uint32_t fs_half_fp = (fs->max_half_reg >= 0) ? (uint32_t)(fs->max_half_reg + 1) : 0u;
-            uint32_t fs_full_fp = (fs->max_full_reg >= 0) ? (uint32_t)(fs->max_full_reg + 1) : 0u;
-            uint32_t fs_instrlen = fs->instrlen
-                                       ? fs->instrlen
-                                       : ((fs->code_dwords + 31u) / 32u);
-            if (fs_instrlen == 0u) fs_instrlen = 1u;
-
-            for (uint32_t i = 0; i < fs->input_count && i < NMV2_MAX_IO; i++) {
-                if (!fs->inputs[i].sysval && fs->inputs[i].slot != NMV2_IR3_VARYING_SLOT_POS) {
-                    non_pos_var++;
-                }
-            }
-            has_varyings = (cabi && cabi->has_cabi_linkage)
-                               ? (cabi->has_varyings != 0u)
-                               : ((non_pos_var > 0u) || (fs->total_in > 0u));
-            uint32_t fs_full_quad = (cabi && cabi->has_cabi_linkage)
-                                        ? (cabi->need_full_quad ? 1u : 0u)
-                                        : (fs->need_full_quad ? 1u : 0u);
-            uint32_t fs_pixlod    = (cabi && cabi->has_cabi_linkage)
-                                        ? (cabi->need_pixlod ? 1u : 0u)
-                                        : (fs->need_pixlod ? 1u : 0u);
-            uint32_t fs_merged    = cabi ? 1u : (fs->merged_regs ? 1u : 0u);
-
-            st = nmv2_pm4_emit_reg(stream, NMV2_REG_A6XX_SP_PS_CNTL_0,
-                                   nmv2_a8xx_sp_ps_cntl_0(fs_half_fp, fs_full_fp,
-                                                          shader_branchstack_hw(fs), fs->double_threadsize,
-                                                          has_varyings ? 1u : 0u,
-                                                          fs_full_quad, fs_pixlod,
-                                                          0u /* fix6: force early_preamble=0 */,
-                                                          fs_merged));
-            if (st != NMV2_OK) return st;
-            st = nmv2_pm4_emit_reg(stream, NMV2_REG_A8XX_RB_PS_CNTL,
-                                   (fs_pixlod ? 1u : 0u) |
-                                   (fs_full_quad ? (1u << 1) : 0u));
-            if (st != NMV2_OK) return st;
-            st = nmv2_pm4_emit_reg(stream, NMV2_REG_A6XX_SP_PS_INSTR_SIZE, fs_instrlen);
-            if (st != NMV2_OK) return st;
-            st = nmv2_pm4_emit_reg(stream, NMV2_REG_A6XX_SP_PS_PROGRAM_COUNTER_OFFSET, 0u);
-            if (st != NMV2_OK) return st;
-            st = nmv2_pm4_emit_reg64(stream, NMV2_REG_A6XX_SP_PS_BASE, draw->fs_iova);
-            if (st != NMV2_OK) return st;
-            if (cabi && cabi->has_cabi_pvtmem) {
-                st = emit_cabi_pvtmem_a830(stream,
-                                           NMV2_REG_A6XX_SP_PS_PVT_MEM_PARAM,
-                                           NMV2_REG_A6XX_SP_PS_PVT_MEM_BASE,
-                                           NMV2_REG_A6XX_SP_PS_PVT_MEM_SIZE,
-                                           NMV2_REG_A6XX_SP_PS_PVT_MEM_STACK_OFFSET,
-                                           cabi->fs_pvtmem_va, cabi->fs_pvtmem_size_per_item,
-                                           cabi->fs_pvtmem_total_size, cabi->fs_pvtmem_per_wave);
-            } else {
-                st = emit_stage_pvtmem(stream,
-                                       NMV2_REG_A6XX_SP_PS_PVT_MEM_PARAM,
-                                       NMV2_REG_A6XX_SP_PS_PVT_MEM_BASE,
-                                       NMV2_REG_A6XX_SP_PS_PVT_MEM_SIZE,
-                                       NMV2_REG_A6XX_SP_PS_PVT_MEM_STACK_OFFSET,
-                                       fs->pvtmem_size, fs->pvtmem_per_wave,
-                                       NMV2_STAGE_FRAGMENT, 0ULL);
-            }
-            if (st != NMV2_OK) return st;
-            st = nmv2_pm4_emit_reg(stream, NMV2_REG_A7XX_SP_SP_VGS_CNTL_PS, 0u);
-            if (st != NMV2_OK) return st;
-            st = nmv2_pm4_emit_reg(stream, NMV2_REG_A7XX_SP_RENDER_CNTL, 0u);
-            if (st != NMV2_OK) return st;
-        } else {
-            st = nmv2_pm4_emit_reg(stream, NMV2_REG_A6XX_SP_PS_CNTL_0, 0u);
-            if (st != NMV2_OK) return st;
-            st = nmv2_pm4_emit_reg(stream, NMV2_REG_A8XX_RB_PS_CNTL, 0u);
-            if (st != NMV2_OK) return st;
-            st = nmv2_pm4_emit_reg(stream, NMV2_REG_A7XX_SP_RENDER_CNTL, 1u /* fs_disable */);
-            if (st != NMV2_OK) return st;
-        }
     }
 
     if (cabi) {
@@ -6296,203 +6525,8 @@ nmv2_status_t nmv2_pm4_emit_draw_with_cabi_state(nmv2_pm4_stream_t *stream, cons
             if (st != NMV2_OK) return st;
         }
         if (!skip_pso_imm) {
-        /* 4. Full A830 VS -> VPC -> PS Linkage from pre-packed NmRenderPipeline* payloads */
-        st = nmv2_pm4_emit_reg(stream, NMV2_REG_A8XX_VPC_SO_MAPPING_WPTR, 0u);
-        if (st != NMV2_OK) return st;
-        st = nmv2_pm4_emit_reg(stream, NMV2_REG_A8XX_VPC_SO_CNTL, 0u);
-        if (st != NMV2_OK) return st;
-        st = nmv2_pm4_emit_reg(stream, NMV2_REG_A8XX_PC_DGEN_SO_CNTL, 0u);
-        if (st != NMV2_OK) return st;
-
-        st = nmv2_pm4_emit_pkt4(stream, NMV2_REG_A8XX_VPC_VARYING_INTERP_MODE(0),
-                                cabi->vpc_interp_mode, 8u);
-        if (st != NMV2_OK) return st;
-        st = nmv2_pm4_emit_pkt4(stream, NMV2_REG_A8XX_VPC_VARYING_REPLACE_MODE(0),
-                                cabi->vpc_ps_repl_mode, 8u);
-        if (st != NMV2_OK) return st;
-
-        uint32_t sp_out_cnt = cabi->sp_out_reg_count;
-        if (sp_out_cnt == 0u) sp_out_cnt = 1u;
-        if (sp_out_cnt > 16u) sp_out_cnt = 16u;
-        uint32_t sp_dst_cnt = cabi->sp_vpc_dst_count;
-        if (sp_dst_cnt == 0u) sp_dst_cnt = 1u;
-        if (sp_dst_cnt > 8u) sp_dst_cnt = 8u;
-        st = nmv2_pm4_emit_pkt4(stream, NMV2_REG_A6XX_SP_VS_OUTPUT_REG(0),
-                                cabi->vs_out_reg, sp_out_cnt);
-        if (st != NMV2_OK) return st;
-        st = nmv2_pm4_emit_pkt4(stream, NMV2_REG_A6XX_SP_VS_VPC_DEST_REG(0),
-                                cabi->vs_vpc_dst, sp_dst_cnt);
-        if (st != NMV2_OK) return st;
-
-        uint32_t eff_stride = cabi->vpc_stride ? cabi->vpc_stride : 4u;
-        uint32_t eff_vs_out = cabi->vs_out_count ? cabi->vs_out_count : 1u;
-        uint32_t en_var     = (fs && cabi->has_varyings) ? 1u : 0u;
-
-        st = nmv2_pm4_emit_reg(stream, NMV2_REG_A8XX_VPC_VS_CNTL,
-                               (eff_stride & 0xFFu) |
-                               ((cabi->pos_loc & 0xFFu) << 8) |
-                               ((cabi->psize_loc & 0xFFu) << 16));
-        if (st != NMV2_OK) return st;
-        st = nmv2_pm4_emit_reg(stream, NMV2_REG_A8XX_VPC_VS_CLIP_CULL_CNTL,
-                               (cabi->clip_mask & 0xFFu) |
-                               ((cabi->clip_dist_03_loc & 0xFFu) << 8) |
-                               ((cabi->clip_dist_47_loc & 0xFFu) << 16));
-        if (st != NMV2_OK) return st;
-        st = nmv2_pm4_emit_reg(stream, NMV2_REG_A8XX_VPC_VS_SIV_CNTL,
-                               (cabi->layer_loc & 0xFFu) |
-                               ((cabi->viewport_loc & 0xFFu) << 8) |
-                               (0xFFu << 16));
-        if (st != NMV2_OK) return st;
-        st = nmv2_pm4_emit_reg(stream, NMV2_REG_A8XX_GRAS_SU_VS_SIV_CNTL,
-                               ((cabi->layer_loc != 255u) ? 1u : 0u) |
-                               ((cabi->viewport_loc != 255u) ? (1u << 1) : 0u));
-        if (st != NMV2_OK) return st;
-        st = nmv2_pm4_emit_reg(stream, NMV2_REG_A6XX_SP_VS_OUTPUT_CNTL, eff_vs_out & 0x3Fu);
-        if (st != NMV2_OK) return st;
-
-        st = nmv2_pm4_emit_reg(stream, NMV2_REG_A8XX_VPC_PS_CNTL,
-                               (cabi->num_nonpos_var & 0xFFu) |
-                               ((cabi->primid_loc & 0xFFu) << 8) |
-                               (en_var << 16) |
-                               ((cabi->viewid_loc & 0xFFu) << 24));
-        if (st != NMV2_OK) return st;
-        st = nmv2_pm4_emit_reg(stream, NMV2_REG_A8XX_PC_VS_CNTL,
-                               (eff_stride & 0xFFu) |
-                               (cabi->has_psize ? (1u << 8) : 0u) |
-                               ((cabi->layer_loc != 255u) ? (1u << 9) : 0u) |
-                               ((cabi->viewport_loc != 255u) ? (1u << 10) : 0u) |
-                               ((cabi->clip_mask & 0xFFu) << 16));
-        if (st != NMV2_OK) return st;
-        st = nmv2_pm4_emit_reg(stream, NMV2_REG_A8XX_PC_PS_CNTL,
-                               (cabi->primid_loc != 255u) ? 1u : 0u);
-        if (st != NMV2_OK) return st;
-
-        uint32_t vm[4] = { 0u, 0u, 0u, 0u };
-        if (cabi->has_varmask) {
-            vm[0] = cabi->varmask[0];
-            vm[1] = cabi->varmask[1];
-            vm[2] = cabi->varmask[2];
-            vm[3] = cabi->varmask[3];
-        } else {
-            /* 4 Carbon §2e-3: safe bit loop avoiding 1u << 32 UB */
-            uint32_t nvar = (cabi->num_nonpos_var < 128u) ? cabi->num_nonpos_var : 128u;
-            for (uint32_t k = 0u; k < nvar; k++) {
-                vm[k >> 5u] |= (1u << (k & 31u));
-            }
-        }
-        uint32_t lm_disable[4] = { ~vm[0], ~vm[1], ~vm[2], ~vm[3] };
-        st = nmv2_pm4_emit_pkt4(stream, NMV2_REG_A8XX_VPC_VARYING_LM_TRANSFER_CNTL(0), lm_disable, 4u);
-        if (st != NMV2_OK) return st;
-
-        uint32_t ij0 = cabi->ij_regid[0] & 0xFFu;
-        uint32_t ij1 = cabi->ij_regid[1] & 0xFFu;
-        uint32_t ij2 = cabi->ij_regid[2] & 0xFFu;
-        uint32_t ij3 = cabi->ij_regid[3] & 0xFFu;
-        uint32_t ij4 = cabi->ij_regid[4] & 0xFFu;
-        uint32_t ij5 = cabi->ij_regid[5] & 0xFFu;
-        uint32_t ij6 = cabi->ij_regid[6] & 0xFFu;
-        uint32_t face_r    = cabi->face_regid & 0xFFu;
-        uint32_t samp_r    = cabi->samp_id_regid & 0xFFu;
-        uint32_t smask_r   = cabi->smask_in_regid & 0xFFu;
-        uint32_t cxy_r     = cabi->coord_xy_regid & 0xFFu;
-        uint32_t czw_r     = cabi->coord_zw_regid & 0xFFu;
-
-        bool any_ij_valid = (ij0 != 0xFCu) || (ij1 != 0xFCu) || (ij2 != 0xFCu) ||
-                            (ij3 != 0xFCu) || (ij4 != 0xFCu) || (ij5 != 0xFCu) ||
-                            (ij6 != 0xFCu);
-        st = nmv2_pm4_emit_reg(stream, NMV2_REG_A6XX_SP_PS_INITIAL_TEX_LOAD_CNTL,
-                               nmv2_a8xx_sp_ps_initial_tex_load_cntl(
-                                   0u, any_ij_valid ? 0u : 1u, 0u));
-        if (st != NMV2_OK) return st;
-        st = nmv2_pm4_emit_reg(stream, NMV2_REG_A7XX_SP_LB_PARAM_LIMIT, 0x7u);
-        if (st != NMV2_OK) return st;
-        st = nmv2_pm4_emit_reg(stream, NMV2_REG_A8XX_RB_LB_PARAM_LIMIT, 0x7u);
-        if (st != NMV2_OK) return st;
-
-        uint32_t prog_id[4] = {
-            nmv2_a8xx_sp_reg_prog_id_0(face_r, samp_r, smask_r, ij3),
-            nmv2_a8xx_sp_reg_prog_id_1(ij0, ij4, ij2, ij5),
-            nmv2_a8xx_sp_reg_prog_id_2(ij1, ij6, cxy_r, czw_r),
-            nmv2_a8xx_sp_reg_prog_id_3(0xFCu, 0xFCu)
-        };
-        st = nmv2_pm4_emit_pkt4(stream, NMV2_REG_A7XX_SP_REG_PROG_ID_0, prog_id, 4u);
-        if (st != NMV2_OK) return st;
-
-        st = nmv2_pm4_emit_reg(stream, NMV2_REG_A7XX_SP_PS_CNTL_1,
-                               nmv2_a8xx_sp_ps_cntl_1(cabi->ps_sysval_regs, 1u, 1u));
-        if (st != NMV2_OK) return st;
-        st = nmv2_pm4_emit_reg(stream, NMV2_REG_A8XX_SP_PS_WAVE_CNTL,
-                               nmv2_a8xx_sp_ps_wave_cntl(en_var));
-        if (st != NMV2_OK) return st;
-
-        uint32_t sample_sh   = (cabi->sample_shading || samp_r != 0xFCu || ij1 != 0xFCu || ij6 != 0xFCu) ? 1u : 0u;
-        uint32_t fcoord_mode = sample_sh ? 3u : 0u;
-        uint32_t faceness    = (cabi->frag_face || face_r != 0xFCu) ? 1u : 0u;
-        uint32_t sampleid_en = (samp_r != 0xFCu) ? 1u : 0u;
-        uint32_t smask_en    = (smask_r != 0xFCu) ? 1u : 0u;
-        uint32_t crhw_en     = (ij3 != 0xFCu) ? 1u : 0u;
-        uint32_t ij_pp       = (ij0 != 0xFCu) ? 1u : 0u;
-        uint32_t ij_pc       = (ij2 != 0xFCu) ? 1u : 0u;
-        uint32_t ij_ps       = (ij1 != 0xFCu) ? 1u : 0u;
-        uint32_t ij_lp       = ((ij4 != 0xFCu) || (crhw_en && !sample_sh)) ? 1u : 0u;
-        uint32_t ij_lc       = (ij5 != 0xFCu) ? 1u : 0u;
-        uint32_t ij_ls       = ((ij6 != 0xFCu) || (crhw_en && sample_sh)) ? 1u : 0u;
-        uint32_t fcmask      = cabi->fragcoord_compmask & 0xFu;
-
-        st = nmv2_pm4_emit_reg(stream, NMV2_REG_A8XX_GRAS_CL_INTERP_CNTL,
-                               nmv2_a8xx_gras_cl_interp_cntl(
-                                   ij_pp, ij_pc, ij_ps, ij_lp, ij_lc, ij_ls,
-                                   fcmask, faceness, crhw_en));
-        if (st != NMV2_OK) return st;
-        st = nmv2_pm4_emit_reg(stream, NMV2_REG_A6XX_RB_INTERP_CNTL,
-                               nmv2_a8xx_rb_interp_cntl(
-                                   ij_pp, ij_pc, ij_ps, ij_lp, ij_lc, ij_ls,
-                                   fcmask, en_var));
-        if (st != NMV2_OK) return st;
-        st = nmv2_pm4_emit_reg(stream, NMV2_REG_A6XX_RB_PS_INPUT_CNTL,
-                               nmv2_a8xx_rb_ps_input_cntl(
-                                   smask_en, cabi->post_depth_cov ? 1u : 0u,
-                                   faceness, sampleid_en, fcoord_mode, crhw_en, 0u));
-        if (st != NMV2_OK) return st;
-        st = nmv2_pm4_emit_reg(stream, NMV2_REG_A6XX_RB_PS_SAMPLEFREQ_CNTL, sample_sh);
-        if (st != NMV2_OK) return st;
-        st = nmv2_pm4_emit_reg(stream, NMV2_REG_A8XX_GRAS_LRZ_PS_INPUT_CNTL,
-                               nmv2_a8xx_gras_lrz_ps_input_cntl(sampleid_en, fcoord_mode));
-        if (st != NMV2_OK) return st;
-        st = nmv2_pm4_emit_reg(stream, NMV2_REG_A6XX_GRAS_LRZ_PS_SAMPLEFREQ_CNTL, sample_sh);
-        if (st != NMV2_OK) return st;
-
-        /* Multi-MRT fragment shader outputs (both SP and RB sides) */
-        if (cabi->has_cabi_mrt) {
-            uint32_t d_reg = cabi->fs_depth_regid & 0xFFu;
-            uint32_t m_reg = cabi->fs_smask_regid & 0xFFu;
-            uint32_t s_reg = cabi->fs_stencilref_regid & 0xFFu;
-            st = nmv2_pm4_emit_reg(stream, NMV2_REG_A6XX_SP_PS_OUTPUT_CNTL,
-                                   (cabi->fs_dual_src_blend ? 1u : 0u) |
-                                   (d_reg << 8) | (m_reg << 16) | (s_reg << 24));
+            st = emit_pso_linkage_mrt_a830(stream, fs, cabi);
             if (st != NMV2_OK) return st;
-            st = nmv2_pm4_emit_pkt4(stream, NMV2_REG_A6XX_SP_PS_OUTPUT_REG(0), cabi->frag_out_reg, 8u);
-            if (st != NMV2_OK) return st;
-            st = nmv2_pm4_emit_reg(stream, NMV2_REG_A6XX_SP_PS_OUTPUT_MASK, cabi->out_mask);
-            if (st != NMV2_OK) return st;
-            st = nmv2_pm4_emit_reg(stream, NMV2_REG_A7XX_SP_PS_OUTPUT_CONST_CNTL,
-                                   (cabi->out_const_mask != 0u) ? 1u : 0u);
-            if (st != NMV2_OK) return st;
-            st = nmv2_pm4_emit_reg(stream, NMV2_REG_A7XX_SP_PS_OUTPUT_CONST_MASK, cabi->out_const_mask);
-            if (st != NMV2_OK) return st;
-            st = nmv2_pm4_emit_reg(stream, NMV2_REG_A6XX_RB_PS_OUTPUT_CNTL,
-                                   (cabi->fs_dual_src_blend ? 1u : 0u) |
-                                   ((d_reg != 0xFCu) ? (1u << 1) : 0u) |
-                                   ((m_reg != 0xFCu) ? (1u << 2) : 0u) |
-                                   ((s_reg != 0xFCu) ? (1u << 3) : 0u));
-            if (st != NMV2_OK) return st;
-            st = nmv2_pm4_emit_reg(stream, NMV2_REG_A6XX_RB_PS_OUTPUT_MASK, cabi->out_mask);
-            if (st != NMV2_OK) return st;
-            st = nmv2_pm4_emit_reg(stream, NMV2_REG_A6XX_SP_PS_MRT_CNTL, cabi->mrt_count & 0xFu);
-            if (st != NMV2_OK) return st;
-            st = nmv2_pm4_emit_reg(stream, NMV2_REG_A6XX_RB_PS_MRT_CNTL, cabi->mrt_count & 0xFu);
-            if (st != NMV2_OK) return st;
-        }
         } /* !skip_pso_imm */
 
         /* 5. VFD vertex buffers + fetch/dest + sysvals (vertex_id / instance_id) */
@@ -6840,7 +6874,7 @@ nmv2_status_t nmv2_pm4_emit_draw_with_cabi_state(nmv2_pm4_stream_t *stream, cons
                            nmv2_a8xx_sp_ps_cntl_1(sysval_regs, 1u, 1u));
     if (st != NMV2_OK) return st;
 
-    uint32_t fs_varyings = (fs && has_varyings) ? 1u : 0u;
+    uint32_t fs_varyings = (fs && (non_pos_link_cnt > 0u || fs->total_in > 0u)) ? 1u : 0u;
     st = nmv2_pm4_emit_reg(stream, NMV2_REG_A8XX_SP_PS_WAVE_CNTL,
                            nmv2_a8xx_sp_ps_wave_cntl(fs_varyings));
     if (st != NMV2_OK) return st;

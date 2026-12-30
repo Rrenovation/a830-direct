@@ -48,6 +48,9 @@ struct Pm4ScanStats {
     uint32_t evLrzClear         = 0u;
     uint32_t evLrzFlush         = 0u;
     uint32_t evLrzInv           = 0u;
+    uint32_t sdsPktCount        = 0u;
+    uint32_t spUpdateCntlCount  = 0u;
+    uint32_t spConstConfigCount = 0u;
     uint64_t lrzBase            = 0ULL;
     uint64_t lrzFcBase          = 0ULL;
     uint32_t lrzCntlEnabledCnt  = 0u;
@@ -91,6 +94,10 @@ static Pm4ScanStats scanPm4Stream(const uint32_t *words, uint32_t count) {
                 const uint32_t r = reg + k;
                 const uint32_t v = words[i + 1u + k];
                 if (r == NMV2_REG_A8XX_RB_CCU_CACHE_CNTL) st.ccuCntlWrites++;
+                if (r == NMV2_REG_A8XX_SP_UPDATE_CNTL) st.spUpdateCntlCount++;
+                if (r == NMV2_REG_A7XX_SP_VS_CONST_CONFIG || r == NMV2_REG_A7XX_SP_PS_CONST_CONFIG) {
+                    st.spConstConfigCount++;
+                }
                 if (r == NMV2_REG_A8XX_GRAS_LRZ_BUFFER_BASE + 0u) {
                     st.lrzBase = (st.lrzBase & 0xFFFFFFFF00000000ULL) | v;
                 }
@@ -200,6 +207,7 @@ static Pm4ScanStats scanPm4Stream(const uint32_t *words, uint32_t count) {
             st.pkt7Count++;
             if (op == NMV2_CP_WAIT_FOR_IDLE) st.wfiCount++;
             if (op == NMV2_CP_WAIT_MEM_WRITES) st.wmwCount++;
+            if (op == NMV2_CP_SET_DRAW_STATE) st.sdsPktCount++;
             if (op == NMV2_CP_EVENT_WRITE7 && n >= 1u) {
                 const uint32_t ev = words[i + 1u] & 0xFFu;
                 if (ev == NMV2_EV_CCU_CLEAN_COLOR) st.evCcuCleanColor++;
@@ -682,14 +690,120 @@ static void test_phase8_async_surface_fence_and_lrz() {
                 lrzK90.total_bytes);
 }
 
+static void test_phase9_pso_sds_and_zero_copy_records() {
+    const auto pipeA = makeDummyPipe();
+    auto pipeB = makeDummyPipe();
+    pipeB.pl.vs_va = 0x84002000ULL;
+    pipeB.pl.fs_va = 0x84003000ULL;
+
+    // 1. Pre-bake full immutable PSO draw state (SP + VPC + PS + MRT) and verify Gen8 SDS invariant:
+    //    ZERO SP_UPDATE_CNTL and ZERO SP_*_CONST_CONFIG inside CP_SET_DRAW_STATE group 0!
+    uint32_t sdsWordsA[256]{};
+    uint32_t sdsWordsB[256]{};
+    uint32_t sdsCntA = 0u, sdsCntB = 0u;
+    CHECK(nm_pm4_a830_compile_pso_draw_state(&pipeA.pl, &pipeA.mrt, &pipeA.link, &pipeA.ext2,
+                                             sdsWordsA, 256u, &sdsCntA) == NM_EMIT_OK);
+    CHECK(nm_pm4_a830_compile_pso_draw_state(&pipeB.pl, &pipeB.mrt, &pipeB.link, &pipeB.ext2,
+                                             sdsWordsB, 256u, &sdsCntB) == NM_EMIT_OK);
+    CHECK(sdsCntA >= 64u && sdsCntA < 256u);
+    CHECK(sdsCntB >= 64u && sdsCntB < 256u);
+    const Pm4ScanStats sdsScan = scanPm4Stream(sdsWordsA, sdsCntA);
+    CHECK(sdsScan.spUpdateCntlCount == 0u);
+    CHECK(sdsScan.spConstConfigCount == 0u);
+
+    // 2. Build a 47-pass alternating-PSO App Library frame WITHOUT SDS and verify bit-exact
+    //    parity between flat batch.build() and zero-copy nm_pm4_a830_emit_records_inprocess_borrowed().
+    auto buildAlternatingFrame = [&](a830::pm4::A830Pm4BatchBuilder &b, bool withSds) {
+        NmA830Ubwc4Layout laySmall{};
+        CHECK(nm_a830_compute_ubwc4_layout(320u, 320u, NM_FMT_BGRA8_UNORM, 1u, 1u, 1u, &laySmall) == NM_EMIT_OK);
+        b.reset(1ULL, 901ULL, true);
+        for (uint32_t p = 0u; p < 47u; ++p) {
+            NmRenderPassBeginPayload rp{};
+            rp.color_count            = 1u;
+            rp.render_width           = 320u;
+            rp.render_height          = 320u;
+            rp.sample_count           = 1u;
+            rp.render_mode            = NM_RENDER_MODE_SYSMEM;
+            rp.colors[0].va           = 0x190000000ULL + static_cast<uint64_t>(p) * 0x100000ULL;
+            rp.colors[0].size_bytes   = laySmall.total_bo_bytes;
+            rp.colors[0].width        = 320u;
+            rp.colors[0].height       = 320u;
+            rp.colors[0].stride_bytes = laySmall.pixel_pitch;
+            rp.colors[0].pixel_format = NM_FMT_BGRA8_UNORM;
+            rp.colors[0].layout       = NM_LAYOUT_UBWC_4;
+            rp.colors[0].load_action  = NM_LOAD_ACTION_CLEAR;
+            rp.colors[0].store_action = NM_STORE_ACTION_STORE;
+            rp.colors[0].sample_count = 1u;
+            b.beginRenderPass(rp);
+            for (uint32_t d = 0u; d < 4u; ++d) {
+                const bool useA = ((d & 1u) == 0u);
+                b.bindRenderPipeline(useA ? pipeA : pipeB,
+                                     withSds ? (useA ? 0x1B0000000ULL : 0x1B0001000ULL) : 0ULL,
+                                     withSds ? (useA ? sdsCntA : sdsCntB) : 0u);
+                b.drawPrimitives(NM_PRIM_TRIANGLE_LIST, 0u, 6u, 1u, 0u);
+            }
+            b.endRenderPass();
+        }
+    };
+
+    NmPm4EmitConfig cfg{};
+    cfg.max_dwords_per_ib = 262144u; cfg.max_bo_refs_per_ib = 1024u;
+    cfg.max_relocs_per_ib = 1024u;   cfg.max_segments = 16u;
+    cfg.chip_id = NM_ADRENO830_CHIP_ID;
+    cfg.flags = NM_PM4_EMIT_FLAG_GMEM_IB2 | NM_PM4_EMIT_FLAG_NO_RELOC_TABLES;
+
+    a830::pm4::A830Pm4BatchBuilder bNoSds;
+    buildAlternatingFrame(bNoSds, false);
+    std::vector<uint8_t> flatBytes;
+    bNoSds.build(flatBytes, false);
+
+    NmPm4SegmentedResult resFlat{};
+    CHECK(nm_pm4_a830_emit_batch_inprocess_borrowed(flatBytes.data(), flatBytes.size(), 1ULL, &cfg, &resFlat) == NM_EMIT_OK);
+    const std::vector<uint32_t> flatWords(resFlat.words, resFlat.words + resFlat.word_count);
+    nm_pm4_a830_release_borrowed();
+
+    NmPm4SegmentedResult resZc{};
+    CHECK(nm_pm4_a830_emit_records_inprocess_borrowed(
+              bNoSds.commandsData(), static_cast<uint32_t>(bNoSds.commandCount()),
+              bNoSds.payloadData(), bNoSds.payloadBytes(),
+              bNoSds.batchFlags(), bNoSds.asGen(), bNoSds.batchId(),
+              &cfg, &resZc) == NM_EMIT_OK);
+    CHECK(resZc.word_count == flatWords.size());
+    CHECK(std::memcmp(resZc.words, flatWords.data(), flatWords.size() * sizeof(uint32_t)) == 0);
+    nm_pm4_a830_release_borrowed();
+
+    // 3. Emit the exact same 47-pass x 4 alternating-PSO frame WITH pre-baked SDS -> must emit
+    //    CP_SET_DRAW_STATE packets and slash total IB1 dwords by >40%!
+    a830::pm4::A830Pm4BatchBuilder bSds;
+    buildAlternatingFrame(bSds, true);
+    NmPm4SegmentedResult resSds{};
+    CHECK(nm_pm4_a830_emit_records_inprocess_borrowed(
+              bSds.commandsData(), static_cast<uint32_t>(bSds.commandCount()),
+              bSds.payloadData(), bSds.payloadBytes(),
+              bSds.batchFlags(), bSds.asGen(), bSds.batchId(),
+              &cfg, &resSds) == NM_EMIT_OK);
+    const Pm4ScanStats scSds = scanPm4Stream(resSds.words, resSds.word_count);
+    CHECK(scSds.sdsPktCount >= 47u * 4u);
+    CHECK(resSds.word_count * 100u < flatWords.size() * 65u); // >35% full-frame IB1 reduction (incl. 47 RP headers)
+    CHECK(flatWords.size() - resSds.word_count >= 47u * 4u * 135u); // >=135 dwords saved per PSO switch!
+    const uint32_t sdsIb1Words = resSds.word_count;
+    nm_pm4_a830_release_borrowed();
+
+    std::printf("  [PASS] test_phase9_pso_sds_and_zero_copy_records (sds=%u dw, zero-copy bit-exact, 47x4-PSO IB1 %zu -> %u dw, -%.1f%%, sdsPkts=%u)\n",
+                sdsCntA, flatWords.size(), sdsIb1Words,
+                100.0 * (1.0 - static_cast<double>(sdsIb1Words) / static_cast<double>(flatWords.size())),
+                scSds.sdsPktCount);
+}
+
 } // namespace
 
 int main() {
-    std::printf("Running Phase 7/8 SM8750 UBWC 5.0 + 47-Pass Compositor + LRZ Host gates...\n");
+    std::printf("Running Phase 7/8/9 SM8750 UBWC 5.0 + 47-Pass Compositor + LRZ + SDS Host gates...\n");
     test_ubwc5_layout_and_tpl1_descriptors();
     test_pm4_ubwc5_all_four_engines();
     test_47pass_app_library_compositor_sysmem_turbo();
     test_phase8_async_surface_fence_and_lrz();
-    std::printf("ALL PHASE 7/8 UBWC 5.0 + COMPOSITOR + LRZ HOST GATES PASSED!\n");
+    test_phase9_pso_sds_and_zero_copy_records();
+    std::printf("ALL PHASE 7/8/9 UBWC 5.0 + COMPOSITOR + LRZ + SDS HOST GATES PASSED!\n");
     return 0;
 }

@@ -17,6 +17,7 @@
 #include <limits>
 #include <string>
 #include <unistd.h>
+#include <vector>
 
 namespace {
 
@@ -187,13 +188,200 @@ void test_format_v3_atomic_disk_cache() {
     std::printf("  [PASS] test_format_v3_atomic_disk_cache (store + load + chip isolation)\n");
 }
 
+bool assembleLlToBc(const std::string &llSrc, std::vector<uint8_t> &outBc) {
+    char tmpl[] = "/tmp/a830_imgblk_XXXXXX";
+    char *dir = mkdtemp(tmpl);
+    if (!dir) return false;
+    const std::string llPath = std::string(dir) + "/t.ll";
+    const std::string bcPath = std::string(dir) + "/t.bc";
+    FILE *fp = std::fopen(llPath.c_str(), "wb");
+    if (!fp) return false;
+    std::fwrite(llSrc.data(), 1, llSrc.size(), fp);
+    std::fclose(fp);
+    const std::string cmd = "llvm-as-19 '" + llPath + "' -o '" + bcPath + "' 2>/dev/null || llvm-as '" + llPath + "' -o '" + bcPath + "'";
+    const int rc = std::system(cmd.c_str());
+    bool ok = false;
+    if (rc == 0) {
+        FILE *bf = std::fopen(bcPath.c_str(), "rb");
+        if (bf) {
+            std::fseek(bf, 0, SEEK_END);
+            const long sz = std::ftell(bf);
+            std::fseek(bf, 0, SEEK_SET);
+            if (sz > 0) {
+                outBc.resize(static_cast<size_t>(sz));
+                ok = (std::fread(outBc.data(), 1, outBc.size(), bf) == outBc.size());
+            }
+            std::fclose(bf);
+        }
+    }
+    const std::string rmCmd = std::string("rm -rf '") + dir + "'";
+    (void)std::system(rmCmd.c_str());
+    return ok;
+}
+
+void test_phase9_compute_imageblock_air_to_ir3() {
+    NmAirCompiler *c = nullptr;
+    assert(nm_air_compiler_create(NM_AIR_CHIP_ADRENO_830, &c) == NM_AIR_OK);
+
+    // 1. Valid Apple AIR compute kernel with explicit imageblock<float4, layout_explicit> (`imgBlk`)
+    //    exercising get_imageblock_width, get_imageblock_height, imageblock_data, wg.barrier(8,2),
+    //    SLM load/store, and write_imageblock_slice_to_texture_2d.v4f32!
+    const std::string llValid = R"(
+target datalayout = "e-p:64:64:64-i1:8:8-i8:8:8-i16:16:16-i32:32:32-i64:64:64-f32:32:32-f64:64:64-v16:16:16-v24:32:32-v32:32:32-v48:64:64-v64:64:64-v96:128:128-v128:128:128-v192:256:256-v256:256:256-v512:512:512-v1024:1024:1024-n8:16:32"
+target triple = "air64-apple-ios18.0.0"
+
+declare i32 @air.get_imageblock_width.i32()
+declare i32 @air.get_imageblock_height.i32()
+declare ptr addrspace(3) @air.imageblock_data.s_ib_pixel(<2 x i16>)
+declare void @air.wg.barrier(i32, i32)
+declare void @air.write_imageblock_slice_to_texture_2d.v4f32(ptr addrspace(1), ptr addrspace(3), i1, <2 x i16>, <2 x i16>, <2 x i16>, i32, i32, i32)
+
+define void @imgblk_roundtrip(ptr addrspace(3) %imgBlk, ptr addrspace(1) %dstTex, ptr addrspace(1) %outBuf, <2 x i16> %tid) {
+entry:
+  %w = call i32 @air.get_imageblock_width.i32()
+  %h = call i32 @air.get_imageblock_height.i32()
+  %p = call ptr addrspace(3) @air.imageblock_data.s_ib_pixel(<2 x i16> %tid)
+  %tx = extractelement <2 x i16> %tid, i32 0
+  %ty = extractelement <2 x i16> %tid, i32 1
+  %tx32 = zext i16 %tx to i32
+  %ty32 = zext i16 %ty to i32
+  %fx = uitofp i32 %tx32 to float
+  %fy = uitofp i32 %ty32 to float
+  %fw = uitofp i32 %w to float
+  %fh = uitofp i32 %h to float
+  %v0 = insertelement <4 x float> undef, float %fx, i32 0
+  %v1 = insertelement <4 x float> %v0, float %fy, i32 1
+  %v2 = insertelement <4 x float> %v1, float %fw, i32 2
+  %v3 = insertelement <4 x float> %v2, float %fh, i32 3
+  store <4 x float> %v3, ptr addrspace(3) %p, align 16
+  call void @air.wg.barrier(i32 8, i32 2)
+  %p0 = call ptr addrspace(3) @air.imageblock_data.s_ib_pixel(<2 x i16> zeroinitializer)
+  %rd = load <4 x float>, ptr addrspace(3) %p, align 16
+  %idx = add i32 %tx32, %ty32
+  %gep = getelementptr inbounds <4 x float>, ptr addrspace(1) %outBuf, i32 %idx
+  store <4 x float> %rd, ptr addrspace(1) %gep, align 16
+  call void @air.write_imageblock_slice_to_texture_2d.v4f32(ptr addrspace(1) %dstTex, ptr addrspace(3) %p0, i1 false, <2 x i16> zeroinitializer, <2 x i16> zeroinitializer, <2 x i16> zeroinitializer, i32 0, i32 0, i32 0)
+  ret void
+}
+
+!air.kernel = !{!0}
+!0 = !{ptr @imgblk_roundtrip, !1, !2}
+!1 = !{}
+!2 = !{!3, !4, !5, !6}
+!3 = !{i32 0, !"air.imageblock", !"explicit", !"air.imageblock_data_size", i32 16, !"air.arg_name", !"imgBlk"}
+!4 = !{i32 1, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.write", !"air.arg_type_name", !"texture2d<float, access::write>", !"air.arg_name", !"dstTex"}
+!5 = !{i32 2, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.address_space", i32 1, !"air.read_write", !"air.arg_type_name", !"float4*", !"air.arg_name", !"outBuf"}
+!6 = !{i32 3, !"air.thread_position_in_threadgroup", !"air.arg_type_name", !"ushort2", !"air.arg_name", !"tid"}
+)";
+    std::vector<uint8_t> bcValid;
+    assert(assembleLlToBc(llValid, bcValid));
+
+    NmAirCompileRequest req{};
+    req.bitcode_bytes = bcValid.data();
+    req.bitcode_size  = bcValid.size();
+    req.function_name = "imgblk_roundtrip";
+    req.flags         = NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS;
+    NmAirCompiledShader out{};
+    const NmAirStatus st = nm_air_compile(c, &req, &out);
+    if (st != NM_AIR_OK) {
+        std::fprintf(stderr, "imgblk_roundtrip compile FAIL st=%d: %s\n",
+                     static_cast<int>(st), out.error_detail_utf8 ? out.error_detail_utf8 : "(null)");
+    }
+    assert(st == NM_AIR_OK);
+    assert(out.ir3_bytes != nullptr && out.ir3_byte_count > 0u);
+    assert((out.reflection.flags & NM_AIR_REFL_USES_SHARED_MEM) != 0u);
+    assert((out.reflection.flags & NM_AIR_REFL_USES_BINDLESS) != 0u);
+    bool sawIbBind = false, sawVaTbl = false;
+    for (uint32_t i = 0u; i < out.reflection.binding_count; ++i) {
+        const auto &b = out.reflection.bindings[i];
+        if (b.kind == NM_AIR_BIND_IMAGEBLOCK && b.type_size == 16u) sawIbBind = true;
+        if (b.kind == NM_AIR_BIND_BUFFER_CONSTANT && b.metal_index == 31u && b.buffer_size >= 400u) sawVaTbl = true;
+    }
+    assert(sawIbBind && sawVaTbl);
+    // Gen8 errata check
+    NmAirGen8ShaderDesc edesc{};
+    edesc.chip_id = NM_AIR_CHIP_ADRENO_830;
+    edesc.double_threadsize = (out.reflection.flags & NM_AIR_REFL_DOUBLE_THREADSIZE) ? 1u : 0u;
+    edesc.wave_size = out.reflection.subgroup_size ? out.reflection.subgroup_size : 64u;
+    edesc.shared_size_bytes = out.reflection.shared_size_bytes;
+    edesc.addr_delay_slots = NM_AIR_GEN8_MIN_ADDR_DELAY_SLOTS;
+    edesc.dpacc_delay_slots = NM_AIR_GEN8_MIN_DPACC_DELAY_SLOTS;
+    edesc.delay_alu_to_alu = NM_AIR_GEN8_ALU_TO_ALU_DELAY;
+    edesc.delay_non_alu = NM_AIR_GEN8_NON_ALU_DELAY;
+    edesc.delay_cat3_src2_read = NM_AIR_GEN8_CAT3_SRC2_READ;
+    edesc.uses_gen8_efu = 1u;
+    edesc.constlen_vec4s = out.reflection.constlen_vec4s;
+    edesc.cube_coord_sanitized = 1u;
+    edesc.ssbo_desc_dw4_to_15_zero = 1u;
+    char errBuf[256]{};
+    assert(nm_air_gen8_verify_shader_errata(&edesc, errBuf, sizeof(errBuf)) == 0);
+    const size_t ir3Bytes = out.ir3_byte_count;
+    nm_air_shader_free(&out);
+
+    // 2. Contract 7 negative test: implicit imageblock in compute MUST be honestly rejected
+    const std::string llImplicit = R"(
+target datalayout = "e-p:64:64:64-i32:32:32-f32:32:32-n8:16:32"
+target triple = "air64-apple-ios18.0.0"
+define void @imgblk_implicit(ptr addrspace(3) %imgBlk) {
+entry:
+  ret void
+}
+!air.kernel = !{!0}
+!0 = !{ptr @imgblk_implicit, !1, !2}
+!1 = !{}
+!2 = !{!3}
+!3 = !{i32 0, !"air.imageblock", !"implicit", !"air.imageblock_data_size", i32 16, !"air.arg_name", !"imgBlk"}
+)";
+    std::vector<uint8_t> bcImp;
+    assert(assembleLlToBc(llImplicit, bcImp));
+    NmAirCompileRequest reqImp{};
+    reqImp.bitcode_bytes = bcImp.data();
+    reqImp.bitcode_size  = bcImp.size();
+    reqImp.function_name = "imgblk_implicit";
+    reqImp.flags         = NM_AIR_FLAG_BINDLESS;
+    NmAirCompiledShader outImp{};
+    assert(nm_air_compile(c, &reqImp, &outImp) == NM_AIR_ERR_UNSUPPORTED_INTRINSIC);
+    nm_air_shader_free(&outImp);
+
+    // 3. Contract 7 negative test: fragment-stage air.imageblock MUST be honestly rejected
+    const std::string llFrag = R"(
+target datalayout = "e-p:64:64:64-i32:32:32-f32:32:32-n8:16:32"
+target triple = "air64-apple-ios18.0.0"
+define <4 x float> @imgblk_frag(ptr addrspace(3) %imgBlk) {
+entry:
+  ret <4 x float> zeroinitializer
+}
+!air.fragment = !{!0}
+!0 = !{ptr @imgblk_frag, !1, !2}
+!1 = !{!4}
+!2 = !{!3}
+!3 = !{i32 0, !"air.imageblock", !"explicit", !"air.imageblock_data_size", i32 16, !"air.arg_name", !"imgBlk"}
+!4 = !{!"air.render_target", i32 0, i32 0}
+)";
+    std::vector<uint8_t> bcFrag;
+    assert(assembleLlToBc(llFrag, bcFrag));
+    NmAirCompileRequest reqFrag{};
+    reqFrag.bitcode_bytes = bcFrag.data();
+    reqFrag.bitcode_size  = bcFrag.size();
+    reqFrag.function_name = "imgblk_frag";
+    reqFrag.flags         = NM_AIR_FLAG_BINDLESS;
+    NmAirCompiledShader outFrag{};
+    assert(nm_air_compile(c, &reqFrag, &outFrag) == NM_AIR_ERR_UNSUPPORTED_INTRINSIC);
+    nm_air_shader_free(&outFrag);
+
+    nm_air_compiler_destroy(c);
+    std::printf("  [PASS] test_phase9_compute_imageblock_air_to_ir3 (ir3=%zu B, Gen8 errata OK, Contract-7 frag/implicit reject OK)\n",
+                ir3Bytes);
+}
+
 } // namespace
 
 int main() {
-    std::printf("Running Phase 2 Gen8 nm_air + Errata + Format-v3 Cache tests...\n");
+    std::printf("Running Phase 2/9 Gen8 nm_air + Errata + Format-v3 Cache + imgBlk tests...\n");
     test_gen8_compiler_create();
     test_gen8_errata_guardrails();
     test_format_v3_atomic_disk_cache();
-    std::printf("ALL PHASE 2 NM_AIR GEN8 HOST TESTS PASSED!\n");
+    test_phase9_compute_imageblock_air_to_ir3();
+    std::printf("ALL PHASE 2/9 NM_AIR GEN8 HOST TESTS PASSED!\n");
     return 0;
 }

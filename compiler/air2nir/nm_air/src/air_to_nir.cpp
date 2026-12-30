@@ -39,6 +39,7 @@ enum class PtrKind : uint8_t {
     PredicatedOff,
     GlobalAddr, // 64-bit GPU virtual address or Tier-2 bindless gpuResourceID loaded from memory
     BufferArray, // Metal array<device T*, N> / array_ref<T> [[buffer(loc)]] spanning loc..loc+N-1
+    Imageblock, // Explicit compute imageblock<T, layout_explicit> backed by SLM
 };
 
 static const char *ptr_kind_name(PtrKind k) {
@@ -61,6 +62,7 @@ static const char *ptr_kind_name(PtrKind k) {
         case PtrKind::PredicatedOff: return "PredicatedOff";
         case PtrKind::GlobalAddr: return "GlobalAddr";
         case PtrKind::BufferArray: return "BufferArray";
+        case PtrKind::Imageblock: return "Imageblock";
     }
     return "Unknown";
 }
@@ -611,7 +613,7 @@ public:
             vb.desc_set = stage_desc_set();
             vb.desc_slot = 31u;
             vb.address_space = 2u;
-            vb.buffer_size = 384u;
+            vb.buffer_size = 400u;
             std::snprintf(vb.name, sizeof(vb.name), "%s", "__nm_buf_va_table");
             meta_.bindings.push_back(vb);
         }
@@ -641,6 +643,8 @@ private:
     const LoweringOptions &opts_;
     const std::unordered_map<uint32_t, FuncConstBinding> *cur_func_constants_ = nullptr;
     bool uses_buffer_va_table_ = false;
+    bool has_imageblock_ = false;
+    uint32_t imgblk_data_size_ = 0u;
     int32_t mip_write_tex_index_ = -1;
     std::vector<nir_load_const_instr *> dyn_tg_base_lcs_;
     nir_builder b_{};
@@ -1113,7 +1117,7 @@ private:
                 idx.align_mul = 4u;
                 idx.align_offset = 0u;
                 idx.range_base = 0u;
-                idx.range = 384u;
+                idx.range = 400u;
                 nir_def *dyn_base = _nir_build_load_ubo(&b_, 1, 32, tbl, off, idx);
                 nir_def_rewrite_uses(&lc->def, dyn_base);
                 nir_instr_remove(&lc->instr);
@@ -2183,6 +2187,52 @@ private:
                     av.ssa = _nir_build_load_interpolated_input(&b_, nc, bs, bary, nir_imm_int(&b_, 0), idx);
                 }
                 b_.shader->num_inputs = std::max(b_.shader->num_inputs, loc + 1);
+                break;
+            }
+            case AirArgKind::Imageblock: {
+                if (entry_.stage != AirStage::Compute) {
+                    return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,
+                                "unsupported AIR imageblock argument in non-compute stage (" + arg.arg_name + ")");
+                }
+                if (arg.imageblock_implicit) {
+                    return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,
+                                "implicit air.imageblock in compute shader unsupported (" + arg.arg_name + ")");
+                }
+                if (has_imageblock_) {
+                    return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,
+                                "multiple air.imageblock inputs unsupported (" + arg.arg_name + ")");
+                }
+                const uint32_t data_sz = arg.imageblock_data_size ? arg.imageblock_data_size : arg.type_size;
+                if (data_sz == 0u || data_sz > 32768u) {
+                    return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,
+                                "air.imageblock_data_size out of range (" + std::to_string(data_sz) + ")");
+                }
+                has_imageblock_ = true;
+                imgblk_data_size_ = data_sz;
+                meta_.uses_shared_mem = true;
+                if (opts_.bindless) {
+                    uses_buffer_va_table_ = true;
+                    meta_.uses_bindless = true;
+                }
+                NmAirBinding ibb{};
+                ibb.kind = NM_AIR_BIND_IMAGEBLOCK;
+                ibb.metal_index = arg.arg_index;
+                ibb.desc_set = stage_desc_set();
+                ibb.desc_slot = 31u;
+                ibb.access = arg.access ? arg.access : static_cast<uint32_t>(NM_AIR_ACCESS_READ | NM_AIR_ACCESS_WRITE);
+                ibb.address_space = 3u;
+                ibb.type_size = data_sz;
+                ibb.buffer_size = data_sz;
+                std::snprintf(ibb.name, sizeof(ibb.name), "%s",
+                              arg.arg_name.empty() ? "imgBlk" : arg.arg_name.c_str());
+                meta_.bindings.push_back(ibb);
+
+                av.is_ptr = true;
+                av.ptr = PointerRef{};
+                av.ptr.kind = PtrKind::Imageblock;
+                av.ptr.buffer_size = data_sz;
+                av.ptr.address_space = 3u;
+                av.ptr.byte_offset = nir_imm_int(&b_, 0);
                 break;
             }
             default:
@@ -5279,6 +5329,279 @@ private:
                 idx.memory_modes = static_cast<nir_variable_mode>(nir_var_mem_shared | nir_var_mem_ssbo | nir_var_image);
             }
             _nir_build_barrier(&b_, idx);
+            return true;
+        }
+
+        // Compute explicit imageblock<T, layout_explicit> intrinsics (SLM-backed via UBO slot 31)
+        // vaTbl[96..99] at bytes 384..399 carry { ib_base, ib_width, ib_height, ib_data_size }.
+        auto load_imgblk_param_u32 = [&](uint32_t slot_off_bytes, uint32_t non_bindless_fallback) -> nir_def * {
+            if (opts_.bindless) {
+                uses_buffer_va_table_ = true;
+                meta_.uses_bindless = true;
+                nir_def *tbl = make_bindless_handle(stage_desc_set(), 31u);
+                nir_def *off = nir_imm_int(&b_, static_cast<int>(slot_off_bytes));
+                struct _nir_load_ubo_indices uidx{};
+                uidx.align_mul = 4u;
+                uidx.align_offset = 0u;
+                uidx.range_base = 0u;
+                uidx.range = 400u;
+                return _nir_build_load_ubo(&b_, 1, 32, tbl, off, uidx);
+            }
+            return nir_imm_int(&b_, static_cast<int>(non_bindless_fallback));
+        };
+
+        if (name == "air.get_imageblock_width" || starts_with(name, "air.get_imageblock_width.") ||
+            name == "air.get_imageblock_height" || starts_with(name, "air.get_imageblock_height.")) {
+            if (!has_imageblock_) {
+                return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "intrinsic: " + name + " without an air.imageblock input");
+            }
+            const bool is_w = starts_with(name, "air.get_imageblock_width");
+            const uint32_t fb = is_w
+                ? (meta_.local_size[0] ? meta_.local_size[0] : 16u)
+                : (meta_.local_size[1] ? meta_.local_size[1] : 16u);
+            nir_def *dim32 = load_imgblk_param_u32(is_w ? 388u : 392u, fb);
+            uint32_t ret_bs = 32u;
+            if (inst.type_id < cur_mod_->types.size() && cur_mod_->types[inst.type_id].kind == TypeKind::Integer) {
+                ret_bs = cur_mod_->types[inst.type_id].bit_width;
+            }
+            out.ssa = (ret_bs == 16u) ? nir_u2u16(&b_, dim32) : dim32;
+            return true;
+        }
+
+        if (name == "air.imageblock_data" || starts_with(name, "air.imageblock_data.")) {
+            if (!has_imageblock_) {
+                return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "intrinsic: air.imageblock_data without an air.imageblock input");
+            }
+            nir_def *coord = nullptr;
+            if (args.size() >= 2 && args[0].is_ptr && args[0].ptr.kind == PtrKind::Imageblock && args[1].ssa) {
+                coord = args[1].ssa;
+            } else if (!args.empty() && args[0].ssa) {
+                coord = args[0].ssa;
+            } else if (args.size() >= 2 && args[1].ssa) {
+                coord = args[1].ssa;
+            }
+            if (!coord) {
+                return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "intrinsic: air.imageblock_data without a coordinate");
+            }
+            if (coord->num_components < 2u) {
+                return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "intrinsic: air.imageblock_data requires a 2D coordinate");
+            }
+            nir_def *cx = as_u32(nir_channel(&b_, coord, 0));
+            nir_def *cy = as_u32(nir_channel(&b_, coord, 1));
+            nir_def *ib_base = load_imgblk_param_u32(384u, (b_.shader->info.shared_size + 15u) & ~15u);
+            nir_def *ib_w    = load_imgblk_param_u32(388u, meta_.local_size[0] ? meta_.local_size[0] : 16u);
+            nir_def *pix_idx = nir_iadd(&b_, nir_imul(&b_, cy, ib_w), cx);
+            nir_def *pix_off = nir_imul_imm(&b_, pix_idx, static_cast<int>(imgblk_data_size_));
+            nir_def *byte_off = nir_iadd(&b_, ib_base, pix_off);
+
+            uint32_t ret_pointee_tid = 0u;
+            if (inst.type_id < cur_mod_->types.size() &&
+                cur_mod_->types[inst.type_id].kind == TypeKind::Pointer &&
+                !cur_mod_->types[inst.type_id].is_opaque_ptr) {
+                ret_pointee_tid = cur_mod_->types[inst.type_id].elem_type;
+            }
+            out.is_ptr = true;
+            out.ptr = PointerRef{};
+            out.ptr.kind = PtrKind::ThreadgroupBuffer;
+            out.ptr.address_space = 3u;
+            out.ptr.access = NM_AIR_ACCESS_READ | NM_AIR_ACCESS_WRITE;
+            out.ptr.pointee_tid = ret_pointee_tid;
+            out.ptr.shared_base = 0u;
+            out.ptr.dyn_shared_base = nullptr;
+            out.ptr.byte_offset = byte_off;
+            meta_.uses_shared_mem = true;
+            return true;
+        }
+
+        if (starts_with(name, "air.write_imageblock_slice_to_texture_2d")) {
+            if (!has_imageblock_) {
+                return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "intrinsic: " + name + " without an air.imageblock input");
+            }
+            const bool is_array = starts_with(name, "air.write_imageblock_slice_to_texture_2d_array");
+            const size_t min_args = is_array ? 8u : 7u;
+            if (args.size() < min_args) {
+                return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,
+                            "intrinsic: " + name + " expected at least " + std::to_string(min_args) + " args");
+            }
+            if (!args[0].is_ptr || args[0].ptr.kind != PtrKind::Texture) {
+                return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "intrinsic: " + name + " arg 0 is not a texture");
+            }
+            const PointerRef &tex_ptr = args[0].ptr;
+            if (!args[1].is_ptr || args[1].ptr.kind != PtrKind::ThreadgroupBuffer) {
+                return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "intrinsic: " + name + " slice argument is not an imageblock pointer");
+            }
+            if (!args[2].ssa || !args[3].ssa || !args[4].ssa || !args[5].ssa) {
+                return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "intrinsic: " + name + " missing region/origin operands");
+            }
+
+            // Parse element type suffix after last '.' (e.g. v4f32, v4f16, v2f16, f32, f16, v4i32, v4i16, v4i8, i32, i16, i8)
+            uint32_t elem_comps = 4u;
+            uint32_t elem_bits  = 32u;
+            bool elem_is_float  = true;
+            bool elem_is_signed = contains(name, ".s.");
+            const size_t last_dot = name.rfind('.');
+            if (last_dot != std::string::npos && last_dot + 1u < name.size()) {
+                std::string suf = name.substr(last_dot + 1u);
+                size_t p = 0u;
+                if (suf.size() >= 2u && suf[0] == 'v' && suf[1] >= '1' && suf[1] <= '4') {
+                    elem_comps = static_cast<uint32_t>(suf[1] - '0');
+                    p = 2u;
+                } else {
+                    elem_comps = 1u;
+                }
+                if (p < suf.size() && (suf[p] == 'f' || suf[p] == 'i')) {
+                    elem_is_float = (suf[p] == 'f');
+                    const int bw = std::atoi(suf.c_str() + p + 1u);
+                    if (bw == 8 || bw == 16 || bw == 32) {
+                        elem_bits = static_cast<uint32_t>(bw);
+                    } else {
+                        return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,
+                                    "intrinsic: " + name + " unrecognized slice element " + suf);
+                    }
+                } else {
+                    return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,
+                                "intrinsic: " + name + " unrecognized slice element " + suf);
+                }
+            }
+
+            nir_def *ib_base = load_imgblk_param_u32(384u, (b_.shader->info.shared_size + 15u) & ~15u);
+            nir_def *ib_w    = load_imgblk_param_u32(388u, meta_.local_size[0] ? meta_.local_size[0] : 16u);
+            nir_def *ib_h    = load_imgblk_param_u32(392u, meta_.local_size[1] ? meta_.local_size[1] : 16u);
+
+            // Slice pointer encodes the field offset inside each pixel struct:
+            // field_off = (slice_byte_off - ib_base) % imgblk_data_size_
+            nir_def *slice_off = args[1].ptr.byte_offset ? args[1].ptr.byte_offset : nir_imm_int(&b_, 0);
+            if (args[1].ptr.shared_base != 0u) {
+                slice_off = nir_iadd_imm(&b_, slice_off, static_cast<int>(args[1].ptr.shared_base));
+            }
+            nir_def *rel_off = nir_isub(&b_, slice_off, ib_base);
+            nir_def *field_off = nir_umod(&b_, rel_off, nir_imm_int(&b_, static_cast<int>(imgblk_data_size_)));
+
+            nir_def *has_sub = (args[2].ssa->bit_size == 1u)
+                ? args[2].ssa
+                : nir_ine_imm(&b_, args[2].ssa, 0);
+            nir_def *src_orig_in = as_u32(resize_vec(args[3].ssa, 2));
+            nir_def *src_size_in = as_u32(resize_vec(args[4].ssa, 2));
+            nir_def *dst_orig    = as_u32(resize_vec(args[5].ssa, 2));
+            nir_def *arr_slice   = (is_array && args[6].ssa) ? as_u32(args[6].ssa) : nir_imm_int(&b_, 0);
+            const size_t lod_idx = is_array ? 7u : 6u;
+            nir_def *lod = (lod_idx < args.size() && args[lod_idx].ssa) ? as_u32(args[lod_idx].ssa) : nir_imm_int(&b_, 0);
+            if (lod->num_components != 1u) lod = nir_channel(&b_, lod, 0);
+            if (arr_slice->num_components != 1u) arr_slice = nir_channel(&b_, arr_slice, 0);
+
+            nir_def *eff_src_x = nir_bcsel(&b_, has_sub, nir_channel(&b_, src_orig_in, 0), nir_imm_int(&b_, 0));
+            nir_def *eff_src_y = nir_bcsel(&b_, has_sub, nir_channel(&b_, src_orig_in, 1), nir_imm_int(&b_, 0));
+            nir_def *eff_w     = nir_bcsel(&b_, has_sub, nir_channel(&b_, src_size_in, 0), ib_w);
+            nir_def *eff_h     = nir_bcsel(&b_, has_sub, nir_channel(&b_, src_size_in, 1), ib_h);
+            nir_def *dst_ox    = nir_channel(&b_, dst_orig, 0);
+            nir_def *dst_oy    = nir_channel(&b_, dst_orig, 1);
+
+            nir_def *lid = nir_load_local_invocation_id(&b_);
+            nir_def *wgs = nir_load_workgroup_size(&b_);
+            nir_def *lid_x = nir_channel(&b_, lid, 0);
+            nir_def *lid_y = nir_channel(&b_, lid, 1);
+            nir_def *wgs_x = nir_umax(&b_, nir_channel(&b_, wgs, 0), nir_imm_int(&b_, 1));
+            nir_def *wgs_y = nir_umax(&b_, nir_channel(&b_, wgs, 1), nir_imm_int(&b_, 1));
+
+            nir_variable *y_var = nir_local_variable_create(b_.impl, glsl_uint_type(), "ib_y");
+            nir_variable *x_var = nir_local_variable_create(b_.impl, glsl_uint_type(), "ib_x");
+            nir_store_var(&b_, y_var, lid_y, 1);
+
+            nir_loop *loop_y = nir_push_loop(&b_);
+            nir_def *cur_y = nir_load_var(&b_, y_var);
+            nir_if *brk_y = nir_push_if(&b_, nir_uge(&b_, cur_y, eff_h));
+            nir_jump(&b_, nir_jump_break);
+            nir_pop_if(&b_, brk_y);
+
+            nir_def *sy = nir_iadd(&b_, eff_src_y, cur_y);
+            nir_if *in_y = nir_push_if(&b_, nir_ult(&b_, sy, ib_h));
+            nir_store_var(&b_, x_var, lid_x, 1);
+
+            nir_loop *loop_x = nir_push_loop(&b_);
+            nir_def *cur_x = nir_load_var(&b_, x_var);
+            nir_if *brk_x = nir_push_if(&b_, nir_uge(&b_, cur_x, eff_w));
+            nir_jump(&b_, nir_jump_break);
+            nir_pop_if(&b_, brk_x);
+
+            nir_def *sx = nir_iadd(&b_, eff_src_x, cur_x);
+            nir_if *in_x = nir_push_if(&b_, nir_ult(&b_, sx, ib_w));
+
+            nir_def *pix_idx  = nir_iadd(&b_, nir_imul(&b_, sy, ib_w), sx);
+            nir_def *sh_addr  = nir_iadd(&b_, nir_iadd(&b_, ib_base,
+                                                       nir_imul_imm(&b_, pix_idx, static_cast<int>(imgblk_data_size_))),
+                                         field_off);
+            struct _nir_load_shared_indices lidx{};
+            lidx.base = 0;
+            lidx.align_mul = std::max<uint32_t>(1u, elem_bits / 8u);
+            lidx.align_offset = 0;
+            nir_def *val = _nir_build_load_shared(&b_, elem_comps, elem_bits, sh_addr, lidx);
+
+            // Convert loaded slice element to image_store compatible vector (4 components, 16/32-bit)
+            nir_alu_type store_type = nir_type_float32;
+            if (elem_is_float) {
+                if (elem_bits == 16u && !opts_.allow_fp16) {
+                    val = nir_f2f32(&b_, val);
+                    store_type = nir_type_float32;
+                } else {
+                    store_type = static_cast<nir_alu_type>(nir_type_float | val->bit_size);
+                }
+            } else {
+                if (val->bit_size < 32u) {
+                    val = elem_is_signed ? nir_i2i32(&b_, val) : nir_u2u32(&b_, val);
+                }
+                store_type = elem_is_signed ? nir_type_int32 : nir_type_uint32;
+            }
+            if (val->num_components < 4u) {
+                nir_def *lanes[4];
+                nir_def *zero_c = elem_is_float
+                    ? ((val->bit_size == 16u) ? nir_imm_float16(&b_, 0.0f) : nir_imm_float(&b_, 0.0f))
+                    : nir_imm_intN_t(&b_, 0, val->bit_size);
+                nir_def *one_c = elem_is_float
+                    ? ((val->bit_size == 16u) ? nir_imm_float16(&b_, 1.0f) : nir_imm_float(&b_, 1.0f))
+                    : nir_imm_intN_t(&b_, 1, val->bit_size);
+                for (uint32_t ci = 0u; ci < 4u; ++ci) {
+                    lanes[ci] = (ci < val->num_components) ? nir_channel(&b_, val, ci)
+                                                           : ((ci == 3u) ? one_c : zero_c);
+                }
+                val = nir_vec(&b_, lanes, 4);
+            }
+
+            nir_def *dcoord_lanes[4] = {
+                nir_iadd(&b_, dst_ox, cur_x),
+                nir_iadd(&b_, dst_oy, cur_y),
+                arr_slice,
+                nir_imm_int(&b_, 0),
+            };
+            nir_def *dcoord = nir_vec(&b_, dcoord_lanes, 4);
+            if (opts_.bindless) {
+                bool redirected_mip = false;
+                nir_def *h = make_tex_mip_write_bindless_handle(tex_ptr, lod, redirected_mip);
+                if (!h) return false;
+                struct _nir_bindless_image_store_indices sidx{};
+                sidx.image_dim = GLSL_SAMPLER_DIM_2D;
+                sidx.image_array = is_array;
+                sidx.format = PIPE_FORMAT_NONE;
+                sidx.src_type = store_type;
+                _nir_build_bindless_image_store(&b_, h, dcoord, nir_imm_int(&b_, 0), val,
+                                                redirected_mip ? nir_imm_int(&b_, 0) : lod, sidx);
+            } else {
+                struct _nir_image_store_indices sidx{};
+                sidx.image_dim = GLSL_SAMPLER_DIM_2D;
+                sidx.image_array = is_array;
+                sidx.format = PIPE_FORMAT_NONE;
+                sidx.src_type = store_type;
+                _nir_build_image_store(&b_, nir_imm_int(&b_, static_cast<int>(tex_ptr.metal_index)),
+                                       dcoord, nir_imm_int(&b_, 0), val, lod, sidx);
+            }
+            nir_pop_if(&b_, in_x);
+            nir_store_var(&b_, x_var, nir_iadd(&b_, cur_x, wgs_x), 1);
+            nir_pop_loop(&b_, loop_x);
+
+            nir_pop_if(&b_, in_y);
+            nir_store_var(&b_, y_var, nir_iadd(&b_, cur_y, wgs_y), 1);
+            nir_pop_loop(&b_, loop_y);
+
+            meta_.has_imageblock_write = true;
             return true;
         }
 
