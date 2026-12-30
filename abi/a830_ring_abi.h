@@ -242,13 +242,15 @@ A830_STATIC_ASSERT(sizeof(struct A830SubmitSlot) == 64, "A830SubmitSlot must be 
  * 64-byte cache lines to eliminate false sharing between app core and KMD core.
  */
 struct A830SubmitRingHeader {
-    /* Cache line 0: immutable geometry + producer-owned write cursor */
+    /* Cache line 0: immutable geometry + producer-owned write cursor & async SurfaceFence table */
     uint32_t magic;             /* A830_ABI_MAGIC */
     uint32_t abi_version;       /* A830_ABI_VERSION */
     uint32_t slot_count;        /* Power of two (A830_SUBMIT_RING_SLOTS) */
     uint32_t slot_mask;         /* slot_count - 1 */
     uint32_t write_idx;         /* Written ONLY by userspace (atomic release) */
-    uint32_t _pad_prod[11];
+    uint32_t pending_surf_cursor; /* Producer-owned cursor into pending_surf[4] */
+    uint64_t pending_surf[4];   /* Atomic ((uint64_t)(uint32_t)fence_seq << 32) | iosurface_id */
+    uint32_t _pad_prod[2];
 
     /* Cache line 1: consumer-owned read cursor */
     uint32_t read_idx;          /* Written ONLY by kernel HFI feeder (atomic release) */
@@ -256,6 +258,7 @@ struct A830SubmitRingHeader {
     uint32_t _pad_cons[14];
 };
 A830_STATIC_ASSERT(sizeof(struct A830SubmitRingHeader) == 128, "A830SubmitRingHeader must be 2 cache lines");
+A830_STATIC_ASSERT(offsetof(struct A830SubmitRingHeader, pending_surf) == 24, "pending_surf must be 8B-aligned in CL0");
 A830_STATIC_ASSERT(offsetof(struct A830SubmitRingHeader, read_idx) == 64, "read_idx on separate cache line");
 
 /*
@@ -340,13 +343,70 @@ static inline bool a830_validate_submit_slot(const struct A830SubmitSlot *s,
 }
 
 static inline void a830_ring_init(struct A830SubmitRing *ring) {
-    ring->hdr.magic           = A830_ABI_MAGIC;
-    ring->hdr.abi_version     = A830_ABI_VERSION;
-    ring->hdr.slot_count      = A830_SUBMIT_RING_SLOTS;
-    ring->hdr.slot_mask       = A830_SUBMIT_RING_MASK;
-    ring->hdr.write_idx       = 0u;
-    ring->hdr.read_idx        = 0u;
-    ring->hdr.hw_submitted_ts = 0u;
+    ring->hdr.magic               = A830_ABI_MAGIC;
+    ring->hdr.abi_version         = A830_ABI_VERSION;
+    ring->hdr.slot_count          = A830_SUBMIT_RING_SLOTS;
+    ring->hdr.slot_mask           = A830_SUBMIT_RING_MASK;
+    ring->hdr.write_idx           = 0u;
+    ring->hdr.pending_surf_cursor = 0u;
+    ring->hdr.pending_surf[0]     = 0ULL;
+    ring->hdr.pending_surf[1]     = 0ULL;
+    ring->hdr.pending_surf[2]     = 0ULL;
+    ring->hdr.pending_surf[3]     = 0ULL;
+    ring->hdr.read_idx            = 0u;
+    ring->hdr.hw_submitted_ts     = 0u;
+}
+
+/* Pack (iosurface_id, fence_seq_lo) into a single 64-bit atomic word for lock-free async SurfaceFence. */
+static inline uint64_t a830_pack_pending_surface(uint32_t surface_id, uint64_t fence_seq) {
+    return (((uint64_t)(uint32_t)fence_seq) << 32) | (uint64_t)surface_id;
+}
+
+/* Publish a target IOSurface write fence in CL0 BEFORE a830_ring_push() so MiniIOSurfaceDrawn()
+ * and cross-slot hazard checks observe the pending write immediately with zero -commit wait! */
+static inline void a830_ring_publish_pending_surface(struct A830SubmitRing *ring,
+                                                     uint32_t surface_id,
+                                                     uint64_t fence_seq) {
+    if (!ring || surface_id == 0u || fence_seq == 0ULL) {
+        return;
+    }
+    const uint64_t packed = a830_pack_pending_surface(surface_id, fence_seq);
+    /* Reuse existing slot for the same surface_id if present so triple-buffered surfaces never evict each other. */
+    for (uint32_t i = 0u; i < 4u; ++i) {
+        uint64_t cur = __atomic_load_n(&ring->hdr.pending_surf[i], __ATOMIC_RELAXED);
+        if ((uint32_t)cur == surface_id) {
+            __atomic_store_n(&ring->hdr.pending_surf[i], packed, __ATOMIC_RELEASE);
+            return;
+        }
+    }
+    uint32_t idx = ring->hdr.pending_surf_cursor & 3u;
+    ring->hdr.pending_surf_cursor = idx + 1u;
+    __atomic_store_n(&ring->hdr.pending_surf[idx], packed, __ATOMIC_RELEASE);
+}
+
+/* Query highest wraparound-safe 32-bit fence_seq_lo pending for surface_id in this ring. */
+static inline bool a830_ring_max_pending_surface_fence(const struct A830SubmitRing *ring,
+                                                       uint32_t surface_id,
+                                                       uint32_t *out_fence_lo) {
+    if (!ring || surface_id == 0u) {
+        return false;
+    }
+    bool found = false;
+    uint32_t best = 0u;
+    for (uint32_t i = 0u; i < 4u; ++i) {
+        uint64_t packed = __atomic_load_n(&ring->hdr.pending_surf[i], __ATOMIC_ACQUIRE);
+        if ((uint32_t)packed == surface_id) {
+            uint32_t f = (uint32_t)(packed >> 32);
+            if (!found || (int32_t)(f - best) > 0) {
+                best = f;
+                found = true;
+            }
+        }
+    }
+    if (found && out_fence_lo) {
+        *out_fence_lo = best;
+    }
+    return found;
 }
 
 /* Lock-free SPSC push (userspace producer). Returns false if ring is full. */

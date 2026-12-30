@@ -185,12 +185,13 @@ diff --git a/xnu/files/iokit/Kernel/AnnibaleGPU.cpp b/xnu/files/iokit/Kernel/Ann
 index e77b2b8..62c3474 100644
 --- a/xnu/files/iokit/Kernel/AnnibaleGPU.cpp
 +++ b/xnu/files/iokit/Kernel/AnnibaleGPU.cpp
-@@ -1197,3 +1197,22 @@ AnnibaleGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArgumen
+@@ -1197,3 +1197,31 @@ AnnibaleGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArgumen
  	}
  	return ret;
  }
 +
 +extern "C" void AnnibaleGPULock(void);
++extern "C" bool AnnibaleGPUTryLock(void);
 +extern "C" void AnnibaleGPUUnlock(void);
 +
 +extern "C" void
@@ -199,6 +200,15 @@ index e77b2b8..62c3474 100644
 +	if (gGPULock != NULL) {
 +		IOLockLock(gGPULock);
 +	}
++}
++
++extern "C" bool
++AnnibaleGPUTryLock(void)
++{
++	if (gGPULock == NULL) {
++		return false;
++	}
++	return IOLockTryLock(gGPULock);
 +}
 +
 +extern "C" void

@@ -104,6 +104,7 @@ enum nmv2_vgt_event_type {
     NMV2_EV_CCU_END_RESOLVE_GROUP    = 31u, /* 0x1f */
     NMV2_EV_CCU_CLEAN_DEPTH          = 32u, /* 0x20 */
     NMV2_EV_CCU_CLEAN_COLOR          = 33u, /* 0x21 */
+    NMV2_EV_LRZ_CLEAR                = 37u, /* 0x25 */
     NMV2_EV_LRZ_CACHE_FLUSH          = 38u, /* 0x26 */
     NMV2_EV_LRZ_CACHE_INVALIDATE     = 40u, /* 0x28 */
     NMV2_EV_VSC_BINNING_START        = 44u, /* 0x2c */
@@ -491,12 +492,19 @@ enum nmv2_a6xx_ztest_mode {
 
 /* GRAS (A8XX-relocated blocks verified against a6xx.xml.h) */
 #define NMV2_REG_A8XX_GRAS_CL_INTERP_CNTL                0x00008080u
+#define NMV2_REG_A8XX_GRAS_LRZ_CB_CNTL                   0x00008101u
 #define NMV2_REG_A8XX_GRAS_LRZ_PS_INPUT_CNTL             0x00008102u
 #define NMV2_REG_A8XX_GRAS_LRZ_MRT_BUFFER_INFO_0         0x00008103u
+#define NMV2_REG_A8XX_GRAS_LRZ_BUFFER_BASE               0x00008104u
+#define NMV2_REG_A6XX_GRAS_LRZ_FAST_CLEAR_BUFFER_BASE    0x00008106u
+#define NMV2_REG_A8XX_GRAS_LRZ_BUFFER_PITCH              0x00008108u
 #define NMV2_REG_A7XX_GRAS_LRZ_CNTL                      0x00008100u
 #define NMV2_REG_A6XX_GRAS_LRZ_PS_SAMPLEFREQ_CNTL        0x00008109u
+#define NMV2_REG_A6XX_GRAS_LRZ_VIEW_INFO                 0x0000810Au
 #define NMV2_REG_A7XX_GRAS_LRZ_CNTL2                     0x0000810Bu
+#define NMV2_REG_A8XX_GRAS_LRZ_DEPTH_CLEAR               0x0000810Du
 #define NMV2_REG_A8XX_GRAS_LRZ_DEPTH_BUFFER_INFO         0x0000810Fu
+#define NMV2_REG_A8XX_GRAS_LRZ_BUFFER_SLICE_PITCH        0x00008110u
 #define NMV2_REG_A7XX_GRAS_LRZ_DEPTH_BUFFER_INFO         0x00008113u
 #define NMV2_REG_A8XX_GRAS_SU_DEPTH_CNTL                 0x00008086u
 #define NMV2_REG_A8XX_GRAS_SU_STENCIL_CNTL               0x00008087u
@@ -1552,6 +1560,51 @@ static inline uint32_t nmv2_a8xx_sp_reg_prog_id_3(uint32_t line_length_regid,
                                                   uint32_t foveation_quality_regid) {
     return (line_length_regid & 0xFFu) |
            ((foveation_quality_regid & 0xFFu) << 8);
+}
+
+/* Mesa 26.3.3 freedreno_lrz_layout.h exact A830 (Gen8, num_slices=3, 1x MSAA) HW LRZ geometry. */
+typedef struct nmv2_a830_lrz_layout {
+    uint32_t lrz_pitch;       /* in 16-bit tiles (64-tile aligned) */
+    uint32_t lrz_height;      /* 3 * blocks_y * 16 */
+    uint32_t lrz_slice_pitch; /* bytes per slice */
+    uint32_t lrz_layer_size;  /* bytes for all 3 slices */
+    uint32_t lrz_buffer_size; /* bytes for 1x double-buffer half */
+    uint32_t lrz_fc_offset;   /* byte offset to fd_lrzfc_layout<A8XX> (512B aligned) */
+    uint32_t lrz_fc_bytes;    /* full FC coverage bytes (must be <= 2048 for 1-shot FD_LRZ_CLEAR) */
+    uint32_t total_bytes;     /* total 4KiB-aligned BO bytes for 2x LRZ + fd_lrzfc_layout<A8XX> */
+} nmv2_a830_lrz_layout_t;
+
+static inline bool nmv2_a830_compute_lrz_layout(uint32_t width,
+                                                uint32_t height,
+                                                uint32_t sample_count,
+                                                nmv2_a830_lrz_layout_t *out) {
+    if (!out || width < 32u || height < 32u || sample_count > 1u) {
+        return false;
+    }
+    /* A830 num_slices=3, MSAA_ONE block = {192, 128}, per-slice tiles = 8x16 */
+    const uint32_t blocks_x = (width + 191u) / 192u;
+    const uint32_t blocks_y = (height + 127u) / 128u;
+    const uint32_t pitch = ((blocks_x * 8u) + 63u) & ~63u;
+    const uint32_t slice_pitch = blocks_y * 16u * pitch * 2u;
+    const uint32_t layer_size = slice_pitch * 3u;
+    const uint32_t height_tiles = 3u * blocks_y * 16u;
+    const uint32_t fc_full = (((layer_size >> 7) + 511u) & ~511u) / 8u;
+    /* Keep strictly within A8XX 2048B flag RAM (1-shot FD_LRZ_CLEAR) and height < 16384. */
+    if (pitch == 0u || ((pitch * 2u) >> 6) > 0xFFu || fc_full == 0u || fc_full > 2048u || height_tiles >= 16384u) {
+        return false;
+    }
+    const uint32_t fc_offset = (2u * layer_size + 511u) & ~511u;
+    /* sizeof(fd_lrzfc_layout<A8XX>) == 32576 bytes -> reserve 36864 bytes (9x 4KiB pages). */
+    const uint32_t total = (fc_offset + 36864u + 4095u) & ~4095u;
+    out->lrz_pitch       = pitch;
+    out->lrz_height      = height_tiles;
+    out->lrz_slice_pitch = slice_pitch;
+    out->lrz_layer_size  = layer_size;
+    out->lrz_buffer_size = layer_size;
+    out->lrz_fc_offset   = fc_offset;
+    out->lrz_fc_bytes    = fc_full;
+    out->total_bytes     = total;
+    return true;
 }
 
 #ifdef __cplusplus

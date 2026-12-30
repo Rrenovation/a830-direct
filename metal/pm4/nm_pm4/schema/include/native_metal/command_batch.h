@@ -245,6 +245,7 @@ enum NmIbSegmentFlags {
 #define NM_ATT_FLAG_HAS_RESOLVE_TARGET   (1u << 5)
 #define NM_ATT_FLAG_HAS_SEPARATE_STENCIL (1u << 6)
 #define NM_ATT_FLAG_MEMORYLESS           (1u << 7)
+#define NM_ATT_FLAG_HAS_LRZ              (1u << 8)
 
 /* Optional 8-byte payload flags for NM_CMD_DRAW_INDEXED_PRIMITIVES[_INDIRECT].
  * Declared as an unscoped enum (matching NM_IB_SEG_* above) so C and global C++

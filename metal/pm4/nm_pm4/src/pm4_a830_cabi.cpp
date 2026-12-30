@@ -3874,6 +3874,15 @@ static NmEmitStatus emit_batch_impl(const uint8_t *batch_bytes, size_t batch_len
                     float df = 1.0f;
                     std::memcpy(&df, &dc, 4u);
                     rp.clear_depth = static_cast<double>(df);
+                    if ((rp_pl.depth_stencil.flags & NM_ATT_FLAG_HAS_LRZ) != 0u &&
+                        rp_pl.depth_stencil.pixel_format != NM_FMT_STENCIL8) {
+                        const uint64_t lva =
+                            static_cast<uint64_t>(rp_pl.depth_stencil.clear_value[2]) |
+                            (static_cast<uint64_t>(rp_pl.depth_stencil.clear_value[3]) << 32);
+                        if (lva != 0ULL && (lva & 0xFFULL) == 0ULL) {
+                            rp.lrz_va = lva;
+                        }
+                    }
                     if (rp_pl.depth_stencil.pixel_format == NM_FMT_STENCIL8) {
                         sbo = dbo;
                         rp.stencil_surface = rp.depth_surface;
@@ -5234,16 +5243,21 @@ static NmEmitStatus emit_batch_impl(const uint8_t *batch_bytes, size_t batch_len
                                 return fail_at(NM_EMIT_ERR_OUT_OF_CAPACITY, __FILE__, __LINE__, ci, cmd.opcode, "rb2tpl1 budget");
                             }
                             const bool need_ccu_c = !ctx.barrier_ccu_cleaned || ctx.ccu_or_a2d_dirty;
-                            const bool need_uche_c = !ctx.barrier_uche_cleaned || ctx.cs_uche_dirty || need_ccu_c;
+                            /* RB color/depth writes live in CCU (not UCHE); only clean UCHE if
+                             * compute/SSBO/imageStore actually dirtied UCHE! Eliminates 15 wasted
+                             * full-UCHE writebacks per 47-pass App Library frame. */
+                            const bool need_uche_c = ctx.cs_uche_dirty;
                             const nmv2_status_t st = nmv2_pm4_emit_rb_to_tpl1_barrier(
                                 &ctx.stream, need_ccu_c, clean_d, need_uche_c, true);
                             if (st != NMV2_OK) return fail_at(map_nmv2_status(st), __FILE__, __LINE__, ci, cmd.opcode, "rb2tpl1");
                             ctx.ccu_or_a2d_dirty = false;
                             ctx.a2d_uche_sync_needed = false;
                             ctx.ccu_depth_dirty = false;
-                            ctx.cs_uche_dirty = false;
+                            if (need_uche_c) {
+                                ctx.cs_uche_dirty = false;
+                                ctx.barrier_uche_cleaned = true;
+                            }
                             ctx.barrier_ccu_cleaned = true;
-                            ctx.barrier_uche_cleaned = true;
                             ctx.barrier_uche_invalidated = true;
                             ctx.barrier_cche_invalidated = true;
                             ctx.barrier_wfi_done = true;

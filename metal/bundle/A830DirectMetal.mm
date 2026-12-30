@@ -328,6 +328,38 @@ uint32_t pixelFormatBytesPerPixel(MTLPixelFormat fmt) {
     }
 }
 
+static inline bool a830DisableLrz() {
+    static const bool sDis = []() {
+        const char *e = std::getenv("A830_DISABLE_LRZ");
+        return e && e[0] == '1';
+    }();
+    return sDis;
+}
+
+static inline uint32_t a830ComputeLrzBytes(uint32_t width, uint32_t height, uint32_t sampleCount) {
+    if (width < 32u || height < 32u || sampleCount > 1u) return 0u;
+    const uint32_t blocksX = (width + 191u) / 192u;
+    const uint32_t blocksY = (height + 127u) / 128u;
+    const uint32_t pitch = ((blocksX * 8u) + 63u) & ~63u;
+    const uint32_t slicePitch = blocksY * 16u * pitch * 2u;
+    const uint32_t layerSize = slicePitch * 3u;
+    const uint32_t heightTiles = 3u * blocksY * 16u;
+    const uint32_t fcFull = (((layerSize >> 7) + 511u) & ~511u) / 8u;
+    if (pitch == 0u || ((pitch * 2u) >> 6) > 0xFFu || fcFull == 0u || fcFull > 2048u || heightTiles >= 16384u) {
+        return 0u;
+    }
+    const uint32_t fcOffset = (2u * layerSize + 511u) & ~511u;
+    return (fcOffset + 36864u + 4095u) & ~4095u;
+}
+
+static inline bool a830SyncCommitSurface() {
+    static const bool sSync = []() {
+        const char *e = std::getenv("A830_SYNC_COMMIT_SURFACE");
+        return e && e[0] == '1';
+    }();
+    return sSync;
+}
+
 } // namespace
 
 // Forward declarations
@@ -491,6 +523,7 @@ static inline uint8_t mtlSwizzleToNm(MTLTextureSwizzle s) {
     NmA830Tiled63Layout           _tiled63Layout;
     NmA830Ubwc4Layout             _nmUbwcLayout;
     a830::pm4::Ubwc5Layout        _ubwcLayout;
+    A830BoAllocation              _lrzBo;
     A830DirectMetalHeap          *_heap;
     NSUInteger                    _heapOffset;
     NSUInteger                    _heapSize;
@@ -1861,6 +1894,24 @@ static bool a830FormatBlock(MTLPixelFormat format, uint32_t *outW, uint32_t *out
     }
 
     if (dev && _ownsBo) dev->_allocatedBytes.fetch_add(_bo.sizeBytes, std::memory_order_relaxed);
+    // Phase 8: Allocate optional Mesa 26.3.3 A830 HW LRZ auxiliary buffer (2x LRZ + fd_lrzfc_layout<A8XX>)
+    // for 1x 2D Depth32Float / Depth16Unorm render targets (including memoryless).
+    if (!a830DisableLrz() &&
+        (_nmPixelFormat == NM_FMT_DEPTH32_FLOAT || _nmPixelFormat == NM_FMT_DEPTH16_UNORM) &&
+        _textureType == MTLTextureType2D && _mipmapLevelCount == 1 && layers == 1u &&
+        _sampleCount <= 1 && (_usage & MTLTextureUsageRenderTarget)) {
+        const uint32_t lrzBytes = a830ComputeLrzBytes(static_cast<uint32_t>(_width),
+                                                      static_cast<uint32_t>(_height), 1u);
+        if (lrzBytes > 0u) {
+            A830BoAllocation lbo{};
+            const BOOL lok = dev
+                ? [dev a830AcquirePooledBo:lrzBytes flags:0u conn:conn ctxHandle:ctxHandle zeroInit:YES outBo:&lbo]
+                : a830AllocBo(conn, ctxHandle, lrzBytes, 0u, lbo);
+            if (lok && lbo.iova != 0ULL) {
+                _lrzBo = lbo;
+            }
+        }
+    }
     return self;
 }
 
@@ -2247,6 +2298,15 @@ static bool a830FormatBlock(MTLPixelFormat format, uint32_t *outW, uint32_t *out
         } else {
             a830FreeBo(_conn, _ctxHandle, _bo);
         }
+    }
+    if (_lrzBo.handle != 0ULL) {
+        A830DirectMetalDevice *dev = _device;
+        if (dev) {
+            [dev a830ReleasePooledBo:_lrzBo conn:_conn ctxHandle:_ctxHandle];
+        } else {
+            a830FreeBo(_conn, _ctxHandle, _lrzBo);
+        }
+        _lrzBo = A830BoAllocation{};
     }
     if (_iosurface) {
         CFRelease(_iosurface);
@@ -2651,9 +2711,16 @@ static bool a830FormatBlock(MTLPixelFormat format, uint32_t *outW, uint32_t *out
     _nextFence.store(startFence, std::memory_order_release);
     _lastSubmittedFence.store(startFence - 1ULL, std::memory_order_release);
 
-    // 16 MiB 4-slice fenced IB1 ring BO + 32 MiB 8-slice fenced bindless/setBytes staging BO
-    if (!a830AllocBo(_conn, _ctxHandle, 16ULL * 1024ULL * 1024ULL, A830_BO_CPU_MAP | A830_BO_IB1, _ibArenaBo) ||
-        !a830AllocBo(_conn, _ctxHandle, 32ULL * 1024ULL * 1024ULL, A830_BO_CPU_MAP, _scratchBo)) {
+    // Smart arena sizing for full-system a830_metal=1:
+    //   - Heavy 120 Hz compositors (backboardd / SpringBoard): 16 MiB IB1 + 32 MiB Scratch
+    //   - Background/widget/camera daemons: 4 MiB IB1 + 8 MiB Scratch (4x lower Jetsam footprint)
+    const char *qProg = getprogname();
+    const bool heavyCompositor = (qProg != nullptr) &&
+        (std::strcmp(qProg, "backboardd") == 0 || std::strcmp(qProg, "SpringBoard") == 0);
+    const uint64_t ibArenaBytes  = heavyCompositor ? (16ULL * 1024ULL * 1024ULL) : (4ULL * 1024ULL * 1024ULL);
+    const uint64_t scratchBytes  = heavyCompositor ? (32ULL * 1024ULL * 1024ULL) : (8ULL * 1024ULL * 1024ULL);
+    if (!a830AllocBo(_conn, _ctxHandle, ibArenaBytes, A830_BO_CPU_MAP | A830_BO_IB1, _ibArenaBo) ||
+        !a830AllocBo(_conn, _ctxHandle, scratchBytes, A830_BO_CPU_MAP, _scratchBo)) {
         fprintf(stderr, "[A830DirectMetal] CommandQueue IB/scratch BO alloc failed\n");
         a830FreeBo(_conn, _ctxHandle, _ibArenaBo);
         a830FreeBo(_conn, _ctxHandle, _scratchBo);
@@ -3021,6 +3088,13 @@ static bool a830FormatBlock(MTLPixelFormat format, uint32_t *outW, uint32_t *out
     slot.target_surface_id = static_cast<uint64_t>(targetSurfId);
     slot.wait_surface_id   = (waitSurfId != targetSurfId) ? static_cast<uint64_t>(waitSurfId) : 0ULL;
     slot.submit_ts_ns      = nowNs();
+
+    // Phase 8 Async SurfaceFence: publish target IOSurface write fence in CL0 BEFORE
+    // ring push so MiniIOSurfaceDrawn() and cross-slot hazard checks see it immediately
+    // with ZERO syscalls and ZERO synchronous wait in -commit!
+    if (targetSurfId != 0u) {
+        a830_ring_publish_pending_surface(_ring, targetSurfId, fence);
+    }
 
     // Lock-free SPSC ring push (spin briefly only if ring is momentarily full)
     while (!a830_ring_push(_ring, &slot)) {
@@ -3459,11 +3533,12 @@ static thread_local const void *sA830DeliveringCb = nullptr;
     // so long-running processes never stall after 64 command buffers.
     [self a830ReturnQueueSlot];
 
-    // If this CB renders to an IOSurface (e.g. backboardd compositor swap target), wait ~5-15 us
-    // for `a830_feeder_thread` to publish the single coalesced IB1 to GMU HWSCHED and stamp
-    // `surf->drawn` BEFORE returning from `-commit`. That guarantees `MiniIOMobileFramebuffer::waitDrawn`
-    // sees the exact new `hwTs` while CPU frame N+1 overlaps GPU frame N at full 120 Hz!
-    if (_writeIOSurfaceID != 0u && lastFence > 0ULL) {
+    // Phase 8: True zero-wait async -commit! `submitIb1:` has already published
+    // `(_writeIOSurfaceID, lastFence)` atomically into shared CL0 `pending_surf[4]`,
+    // which `MiniIOSurfaceDrawn()` and `isCrossSlotHazard()` observe lock-free without
+    // stalling backboardd's CPU thread behind cross-slot waits or DCVS transitions.
+    // (`A830_SYNC_COMMIT_SURFACE=1` restores Phase 7 synchronous wait for debugging.)
+    if (a830SyncCommitSurface() && _writeIOSurfaceID != 0u && lastFence > 0ULL) {
         [_queue waitForFenceSeq:lastFence scheduledOnly:YES];
     }
 
@@ -4288,11 +4363,43 @@ static thread_local const void *sA830DeliveringCb = nullptr;
     }
 }
 
+- (void)copyFromTexture:(id<MTLTexture>)src sourceSlice:(NSUInteger)srcSlice
+            sourceLevel:(NSUInteger)srcLevel
+              toTexture:(id<MTLTexture>)dst destinationSlice:(NSUInteger)dstSlice
+       destinationLevel:(NSUInteger)dstLevel
+             sliceCount:(NSUInteger)sliceCount levelCount:(NSUInteger)levelCount {
+    if (_ended || !src || !dst || sliceCount == 0 || levelCount == 0) return;
+    const NSUInteger srcW0 = src.width;
+    const NSUInteger srcH0 = src.height;
+    const NSUInteger dstW0 = dst.width;
+    const NSUInteger dstH0 = dst.height;
+    for (NSUInteger s = 0; s < sliceCount; ++s) {
+        for (NSUInteger l = 0; l < levelCount; ++l) {
+            const NSUInteger sLvl = srcLevel + l;
+            const NSUInteger dLvl = dstLevel + l;
+            const NSUInteger sw = (srcW0 >> sLvl) ? (srcW0 >> sLvl) : 1;
+            const NSUInteger sh = (srcH0 >> sLvl) ? (srcH0 >> sLvl) : 1;
+            const NSUInteger dw = (dstW0 >> dLvl) ? (dstW0 >> dLvl) : 1;
+            const NSUInteger dh = (dstH0 >> dLvl) ? (dstH0 >> dLvl) : 1;
+            const NSUInteger cw = (sw < dw) ? sw : dw;
+            const NSUInteger ch = (sh < dh) ? sh : dh;
+            [self copyFromTexture:src sourceSlice:(srcSlice + s) sourceLevel:sLvl
+                     sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(cw, ch, 1)
+                        toTexture:dst destinationSlice:(dstSlice + s) destinationLevel:dLvl
+                destinationOrigin:MTLOriginMake(0, 0, 0)];
+        }
+    }
+}
+
 - (void)copyFromTexture:(id<MTLTexture>)src toTexture:(id<MTLTexture>)dst {
-    if (!src || !dst) return;
-    [self copyFromTexture:src sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
-               sourceSize:MTLSizeMake(src.width, src.height, 1)
-                toTexture:dst destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+    if (_ended || !src || !dst) return;
+    const NSUInteger sSlices = src.arrayLength * (src.textureType == MTLTextureTypeCube || src.textureType == MTLTextureTypeCubeArray ? 6 : 1);
+    const NSUInteger dSlices = dst.arrayLength * (dst.textureType == MTLTextureTypeCube || dst.textureType == MTLTextureTypeCubeArray ? 6 : 1);
+    const NSUInteger slices  = (sSlices < dSlices) ? sSlices : dSlices;
+    const NSUInteger levels  = (src.mipmapLevelCount < dst.mipmapLevelCount) ? src.mipmapLevelCount : dst.mipmapLevelCount;
+    [self copyFromTexture:src sourceSlice:0 sourceLevel:0
+                toTexture:dst destinationSlice:0 destinationLevel:0
+               sliceCount:(slices ? slices : 1) levelCount:(levels ? levels : 1)];
 }
 
 - (void)generateMipmapsForTexture:(id<MTLTexture>)texture {
@@ -4360,8 +4467,32 @@ static thread_local const void *sA830DeliveringCb = nullptr;
 }
 
 - (void)optimizeContentsForGPUAccess:(id<MTLTexture>)tex { (void)tex; }
+- (void)optimizeContentsForGPUAccess:(id<MTLTexture>)tex slice:(NSUInteger)slice level:(NSUInteger)level { (void)tex; (void)slice; (void)level; }
 - (void)optimizeContentsForCPUAccess:(id<MTLTexture>)tex { (void)tex; }
+- (void)optimizeContentsForCPUAccess:(id<MTLTexture>)tex slice:(NSUInteger)slice level:(NSUInteger)level { (void)tex; (void)slice; (void)level; }
 - (void)synchronizeResource:(id<MTLResource>)res { (void)res; __atomic_thread_fence(__ATOMIC_SEQ_CST); }
+- (void)synchronizeTexture:(id<MTLTexture>)tex slice:(NSUInteger)slice level:(NSUInteger)level { (void)tex; (void)slice; (void)level; __atomic_thread_fence(__ATOMIC_SEQ_CST); }
+- (void)resetCommandsInBuffer:(id<MTLIndirectCommandBuffer>)buffer withRange:(NSRange)range { (void)buffer; (void)range; }
+- (void)copyIndirectCommandBuffer:(id<MTLIndirectCommandBuffer>)source sourceRange:(NSRange)sourceRange
+                      destination:(id<MTLIndirectCommandBuffer>)destination destinationIndex:(NSUInteger)destinationIndex {
+    (void)source; (void)sourceRange; (void)destination; (void)destinationIndex;
+}
+- (void)optimizeIndirectCommandBuffer:(id<MTLIndirectCommandBuffer>)icb withRange:(NSRange)range { (void)icb; (void)range; }
+- (void)sampleCountersInBuffer:(id<MTLCounterSampleBuffer>)sampleBuffer atSampleIndex:(NSUInteger)sampleIndex withBarrier:(BOOL)barrier {
+    (void)sampleBuffer; (void)sampleIndex; (void)barrier;
+}
+- (void)resolveCounters:(id<MTLCounterSampleBuffer>)sampleBuffer inRange:(NSRange)range
+      destinationBuffer:(id<MTLBuffer>)destinationBuffer destinationOffset:(NSUInteger)destinationOffset {
+    (void)sampleBuffer; (void)range; (void)destinationBuffer; (void)destinationOffset;
+}
+- (void)getTextureAccessCounters:(id<MTLTexture>)texture region:(MTLRegion)region mipLevel:(NSUInteger)mipLevel
+                           slice:(NSUInteger)slice resetCounters:(BOOL)resetCounters
+                  countersBuffer:(id<MTLBuffer>)countersBuffer countersBufferOffset:(NSUInteger)countersBufferOffset {
+    (void)texture; (void)region; (void)mipLevel; (void)slice; (void)resetCounters; (void)countersBuffer; (void)countersBufferOffset;
+}
+- (void)resetTextureAccessCounters:(id<MTLTexture>)texture region:(MTLRegion)region mipLevel:(NSUInteger)mipLevel slice:(NSUInteger)slice {
+    (void)texture; (void)region; (void)mipLevel; (void)slice;
+}
 - (void)updateFence:(id<MTLFence>)fence { (void)fence; }
 - (void)waitForFence:(id<MTLFence>)fence { (void)fence; }
 - (void)pushDebugGroup:(NSString *)string { (void)string; }
@@ -4616,6 +4747,12 @@ static thread_local const void *sA830DeliveringCb = nullptr;
         }
         float cd = static_cast<float>(desc.depthAttachment.clearDepth);
         std::memcpy(&rp.depth_stencil.clear_value[0], &cd, sizeof(cd));
+        if (!hasSepStencil && dt->_lrzBo.iova != 0ULL && lvl == 0 && slc == 0 &&
+            rp.depth_stencil.load_action == NM_LOAD_ACTION_CLEAR) {
+            rp.depth_stencil.flags |= NM_ATT_FLAG_HAS_LRZ;
+            rp.depth_stencil.clear_value[2] = static_cast<uint32_t>(dt->_lrzBo.iova & 0xFFFFFFFFULL);
+            rp.depth_stencil.clear_value[3] = static_cast<uint32_t>(dt->_lrzBo.iova >> 32);
+        }
         [_cmdBuf retainResourceIfNeeded:dt];
     } else if (desc.stencilAttachment && desc.stencilAttachment.texture) {
         A830DirectMetalTexture *st = reinterpret_cast<A830DirectMetalTexture *>(desc.stencilAttachment.texture);

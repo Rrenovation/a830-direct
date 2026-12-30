@@ -12,6 +12,7 @@
 //        and RB_CCU_CACHE_CNTL reloads across independent passes while keeping exact
 //        hot-CCU RB->TPL1 barriers on genuine RTT producer->consumer edges.
 
+#include "../abi/a830_ring_abi.h"
 #include "a830_pm4_batch_builder.hpp"
 #include "pm4_a830/descriptors_a830.h"
 #include "pm4_a830/layout_a830.h"
@@ -44,6 +45,15 @@ struct Pm4ScanStats {
     uint32_t evCcuInvColor      = 0u;
     uint32_t evCacheClean       = 0u;
     uint32_t evCacheInv7        = 0u;
+    uint32_t evLrzClear         = 0u;
+    uint32_t evLrzFlush         = 0u;
+    uint32_t evLrzInv           = 0u;
+    uint64_t lrzBase            = 0ULL;
+    uint64_t lrzFcBase          = 0ULL;
+    uint32_t lrzCntlEnabledCnt  = 0u;
+    uint32_t lrzCntlDisabledCnt = 0u;
+    uint32_t lastLrzCntl        = 0xFFFFFFFFu;
+    uint32_t lastRbLrzCntl      = 0xFFFFFFFFu;
     uint32_t rbMrt0Info         = 0u;
     uint64_t rbMrt0Base         = 0ULL;
     uint64_t rbColorFlag0Base   = 0ULL;
@@ -81,6 +91,26 @@ static Pm4ScanStats scanPm4Stream(const uint32_t *words, uint32_t count) {
                 const uint32_t r = reg + k;
                 const uint32_t v = words[i + 1u + k];
                 if (r == NMV2_REG_A8XX_RB_CCU_CACHE_CNTL) st.ccuCntlWrites++;
+                if (r == NMV2_REG_A8XX_GRAS_LRZ_BUFFER_BASE + 0u) {
+                    st.lrzBase = (st.lrzBase & 0xFFFFFFFF00000000ULL) | v;
+                }
+                if (r == NMV2_REG_A8XX_GRAS_LRZ_BUFFER_BASE + 1u) {
+                    st.lrzBase = (st.lrzBase & 0xFFFFFFFFULL) | (static_cast<uint64_t>(v) << 32u);
+                }
+                if (r == NMV2_REG_A6XX_GRAS_LRZ_FAST_CLEAR_BUFFER_BASE + 0u) {
+                    st.lrzFcBase = (st.lrzFcBase & 0xFFFFFFFF00000000ULL) | v;
+                }
+                if (r == NMV2_REG_A6XX_GRAS_LRZ_FAST_CLEAR_BUFFER_BASE + 1u) {
+                    st.lrzFcBase = (st.lrzFcBase & 0xFFFFFFFFULL) | (static_cast<uint64_t>(v) << 32u);
+                }
+                if (r == NMV2_REG_A8XX_GRAS_LRZ_CNTL) {
+                    st.lastLrzCntl = v;
+                    if ((v & 1u) != 0u) st.lrzCntlEnabledCnt++;
+                    else st.lrzCntlDisabledCnt++;
+                }
+                if (r == NMV2_REG_A6XX_RB_LRZ_CNTL) {
+                    st.lastRbLrzCntl = v;
+                }
                 if (r == NMV2_REG_A6XX_RB_MRT_BUF_INFO(0)) {
                     st.rbMrt0Info = v;
                     if ((v & NMV2_A6XX_RB_MRT_BUF_INFO_LOSSLESSCOMPEN) != 0u) st.sawMrt0Ubwc = true;
@@ -176,6 +206,9 @@ static Pm4ScanStats scanPm4Stream(const uint32_t *words, uint32_t count) {
                 if (ev == NMV2_EV_CCU_INVALIDATE_COLOR) st.evCcuInvColor++;
                 if (ev == NMV2_EV_CACHE_CLEAN) st.evCacheClean++;
                 if (ev == NMV2_EV_CACHE_INVALIDATE7) st.evCacheInv7++;
+                if (ev == NMV2_EV_LRZ_CLEAR) st.evLrzClear++;
+                if (ev == NMV2_EV_LRZ_CACHE_FLUSH) st.evLrzFlush++;
+                if (ev == NMV2_EV_LRZ_CACHE_INVALIDATE) st.evLrzInv++;
             }
             i += 1u + n;
         } else {
@@ -505,26 +538,158 @@ static void test_47pass_app_library_compositor_sysmem_turbo() {
                 res.word_count, sc.ccuCntlWrites, sc.wfiCount, sc.wmwCount,
                 sc.evCcuCleanColor, sc.evCcuInvColor, sc.evCacheClean, sc.evCacheInv7);
 
-    // Hard Phase 7 SYSMEM Turbo performance gates:
+    // Hard Phase 7 + Phase 8 SYSMEM Turbo performance gates:
     //   - RB_CCU_CACHE_CNTL programmed ONCE across all 47 passes (was 47+!)
     //   - WFI <= 18 (segment prologue + pass-1 setup + 13 genuine RTT barriers + segment end; was 90+!)
     //   - EV_CACHE_INVALIDATE7 <= 16 (only genuine RTT barriers + segment open/end; was 45+!)
+    //   - EV_CACHE_CLEAN <= 2 (Phase 8: 0 wasted UCHE writebacks on all 13 pure RB->TPL1 barriers; was 15!)
     CHECK(sc.ccuCntlWrites == 1u);
     CHECK(sc.wfiCount <= 18u);
     CHECK(sc.evCacheInv7 <= 16u);
+    CHECK(sc.evCacheClean <= 2u);
     nm_pm4_a830_release_borrowed();
 
-    std::printf("  [PASS] test_47pass_app_library_compositor_sysmem_turbo (47 SYSMEM / 0 GMEM, 1 CCU setup, %u WFIs, %u UCHE inv)\n",
-                sc.wfiCount, sc.evCacheInv7);
+    std::printf("  [PASS] test_47pass_app_library_compositor_sysmem_turbo (47 SYSMEM / 0 GMEM, 1 CCU setup, %u WFIs, %u UCHE clean, %u UCHE inv)\n",
+                sc.wfiCount, sc.evCacheClean, sc.evCacheInv7);
+}
+
+static void test_phase8_async_surface_fence_and_lrz() {
+    // Part A: Lock-free CL0 pending_surf[4] ABI, triple-buffer reuse & 32-bit fence wraparound
+    A830SubmitRing ring{};
+    a830_ring_init(&ring);
+    uint32_t fOut = 0u;
+    CHECK(!a830_ring_max_pending_surface_fence(&ring, 101u, &fOut));
+
+    // Triple-buffered swapchain surfaces 101, 102, 103 + extra 104: none evict each other
+    a830_ring_publish_pending_surface(&ring, 101u, 10ULL);
+    a830_ring_publish_pending_surface(&ring, 102u, 11ULL);
+    a830_ring_publish_pending_surface(&ring, 103u, 12ULL);
+    a830_ring_publish_pending_surface(&ring, 104u, 13ULL);
+    // Re-publish surface 101 with newer fence -> updates slot in place, does NOT evict 102/103/104
+    a830_ring_publish_pending_surface(&ring, 101u, 14ULL);
+    CHECK(a830_ring_max_pending_surface_fence(&ring, 101u, &fOut) && fOut == 14u);
+    CHECK(a830_ring_max_pending_surface_fence(&ring, 102u, &fOut) && fOut == 11u);
+    CHECK(a830_ring_max_pending_surface_fence(&ring, 103u, &fOut) && fOut == 12u);
+    CHECK(a830_ring_max_pending_surface_fence(&ring, 104u, &fOut) && fOut == 13u);
+    // Wraparound test across 0xFFFFFFFF -> 0x00000002
+    a830_ring_publish_pending_surface(&ring, 200u, 0xFFFFFFFEULL);
+    CHECK(a830_ring_max_pending_surface_fence(&ring, 200u, &fOut) && fOut == 0xFFFFFFFEu);
+    a830_ring_publish_pending_surface(&ring, 200u, 0x100000002ULL);
+    CHECK(a830_ring_max_pending_surface_fence(&ring, 200u, &fOut) && fOut == 2u);
+
+    // Part B: Exact Mesa 26.3.3 A830 (num_slices=3) HW LRZ layout + PM4 emission + direction-flip guard
+    nmv2_a830_lrz_layout_t lrzK90{};
+    CHECK(nmv2_a830_compute_lrz_layout(1206u, 2622u, 1u, &lrzK90));
+    CHECK(lrzK90.lrz_pitch == 64u);
+    CHECK(lrzK90.lrz_slice_pitch == 21u * 16u * 64u * 2u);
+    CHECK(lrzK90.lrz_layer_size == lrzK90.lrz_slice_pitch * 3u);
+    CHECK(lrzK90.lrz_fc_bytes <= 2048u);
+    CHECK(lrzK90.total_bytes >= lrzK90.lrz_fc_offset + 32576u);
+
+    nmv2_a830_lrz_layout_t lrz256{};
+    CHECK(nmv2_a830_compute_lrz_layout(256u, 256u, 1u, &lrz256));
+    CHECK(!nmv2_a830_compute_lrz_layout(256u, 256u, 4u, &lrz256)); // MSAA rejected
+
+    const uint64_t kLrzVa = 0x1A8000000ULL;
+    auto emitDepthPass = [&](bool flipDirection) -> Pm4ScanStats {
+        a830::pm4::A830Pm4BatchBuilder b;
+        b.reset();
+        const auto pipe = makeDummyPipe();
+        NmRenderPassBeginPayload rp{};
+        rp.color_count              = 1u;
+        rp.has_depth_stencil        = 1u;
+        rp.render_width             = 256u;
+        rp.render_height            = 256u;
+        rp.sample_count             = 1u;
+        rp.render_mode              = NM_RENDER_MODE_SYSMEM;
+        rp.colors[0].va             = 0x1A0000000ULL;
+        rp.colors[0].size_bytes     = 256ULL * 256ULL * 4ULL;
+        rp.colors[0].width          = 256u;
+        rp.colors[0].height         = 256u;
+        rp.colors[0].stride_bytes   = 256u * 4u;
+        rp.colors[0].pixel_format   = NM_FMT_BGRA8_UNORM;
+        rp.colors[0].layout         = NM_LAYOUT_LINEAR;
+        rp.colors[0].load_action    = NM_LOAD_ACTION_CLEAR;
+        rp.colors[0].store_action   = NM_STORE_ACTION_STORE;
+        rp.colors[0].sample_count   = 1u;
+        rp.depth_stencil.va           = 0x1A4000000ULL;
+        rp.depth_stencil.size_bytes   = 256ULL * 256ULL * 4ULL;
+        rp.depth_stencil.width        = 256u;
+        rp.depth_stencil.height       = 256u;
+        rp.depth_stencil.stride_bytes = 256u * 4u;
+        rp.depth_stencil.pixel_format = NM_FMT_DEPTH32_FLOAT;
+        rp.depth_stencil.layout       = NM_LAYOUT_TILED_6_3;
+        rp.depth_stencil.load_action  = NM_LOAD_ACTION_CLEAR;
+        rp.depth_stencil.store_action = NM_STORE_ACTION_STORE;
+        rp.depth_stencil.sample_count = 1u;
+        rp.depth_stencil.flags        = NM_ATT_FLAG_HAS_LRZ;
+        float cd = 1.0f;
+        std::memcpy(&rp.depth_stencil.clear_value[0], &cd, sizeof(cd));
+        rp.depth_stencil.clear_value[2] = static_cast<uint32_t>(kLrzVa & 0xFFFFFFFFULL);
+        rp.depth_stencil.clear_value[3] = static_cast<uint32_t>(kLrzVa >> 32u);
+
+        b.beginRenderPass(rp);
+        b.bindRenderPipeline(pipe);
+        NmDepthStencilPayload dsLess{};
+        dsLess.depth_test_enable  = 1u;
+        dsLess.depth_write_enable = 1u;
+        dsLess.depth_compare_func = 1u; // NMV2_COMPARE_LESS
+        b.setDepthStencilState(dsLess);
+        b.drawPrimitives(NM_PRIM_TRIANGLE_LIST, 0u, 6u, 1u, 0u);
+        if (flipDirection) {
+            NmDepthStencilPayload dsGreater{};
+            dsGreater.depth_test_enable  = 1u;
+            dsGreater.depth_write_enable = 1u;
+            dsGreater.depth_compare_func = 4u; // NMV2_COMPARE_GREATER (direction flip!)
+            b.setDepthStencilState(dsGreater);
+        }
+        b.drawPrimitives(NM_PRIM_TRIANGLE_LIST, 0u, 6u, 1u, 0u);
+        b.endRenderPass();
+
+        std::vector<uint8_t> bytes;
+        b.build(bytes, false);
+        NmPm4EmitConfig cfg{};
+        cfg.max_dwords_per_ib = 65536u; cfg.max_bo_refs_per_ib = 256u;
+        cfg.max_relocs_per_ib = 256u;   cfg.max_segments = 4u;
+        cfg.chip_id = NM_ADRENO830_CHIP_ID;
+        cfg.flags = NM_PM4_EMIT_FLAG_NO_RELOC_TABLES;
+        NmPm4SegmentedResult res{};
+        CHECK(nm_pm4_a830_emit_batch_inprocess_borrowed(bytes.data(), bytes.size(), 1ULL, &cfg, &res) == NM_EMIT_OK);
+        Pm4ScanStats sc = scanPm4Stream(res.words, res.word_count);
+        nm_pm4_a830_release_borrowed();
+        return sc;
+    };
+
+    // Clean 2-draw LESS pass: LRZ base+FC programmed, FD_LRZ_CLEAR emitted, LRZ enabled on draws, flush+inv on end
+    Pm4ScanStats scClean = emitDepthPass(false);
+    CHECK(scClean.lrzBase == kLrzVa);
+    CHECK(scClean.lrzFcBase == kLrzVa + lrz256.lrz_fc_offset);
+    CHECK(scClean.evLrzClear == 1u);
+    CHECK(scClean.lrzCntlEnabledCnt >= 3u); // RP begin clear + draw 1 + draw 2
+    CHECK(scClean.evLrzFlush == 1u);
+    CHECK(scClean.evLrzInv == 1u);
+    CHECK(scClean.lastLrzCntl == 0u);   // cleanly turned off at pass end
+    CHECK(scClean.lastRbLrzCntl == 0u);
+
+    // Direction-flip pass (LESS -> GREATER): draw 2 must safely disable LRZ!
+    Pm4ScanStats scFlip = emitDepthPass(true);
+    CHECK(scFlip.evLrzClear == 1u);
+    CHECK(scFlip.lrzCntlEnabledCnt == 2u); // RP begin clear + draw 1 ONLY (draw 2 disabled!)
+    CHECK(scFlip.lastLrzCntl == 0u);
+    CHECK(scFlip.lastRbLrzCntl == 0u);
+
+    std::printf("  [PASS] test_phase8_async_surface_fence_and_lrz (CL0 pending_surf[4], K90 LRZ %uB, dir-flip guard OK)\n",
+                lrzK90.total_bytes);
 }
 
 } // namespace
 
 int main() {
-    std::printf("Running Phase 7 SM8750 UBWC 5.0 + 47-Pass Compositor Host gates...\n");
+    std::printf("Running Phase 7/8 SM8750 UBWC 5.0 + 47-Pass Compositor + LRZ Host gates...\n");
     test_ubwc5_layout_and_tpl1_descriptors();
     test_pm4_ubwc5_all_four_engines();
     test_47pass_app_library_compositor_sysmem_turbo();
-    std::printf("ALL PHASE 7 UBWC 5.0 + COMPOSITOR HOST GATES PASSED!\n");
+    test_phase8_async_surface_fence_and_lrz();
+    std::printf("ALL PHASE 7/8 UBWC 5.0 + COMPOSITOR + LRZ HOST GATES PASSED!\n");
     return 0;
 }

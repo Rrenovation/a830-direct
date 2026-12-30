@@ -882,10 +882,19 @@ index 62c3474..0e9b2bd 100644
  
  /* PID -> IOGPU role table updated by RunningBoard (`type = 1`) and consulted on 3D submit. */
  struct gpu_pid_role {
-@@ -378,15 +388,56 @@ static uint32_t gGPUIrqsSeen;                   /* annibale_gpu_irqs() at the la
+@@ -378,15 +388,71 @@ static uint32_t gGPUIrqsSeen;                   /* annibale_gpu_irqs() at the la
  
  #include "AnnibaleGPUWait.inc"
  
++typedef bool (*a830_surface_wait_fn)(uint32_t sid, uint64_t milliseconds);
++static a830_surface_wait_fn gA830SurfaceWaitFn = NULL;
++
++extern "C" void
++AnnibaleGPUSetA830SurfaceWait(a830_surface_wait_fn fn)
++{
++	__atomic_store_n(&gA830SurfaceWaitFn, fn, __ATOMIC_RELEASE);
++}
++
 +/* Lock-free fence wait using DRAM EOP + HFI IRQ pause (never touches gGPULock). */
 +static bool
 +gpuWaitFast(uint32_t fence, uint64_t milliseconds)
@@ -923,6 +932,12 @@ index 62c3474..0e9b2bd 100644
  MiniIOSurfaceDrawn(MiniIOSurface * surface, uint64_t milliseconds)
  {
 -	uint32_t fence = surface->drawn;
++	a830_surface_wait_fn a830Wait = __atomic_load_n(&gA830SurfaceWaitFn, __ATOMIC_ACQUIRE);
++	if (a830Wait != NULL && surface != NULL && surface->sid != 0) {
++		if (!a830Wait(surface->sid, milliseconds)) {
++			return false;
++		}
++	}
 +	uint32_t fence = __atomic_load_n(&surface->drawn, __ATOMIC_ACQUIRE);
  	bool done = true;
  	bool syncCache = false;

@@ -55,6 +55,19 @@ static NSString *const kPixelRegShaders = @
 "    return o;\n"
 "}\n"
 "\n"
+"vertex VOut v_quad_z(uint vid [[vertex_id]], constant float4 &rectZ [[buffer(0)]]) {\n"
+"    const float2 u[6] = {\n"
+"        float2(0.0, 0.0), float2(1.0, 0.0), float2(0.0, 1.0),\n"
+"        float2(0.0, 1.0), float2(1.0, 0.0), float2(1.0, 1.0)\n"
+"    };\n"
+"    float x = mix(rectZ.x, rectZ.y, u[vid].x);\n"
+"    float y = mix(-1.0, 1.0, u[vid].y);\n"
+"    VOut o;\n"
+"    o.pos = float4(x, y, rectZ.z, 1.0);\n"
+"    o.uv = u[vid];\n"
+"    return o;\n"
+"}\n"
+"\n"
 "fragment float4 f_solid(VOut in [[stage_in]], constant float4 &col [[buffer(0)]]) {\n"
 "    return col;\n"
 "}\n"
@@ -874,6 +887,132 @@ int main() {
                 if (std::fabs(out[g] - exp) > 1e-3f) ok = false;
             }
             report("23_v59_compiler_loop_unroll_ubo_opt", ok);
+        }
+
+        // 24: Phase 8 Gen8 A830 HW LRZ Early-Z Occlusion + Direction-Flip Safe Invalidation
+        {
+            MTLRenderPipelineDescriptor *rpdZ = [MTLRenderPipelineDescriptor new];
+            rpdZ.vertexFunction = [lib newFunctionWithName:@"v_quad_z"];
+            rpdZ.fragmentFunction = [lib newFunctionWithName:@"f_solid"];
+            rpdZ.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+            rpdZ.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
+            id<MTLRenderPipelineState> psoZ = [dev newRenderPipelineStateWithDescriptor:rpdZ error:&err];
+
+            MTLDepthStencilDescriptor *dsdLess = [MTLDepthStencilDescriptor new];
+            dsdLess.depthCompareFunction = MTLCompareFunctionLess;
+            dsdLess.depthWriteEnabled = YES;
+            id<MTLDepthStencilState> dsLess = [dev newDepthStencilStateWithDescriptor:dsdLess];
+
+            MTLDepthStencilDescriptor *dsdGreater = [MTLDepthStencilDescriptor new];
+            dsdGreater.depthCompareFunction = MTLCompareFunctionGreater;
+            dsdGreater.depthWriteEnabled = YES;
+            id<MTLDepthStencilState> dsGreater = [dev newDepthStencilStateWithDescriptor:dsdGreater];
+
+            id<MTLTexture> depthTex = makeTex2D(dev, 128, 128, MTLPixelFormatDepth32Float,
+                                                MTLStorageModePrivate, MTLTextureUsageRenderTarget);
+            bool ok = (psoZ != nil && dsLess != nil && dsGreater != nil && depthTex != nil);
+            if (ok) {
+                // Pass A: Clean LESS LRZ occlusion (Green z=0.25 -> Red z=0.75 occluded -> Blue right-half z=0.10 passes)
+                id<MTLCommandBuffer> cb = [q commandBuffer];
+                MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+                rp.colorAttachments[0].texture = dst128;
+                rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+                rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+                rp.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 1.0);
+                rp.depthAttachment.texture = depthTex;
+                rp.depthAttachment.loadAction = MTLLoadActionClear;
+                rp.depthAttachment.storeAction = MTLStoreActionStore;
+                rp.depthAttachment.clearDepth = 1.0;
+
+                id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rp];
+                [enc setRenderPipelineState:psoZ];
+                [enc setDepthStencilState:dsLess];
+                const float rFullNear[4] = { -1.0f, 1.0f, 0.25f, 0.0f };
+                const float cGreen[4]    = {  0.0f, 0.80f, 0.0f, 1.0f };
+                [enc setVertexBytes:rFullNear length:sizeof(rFullNear) atIndex:0];
+                [enc setFragmentBytes:cGreen length:sizeof(cGreen) atIndex:0];
+                [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+
+                const float rFullFar[4]  = { -1.0f, 1.0f, 0.75f, 0.0f };
+                const float cRed[4]      = {  0.90f, 0.0f, 0.0f, 1.0f };
+                [enc setVertexBytes:rFullFar length:sizeof(rFullFar) atIndex:0];
+                [enc setFragmentBytes:cRed length:sizeof(cRed) atIndex:0];
+                [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+
+                const float rRightClose[4] = { 0.0f, 1.0f, 0.10f, 0.0f };
+                const float cBlue[4]       = { 0.0f, 0.0f, 0.90f, 1.0f };
+                [enc setVertexBytes:rRightClose length:sizeof(rRightClose) atIndex:0];
+                [enc setFragmentBytes:cBlue length:sizeof(cBlue) atIndex:0];
+                [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+                [enc endEncoding];
+                [cb commit];
+                [cb waitUntilCompleted];
+
+                px.assign(128 * 128 * 4, 0);
+                [dst128 getBytes:px.data() bytesPerRow:128 * 4 fromRegion:MTLRegionMake2D(0, 0, 128, 128) mipmapLevel:0];
+                // Left half (32,64) = Green (0, 204, 0, 255); Right half (96,64) = Blue (0, 0, 230, 255)
+                const bool okA = checkBgraPx(px, 128, 32, 64, 0, 204, 0, 255, 4) &&
+                                 checkBgraPx(px, 128, 96, 64, 0, 0, 230, 255, 4);
+
+                // Pass B: Direction-flip mid-pass (LESS z=0.40 -> GREATER z=0.80 overwrites right half!)
+                id<MTLCommandBuffer> cb2 = [q commandBuffer];
+                id<MTLRenderCommandEncoder> enc2 = [cb2 renderCommandEncoderWithDescriptor:rp];
+                [enc2 setRenderPipelineState:psoZ];
+                [enc2 setDepthStencilState:dsLess];
+                const float rMid[4] = { -1.0f, 1.0f, 0.40f, 0.0f };
+                [enc2 setVertexBytes:rMid length:sizeof(rMid) atIndex:0];
+                [enc2 setFragmentBytes:cGreen length:sizeof(cGreen) atIndex:0];
+                [enc2 drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+                [enc2 setDepthStencilState:dsGreater];
+                const float rRightFar[4] = { 0.0f, 1.0f, 0.80f, 0.0f };
+                [enc2 setVertexBytes:rRightFar length:sizeof(rRightFar) atIndex:0];
+                [enc2 setFragmentBytes:cRed length:sizeof(cRed) atIndex:0];
+                [enc2 drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+                [enc2 endEncoding];
+                [cb2 commit];
+                [cb2 waitUntilCompleted];
+
+                px.assign(128 * 128 * 4, 0);
+                [dst128 getBytes:px.data() bytesPerRow:128 * 4 fromRegion:MTLRegionMake2D(0, 0, 128, 128) mipmapLevel:0];
+                const bool okB = checkBgraPx(px, 128, 32, 64, 0, 204, 0, 255, 4) &&
+                                 checkBgraPx(px, 128, 96, 64, 230, 0, 0, 255, 4);
+                ok = okA && okB;
+                if (!ok) {
+                    const size_t il = (64 * 128 + 32) * 4, ir = (64 * 128 + 96) * 4;
+                    std::fprintf(stderr, "    LRZ okA=%d okB=%d left=(%u,%u,%u) right=(%u,%u,%u)\n",
+                                 okA ? 1 : 0, okB ? 1 : 0,
+                                 px[il+2], px[il+1], px[il+0], px[ir+2], px[ir+1], px[ir+0]);
+                }
+            }
+            report("24_depth32f_lrz_early_z_occlusion", ok);
+        }
+
+        // 25: MTLBlitCommandEncoder sliceCount/levelCount & whole-texture copy overloads (MercuryPosterExtension)
+        {
+            id<MTLTexture> srcUbwc = makeTex2D(dev, 64, 64, MTLPixelFormatBGRA8Unorm, MTLStorageModePrivate,
+                                               MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
+            id<MTLTexture> dstShared = makeTex2D(dev, 64, 64, MTLPixelFormatBGRA8Unorm, MTLStorageModeShared,
+                                                 MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget);
+            id<MTLCommandBuffer> cb = [q commandBuffer];
+            MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+            rp.colorAttachments[0].texture = srcUbwc;
+            rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+            rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+            rp.colorAttachments[0].clearColor = MTLClearColorMake(0.25, 0.50, 0.75, 1.0);
+            id<MTLRenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor:rp];
+            [re endEncoding];
+            id<MTLBlitCommandEncoder> be = [cb blitCommandEncoder];
+            [be copyFromTexture:srcUbwc sourceSlice:0 sourceLevel:0
+                      toTexture:dstShared destinationSlice:0 destinationLevel:0
+                     sliceCount:1 levelCount:1];
+            [be optimizeContentsForGPUAccess:srcUbwc slice:0 level:0];
+            [be endEncoding];
+            [cb commit];
+            [cb waitUntilCompleted];
+            px.assign(64 * 64 * 4, 0);
+            [dstShared getBytes:px.data() bytesPerRow:64 * 4 fromRegion:MTLRegionMake2D(0, 0, 64, 64) mipmapLevel:0];
+            bool ok = checkBgraPx(px, 64, 32, 32, 64, 128, 191, 255, 3);
+            report("25_blit_copy_slice_level_and_whole_tex", ok);
         }
 
         std::printf("[a830-pixel-regression] SUMMARY: %d/%d PASSED (%d FAILED)\n",

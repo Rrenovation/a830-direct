@@ -665,6 +665,9 @@ typedef struct nmv2_render_pass_desc {
     /* Stage C-C3 2b (AGX-RULING-StageC-C3-2b Q4) additive tail (zero-init = 0ULL):
      * IOVA of the 4096B fb-fetch bindless descriptor BO; 0 = caller supplied none. */
     uint64_t fbfetch_desc_bo_iova;
+    /* Phase 8 Gen8 A830 HW LRZ additive tail (zero-init = 0ULL = disabled):
+     * 4KiB-aligned GPU VA of 2x LRZ + fd_lrzfc_layout<A8XX> buffer. */
+    uint64_t lrz_va;
 } nmv2_render_pass_desc_t;
 
 typedef struct nmv2_bound_buffer {
@@ -863,6 +866,11 @@ typedef struct nmv2_pm4_stream {
     /* B6-3a additive tail fields (zero-init = baseline behavior): */
     uint32_t barrier_state;       /* NMV2_BARRIER_STATE_* five-state tracking */
     uint32_t mrt_zero_mask;       /* MRT slots known-zero (B4 dirty-mask skip) */
+    /* Phase 8 Gen8 A830 HW LRZ per-pass tracking (zero-init = disabled): */
+    uint8_t  lrz_valid;           /* 1 = LRZ initialized & active for current RP */
+    uint8_t  lrz_dir;             /* 0=unset, 1=LESS, 2=GREATER */
+    uint8_t  lrz_write_disabled;  /* 1 = LRZ write disabled for rest of RP */
+    uint8_t  lrz_depth_fmt;       /* nmv2_a6xx_depth_format */
 } nmv2_pm4_stream_t;
 
 #ifdef __cplusplus

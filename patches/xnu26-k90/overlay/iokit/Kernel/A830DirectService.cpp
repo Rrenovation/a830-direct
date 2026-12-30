@@ -68,9 +68,15 @@ bool     annibale_gpu_unmap(uint64_t address, uint64_t size);
 void     annibale_gpu_to_memory(void *start, uint64_t size);
 void     annibale_gpu_speed(uint32_t *mhz, uint32_t *changes);
 bool     annibale_gpu_speed_needs_work(void);
+uint32_t annibale_gpu_speed_prepare(void);
 void     annibale_gpu_speed_tick_now(void);
+uint32_t annibale_gpu_irqs(void);
+void     annibale_gpu_pause(uint32_t seen, uint32_t poll_us, uint32_t longest_us);
 void     AnnibaleGPULock(void);
+bool     AnnibaleGPUTryLock(void);
 void     AnnibaleGPUUnlock(void);
+typedef bool (*a830_surface_wait_fn)(uint32_t sid, uint64_t milliseconds);
+void     AnnibaleGPUSetA830SurfaceWait(a830_surface_wait_fn fn);
 extern bool adreno8_gpu8_preempt;
 extern bool adreno8_gpu_coherent;
 extern uint64_t adreno8_retired_total;
@@ -106,7 +112,8 @@ namespace {
 static constexpr uint64_t kK90BoVaStart         = 0x100000000ULL;  // ADRENO8_GPU_BO_START (4 GiB)
 static constexpr uint64_t kK90BoVaEnd           = 0x1000000000ULL; // ADRENO8_GPU_BO_END (64 GiB)
 static constexpr uint64_t kMaxBoBytes           = 512ULL * 1024ULL * 1024ULL;
-static constexpr uint32_t kMaxFeederSlots       = 16u;
+static constexpr uint32_t kMaxHwSlots           = 16u;             // Hardware HWSCHED slots (0=RB0, 1=shared RB1, 2..15=dedicated RB1)
+static constexpr uint32_t kMaxFeederSlots       = 32u;             // Virtual SPSC feeder slots multiplexing onto 16 HW slots for a830_metal=1
 static constexpr uint32_t kMaxInflight          = 12u;
 static constexpr uint32_t kMaxClientContexts    = 4u;
 static constexpr uint32_t kMaxClientBos         = 4096u;
@@ -251,6 +258,7 @@ struct InflightPair {
 
 struct FeederSlot {
     uint32_t                    active         = 0u; // atomic acquire/release
+    uint32_t                    readers        = 0u; // atomic lock-free reader refcount for a830_surface_wait_pending
     uint32_t                    generation     = 0u; // bumped on attach for deferred-free retirement
     uint32_t                    k90Slot        = 0u;
     uint32_t                    hwCtxId        = 0u;
@@ -270,6 +278,8 @@ struct FeederSlot {
 
 static IOLock                                    *gColdLock = nullptr; // Cold-path BO/attach only
 static FeederSlot                                 gFeederSlots[kMaxFeederSlots]{};
+static uint32_t                                   gHwSlotRefCount[kMaxHwSlots]{};
+static uint32_t                                   gHwSlotLastHwTs[kMaxHwSlots]{};
 static uint32_t                                   gFeederGen = 1u;
 static a830::dispatch::SurfaceFenceTable          gSurfaceFences{};    // Owned exclusively by feeder thread
 static uint32_t                                   gDoorbellEvent = 0u;
@@ -379,14 +389,61 @@ static void a830_mark_surface_drawn(uint32_t sid, uint32_t k90Slot, uint32_t hwT
     MiniIOSurfaceDrop(surf);
 }
 
+static bool a830_surface_wait_pending(uint32_t sid, uint64_t milliseconds) {
+    if (sid == 0u) return true;
+    const uint64_t deadlineNs = (milliseconds != 0ULL) ? (nowNs() + milliseconds * 1000000ULL) : 0ULL;
+
+    for (uint32_t s = 0u; s < kMaxFeederSlots; ++s) {
+        FeederSlot &st = gFeederSlots[s];
+        if (__atomic_load_n(&st.active, __ATOMIC_ACQUIRE) == 0u) continue;
+        __atomic_fetch_add(&st.readers, 1u, __ATOMIC_ACQ_REL);
+        if (__atomic_load_n(&st.active, __ATOMIC_ACQUIRE) == 0u || !st.submitRing || !st.statPage) {
+            __atomic_fetch_sub(&st.readers, 1u, __ATOMIC_RELEASE);
+            continue;
+        }
+
+        uint32_t targetFenceLo = 0u;
+        const bool found = a830_ring_max_pending_surface_fence(st.submitRing, sid, &targetFenceLo);
+        if (found) {
+            uint32_t doneLo = static_cast<uint32_t>(__atomic_load_n(&st.statPage->done_fence, __ATOMIC_ACQUIRE));
+            if (static_cast<int32_t>(doneLo - targetFenceLo) < 0) {
+                if (milliseconds == 0ULL) {
+                    __atomic_fetch_sub(&st.readers, 1u, __ATOMIC_RELEASE);
+                    return false;
+                }
+                if (__atomic_load_n(&st.statPage->kmd_state, __ATOMIC_ACQUIRE) == A830_KMD_SLEEPING) {
+                    wakeFeederThread();
+                }
+                while (true) {
+                    if (__atomic_load_n(&st.active, __ATOMIC_ACQUIRE) == 0u) break;
+                    doneLo = static_cast<uint32_t>(__atomic_load_n(&st.statPage->done_fence, __ATOMIC_ACQUIRE));
+                    if (static_cast<int32_t>(doneLo - targetFenceLo) >= 0) break;
+                    if (!annibale_gpu_accepting() || nowNs() >= deadlineNs) {
+                        __atomic_fetch_sub(&st.readers, 1u, __ATOMIC_RELEASE);
+                        return false;
+                    }
+                    const uint32_t seen = annibale_gpu_irqs();
+                    annibale_gpu_pause(seen, 50u, 500u);
+                }
+            }
+        }
+        __atomic_fetch_sub(&st.readers, 1u, __ATOMIC_RELEASE);
+    }
+    return true;
+}
+
 static bool isCrossSlotHazard(const A830SubmitSlot &s, uint32_t readerSlot) {
     if ((s.flags & A830_SUBMIT_HAS_WAIT_SURFACE) == 0u || s.wait_surface_id == 0u) {
         return false;
     }
+    const uint32_t waitSid       = static_cast<uint32_t>(s.wait_surface_id);
+    const uint32_t readerK90Slot = gFeederSlots[readerSlot].k90Slot;
+
     a830::dispatch::SurfaceWriteRef w{};
     if (gSurfaceFences.needsCrossSlotWait(s.wait_surface_id, readerSlot, &w)) {
         if (w.slot < kMaxFeederSlots &&
             __atomic_load_n(&gFeederSlots[w.slot].active, __ATOMIC_ACQUIRE) != 0u &&
+            gFeederSlots[w.slot].k90Slot != readerK90Slot &&
             gFeederSlots[w.slot].hwTs) {
             const uint32_t writerEop = __atomic_load_n(&gFeederSlots[w.slot].hwTs->eop_ts, __ATOMIC_ACQUIRE);
             if (k90TsBefore(writerEop, w.hwTs)) {
@@ -394,12 +451,28 @@ static bool isCrossSlotHazard(const A830SubmitSlot &s, uint32_t readerSlot) {
             }
         }
     }
-    if (MiniIOSurface *surf = MiniIOSurfaceCopy(static_cast<uint32_t>(s.wait_surface_id))) {
+    // Also check async pending_surf[4] across all other active feeder slots on a different HW slot
+    // so an async writer (e.g. SpringBoard) whose CB is still queued in its SPSC ring is never
+    // overtaken by a higher-priority reader (e.g. backboardd on RB0)!
+    for (uint32_t other = 0u; other < kMaxFeederSlots; ++other) {
+        if (other == readerSlot) continue;
+        FeederSlot &ost = gFeederSlots[other];
+        if (__atomic_load_n(&ost.active, __ATOMIC_ACQUIRE) == 0u) continue;
+        if (ost.k90Slot == readerK90Slot || !ost.submitRing || !ost.statPage) continue;
+        uint32_t targetFenceLo = 0u;
+        if (a830_ring_max_pending_surface_fence(ost.submitRing, waitSid, &targetFenceLo)) {
+            const uint32_t doneLo =
+                static_cast<uint32_t>(__atomic_load_n(&ost.statPage->done_fence, __ATOMIC_ACQUIRE));
+            if (static_cast<int32_t>(doneLo - targetFenceLo) < 0) {
+                return true;
+            }
+        }
+    }
+    if (MiniIOSurface *surf = MiniIOSurfaceCopy(waitSid)) {
         const uint32_t drawn = __atomic_load_n(&surf->drawn, __ATOMIC_ACQUIRE);
         MiniIOSurfaceDrop(surf);
         if (drawn != 0u) {
             const uint32_t writerSlot = adreno8_gpu8_preempt ? ((drawn >> 27) & 0x1fu) : 0u;
-            const uint32_t readerK90Slot = gFeederSlots[readerSlot].k90Slot;
             if (writerSlot != readerK90Slot && !annibale_gpu_done_fast(drawn)) {
                 return true;
             }
@@ -413,8 +486,9 @@ static void drainFeederSlot(uint32_t slotIdx, uint32_t &doorbellMask, uint32_t &
     if (__atomic_load_n(&st.active, __ATOMIC_ACQUIRE) == 0u || !st.submitRing || !st.hwTs || !st.statPage) {
         return;
     }
+    const uint32_t hwSlot = st.k90Slot;
     const uint32_t eop = __atomic_load_n(&st.hwTs->eop_ts, __ATOMIC_ACQUIRE);
-    while (k90InflightCount(st.lastHwTs, eop) < kMaxInflight) {
+    while (k90InflightCount(gHwSlotLastHwTs[hwSlot], eop) < kMaxInflight) {
         A830SubmitSlot s{};
         if (st.hasStashed) {
             s = st.stashed;
@@ -448,7 +522,7 @@ static void drainFeederSlot(uint32_t slotIdx, uint32_t &doorbellMask, uint32_t &
 
         uint32_t dbBit = 0u;
         const uint32_t hwTs = a830_k90_slot_publish_nodb(
-            st.k90Slot, iovas, dwords, ibCount, notifyIrq, &dbBit);
+            hwSlot, iovas, dwords, ibCount, notifyIrq, &dbBit);
         if (hwTs == 0u) {
             st.stashed    = s;
             st.hasStashed = true;
@@ -458,6 +532,7 @@ static void drainFeederSlot(uint32_t slotIdx, uint32_t &doorbellMask, uint32_t &
 
         const uint32_t curReadIdx = __atomic_load_n(&st.submitRing->hdr.read_idx, __ATOMIC_ACQUIRE);
         st.hasStashed = false;
+        gHwSlotLastHwTs[hwSlot] = hwTs;
         __atomic_store_n(&st.lastHwTs, hwTs, __ATOMIC_RELEASE);
         if (st.busySinceNs == 0ULL) {
             st.busySinceNs = nowNs();
@@ -471,7 +546,7 @@ static void drainFeederSlot(uint32_t slotIdx, uint32_t &doorbellMask, uint32_t &
         __atomic_store_n(&st.submitRing->hdr.hw_submitted_ts, hwTs, __ATOMIC_RELEASE);
         if (s.target_surface_id != 0ULL) {
             gSurfaceFences.recordWrite(s.target_surface_id, slotIdx, hwTs, s.fence_seq);
-            a830_mark_surface_drawn(static_cast<uint32_t>(s.target_surface_id), st.k90Slot, hwTs);
+            a830_mark_surface_drawn(static_cast<uint32_t>(s.target_surface_id), hwSlot, hwTs);
         }
         if (s.fence_seq > st.pendingScheduledFence) {
             st.pendingScheduledFence = s.fence_seq;
@@ -488,6 +563,7 @@ static void a830_feeder_thread(void *, wait_result_t) {
     uint32_t freqCache = 0u;
     uint64_t lastFreqReadNs = 0ULL;
     uint64_t lastSpeedTickNs = 0ULL;
+    uint32_t pendingDcvsFence = 0u;
     uint64_t dcvsDrainStartNs = 0ULL;
     uint64_t aoCache = 0ULL;
     uint64_t lastAoReadNs = 0ULL;
@@ -528,43 +604,67 @@ static void a830_feeder_thread(void *, wait_result_t) {
                     (void)retireFeederSlot(gFeederSlots[i], curNs, aoCache, freqCache, refreshAo);
                 }
             }
-            // Drive K90 Adreno 830 DCVS without stalling 120 Hz frames:
-            //  - Below 600 MHz (idle/342 MHz cold touch-boost): allow a brief drain (<= 6 ms,
-            //    cooldown 30 ms) so HFI 30 immediately ramps to 832-1100 MHz.
-            //  - At 600..1099 MHz: allow a brief drain (<= 4 ms) at most once per 100 ms
-            //    (SPEED_TICK_NS) so sustained heavy App Library frames ramp cleanly to 1100 MHz.
-            //  - At >= 1100 MHz: NEVER hold/stall new submissions; tick opportunistically only
-            //    when `!anyFeederInflight()` between frames!
+            // Phase 8 Zero-Stall Exact adreno8_governor DCVS:
+            //   1. When NO frequency change is needed (e.g. steady 1100 MHz during swipes),
+            //      annibale_gpu_speed_prepare() updates adreno8_speed_ticked + governor window
+            //      and returns 0 in <2 us -> 0 ms stall AND prevents false idle downclocks!
+            //   2. ONLY when an actual non-voluntary upscale is latched (drainFence != 0,
+            //      once at gesture start), hold new submissions until the SINGLE in-flight
+            //      frame finishes (up to 18 ms cap, > 7-9 ms AppLib frame time) and immediately
+            //      apply the HFI 30 jump to 1100 MHz!
             const bool recentActivity = (curNs >= lastActivityNs && (curNs - lastActivityNs) < 250000000ULL);
-            const bool urgentUpscale  = (freqCache < 600u);
-            const uint64_t tickIntervalNs = urgentUpscale ? 30000000ULL : 100000000ULL;
-            const bool dcvsReady = recentActivity &&
-                                   (lastSpeedTickNs == 0ULL || (curNs - lastSpeedTickNs) >= tickIntervalNs) &&
-                                   annibale_gpu_speed_needs_work();
-            if (dcvsReady) {
-                if (!anyFeederInflight()) {
-                    AnnibaleGPULock();
-                    annibale_gpu_speed_tick_now();
-                    AnnibaleGPUUnlock();
-                    lastSpeedTickNs = curNs;
-                    dcvsDrainStartNs = 0ULL;
-                    uint32_t changes = 0u;
-                    annibale_gpu_speed(&freqCache, &changes);
-                    lastFreqReadNs = curNs;
-                } else if (freqCache < 1100u) {
-                    const uint64_t drainCapNs = urgentUpscale ? 6000000ULL : 4000000ULL;
-                    if (dcvsDrainStartNs == 0ULL) {
-                        dcvsDrainStartNs = curNs;
-                    }
-                    if ((curNs - dcvsDrainStartNs) < drainCapNs) {
+            if (pendingDcvsFence != 0u) {
+                const bool drained = !anyFeederInflight() && annibale_gpu_done_fast(pendingDcvsFence);
+                if (drained) {
+                    if (AnnibaleGPUTryLock()) {
+                        annibale_gpu_speed_tick_now();
+                        uint32_t changes = 0u;
+                        annibale_gpu_speed(&freqCache, &changes);
+                        AnnibaleGPUUnlock();
+                        lastFreqReadNs = curNs;
+                        lastSpeedTickNs = curNs;
+                        pendingDcvsFence = 0u;
+                        dcvsDrainStartNs = 0ULL;
+                    } else if ((curNs - dcvsDrainStartNs) < 18000000ULL) {
                         holdDrainForDcvs = true;
                     } else {
+                        pendingDcvsFence = 0u;
                         dcvsDrainStartNs = 0ULL;
                         lastSpeedTickNs = curNs;
                     }
+                } else if ((curNs - dcvsDrainStartNs) < 18000000ULL) {
+                    holdDrainForDcvs = true;
+                } else {
+                    pendingDcvsFence = 0u;
+                    dcvsDrainStartNs = 0ULL;
+                    lastSpeedTickNs = curNs;
                 }
-            } else {
-                dcvsDrainStartNs = 0ULL;
+            } else if (recentActivity &&
+                       (lastSpeedTickNs == 0ULL || (curNs - lastSpeedTickNs) >= 20000000ULL) &&
+                       annibale_gpu_speed_needs_work()) {
+                if (AnnibaleGPUTryLock()) {
+                    if (!anyFeederInflight()) {
+                        annibale_gpu_speed_tick_now();
+                        uint32_t changes = 0u;
+                        annibale_gpu_speed(&freqCache, &changes);
+                        AnnibaleGPUUnlock();
+                        lastFreqReadNs = curNs;
+                        lastSpeedTickNs = curNs;
+                    } else {
+                        const uint32_t drainFence = annibale_gpu_speed_prepare();
+                        uint32_t changes = 0u;
+                        annibale_gpu_speed(&freqCache, &changes);
+                        AnnibaleGPUUnlock();
+                        lastFreqReadNs = curNs;
+                        if (drainFence != 0u) {
+                            pendingDcvsFence = drainFence;
+                            dcvsDrainStartNs = curNs;
+                            holdDrainForDcvs = true;
+                        } else {
+                            lastSpeedTickNs = curNs;
+                        }
+                    }
+                }
             }
         }
 
@@ -573,14 +673,22 @@ static void a830_feeder_thread(void *, wait_result_t) {
         uint32_t deferred     = 0u;
 
         if (anyActive && !holdDrainForDcvs) {
-            // Strict priority: slot 0 (RB0 compositor) drained first
-            drainFeederSlot(0u, doorbellMask, submitted, deferred);
-            // Round-robin RB1 slots (1..15)
-            for (uint32_t step = 0; step < kMaxFeederSlots - 1u; ++step) {
-                const uint32_t idx = 1u + ((rrCursor + step) % (kMaxFeederSlots - 1u));
-                drainFeederSlot(idx, doorbellMask, submitted, deferred);
+            // Strict priority: compositor (RB0) virtual slots drained first
+            for (uint32_t i = 0u; i < kMaxFeederSlots; ++i) {
+                if (__atomic_load_n(&gFeederSlots[i].active, __ATOMIC_ACQUIRE) != 0u &&
+                    gFeederSlots[i].isCompositor) {
+                    drainFeederSlot(i, doorbellMask, submitted, deferred);
+                }
             }
-            rrCursor = (rrCursor + 1u) % (kMaxFeederSlots - 1u);
+            // Round-robin all non-compositor (RB1) virtual slots
+            for (uint32_t step = 0u; step < kMaxFeederSlots; ++step) {
+                const uint32_t idx = (rrCursor + step) % kMaxFeederSlots;
+                if (__atomic_load_n(&gFeederSlots[idx].active, __ATOMIC_ACQUIRE) != 0u &&
+                    !gFeederSlots[idx].isCompositor) {
+                    drainFeederSlot(idx, doorbellMask, submitted, deferred);
+                }
+            }
+            rrCursor = (rrCursor + 1u) % kMaxFeederSlots;
         }
 
         if (doorbellMask != 0u) {
@@ -910,7 +1018,10 @@ void A830DirectUserClient::destroyContextLocked(uint32_t idx) {
         __atomic_store_n(&gFeederSlots[fs].active, 0u, __ATOMIC_RELEASE);
         __atomic_store_n(&gFeederSlots[fs].surfTracker, nullptr, __ATOMIC_RELEASE);
         __atomic_thread_fence(__ATOMIC_SEQ_CST);
-        // Give feeder thread one yield cycle to observe active == 0 before freeing memory
+        // Wait for any lock-free readers (a830_surface_wait_pending) and one feeder yield cycle
+        for (uint32_t rtry = 0u; rtry < 200u && __atomic_load_n(&gFeederSlots[fs].readers, __ATOMIC_ACQUIRE) != 0u; ++rtry) {
+            delay(50u);
+        }
         delay(200u);
         if (fSurfTracker && fSurfTracker->lock) {
             // Barrier against any in-flight flushDirty() on the feeder thread
@@ -923,9 +1034,14 @@ void A830DirectUserClient::destroyContextLocked(uint32_t idx) {
         gFeederSlots[fs].hasStashed = false;
     }
 
-    AnnibaleGPULock();
-    a830_k90_slot_release(ctx.hw.slot);
-    AnnibaleGPUUnlock();
+    if (ctx.hw.slot < kMaxHwSlots && gHwSlotRefCount[ctx.hw.slot] > 0u) {
+        gHwSlotRefCount[ctx.hw.slot]--;
+        if (gHwSlotRefCount[ctx.hw.slot] == 0u) {
+            AnnibaleGPULock();
+            a830_k90_slot_release(ctx.hw.slot);
+            AnnibaleGPUUnlock();
+        }
+    }
     OSSafeReleaseNULL(ctx.ringMem);
     OSSafeReleaseNULL(ctx.hwTsMem);
     OSSafeReleaseNULL(ctx.statMem);
@@ -1266,6 +1382,18 @@ IOReturn A830DirectUserClient::handleCreateContext(IOExternalMethodArguments *ar
         return kIOReturnNoResources;
     }
 
+    uint32_t fsIdx = kMaxFeederSlots;
+    for (uint32_t i = 0u; i < kMaxFeederSlots; ++i) {
+        if (__atomic_load_n(&gFeederSlots[i].active, __ATOMIC_ACQUIRE) == 0u) {
+            fsIdx = i;
+            break;
+        }
+    }
+    if (fsIdx == kMaxFeederSlots) {
+        IOLockUnlock(gColdLock);
+        return kIOReturnNoResources;
+    }
+
     a830_k90_slot_hw hw{};
     AnnibaleGPULock();
     const bool acquired = a830_k90_slot_acquire(isCompositor, fPid, &hw);
@@ -1274,20 +1402,15 @@ IOReturn A830DirectUserClient::handleCreateContext(IOExternalMethodArguments *ar
         IOLockUnlock(gColdLock);
         return kIOReturnNotReady;
     }
-    if (hw.slot >= kMaxFeederSlots || hw.timestamps_phys == 0ULL ||
+    if (hw.slot >= kMaxHwSlots || hw.timestamps_phys == 0ULL ||
         (hw.timestamps_phys & PAGE_MASK) != 0ULL || hw.timestamp_view == 0ULL) {
-        AnnibaleGPULock();
-        a830_k90_slot_release(hw.slot);
-        AnnibaleGPUUnlock();
+        if (hw.slot < kMaxHwSlots && gHwSlotRefCount[hw.slot] == 0u) {
+            AnnibaleGPULock();
+            a830_k90_slot_release(hw.slot);
+            AnnibaleGPUUnlock();
+        }
         IOLockUnlock(gColdLock);
         return kIOReturnIOError;
-    }
-    if (__atomic_load_n(&gFeederSlots[hw.slot].active, __ATOMIC_ACQUIRE) != 0u) {
-        AnnibaleGPULock();
-        a830_k90_slot_release(hw.slot);
-        AnnibaleGPUUnlock();
-        IOLockUnlock(gColdLock);
-        return kIOReturnBusy;
     }
 
     const IOOptionBits sharedOpts =
@@ -1302,9 +1425,11 @@ IOReturn A830DirectUserClient::handleCreateContext(IOExternalMethodArguments *ar
         OSSafeReleaseNULL(ringMem);
         OSSafeReleaseNULL(statMem);
         OSSafeReleaseNULL(hwTsMem);
-        AnnibaleGPULock();
-        a830_k90_slot_release(hw.slot);
-        AnnibaleGPUUnlock();
+        if (gHwSlotRefCount[hw.slot] == 0u) {
+            AnnibaleGPULock();
+            a830_k90_slot_release(hw.slot);
+            AnnibaleGPUUnlock();
+        }
         IOLockUnlock(gColdLock);
         return kIOReturnNoMemory;
     }
@@ -1329,7 +1454,12 @@ IOReturn A830DirectUserClient::handleCreateContext(IOExternalMethodArguments *ar
     stat->last_sop_sub_us = 0ULL;
     stat->scheduled_fence = 0ULL;
 
-    FeederSlot &fs = gFeederSlots[hw.slot];
+    if (gHwSlotRefCount[hw.slot] == 0u) {
+        gHwSlotLastHwTs[hw.slot] = hw.last_hw_ts;
+    }
+    gHwSlotRefCount[hw.slot]++;
+
+    FeederSlot &fs = gFeederSlots[fsIdx];
     fs = FeederSlot{};
     fs.generation     = gFeederGen++;
     fs.k90Slot        = hw.slot;
@@ -1346,7 +1476,7 @@ IOReturn A830DirectUserClient::handleCreateContext(IOExternalMethodArguments *ar
     A830ClientContext &ctx = fContexts[ctxIdx];
     ctx.inUse      = true;
     ctx.handle     = fNextCtxId++;
-    ctx.feederSlot = hw.slot;
+    ctx.feederSlot = fsIdx;
     ctx.hw         = hw;
     ctx.ringMem    = ringMem;
     ctx.hwTsMem    = hwTsMem;
@@ -1365,8 +1495,8 @@ IOReturn A830DirectUserClient::handleCreateContext(IOExternalMethodArguments *ar
 
     IOLockUnlock(gColdLock);
     wakeFeederThread();
-    IOLog("a830: context created handle=%u slot=%u hw_ctx=%u ts_phys=%#llx last_ts=%u\n",
-          ctx.handle, hw.slot, hw.hw_ctx_id,
+    IOLog("a830: context created handle=%u vslot=%u hwslot=%u hw_ctx=%u ts_phys=%#llx last_ts=%u\n",
+          ctx.handle, fsIdx, hw.slot, hw.hw_ctx_id,
           static_cast<unsigned long long>(hw.timestamps_phys), hw.last_hw_ts);
     return kIOReturnSuccess;
 }
@@ -1823,8 +1953,9 @@ extern "C" bool A830DirectServiceStart(void) {
         return false;
     }
     gServiceStarted = true;
-    IOLog("a830: A830DirectService Stage 2 live (chip=0x%08x, abi=%u, poll_us=%llu, caps=%#x)\n",
-          A830_CHIP_ID_A830V2, A830_ABI_VERSION,
+    AnnibaleGPUSetA830SurfaceWait(a830_surface_wait_pending);
+    IOLog("a830: A830DirectService Phase 8 live (chip=0x%08x, abi=%u, vslots=%u, poll_us=%llu, caps=%#x)\n",
+          A830_CHIP_ID_A830V2, A830_ABI_VERSION, kMaxFeederSlots,
           static_cast<unsigned long long>(gAdaptivePollNs / 1000ULL), gBootCapMask);
     return true;
 }

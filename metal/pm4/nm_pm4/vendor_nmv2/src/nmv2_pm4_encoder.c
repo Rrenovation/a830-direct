@@ -4679,6 +4679,72 @@ static nmv2_status_t emit_rp_begin_internal(nmv2_pm4_stream_t *stream,
     st = nmv2_pm4_emit_pkt4(stream, NMV2_REG_A6XX_RB_COLOR_FLAG_BUFFER(0), color_flag_regs, 24u);
     if (st != NMV2_OK) return st;
 
+    /* Phase 8: Mesa 26.3.3 bit-exact Gen8 A830 HW LRZ setup on 1x LOAD_CLEAR depth passes.
+     * In GMEM tile-loop mode, only initialize/clear LRZ once (on the first tile or SYSMEM). */
+    const bool is_lrz_first_tile = (!use_gmem) ||
+        (gphase == NMV2_GMEM_PHASE_LEGACY_FULL && tile_x == 0u && tile_y == 0u) ||
+        (gphase == NMV2_GMEM_PHASE_PASS_ONLY);
+    if (is_lrz_first_tile) {
+        stream->lrz_valid          = 0u;
+        stream->lrz_dir            = 0u;
+        stream->lrz_write_disabled = 0u;
+        stream->lrz_depth_fmt      = 0u;
+        const bool lrz_disabled_env = (getenv("A830_DISABLE_LRZ") != NULL && getenv("A830_DISABLE_LRZ")[0] == '1');
+        const bool lrz_clear_ok = (desc->clear_depth == 0.0 || desc->clear_depth == 1.0);
+        nmv2_a830_lrz_layout_t lrz_lay;
+        if (!lrz_disabled_env && depth_present && !stencil_present &&
+            desc->lrz_va != 0ULL && (desc->lrz_va & 0xFFULL) == 0ULL &&
+            desc->sample_count <= 1u && desc->depth_load_action == NMV2_LOAD_CLEAR &&
+            lrz_clear_ok &&
+            nmv2_a830_compute_lrz_layout(desc->render_width, desc->render_height, 1u, &lrz_lay)) {
+            enum nmv2_a6xx_depth_format hw_dfmt =
+                (desc->depth_surface.format == NMV2_FMT_DEPTH16_UNORM) ? NMV2_DEPTH6_16 : NMV2_DEPTH6_32;
+            uint64_t lrz_va    = desc->lrz_va;
+            uint64_t lrz_fc_va = lrz_va + (uint64_t)lrz_lay.lrz_fc_offset;
+            uint32_t lrz_base[2] = { (uint32_t)(lrz_va & 0xFFFFFFFFu), (uint32_t)(lrz_va >> 32) };
+            uint32_t lrz_fc[2]   = { (uint32_t)(lrz_fc_va & 0xFFFFFFFFu), (uint32_t)(lrz_fc_va >> 32) };
+            uint32_t lrz_pitch_reg =
+                (((lrz_lay.lrz_pitch * 2u) >> 6) & 0xFFu) |
+                ((((lrz_lay.lrz_layer_size) >> 8) & 0x7FFFFu) << 10);
+            uint32_t lrz_cb_cntl = (((lrz_lay.lrz_buffer_size) >> 8) & 0xFFFFFFu) << 8;
+            st = nmv2_pm4_emit_pkt4(stream, NMV2_REG_A8XX_GRAS_LRZ_BUFFER_BASE, lrz_base, 2u);
+            if (st != NMV2_OK) return st;
+            st = nmv2_pm4_emit_pkt4(stream, NMV2_REG_A6XX_GRAS_LRZ_FAST_CLEAR_BUFFER_BASE, lrz_fc, 2u);
+            if (st != NMV2_OK) return st;
+            st = nmv2_pm4_emit_reg(stream, NMV2_REG_A8XX_GRAS_LRZ_BUFFER_PITCH, lrz_pitch_reg);
+            if (st != NMV2_OK) return st;
+            st = nmv2_pm4_emit_reg(stream, NMV2_REG_A8XX_GRAS_LRZ_DEPTH_BUFFER_INFO, (uint32_t)hw_dfmt);
+            if (st != NMV2_OK) return st;
+            st = nmv2_pm4_emit_reg(stream, NMV2_REG_A8XX_GRAS_LRZ_CB_CNTL, lrz_cb_cntl);
+            if (st != NMV2_OK) return st;
+            st = nmv2_pm4_emit_reg(stream, NMV2_REG_A8XX_GRAS_LRZ_BUFFER_SLICE_PITCH, lrz_lay.lrz_slice_pitch);
+            if (st != NMV2_OK) return st;
+            st = nmv2_pm4_emit_reg(stream, NMV2_REG_A6XX_GRAS_LRZ_VIEW_INFO, 0u);
+            if (st != NMV2_OK) return st;
+            st = nmv2_pm4_emit_reg(stream, NMV2_REG_A8XX_GRAS_LRZ_DEPTH_CLEAR, f32_bits((float)desc->clear_depth));
+            if (st != NMV2_OK) return st;
+            st = nmv2_pm4_emit_reg(stream, NMV2_REG_A8XX_GRAS_LRZ_CNTL, 1u);
+            if (st != NMV2_OK) return st;
+            st = nmv2_pm4_emit_reg(stream, NMV2_REG_A7XX_GRAS_LRZ_CNTL2, (1u << 1) | (1u << 0));
+            if (st != NMV2_OK) return st;
+            st = emit_event7(stream, NMV2_EV_LRZ_CLEAR);
+            if (st != NMV2_OK) return st;
+            st = nmv2_pm4_emit_reg(stream, NMV2_REG_A6XX_RB_LRZ_CNTL, 1u);
+            if (st != NMV2_OK) return st;
+            stream->lrz_valid     = 1u;
+            stream->lrz_depth_fmt = (uint8_t)hw_dfmt;
+        } else {
+            st = nmv2_pm4_emit_reg(stream, NMV2_REG_A8XX_GRAS_LRZ_CNTL, 0u);
+            if (st != NMV2_OK) return st;
+            st = nmv2_pm4_emit_reg(stream, NMV2_REG_A7XX_GRAS_LRZ_CNTL2, 0u);
+            if (st != NMV2_OK) return st;
+            st = nmv2_pm4_emit_reg(stream, NMV2_REG_A8XX_GRAS_LRZ_DEPTH_BUFFER_INFO, 0u);
+            if (st != NMV2_OK) return st;
+            st = nmv2_pm4_emit_reg(stream, NMV2_REG_A6XX_RB_LRZ_CNTL, 0u);
+            if (st != NMV2_OK) return st;
+        }
+    }
+
     /* Stage C-C3 2b (AGX-RULING-StageC-C3-2b Q4): fb-fetch bindless set-4 base +
      * descriptor-cache invalidate at GMEM render-pass begin (Pass-invariant). */
     if (use_gmem && gphase == NMV2_GMEM_PHASE_PASS_ONLY) {
@@ -5112,8 +5178,35 @@ gmem_pass_sysmem_teardown:
             if (st != NMV2_OK) return st;
         }
         if (defer_end) {
+            if (stream->lrz_valid != 0u) {
+                st = emit_event7(stream, NMV2_EV_LRZ_CACHE_FLUSH);
+                if (st != NMV2_OK) return st;
+                st = emit_event7(stream, NMV2_EV_LRZ_CACHE_INVALIDATE);
+                if (st != NMV2_OK) return st;
+                st = nmv2_pm4_emit_reg(stream, NMV2_REG_A8XX_GRAS_LRZ_CNTL, 0u);
+                if (st != NMV2_OK) return st;
+                st = nmv2_pm4_emit_reg(stream, NMV2_REG_A7XX_GRAS_LRZ_CNTL2, 0u);
+                if (st != NMV2_OK) return st;
+                st = nmv2_pm4_emit_reg(stream, NMV2_REG_A6XX_RB_LRZ_CNTL, 0u);
+                if (st != NMV2_OK) return st;
+                stream->lrz_valid = 0u;
+            }
             return NMV2_OK;
         }
+    }
+
+    if (stream->lrz_valid != 0u) {
+        st = emit_event7(stream, NMV2_EV_LRZ_CACHE_FLUSH);
+        if (st != NMV2_OK) return st;
+        st = emit_event7(stream, NMV2_EV_LRZ_CACHE_INVALIDATE);
+        if (st != NMV2_OK) return st;
+        st = nmv2_pm4_emit_reg(stream, NMV2_REG_A8XX_GRAS_LRZ_CNTL, 0u);
+        if (st != NMV2_OK) return st;
+        st = nmv2_pm4_emit_reg(stream, NMV2_REG_A7XX_GRAS_LRZ_CNTL2, 0u);
+        if (st != NMV2_OK) return st;
+        st = nmv2_pm4_emit_reg(stream, NMV2_REG_A6XX_RB_LRZ_CNTL, 0u);
+        if (st != NMV2_OK) return st;
+        stream->lrz_valid = 0u;
     }
 
     st = emit_event7(stream, NMV2_EV_CACHE_CLEAN);
@@ -5822,12 +5915,99 @@ nmv2_status_t nmv2_pm4_emit_draw_with_cabi_state(nmv2_pm4_stream_t *stream, cons
     bool extra_late_z = (cabi && cabi->has_cabi_linkage && cabi->force_late_z != 0u);
     st = emit_draw_depth_stencil_state(stream, draw, extra_late_z);
     if (st != NMV2_OK) return st;
-    st = nmv2_pm4_emit_reg(stream, NMV2_REG_A8XX_GRAS_LRZ_CNTL, 0u);
-    if (st != NMV2_OK) return st;
-    st = nmv2_pm4_emit_reg(stream, NMV2_REG_A8XX_GRAS_LRZ_DEPTH_BUFFER_INFO, 0u);
-    if (st != NMV2_OK) return st;
-    st = nmv2_pm4_emit_reg(stream, NMV2_REG_A6XX_RB_LRZ_CNTL, 0u);
-    if (st != NMV2_OK) return st;
+    if (stream->lrz_valid != 0u) {
+        const nmv2_depth_stencil_desc_t *ds = &draw->depth_stencil;
+        const bool z_test  = (ds->depth_test_enable != 0u);
+        const bool z_write = (ds->depth_write_enable != 0u);
+        const bool late_z  = extra_late_z || (draw->fs && draw->fs->writes_pos);
+        bool any_blend = false;
+        for (uint32_t bi = 0u; bi < NMV2_MAX_COLOR_RTS; ++bi) {
+            if ((draw->color_blend_mask & (1u << bi)) != 0u && draw->color_blend[bi].blend_enable != 0u) {
+                any_blend = true;
+                break;
+            }
+        }
+        bool draw_use_lrz = z_test && !ds->stencil_test_enable && !late_z;
+        uint8_t want_dir = 0u;
+        bool lrz_w = false;
+        bool cmp_ok = false;
+        enum nmv2_adreno_compare_func hw_zfunc = map_compare_func(ds->depth_compare_func, &cmp_ok);
+        if (draw_use_lrz && cmp_ok) {
+            switch (ds->depth_compare_func) {
+            case NMV2_COMPARE_LESS:
+            case NMV2_COMPARE_LESS_EQUAL:
+                want_dir = 1u; /* LESS */
+                break;
+            case NMV2_COMPARE_GREATER:
+            case NMV2_COMPARE_GREATER_EQUAL:
+                want_dir = 2u; /* GREATER */
+                break;
+            case NMV2_COMPARE_EQUAL:
+                if (stream->lrz_dir != 0u) {
+                    want_dir = stream->lrz_dir;
+                } else {
+                    draw_use_lrz = false;
+                }
+                break;
+            default:
+                /* ALWAYS / NOT_EQUAL / NEVER: if writing depth, invalidate LRZ for rest of RP */
+                if (z_write) {
+                    stream->lrz_valid = 0u;
+                }
+                draw_use_lrz = false;
+                break;
+            }
+            if (draw_use_lrz && stream->lrz_dir != 0u && want_dir != stream->lrz_dir) {
+                /* Depth direction flipped mid-pass -> invalidate LRZ safely for rest of RP */
+                stream->lrz_valid = 0u;
+                draw_use_lrz = false;
+            }
+            if (draw_use_lrz) {
+                if (z_write && any_blend) {
+                    stream->lrz_write_disabled = 1u;
+                }
+                lrz_w = z_write && (stream->lrz_write_disabled == 0u) &&
+                        (ds->depth_compare_func != NMV2_COMPARE_EQUAL);
+                if (stream->lrz_dir == 0u && lrz_w) {
+                    stream->lrz_dir = want_dir;
+                }
+            }
+        } else if (z_write && (ds->stencil_test_enable || late_z)) {
+            stream->lrz_write_disabled = 1u;
+        }
+        if (draw_use_lrz && stream->lrz_valid != 0u) {
+            const uint32_t lrz_cntl =
+                1u /* ENABLE */ |
+                (lrz_w ? (1u << 1) : 0u) |
+                ((want_dir == 2u) ? (1u << 2) : 0u) |
+                (z_write ? (1u << 4) : 0u) |
+                (((uint32_t)hw_zfunc & 0x7u) << 11);
+            st = nmv2_pm4_emit_reg(stream, NMV2_REG_A8XX_GRAS_LRZ_CNTL, lrz_cntl);
+            if (st != NMV2_OK) return st;
+            st = nmv2_pm4_emit_reg(stream, NMV2_REG_A7XX_GRAS_LRZ_CNTL2, (1u << 1) | (1u << 0));
+            if (st != NMV2_OK) return st;
+            st = nmv2_pm4_emit_reg(stream, NMV2_REG_A8XX_GRAS_LRZ_DEPTH_BUFFER_INFO, (uint32_t)stream->lrz_depth_fmt);
+            if (st != NMV2_OK) return st;
+            st = nmv2_pm4_emit_reg(stream, NMV2_REG_A6XX_RB_LRZ_CNTL, 1u);
+            if (st != NMV2_OK) return st;
+        } else {
+            st = nmv2_pm4_emit_reg(stream, NMV2_REG_A8XX_GRAS_LRZ_CNTL, 0u);
+            if (st != NMV2_OK) return st;
+            st = nmv2_pm4_emit_reg(stream, NMV2_REG_A7XX_GRAS_LRZ_CNTL2, 0u);
+            if (st != NMV2_OK) return st;
+            st = nmv2_pm4_emit_reg(stream, NMV2_REG_A8XX_GRAS_LRZ_DEPTH_BUFFER_INFO, 0u);
+            if (st != NMV2_OK) return st;
+            st = nmv2_pm4_emit_reg(stream, NMV2_REG_A6XX_RB_LRZ_CNTL, 0u);
+            if (st != NMV2_OK) return st;
+        }
+    } else {
+        st = nmv2_pm4_emit_reg(stream, NMV2_REG_A8XX_GRAS_LRZ_CNTL, 0u);
+        if (st != NMV2_OK) return st;
+        st = nmv2_pm4_emit_reg(stream, NMV2_REG_A8XX_GRAS_LRZ_DEPTH_BUFFER_INFO, 0u);
+        if (st != NMV2_OK) return st;
+        st = nmv2_pm4_emit_reg(stream, NMV2_REG_A6XX_RB_LRZ_CNTL, 0u);
+        if (st != NMV2_OK) return st;
+    }
     st = nmv2_pm4_emit_reg(stream, NMV2_REG_A6XX_RB_VRS_CONFIG, 0u);
     if (st != NMV2_OK) return st;
     st = nmv2_pm4_emit_reg(stream, NMV2_REG_A7XX_SP_VRS_CONFIG, 0u);
