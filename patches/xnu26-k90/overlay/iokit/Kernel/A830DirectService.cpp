@@ -79,6 +79,7 @@ void     annibale_gpu_speed(uint32_t *mhz, uint32_t *changes);
 bool     annibale_gpu_speed_needs_work(void);
 uint32_t annibale_gpu_speed_prepare(void);
 void     annibale_gpu_speed_tick_now(void);
+void     annibale_gpu_speed_idle(void);
 uint32_t annibale_gpu_irqs(void);
 void     annibale_gpu_pause(uint32_t seen, uint32_t poll_us, uint32_t longest_us);
 void     AnnibaleGPULock(void);
@@ -297,7 +298,8 @@ static uint32_t                                   gDoorbellEvent = 0u;
 static uint32_t                                   gDoorbellPending = 0u;
 static uint32_t                                   gFeederStarted = 0u;
 static uint64_t                                   gAdaptivePollNs = 5000000ULL; // 5 ms active zero-syscall window (tuned on K90 silicon: 100% 0-syscall, P99 < 50 us)
-static uint32_t                                   gBootCapMask = 0u;
+static uint32_t                                   gBootCapMask =
+    A830_CAP_LLCC_OUTER_WB | A830_CAP_SPLIT_TTBR1 | A830_CAP_UBWC5_SCANOUT;
 static uint64_t                                   gUbwc5CpuFallbackUntilNs = 0ULL;
 
 static inline uint32_t a830CurrentScanoutFlags(uint64_t curNs) {
@@ -643,6 +645,8 @@ static void a830_feeder_thread(void *, wait_result_t) {
     uint32_t freqCache = 0u;
     uint64_t lastFreqReadNs = 0ULL;
     uint64_t lastSpeedTickNs = 0ULL;
+    uint64_t lastIdleTickNs = 0ULL;
+    bool gpuIdleEntered = false;
     uint32_t pendingDcvsFence = 0u;
     uint64_t dcvsDrainStartNs = 0ULL;
     uint64_t aoCache = 0ULL;
@@ -692,6 +696,19 @@ static void a830_feeder_thread(void *, wait_result_t) {
             //      once at gesture start), hold new submissions until the SINGLE in-flight
             //      frame finishes (up to 18 ms cap, > 7-9 ms AppLib frame time) and immediately
             //      apply the HFI 30 jump to 1100 MHz!
+            // Single-owner wake from idle downclock / bus rest / RSCC sleep BEFORE submitting any IB:
+            // eliminates the AB-BA race where a submission fired onto a resting bus (row 0 / CN0) or
+            // concurrent adreno8_unit_sleep() caused EOP timestamps to stall without HFI fatal.
+            if (gpuIdleEntered && anyFeederWorkPending() && !anyFeederInflight()) {
+                AnnibaleGPULock();
+                annibale_gpu_speed_tick_now();
+                uint32_t changes = 0u;
+                annibale_gpu_speed(&freqCache, &changes);
+                AnnibaleGPUUnlock();
+                lastFreqReadNs = curNs;
+                lastSpeedTickNs = curNs;
+                gpuIdleEntered = false;
+            }
             const bool recentActivity = (curNs >= lastActivityNs && (curNs - lastActivityNs) < 250000000ULL);
             if (pendingDcvsFence != 0u) {
                 const bool drained = !anyFeederInflight() && annibale_gpu_done_fast(pendingDcvsFence);
@@ -807,6 +824,21 @@ static void a830_feeder_thread(void *, wait_result_t) {
                 continue;
             }
             sleeping = true;
+        }
+
+        // Single-owner idle downclock / bus rest / RSCC sleep on a830_feeder_thread:
+        // runs ONLY when zero submissions are pending or in-flight (zero race with ring_doorbell!).
+        if ((curNs - lastIdleTickNs) >= 100000000ULL && !anyFeederInflight() &&
+            !anyFeederWorkPending() && annibale_gpu_accepting()) {
+            if (AnnibaleGPUTryLock()) {
+                annibale_gpu_speed_idle();
+                uint32_t changes = 0u;
+                annibale_gpu_speed(&freqCache, &changes);
+                AnnibaleGPUUnlock();
+                lastFreqReadNs = curNs;
+                lastIdleTickNs = curNs;
+                gpuIdleEntered = true;
+            }
         }
 
         uint64_t deadline = 0ULL;
@@ -2214,13 +2246,7 @@ extern "C" bool a830_dpu_try_flip_ubwc5(uint32_t iosurface_id,
 }
 
 extern "C" uint32_t a830_ubwc5_scanout_backing_bytes(uint32_t width, uint32_t height, uint32_t format) {
-    static int32_t sUbwc5BootArg = -1;
-    if (sUbwc5BootArg < 0) {
-        uint32_t argVal = 1u; // Default ON unless explicitly disabled with a830_ubwc5=0
-        (void)PE_parse_boot_argn("a830_ubwc5", &argVal, sizeof(argVal));
-        sUbwc5BootArg = (argVal != 0u) ? 1 : 0;
-    }
-    if (sUbwc5BootArg == 0 || width < 64u || height < 64u) {
+    if ((gBootCapMask & A830_CAP_UBWC5_SCANOUT) == 0u || width < 64u || height < 64u) {
         return 0u;
     }
     a830::pm4::Ubwc5Format fmt;

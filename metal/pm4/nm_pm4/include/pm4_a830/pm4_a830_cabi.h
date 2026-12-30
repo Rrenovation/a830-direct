@@ -204,64 +204,6 @@ uint32_t nm_pm4_a830_profile_take(NmPm4PassProfileEntry *out_entries, uint32_t m
                                   uint32_t *out_total_slots, uint32_t *out_batch_start_slot,
                                   uint32_t *out_batch_end_slot);
 
-/* Drop-in C ABI aliases expected by rust/native-metal-v2-ffi and NativeAdrenoMetalV2.mm */
-NmEmitStatus nm_pm4_a740_emit_batch(const uint8_t *batch_bytes, size_t batch_len,
-                                    uint64_t expected_as_generation,
-                                    const NmPm4EmitConfig *config,
-                                    NmPm4SegmentedResult *out_result);
-NmEmitStatus nm_pm4_a740_emit_batch_inprocess(const uint8_t *batch_bytes, size_t batch_len,
-                                              uint64_t expected_as_generation,
-                                              const NmPm4EmitConfig *config,
-                                              NmPm4SegmentedResult *out_result);
-NmEmitStatus nm_pm4_a740_emit_batch_inprocess_borrowed(const uint8_t *batch_bytes, size_t batch_len,
-                                                       uint64_t expected_as_generation,
-                                                       const NmPm4EmitConfig *config,
-                                                       NmPm4SegmentedResult *out_result);
-NmEmitStatus nm_pm4_a740_emit_batch_with_oq(const uint8_t *batch_bytes, size_t batch_len,
-                                            uint64_t expected_as_generation,
-                                            const NmPm4EmitConfig *config,
-                                            const NmPm4OqConfig *oq_config,
-                                            NmPm4SegmentedResult *out_result);
-NmEmitStatus nm_pm4_a740_emit_batch_inprocess_with_oq(
-    const uint8_t *batch_bytes, size_t batch_len, uint64_t expected_as_generation,
-    const NmPm4EmitConfig *config, const NmPm4OqConfig *oq_config,
-    NmPm4SegmentedResult *out_result);
-NmEmitStatus nm_pm4_a740_emit_batch_inprocess_borrowed_with_oq(
-    const uint8_t *batch_bytes, size_t batch_len, uint64_t expected_as_generation,
-    const NmPm4EmitConfig *config, const NmPm4OqConfig *oq_config,
-    NmPm4SegmentedResult *out_result);
-void nm_pm4_a740_release_borrowed(void);
-const char *nm_pm4_a740_last_error_detail(void);
-void nm_pm4_a740_result_free(NmPm4SegmentedResult *result);
-int nm_pm4_a740_take_last_failure(char *site_out, size_t site_cap,
-                                  uint32_t *cmd_index_out, uint32_t *opcode_out);
-NmEmitStatus nm_pm4_a740_write_rd(const NmPm4SegmentedResult *result, uint64_t base_ib_va,
-                                  const char *out_path);
-NmEmitStatus nm_pm4_a740_compile_pso_draw_state(
-    const NmRenderPipelinePayload *pl,
-    const NmRenderPipelineMrtExtPayload *mrt_ext,
-    const NmRenderPipelineLinkageExtPayload *link_ext,
-    const NmRenderPipelineExt2Payload *ext2,
-    uint32_t *out_words, uint32_t out_capacity_words, uint32_t *out_word_count);
-NmEmitStatus nm_pm4_a740_compile_pso_draw_state_binning(
-    const NmRenderPipelinePayload *pl,
-    const NmRenderPipelineMrtExtPayload *mrt_ext,
-    const NmRenderPipelineLinkageExtPayload *link_ext,
-    const NmRenderPipelineExt2Payload *ext2,
-    uint32_t *out_words, uint32_t out_capacity_words, uint32_t *out_word_count);
-void nm_pm4_a740_get_fb_guard_stats(NmPm4FbGuardStats *out_stats);
-void nm_pm4_a740_get_pass_emit_stats(NmPm4PassEmitStats *out_stats);
-void nm_pm4_a740_get_flex_stats(NmPm4FlexStats *out_stats);
-uint64_t nm_pm4_a740_get_msaa_gmem_emitted(void);
-void nm_pm4_a740_reset_pass_emit_stats(void);
-void nm_pm4_a740_set_a740_gmem_clear_ubwc_override(int state);
-void nm_pm4_a740_set_a740_3d_sysmem_1x_override(int state);
-void nm_pm4_a740_set_a740_prefer_sysmem_1x_override(int state);
-void nm_pm4_a740_profile_arm(uint64_t ts_bo_va, uint32_t max_slots);
-uint32_t nm_pm4_a740_profile_take(NmPm4PassProfileEntry *out_entries, uint32_t max_entries,
-                                  uint32_t *out_total_slots, uint32_t *out_batch_start_slot,
-                                  uint32_t *out_batch_end_slot);
-
 #ifdef __cplusplus
 }
 #endif

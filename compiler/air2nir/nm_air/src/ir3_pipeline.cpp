@@ -18,14 +18,6 @@ extern "C" {
 #include "compiler/nir/nir_control_flow.h"
 #include "util/half_float.h"
 #include "util/hash_table.h"
-/* Weak fallbacks for optional out-of-tree Mesa ir3 tuning hooks so NativeMetal
- * compiles and links cleanly against stock pinned Mesa as well as patched trees.
- * Return type of ir3_nir_cap_icache_loop_unroll matches Mesa ir3_nir.h (`bool`). */
-__attribute__((weak)) void ir3_sched_set_tight_sy_cap(int cap) { (void)cap; }
-__attribute__((weak)) bool ir3_nir_cap_icache_loop_unroll(nir_shader *nir) {
-    (void)nir;
-    return false;
-}
 }
 #endif
 
@@ -1080,24 +1072,6 @@ void lower_gen8_nir_errata(nir_shader *nir) {
     }
 }
 
-// Detect Adreno cat1 relative GPR mov (`mov-relgpr`: `r<a0.x+k>` src or DST_REL dst) in
-// encoded 64-bit IR3 machine code (exact bit layout from Mesa ir3-cat1.xml:125-400).
-bool ir3_bin_uses_relgpr_a0(const uint32_t *bin, uint32_t sizedwords) {
-    if (!bin || sizedwords < 2u) return false;
-    const uint32_t n_insns = sizedwords / 2u;
-    for (uint32_t i = 0u; i < n_insns; ++i) {
-        const uint64_t w = static_cast<uint64_t>(bin[i * 2u]) |
-                           (static_cast<uint64_t>(bin[i * 2u + 1u]) << 32u);
-        if (((w >> 61u) & 7u) != 1u) continue; // cat1 only
-        if (((w >> 57u) & 3u) != 0u) continue; // mov/cov/mova only
-        // mov-relgpr: bits[54:53]==00, bit 11==1, bit 10==0, bits[31:12]==0
-        if (((w >> 53u) & 3u) == 0u && ((w >> 10u) & 0x3FFFFFu) == 2u) return true;
-        // DST_REL (bit 49): relative dest r<a0.x+k>
-        if (((w >> 49u) & 1u) != 0u) return true;
-    }
-    return false;
-}
-
 static nir_alu_type infer_ssa_base_type(nir_def *v, nir_def *consumer_def, int depth = 0) {
     nir_instr *pi = v ? nir_def_instr(v) : nullptr;
     if (pi && depth < 3) {
@@ -1851,12 +1825,10 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
                                         uint32_t chip_id,
                                         const AirModule &mod,
                                         const AirEntryPointMeta &entry,
-                                        const LoweringOptions &opts,
-                                        void *mesa_ir3_safe_compiler) {
+                                        const LoweringOptions &opts) {
     LoweringResult res;
 #ifndef NM_AIR_HAS_MESA
     (void)mesa_ir3_compiler;
-    (void)mesa_ir3_safe_compiler;
     (void)chip_id;
     (void)mod;
     (void)entry;
@@ -1866,7 +1838,6 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
     return res;
 #else
     auto *compiler = static_cast<struct ir3_compiler *>(mesa_ir3_compiler);
-    auto *safe_compiler = static_cast<struct ir3_compiler *>(mesa_ir3_safe_compiler);
     if (!compiler) {
         res.status = NM_AIR_ERR_BACKEND_UNAVAILABLE;
         res.error_detail = "null Mesa ir3_compiler handle";
@@ -2054,44 +2025,17 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
         res.nir_text = nir_to_string(nir);
     }
 
+    // Adreno 830v2 (Gen8): always single wavesize (wave64) so wave128 never corrupts
+    // subgroup reductions or register spills.
     struct ir3_shader_options sh_opts{};
-    if (compiler->gen >= 8 || !compiler->info->props.supports_double_threadsize ||
-        (entry.stage == AirStage::Fragment && res.meta.uses_subgroups)) {
-        // Force single wavesize (64) on Gen8 / supports_double_threadsize=false (and FS subgroups)
-        // so wave128 never corrupts subgroup reductions or spills.
-        sh_opts.api_wavesize = IR3_SINGLE_ONLY;
-        sh_opts.real_wavesize = IR3_SINGLE_ONLY;
-    } else {
-        sh_opts.api_wavesize = IR3_SINGLE_OR_DOUBLE;
-        sh_opts.real_wavesize = IR3_SINGLE_OR_DOUBLE;
-    }
-
-    static const bool s_single_on_spill = []() {
-        const char *e = std::getenv("NM_AIR_CS_SINGLE_ON_SPILL");
-        return !e || !e[0] || e[0] != '0';
-    }();
-    static const bool s_log_fs_spill = []() {
-        const char *e = std::getenv("NATIVE_METAL_LOG_FS_SPILL");
-        return e && e[0] && e[0] != '0';
-    }();
-    const bool eligible_single_on_spill =
-        s_single_on_spill &&
-        (entry.stage == AirStage::Compute || entry.stage == AirStage::Fragment) &&
-        sh_opts.real_wavesize == IR3_SINGLE_OR_DOUBLE;
-    nir_shader *spill_retry_nir =
-        eligible_single_on_spill ? nir_shader_clone(nullptr, nir) : nullptr;
-    nir_shader *safe_delay_nir =
-        (safe_compiler && safe_compiler != compiler && nir_uses_fp16)
-            ? nir_shader_clone(nullptr, nir)
-            : nullptr;
+    sh_opts.api_wavesize = IR3_SINGLE_ONLY;
+    sh_opts.real_wavesize = IR3_SINGLE_ONLY;
 
     // ir3_shader_from_nir takes ownership of `nir`!
     fixup_mismatched_phi_and_bcsel_bitsizes(nir);
     struct ir3_shader *shader = ir3_shader_from_nir(compiler, nir, &sh_opts);
     if (!shader) {
         ralloc_free(nir);
-        if (spill_retry_nir) ralloc_free(spill_retry_nir);
-        if (safe_delay_nir) ralloc_free(safe_delay_nir);
         res.status = NM_AIR_ERR_IR3_COMPILE_FAILED;
         res.error_detail = "ir3_shader_from_nir returned null";
         return res;
@@ -2103,92 +2047,30 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
         ir3_shader_get_variant(shader, &key, false, opts.capture_disasm, nullptr, nullptr);
     if (!v || !v->bin || v->info.size == 0 || v->info.sizedwords == 0) {
         ir3_shader_destroy(shader);
-        if (spill_retry_nir) ralloc_free(spill_retry_nir);
-        if (safe_delay_nir) ralloc_free(safe_delay_nir);
         res.status = NM_AIR_ERR_IR3_COMPILE_FAILED;
-        res.error_detail = "ir3_shader_get_variant failed to emit Adreno 740 IR3 binary";
+        res.error_detail = "ir3_shader_get_variant failed to emit Adreno 830 IR3 binary";
         return res;
     }
 
-    struct ir3_shader_options final_sh_opts = sh_opts;
-    if (spill_retry_nir) {
-        if (v->info.double_threadsize && v->pvtmem_size > 0u) {
-            struct ir3_shader_options single_opts = sh_opts;
-            single_opts.api_wavesize = IR3_SINGLE_ONLY;
-            single_opts.real_wavesize = IR3_SINGLE_ONLY;
-            struct ir3_shader *s2 = ir3_shader_from_nir(compiler, spill_retry_nir, &single_opts);
-            spill_retry_nir = nullptr;
-            if (s2) {
-                finalize_and_fixup_ir3_shader(s2);
-                struct ir3_shader_variant *v2 =
-                    ir3_shader_get_variant(s2, &key, false, opts.capture_disasm, nullptr, nullptr);
-                if (v2 && v2->bin && v2->info.size > 0 && v2->info.sizedwords > 0 &&
-                    v2->pvtmem_size < v->pvtmem_size) {
-                    if (s_log_fs_spill && entry.stage == AirStage::Fragment) {
-                        std::fprintf(stderr,
-                                     "[NM-AIR] FS-SINGLE-ON-SPILL fn=%s pvt=%u->%u regs=%d->%d instr=%u->%u\n",
-                                     entry.func_name.c_str(), v->pvtmem_size, v2->pvtmem_size,
-                                     v->info.max_reg + 1, v2->info.max_reg + 1,
-                                     v->info.sizedwords / 2u, v2->info.sizedwords / 2u);
-                    }
-                    ir3_shader_destroy(shader);
-                    shader = s2;
-                    v = v2;
-                    final_sh_opts = single_opts;
-                } else {
-                    ir3_shader_destroy(s2);
-                }
-            }
-        } else {
-            ralloc_free(spill_retry_nir);
-            spill_retry_nir = nullptr;
+    if (v->constlen > 511u) {
+        struct ir3_shader_key safe_key = key;
+        safe_key.safe_constlen = true;
+        struct ir3_shader_variant *v_cl =
+            ir3_shader_get_variant(shader, &safe_key, false, opts.capture_disasm, nullptr, nullptr);
+        if (v_cl && v_cl->bin && v_cl->info.size > 0 && v_cl->info.sizedwords > 0) {
+            v = v_cl;
         }
     }
-
-    if (safe_delay_nir) {
-        if ((v->info.max_half_reg >= 0 || nir_uses_fp16) &&
-            ir3_bin_uses_relgpr_a0(v->bin, v->info.sizedwords)) {
-            struct ir3_shader *s_safe = ir3_shader_from_nir(safe_compiler, safe_delay_nir, &final_sh_opts);
-            safe_delay_nir = nullptr;
-            if (s_safe) {
-                finalize_and_fixup_ir3_shader(s_safe);
-                struct ir3_shader_variant *v_safe =
-                    ir3_shader_get_variant(s_safe, &key, false, opts.capture_disasm, nullptr, nullptr);
-                if (v_safe && v_safe->bin && v_safe->info.size > 0 && v_safe->info.sizedwords > 0) {
-                    ir3_shader_destroy(shader);
-                    shader = s_safe;
-                    v = v_safe;
-                } else {
-                    ir3_shader_destroy(s_safe);
-                }
-            }
-        } else {
-            ralloc_free(safe_delay_nir);
-            safe_delay_nir = nullptr;
-        }
-    }
-
-    if (compiler->gen >= 8) {
-        if (v->constlen > 511u) {
-            struct ir3_shader_key safe_key = key;
-            safe_key.safe_constlen = true;
-            struct ir3_shader_variant *v_cl =
-                ir3_shader_get_variant(shader, &safe_key, false, opts.capture_disasm, nullptr, nullptr);
-            if (v_cl && v_cl->bin && v_cl->info.size > 0 && v_cl->info.sizedwords > 0) {
-                v = v_cl;
-            }
-        }
-        if (v->info.double_threadsize || v->shared_size > 32768u || v->constlen > 511u) {
-            const int dts = v->info.double_threadsize ? 1 : 0;
-            const unsigned sh = v->shared_size;
-            const unsigned cl = v->constlen;
-            ir3_shader_destroy(shader);
-            res.status = NM_AIR_ERR_IR3_COMPILE_FAILED;
-            res.error_detail = "Adreno 830 variant violated Gen8 guard (dts=" +
-                               std::to_string(dts) + " shared=" + std::to_string(sh) +
-                               " constlen=" + std::to_string(cl) + ")";
-            return res;
-        }
+    if (v->info.double_threadsize || v->shared_size > 32768u || v->constlen > 511u) {
+        const int dts = v->info.double_threadsize ? 1 : 0;
+        const unsigned sh = v->shared_size;
+        const unsigned cl = v->constlen;
+        ir3_shader_destroy(shader);
+        res.status = NM_AIR_ERR_IR3_COMPILE_FAILED;
+        res.error_detail = "Adreno 830 variant violated Gen8 guard (dts=" +
+                           std::to_string(dts) + " shared=" + std::to_string(sh) +
+                           " constlen=" + std::to_string(cl) + ")";
+        return res;
     }
 
     /* fix12 Q4: removed stale compile-time [nmv2-ir3-err] PVT_MEM_BASE=0 warning banner

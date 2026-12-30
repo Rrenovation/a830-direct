@@ -13,6 +13,7 @@
 4. **宿主优先、先测后合**：所有内核数据结构、页表、调度器与 PM4 编码器必须保持**零 IOKit 依赖**以便在 Linux 宿主编译；每次改动后必须执行 `./scripts/run-host-tests.sh` 且在 `-Wall -Wextra -Werror -fsanitize=address,undefined` 下零警告全通过。
 5. **只读参考隔离**：`/root/K90/refs/` 仅作只读硬件规格与代码对照，严禁直接修改参考仓；`/root/K90/work/` 属于独立刷机/Root 会话，禁止触碰。
 6. **复用成熟典范、手工实现组件必须先询问**：在准备从零手工实现任何新组件、解析器、编译器 lowering pass 或运行时中间层之前，**必须先检查**上游及本地成熟参考项目（如 `/root/K90/refs/Snapdragon-Hackintosh`、`/root/K90/refs/hackios-xnu-kernel-redmi-k90-annibale`、Mesa `freedreno`/`ir3`/`turnip` 或系统框架）是否已有验证过的现成实现并优先复用；**任何需要手工新造组件的情况，必须先向用户说明并征得确认后才能动工**。
+7. **源头治理、禁止过度兜底**：发现异常消息、竞态或布局不匹配时，优先从**产生源头**一次性根治（例如关掉无人消费的 GMU trace timer、单线程收口电源状态机、放开 `importUserptr` 消除双拷贝镜像），严禁在热路径或协议分发链上叠加额外判断、静默空桩或冗余回退层；同时在清理既有兜底前，必须先核对源码与真机日志，避免误删真实硬件边界保护（如 64B 线性对齐、CPU 防误读 UBWC 压缩块、Mesa RA bug 规避、64Mi spill-matrix 防 OOM）。
 
 ## 常驻协作助手分工（强制委托，解放主会话上下文）
 

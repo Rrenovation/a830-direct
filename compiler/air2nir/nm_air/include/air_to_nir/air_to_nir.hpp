@@ -208,13 +208,12 @@ inline bool ir3_spill_matrix_exceeds_budget(uint64_t num_blocks,
     return num_defs > (limit / num_blocks);
 }
 
-// Compiles a parsed AirModule entry function all the way through Mesa NIR -> A740 IR3.
+// Compiles a parsed AirModule entry function all the way through Mesa NIR -> A830 Gen8 IR3.
 // When NM_AIR_HAS_MESA is not defined, returns NM_AIR_ERR_BACKEND_UNAVAILABLE honestly.
 LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
                                         uint32_t chip_id,
                                         const AirModule &mod,
                                         const AirEntryPointMeta &entry,
-                                        const LoweringOptions &opts,
-                                        void *mesa_ir3_safe_compiler = nullptr);
+                                        const LoweringOptions &opts);
 
 } // namespace nm::air

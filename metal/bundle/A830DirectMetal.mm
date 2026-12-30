@@ -297,8 +297,6 @@ bool a830ImportUserptrBo(io_connect_t conn,
     auto &io = a830::iokit::api();
     if (!io.loaded() || !conn || ctxHandle == 0u || !userPtr || length == 0ULL) return false;
     const uintptr_t addr = reinterpret_cast<uintptr_t>(userPtr);
-    // Require 64-byte alignment so linear MTLTextures over this buffer meet Adreno TPL1 alignment.
-    if ((addr & 63u) != 0u) return false;
     const uint64_t pageBase = static_cast<uint64_t>(addr) & ~4095ULL;
     const uint64_t viewOff  = static_cast<uint64_t>(addr) - pageBase;
     if (length > UINT64_MAX - viewOff - 4095ULL) return false;
@@ -485,11 +483,8 @@ static inline uint8_t mtlSwizzleToNm(MTLTextureSwizzle s) {
     NSUInteger                    _heapOffset;
     NSUInteger                    _heapSize;
     int                           _responsibleProcess;
-    void                         *_callerBytes;
     void                         *_userptrDeallocPtr;
     void                        (^_callerDeallocator)(void *, NSUInteger);
-    std::atomic<uint32_t>         _pendingGpuWrites;
-    os_unfair_lock                _mirrorSyncLock;
 }
 - (instancetype)initWithDevice:(A830DirectMetalDevice *)dev
                           conn:(io_connect_t)conn
@@ -514,8 +509,6 @@ static inline uint8_t mtlSwizzleToNm(MTLTextureSwizzle s) {
                      ctxHandle:(uint32_t)ctxHandle
                      iosurface:(IOSurfaceRef)surface;
 - (uint64_t)a830Iova;
-- (void)a830SyncFromCaller;
-- (void)a830SyncToCaller;
 @end
 
 @interface A830ShadowBacking : NSObject {
@@ -958,11 +951,11 @@ struct A830PendingEventSignal {
     uint8_t                        _scratchSliceMask;
     uint8_t                        _ibSliceMask;
     NSMutableArray<A830DirectMetalTexture *> *_shadowWriteTextures;
-    NSMutableArray<A830DirectMetalBuffer *>  *_mirrorReadBuffers;
-    NSMutableArray<A830DirectMetalBuffer *>  *_mirrorWriteBuffers;
     NSUInteger                     _protectionOptions;
     BOOL                           _retainedReferences;
-    std::vector<uint64_t>          _dirtyRtIovas;
+    uint64_t                       _dirtyRtIovas[16];
+    uint32_t                       _dirtyRtCount;
+    bool                           _dirtyRtOverflow;
     bool                           _dirtyRtHasDepth;
     // Per-CB zero-ObjC resource retention filter + deferred EpochReclaimPool vector
     std::vector<const void *>      _retainedPtrs;
@@ -986,8 +979,6 @@ struct A830PendingEventSignal {
 - (void)noteWriteIOSurface:(IOSurfaceRef)surf isScanoutUbwc5:(BOOL)isScanout isUbwc5Now:(BOOL)isUbwc5Now;
 - (void)noteReadIOSurface:(IOSurfaceRef)surf;
 - (void)noteShadowWriteTexture:(A830DirectMetalTexture *)tex;
-- (void)noteMirroredRead:(id)res;
-- (void)noteMirroredWrite:(id)res;
 - (void)markDirtyRtIova:(uint64_t)iova isDepth:(BOOL)isDepth;
 - (BOOL)isDirtyRtIova:(uint64_t)iova;
 - (void)clearDirtyRts;
@@ -1592,8 +1583,6 @@ static void a830EmitPm4BatchToCommandBuffer(const a830::pm4::A830Pm4BatchBuilder
     _ctxHandle = ctxHandle;
     _length    = length;
     _options   = options;
-    _pendingGpuWrites.store(0u, std::memory_order_relaxed);
-    _mirrorSyncLock = OS_UNFAIR_LOCK_INIT;
     const uint32_t boFlags = A830_BO_CPU_MAP;
     const BOOL ok = dev
         ? [dev a830AcquirePooledBo:(length ? length : 4096ULL) flags:boFlags conn:conn ctxHandle:ctxHandle zeroInit:zeroInit outBo:&_bo]
@@ -1639,12 +1628,9 @@ static void a830EmitPm4BatchToCommandBuffer(const a830::pm4::A830Pm4BatchBuilder
     _ctxHandle = ctxHandle;
     _length    = length;
     _options   = options;
-    _pendingGpuWrites.store(0u, std::memory_order_relaxed);
-    _mirrorSyncLock = OS_UNFAIR_LOCK_INIT;
     if (!a830ImportUserptrBo(conn, ctxHandle, pointer, static_cast<uint64_t>(length), 0u, _bo)) {
         return nil;
     }
-    _callerBytes = nullptr; // True zero-copy: never mirror/memcpy
     _userptrDeallocPtr = pointer;
     if (deallocator) _callerDeallocator = [deallocator copy];
     if (dev) dev->_allocatedBytes.fetch_add(_bo.sizeBytes, std::memory_order_relaxed);
@@ -1654,9 +1640,8 @@ static void a830EmitPm4BatchToCommandBuffer(const a830::pm4::A830Pm4BatchBuilder
 - (void)dealloc {
     A830DirectMetalDevice *dev = _device;
     void (^deallocBlock)(void *, NSUInteger) = _callerDeallocator;
-    void *deallocPtr = _userptrDeallocPtr ? _userptrDeallocPtr : _callerBytes;
+    void *deallocPtr = _userptrDeallocPtr;
     _callerDeallocator = nil;
-    _callerBytes = nullptr;
     _userptrDeallocPtr = nullptr;
 
     if (_heap && _heapSize) {
@@ -1682,7 +1667,7 @@ static void a830EmitPm4BatchToCommandBuffer(const a830::pm4::A830Pm4BatchBuilder
 }
 
 - (uint64_t)a830Iova        { return _bo.iova; }
-- (void *)contents          { return _callerBytes ? _callerBytes : (_bo.cpuPtr ? _bo.cpuPtr : (_iosurface ? IOSurfaceGetBaseAddress(_iosurface) : nullptr)); }
+- (void *)contents          { return _bo.cpuPtr ? _bo.cpuPtr : (_iosurface ? IOSurfaceGetBaseAddress(_iosurface) : nullptr); }
 - (NSUInteger)length        { return _length; }
 - (uint64_t)gpuAddress      { return _bo.iova; }
 - (NSUInteger)allocatedSize { return static_cast<NSUInteger>(_bo.sizeBytes); }
@@ -1694,32 +1679,8 @@ static void a830EmitPm4BatchToCommandBuffer(const a830::pm4::A830Pm4BatchBuilder
 - (MTLHazardTrackingMode)hazardTrackingMode { return MTLHazardTrackingModeTracked; }
 - (MTLPurgeableState)setPurgeableState:(MTLPurgeableState)state { (void)state; return MTLPurgeableStateNonVolatile; }
 - (void)didModifyRange:(NSRange)range {
-    if (_callerBytes && _bo.cpuPtr && range.location < _length && range.length > 0) {
-        const NSUInteger clamped = std::min<NSUInteger>(range.length, _length - range.location);
-        std::memcpy(reinterpret_cast<uint8_t *>(_bo.cpuPtr) + range.location,
-                    reinterpret_cast<const uint8_t *>(_callerBytes) + range.location,
-                    clamped);
-    }
+    (void)range;
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
-}
-- (void)a830SyncFromCaller {
-    if (!_callerBytes || !_bo.cpuPtr || _length == 0) return;
-    os_unfair_lock_lock(&_mirrorSyncLock);
-    if (_pendingGpuWrites.load(std::memory_order_acquire) == 0u && _callerBytes && _bo.cpuPtr) {
-        std::memcpy(_bo.cpuPtr, _callerBytes, _length);
-        __atomic_thread_fence(__ATOMIC_SEQ_CST);
-    }
-    os_unfair_lock_unlock(&_mirrorSyncLock);
-}
-- (void)a830SyncToCaller {
-    if (!_callerBytes || !_bo.cpuPtr || _length == 0) return;
-    os_unfair_lock_lock(&_mirrorSyncLock);
-    if (_callerBytes && _bo.cpuPtr) {
-        __atomic_thread_fence(__ATOMIC_SEQ_CST);
-        std::memcpy(_callerBytes, _bo.cpuPtr, _length);
-        __atomic_thread_fence(__ATOMIC_SEQ_CST);
-    }
-    os_unfair_lock_unlock(&_mirrorSyncLock);
 }
 - (void)addDebugMarker:(NSString *)marker range:(NSRange)range { (void)marker; (void)range; }
 - (void)removeAllDebugMarkers {}
@@ -2265,10 +2226,10 @@ static bool a830FormatBlock(MTLPixelFormat format, uint32_t *outW, uint32_t *out
     _bo.sizeBytes     = (buffer->_bo.sizeBytes > offset) ? (buffer->_bo.sizeBytes - offset) : 0ULL;
     _bo.cpuPtr        = buffer->_bo.cpuPtr ? (reinterpret_cast<uint8_t *>(buffer->_bo.cpuPtr) + offset) : nullptr;
     if (std::getenv("A830_DEBUG_QC") != nullptr) {
-        fprintf(stderr, "[A830Dbg] texFromBuf: %lux%lu fmt=%lu off=%lu bpr=%lu bufLen=%lu iova=0x%llx caller=%p\n",
+        fprintf(stderr, "[A830Dbg] texFromBuf: %lux%lu fmt=%lu off=%lu bpr=%lu bufLen=%lu iova=0x%llx\n",
                 (unsigned long)_width, (unsigned long)_height, (unsigned long)_pixelFormat,
                 (unsigned long)offset, (unsigned long)_bytesPerRow, (unsigned long)buffer->_length,
-                (unsigned long long)_bo.iova, buffer->_callerBytes);
+                (unsigned long long)_bo.iova);
     }
     [self a830BakeTextureDescriptor];
     return self;
@@ -2899,20 +2860,13 @@ static bool a830FormatBlock(MTLPixelFormat format, uint32_t *outW, uint32_t *out
     const NSUInteger srcImgStride = bytesPerImage ? bytesPerImage : (srcRowStride * blkRows);
     const NSUInteger lvlH = (_height >> level) ? (_height >> level) : 1;
     const NSUInteger dstImgStride = static_cast<NSUInteger>(pitch) * ((lvlH + bh - 1u) / bh);
-    uint8_t *callerLvlBase = (_parentBuffer && _parentBuffer->_callerBytes)
-                                 ? (reinterpret_cast<uint8_t *>(_parentBuffer->_callerBytes) + _bufferOffset + lvlOff)
-                                 : nullptr;
     for (NSUInteger z = 0; z < region.size.depth; ++z) {
         const uint8_t *srcSlice = reinterpret_cast<const uint8_t *>(pixelBytes) + z * srcImgStride;
         uint8_t *dstSlice = lvlBase + (region.origin.z + z) * dstImgStride;
-        uint8_t *callerSlice = callerLvlBase ? (callerLvlBase + (region.origin.z + z) * dstImgStride) : nullptr;
         for (NSUInteger y = 0; y < blkRows; ++y) {
             const uint8_t *src = srcSlice + y * srcRowStride;
             uint8_t *dst = dstSlice + (yBlk0 + y) * pitch + xOffBytes;
             std::memcpy(dst, src, copyBytes);
-            if (callerSlice) {
-                std::memcpy(callerSlice + (yBlk0 + y) * pitch + xOffBytes, src, copyBytes);
-            }
         }
     }
     if (_iosurface && !_bo.cpuPtr) IOSurfaceUnlock(_iosurface, 0, nullptr);
@@ -3748,8 +3702,6 @@ static bool a830FormatBlock(MTLPixelFormat format, uint32_t *outW, uint32_t *out
     _localScratchCpu    = nullptr;
     _localScratchRem    = 0u;
     _shadowWriteTextures = nil;
-    _mirrorReadBuffers   = nil;
-    _mirrorWriteBuffers  = nil;
     _retainedReferences = retained;
     _owesSlot.store(true, std::memory_order_release);
     _schedDispatched.store(false, std::memory_order_relaxed);
@@ -3759,7 +3711,8 @@ static bool a830FormatBlock(MTLPixelFormat format, uint32_t *outW, uint32_t *out
     _presentDrawables   = nil;
     _scheduledHandlers  = nil;
     _completedHandlers  = nil;
-    _dirtyRtIovas.clear();
+    _dirtyRtCount       = 0u;
+    _dirtyRtOverflow    = false;
     _dirtyRtHasDepth    = false;
     std::memset(_retFilter, 0, sizeof(_retFilter));
     return self;
@@ -3802,38 +3755,6 @@ static bool a830FormatBlock(MTLPixelFormat format, uint32_t *outW, uint32_t *out
 - (NSUInteger)protectionOptions { return _protectionOptions; }
 - (void)pushDebugGroup:(NSString *)string { (void)string; }
 - (void)popDebugGroup {}
-
-static inline A830DirectMetalBuffer *a830ExtractMirroredBuffer(id res) {
-    if (!res) return nil;
-    if ([res isKindOfClass:[A830DirectMetalBuffer class]]) {
-        A830DirectMetalBuffer *mb = reinterpret_cast<A830DirectMetalBuffer *>(res);
-        return mb->_callerBytes ? mb : nil;
-    }
-    if ([res isKindOfClass:[A830DirectMetalTexture class]]) {
-        A830DirectMetalTexture *mt = reinterpret_cast<A830DirectMetalTexture *>(res);
-        while (mt->_parentTexture) mt = mt->_parentTexture;
-        A830DirectMetalBuffer *pb = mt->_parentBuffer;
-        return (pb && pb->_callerBytes) ? pb : nil;
-    }
-    return nil;
-}
-
-- (void)noteMirroredRead:(id)res {
-    A830DirectMetalBuffer *mb = a830ExtractMirroredBuffer(res);
-    if (!mb) return;
-    // If an earlier pass in THIS same command buffer already wrote/cleared `mb`,
-    // do not clobber `_bo` with stale `_callerBytes` before execution.
-    if (_mirrorWriteBuffers && [_mirrorWriteBuffers containsObject:mb]) return;
-    if (!_mirrorReadBuffers) _mirrorReadBuffers = [NSMutableArray array];
-    if (![_mirrorReadBuffers containsObject:mb]) [_mirrorReadBuffers addObject:mb];
-}
-
-- (void)noteMirroredWrite:(id)res {
-    A830DirectMetalBuffer *mb = a830ExtractMirroredBuffer(res);
-    if (!mb) return;
-    if (!_mirrorWriteBuffers) _mirrorWriteBuffers = [NSMutableArray array];
-    if (![_mirrorWriteBuffers containsObject:mb]) [_mirrorWriteBuffers addObject:mb];
-}
 
 static inline void a830RetainResourceFast(A830DirectMetalCommandBuffer *cb, id res) {
     if (!res || !cb) return;
@@ -3892,22 +3813,28 @@ static inline uint64_t a830AllocCmdBufScratch(A830DirectMetalCommandBuffer *cb,
 - (void)markDirtyRtIova:(uint64_t)iova isDepth:(BOOL)isDepth {
     if (iova == 0ULL) return;
     if (isDepth) _dirtyRtHasDepth = true;
-    for (uint64_t v : _dirtyRtIovas) {
-        if (v == iova) return;
+    for (uint32_t i = 0u; i < _dirtyRtCount; ++i) {
+        if (_dirtyRtIovas[i] == iova) return;
     }
-    _dirtyRtIovas.push_back(iova);
+    if (_dirtyRtCount < 16u) {
+        _dirtyRtIovas[_dirtyRtCount++] = iova;
+    } else {
+        _dirtyRtOverflow = true;
+    }
 }
 
 - (BOOL)isDirtyRtIova:(uint64_t)iova {
-    if (iova == 0ULL) return NO;
-    for (uint64_t v : _dirtyRtIovas) {
-        if (v == iova) return YES;
+    if (iova == 0ULL || (_dirtyRtCount == 0u && !_dirtyRtOverflow)) return NO;
+    if (_dirtyRtOverflow) return YES;
+    for (uint32_t i = 0u; i < _dirtyRtCount; ++i) {
+        if (_dirtyRtIovas[i] == iova) return YES;
     }
     return NO;
 }
 
 - (void)clearDirtyRts {
-    _dirtyRtIovas.clear();
+    _dirtyRtCount = 0u;
+    _dirtyRtOverflow = false;
     _dirtyRtHasDepth = false;
 }
 
@@ -4130,24 +4057,6 @@ static thread_local const void *sA830DeliveringCb = nullptr;
     [self flushPendingBatch];
     _commitNs = nowNs();
 
-    // Refresh ONLY caller-owned noCopy buffers READ by THIS command buffer, and ONLY when
-    // no prior GPU command buffer has an in-flight write to the same buffer (so we never
-    // overwrite GPU-rendered pixels with stale caller memory!).
-    if (_mirrorReadBuffers && _mirrorReadBuffers.count > 0) {
-        for (A830DirectMetalBuffer *mb in _mirrorReadBuffers) {
-            [mb a830SyncFromCaller];
-        }
-        [_mirrorReadBuffers removeAllObjects];
-    }
-    // Mark all caller-owned noCopy buffers WRITTEN by THIS command buffer as having an
-    // in-flight GPU write so subsequent pipelined CBs read GPU output directly from `_bo`,
-    // and `waitUntilCompleted` writes `_bo -> _callerBytes` back upon GPU EOP.
-    if (_mirrorWriteBuffers && _mirrorWriteBuffers.count > 0) {
-        for (A830DirectMetalBuffer *mb in _mirrorWriteBuffers) {
-            mb->_pendingGpuWrites.fetch_add(1u, std::memory_order_acq_rel);
-        }
-    }
-
     __atomic_thread_fence(__ATOMIC_SEQ_CST);
     uint64_t lastFence = 0ULL;
     const size_t ibCount = _ibs.size();
@@ -4234,8 +4143,7 @@ static thread_local const void *sA830DeliveringCb = nullptr;
     }
     needsComplete = (_completedHandlers.count > 0 ||
                      _presentDrawables.count > 0 || !_pendingSignals.empty() ||
-                     (_shadowWriteTextures && _shadowWriteTextures.count > 0) ||
-                     (_mirrorWriteBuffers && _mirrorWriteBuffers.count > 0));
+                     (_shadowWriteTextures && _shadowWriteTextures.count > 0));
     if (needsComplete) {
         _compDispatched.store(true, std::memory_order_release);
     }
@@ -4299,7 +4207,6 @@ static thread_local const void *sA830DeliveringCb = nullptr;
     NSArray<MTLCommandBufferHandler> *compCopy    = nil;
     NSArray<id<MTLDrawable>> *drawablesCopy       = nil;
     NSArray<A830DirectMetalTexture *> *shadowCopy = nil;
-    NSArray<A830DirectMetalBuffer *>  *mirrorWriteCopy = nil;
     std::vector<A830PendingEventSignal> sigsCopy;
 
     os_unfair_lock_lock(&_cbLock);
@@ -4310,10 +4217,6 @@ static thread_local const void *sA830DeliveringCb = nullptr;
         if (_shadowWriteTextures && _shadowWriteTextures.count > 0) {
             shadowCopy = [_shadowWriteTextures copy];
             [_shadowWriteTextures removeAllObjects];
-        }
-        if (_mirrorWriteBuffers && _mirrorWriteBuffers.count > 0) {
-            mirrorWriteCopy = [_mirrorWriteBuffers copy];
-            [_mirrorWriteBuffers removeAllObjects];
         }
         if (_presentDrawables.count > 0) {
             drawablesCopy = [_presentDrawables copy];
@@ -4328,10 +4231,6 @@ static thread_local const void *sA830DeliveringCb = nullptr;
 
     for (A830DirectMetalTexture *st in shadowCopy) {
         [st a830SyncShadowToIOSurface];
-    }
-    for (A830DirectMetalBuffer *mb in mirrorWriteCopy) {
-        [mb a830SyncToCaller];
-        mb->_pendingGpuWrites.fetch_sub(1u, std::memory_order_release);
     }
     for (auto &sig : sigsCopy) {
         if (sig.event) [sig.event setSignaledValue:sig.value];
@@ -4479,7 +4378,6 @@ static thread_local const void *sA830DeliveringCb = nullptr;
     _bufferSizes[index] = (_bufferBaseSizes[index] > offset) ? (_bufferBaseSizes[index] - offset) : 0ULL;
     _bufferCpu[index]   = (_bufferBaseCpu[index] && _bufferBaseSizes[index] > offset) ? (_bufferBaseCpu[index] + offset) : nullptr;
     _boundBufMask |= (1u << index);
-    [_cmdBuf noteMirroredRead:b];
     [_cmdBuf retainResourceIfNeeded:b];
 }
 
@@ -4512,12 +4410,8 @@ static thread_local const void *sA830DeliveringCb = nullptr;
     if (_ended || index >= 32) return;
     A830DirectMetalTexture *t = reinterpret_cast<A830DirectMetalTexture *>(texture);
     _csTextures[index] = t;
-    if (t) {
-        if (t->_shadowIosurface) [t a830SyncShadowFromIOSurface];
-        [_cmdBuf noteMirroredRead:t];
-        if ((t->_usage & MTLTextureUsageShaderWrite) != 0) {
-            [_cmdBuf noteMirroredWrite:t];
-        }
+    if (t && t->_shadowIosurface) {
+        [t a830SyncShadowFromIOSurface];
     }
     if (t && t->_iosurface) {
         [_cmdBuf noteReadIOSurface:t->_iosurface];
@@ -4667,19 +4561,35 @@ static thread_local const void *sA830DeliveringCb = nullptr;
                                                                             forCmdBuf:_cmdBuf];
                             if (staged) { va = staged; sz = copyLen; }
                         }
-                        a830::gen8::packA830UboDescriptor(va, sz, dstDw);
+                        if (!a830::gen8::packA830UboDescriptor(va, sz, dstDw)) {
+                            a830LogDiag("[A830DirectMetal] CS FAIL-FAST: UBO pack failed fn=%s slot=%u va=0x%llx sz=%llu",
+                                        _pipeline->_kernelName ? [_pipeline->_kernelName UTF8String] : "?",
+                                        b.metal_index, (unsigned long long)va, (unsigned long long)sz);
+                            return;
+                        }
                     }
                 } else if (b.kind == NM_AIR_BIND_BUFFER_DEVICE && b.metal_index < 32u) {
                     const uint64_t va = _bufferIovas[b.metal_index];
                     uint64_t sz = _bufferSizes[b.metal_index];
                     if (va) {
                         if (sz == 0ULL) sz = b.buffer_size ? b.buffer_size : 16ULL;
-                        a830::gen8::packA830SsboDescriptor(va, sz, dstDw);
+                        if (!a830::gen8::packA830SsboDescriptor(va, sz, dstDw)) {
+                            a830LogDiag("[A830DirectMetal] CS FAIL-FAST: SSBO pack failed fn=%s slot=%u va=0x%llx sz=%llu",
+                                        _pipeline->_kernelName ? [_pipeline->_kernelName UTF8String] : "?",
+                                        b.metal_index, (unsigned long long)va, (unsigned long long)sz);
+                            return;
+                        }
                     }
                 } else if (b.kind == NM_AIR_BIND_TEXTURE && b.metal_index < 32u) {
                     A830DirectMetalTexture *t = _csTextures[b.metal_index];
-                    if (!t || ![t a830PackTextureDescriptor:dstDw]) {
+                    if (!t) {
                         (void)nm_a830_pack_null_texture_descriptor(dstDw);
+                    } else if (![t a830PackTextureDescriptor:dstDw]) {
+                        a830LogDiag("[A830DirectMetal] CS FAIL-FAST: texture desc pack failed fn=%s slot=%u %lux%lu fmt=%lu",
+                                    _pipeline->_kernelName ? [_pipeline->_kernelName UTF8String] : "?",
+                                    b.metal_index, (unsigned long)t->_width, (unsigned long)t->_height,
+                                    (unsigned long)t->_pixelFormat);
+                        return;
                     }
                 } else if (b.kind == NM_AIR_BIND_SAMPLER && b.metal_index < 16u) {
                     A830DirectMetalSampler *s = _csSamplers[b.metal_index];
@@ -4830,7 +4740,6 @@ static thread_local const void *sA830DeliveringCb = nullptr;
 - (void)fillBuffer:(id<MTLBuffer>)buffer range:(NSRange)range value:(uint8_t)value {
     if (_ended || !buffer || range.length == 0) return;
     A830DirectMetalBuffer *b = reinterpret_cast<A830DirectMetalBuffer *>(buffer);
-    [_cmdBuf noteMirroredWrite:b];
     [_cmdBuf retainResourceIfNeeded:b];
     const uint64_t va = [b a830Iova] + range.location;
     if ((va & 3ULL) == 0ULL && (range.length & 3u) == 0u) {
@@ -4847,8 +4756,6 @@ static thread_local const void *sA830DeliveringCb = nullptr;
     if (_ended || !src || !dst || size == 0) return;
     A830DirectMetalBuffer *sb = reinterpret_cast<A830DirectMetalBuffer *>(src);
     A830DirectMetalBuffer *db = reinterpret_cast<A830DirectMetalBuffer *>(dst);
-    [_cmdBuf noteMirroredRead:sb];
-    [_cmdBuf noteMirroredWrite:db];
     [_cmdBuf retainResourceIfNeeded:sb];
     [_cmdBuf retainResourceIfNeeded:db];
     const uint64_t sva = [sb a830Iova] + srcOff;
@@ -4886,8 +4793,6 @@ static thread_local const void *sA830DeliveringCb = nullptr;
                      isScanoutUbwc5:dt->_isScanoutUbwc5
                          isUbwc5Now:dt->_isUbwc5];
     }
-    [_cmdBuf noteMirroredRead:sb];
-    [_cmdBuf noteMirroredWrite:dt];
     [_cmdBuf retainResourceIfNeeded:sb];
     [_cmdBuf retainResourceIfNeeded:dt];
 
@@ -4953,8 +4858,6 @@ static thread_local const void *sA830DeliveringCb = nullptr;
     if (st->_isMemoryless || st->_bo.iova == 0ULL) return;
     if (st->_shadowIosurface) [st a830SyncShadowFromIOSurface];
     if (st->_iosurface) [_cmdBuf noteReadIOSurface:st->_iosurface];
-    [_cmdBuf noteMirroredRead:st];
-    [_cmdBuf noteMirroredWrite:db];
     [_cmdBuf retainResourceIfNeeded:st];
     [_cmdBuf retainResourceIfNeeded:db];
 
@@ -5011,8 +4914,6 @@ static thread_local const void *sA830DeliveringCb = nullptr;
     }
     if (st->_shadowIosurface) [st a830SyncShadowFromIOSurface];
     if (dt->_shadowIosurface) [_cmdBuf noteShadowWriteTexture:dt];
-    [_cmdBuf noteMirroredRead:st];
-    [_cmdBuf noteMirroredWrite:dt];
     [_cmdBuf retainResourceIfNeeded:st];
     [_cmdBuf retainResourceIfNeeded:dt];
     if (st->_iosurface) [_cmdBuf noteReadIOSurface:st->_iosurface];
@@ -5143,8 +5044,6 @@ static thread_local const void *sA830DeliveringCb = nullptr;
     else if (mipFmt == NM_FMT_B5G6R5_UNORM || mipFmt == NM_FMT_A1BGR5_UNORM ||
              mipFmt == NM_FMT_ABGR4_UNORM || mipFmt == NM_FMT_BGR5A1_UNORM ||
              mipFmt == NM_FMT_RGB9E5_FLOAT) return;
-    [_cmdBuf noteMirroredRead:t];
-    [_cmdBuf noteMirroredWrite:t];
     [_cmdBuf retainResourceIfNeeded:t];
     A830DirectMetalTexture *tRoot = [t a830RootTexture];
     if ([_cmdBuf isDirtyRtIova:tRoot->_bo.iova]) {
@@ -5314,10 +5213,6 @@ static thread_local const void *sA830DeliveringCb = nullptr;
                          isScanoutUbwc5:t->_isScanoutUbwc5
                              isUbwc5Now:t->_isUbwc5];
         }
-        if (!t->_isMemoryless) {
-            if (ca.loadAction == MTLLoadActionLoad) [_cmdBuf noteMirroredRead:t];
-            if (ca.storeAction != MTLStoreActionDontCare) [_cmdBuf noteMirroredWrite:t];
-        }
         const NSUInteger lvl = ca.level;
         const NSUInteger slc = ca.slice;
         const uint32_t attW = (t->_width >> lvl) ? static_cast<uint32_t>(t->_width >> lvl) : 1u;
@@ -5408,7 +5303,6 @@ static thread_local const void *sA830DeliveringCb = nullptr;
                                  isUbwc5Now:rt->_isUbwc5];
             }
             if (rt->_shadowIosurface) [_cmdBuf noteShadowWriteTexture:rt];
-            [_cmdBuf noteMirroredWrite:rt];
             [_cmdBuf retainResourceIfNeeded:rt];
         } else {
             dst.store_action = (ca.storeAction == MTLStoreActionDontCare) ? NM_STORE_ACTION_DONT_CARE :
@@ -5906,7 +5800,7 @@ static thread_local const void *sA830DeliveringCb = nullptr;
     A830DirectMetalBuffer *b = reinterpret_cast<A830DirectMetalBuffer *>(buf);
     const uint64_t baseVa = b ? b->_bo.iova : 0ULL;
     const uint64_t baseSz = b ? b->_length : 0ULL;
-    const uint8_t *baseCpu = b ? reinterpret_cast<const uint8_t *>(b->_callerBytes ? b->_callerBytes : b->_bo.cpuPtr) : nullptr;
+    const uint8_t *baseCpu = b ? reinterpret_cast<const uint8_t *>(b->_bo.cpuPtr) : nullptr;
     const uint64_t va = baseVa ? (baseVa + off) : 0ULL;
     const uint64_t sz = (baseSz > off) ? (baseSz - off) : 0ULL;
     const uint8_t *cpu = (baseCpu && baseSz > off) ? (baseCpu + off) : nullptr;
@@ -5921,7 +5815,6 @@ static thread_local const void *sA830DeliveringCb = nullptr;
         _vfdDirty = YES;
     }
     if (b) {
-        if (b->_callerBytes) [_cmdBuf noteMirroredRead:b];
         a830RetainResourceFast(_cmdBuf, b);
     }
 }
@@ -5971,7 +5864,7 @@ static thread_local const void *sA830DeliveringCb = nullptr;
     A830DirectMetalBuffer *b = reinterpret_cast<A830DirectMetalBuffer *>(buf);
     const uint64_t baseVa = b ? b->_bo.iova : 0ULL;
     const uint64_t baseSz = b ? b->_length : 0ULL;
-    const uint8_t *baseCpu = b ? reinterpret_cast<const uint8_t *>(b->_callerBytes ? b->_callerBytes : b->_bo.cpuPtr) : nullptr;
+    const uint8_t *baseCpu = b ? reinterpret_cast<const uint8_t *>(b->_bo.cpuPtr) : nullptr;
     const uint64_t va = baseVa ? (baseVa + off) : 0ULL;
     const uint64_t sz = (baseSz > off) ? (baseSz - off) : 0ULL;
     const uint8_t *cpu = (baseCpu && baseSz > off) ? (baseCpu + off) : nullptr;
@@ -5985,7 +5878,6 @@ static thread_local const void *sA830DeliveringCb = nullptr;
         _fsBindlessDirty = YES;
     }
     if (b) {
-        if (b->_callerBytes) [_cmdBuf noteMirroredRead:b];
         a830RetainResourceFast(_cmdBuf, b);
     }
 }
@@ -6050,9 +5942,8 @@ static thread_local const void *sA830DeliveringCb = nullptr;
         _vsBindlessDirty = YES;
     }
     if (t) {
-        [self checkDirtyRtTextureRead:t];
+        if (_cmdBuf->_dirtyRtCount != 0u || _cmdBuf->_dirtyRtOverflow) [self checkDirtyRtTextureRead:t];
         if (t->_iosurface) [_cmdBuf noteReadIOSurface:t->_iosurface];
-        if (t->_parentBuffer || t->_parentTexture) [_cmdBuf noteMirroredRead:tex];
         a830RetainResourceFast(_cmdBuf, tex);
     }
 }
@@ -6065,9 +5956,8 @@ static thread_local const void *sA830DeliveringCb = nullptr;
         _fsBindlessDirty = YES;
     }
     if (t) {
-        [self checkDirtyRtTextureRead:t];
+        if (_cmdBuf->_dirtyRtCount != 0u || _cmdBuf->_dirtyRtOverflow) [self checkDirtyRtTextureRead:t];
         if (t->_iosurface) [_cmdBuf noteReadIOSurface:t->_iosurface];
-        if (t->_parentBuffer || t->_parentTexture) [_cmdBuf noteMirroredRead:tex];
         a830RetainResourceFast(_cmdBuf, tex);
     }
 }
@@ -6108,8 +5998,8 @@ static thread_local const void *sA830DeliveringCb = nullptr;
     if (!_ended) _cmdBuf->_batch.barrier(0xFu);
 }
 
-- (void)prepareDrawState {
-    if (!_pipeline || !_pipeline->_hasRealShaders) return;
+- (BOOL)prepareDrawState {
+    if (!_pipeline || !_pipeline->_hasRealShaders) return NO;
     const uint64_t dp0 = a830ProfEnabled() ? nowNs() : 0ULL;
     if (!_pipeBound) {
         _cmdBuf->_batch.bindRenderPipeline(_pipeline->_pipeBundle,
@@ -6163,6 +6053,7 @@ static thread_local const void *sA830DeliveringCb = nullptr;
         return staged;
     };
 
+    BOOL packOk = YES;
     auto packStageBindless = [&](uint32_t descSet,
                                  BOOL hasBindless,
                                  const std::vector<NmAirBinding> &bindings,
@@ -6177,7 +6068,10 @@ static thread_local const void *sA830DeliveringCb = nullptr;
         const uint32_t numSlots = ((maxSlot + 1u) + 3u) & ~3u;
         void *slabCpu = nullptr;
         const uint64_t slabIova = allocLocalScratch(numSlots * 64u, &slabCpu);
-        if (!slabIova || !slabCpu) return;
+        if (!slabIova || !slabCpu) {
+            packOk = NO;
+            return;
+        }
         // Phase 9.2: Do NOT memset the entire [0..numSlots) slab (which is 11.5 KiB whenever
         // an inline sampler occupies slot 176!); every bound/unbound slot in bindings + prebakedSmps
         // writes all 16 dwords (64 B) explicitly.
@@ -6209,7 +6103,10 @@ static thread_local const void *sA830DeliveringCb = nullptr;
                     }
                     const NmEmitStatus pst = nm_a830_pack_ubo_descriptor(va, sz, dstDw);
                     if (pst != NM_EMIT_OK) {
-                        std::memset(dstDw, 0, sizeof(uint32_t) * 16u);
+                        a830LogDiag("[A830DirectMetal] GFX FAIL-FAST: UBO pack failed set=%u slot=%u va=0x%llx sz=%llu st=%d",
+                                    descSet, b.metal_index, (unsigned long long)va, (unsigned long long)sz, (int)pst);
+                        packOk = NO;
+                        return;
                     }
                 } else {
                     std::memset(dstDw, 0, sizeof(uint32_t) * 16u);
@@ -6221,7 +6118,10 @@ static thread_local const void *sA830DeliveringCb = nullptr;
                     if (sz == 0ULL) sz = b.buffer_size ? b.buffer_size : 16ULL;
                     const NmEmitStatus pst = nm_a830_pack_buffer_descriptor(va, sz, dstDw);
                     if (pst != NM_EMIT_OK) {
-                        std::memset(dstDw, 0, sizeof(uint32_t) * 16u);
+                        a830LogDiag("[A830DirectMetal] GFX FAIL-FAST: SSBO pack failed set=%u slot=%u va=0x%llx sz=%llu st=%d",
+                                    descSet, b.metal_index, (unsigned long long)va, (unsigned long long)sz, (int)pst);
+                        packOk = NO;
+                        return;
                     }
                 } else {
                     std::memset(dstDw, 0, sizeof(uint32_t) * 16u);
@@ -6232,7 +6132,11 @@ static thread_local const void *sA830DeliveringCb = nullptr;
                     if (!t->_shadowIosurface && t->_hwTexDescValid) {
                         std::memcpy(dstDw, t->_hwTexDesc, sizeof(uint32_t) * 16u);
                     } else if (![t a830PackTextureDescriptor:dstDw]) {
-                        std::memcpy(dstDw, nullTexDw, sizeof(uint32_t) * 16u);
+                        a830LogDiag("[A830DirectMetal] GFX FAIL-FAST: texture desc pack failed set=%u slot=%u %lux%lu fmt=%lu",
+                                    descSet, b.metal_index, (unsigned long)t->_width, (unsigned long)t->_height,
+                                    (unsigned long)t->_pixelFormat);
+                        packOk = NO;
+                        return;
                     }
                 } else {
                     std::memcpy(dstDw, nullTexDw, sizeof(uint32_t) * 16u);
@@ -6323,6 +6227,7 @@ static thread_local const void *sA830DeliveringCb = nullptr;
         }
     }
     if (dp0) gA830Prof.drawPrepNs.fetch_add(nowNs() - dp0, std::memory_order_relaxed);
+    return packOk;
 }
 
 - (void)drawPrimitives:(MTLPrimitiveType)type vertexStart:(NSUInteger)start vertexCount:(NSUInteger)count {
@@ -6335,7 +6240,7 @@ static thread_local const void *sA830DeliveringCb = nullptr;
 
 - (void)drawPrimitives:(MTLPrimitiveType)type vertexStart:(NSUInteger)start vertexCount:(NSUInteger)count instanceCount:(NSUInteger)instCount baseInstance:(NSUInteger)baseInst {
     if (_ended || !_pipeline || !_pipeline->_hasRealShaders || count == 0 || instCount == 0) return;
-    [self prepareDrawState];
+    if (![self prepareDrawState]) return;
     _cmdBuf->_batch.drawPrimitives(a830::pm4::mtlPrimTypeToNm(static_cast<uint32_t>(type)),
                           static_cast<uint32_t>(start),
                           static_cast<uint32_t>(count),
@@ -6391,9 +6296,8 @@ static thread_local const void *sA830DeliveringCb = nullptr;
                  baseInstance:(NSUInteger)baseInstance {
     if (_ended || !_pipeline || !_pipeline->_hasRealShaders || !indexBuffer || indexCount == 0 || instCount == 0) return;
     A830DirectMetalBuffer *ib = reinterpret_cast<A830DirectMetalBuffer *>(indexBuffer);
-    [_cmdBuf noteMirroredRead:ib];
     [_cmdBuf retainResourceIfNeeded:ib];
-    [self prepareDrawState];
+    if (![self prepareDrawState]) return;
     const uint64_t va = [ib a830Iova] + indexBufferOffset;
     const uint64_t sz = (ib->_length > indexBufferOffset) ? (ib->_length - indexBufferOffset) : 0ULL;
     _cmdBuf->_batch.drawIndexedPrimitives(va, sz,
@@ -9096,7 +9000,8 @@ finish_evict:
                                    length:(NSUInteger)length
                                   options:(MTLResourceOptions)options
                               deallocator:(void (^)(void *, NSUInteger))deallocator {
-    if (_gpuCoherent && pointer && length > 0) {
+    if (!pointer || length == 0) return nil;
+    if (_gpuCoherent) {
         A830DirectMetalBuffer *zbuf = [[A830DirectMetalBuffer alloc] initWithDevice:self
                                                                                conn:_boConn
                                                                           ctxHandle:_boCtxHandle
@@ -9105,28 +9010,12 @@ finish_evict:
                                                                             options:options
                                                                         deallocator:deallocator];
         if (zbuf) {
-            if (std::getenv("A830_DEBUG_QC") != nullptr) {
-                fprintf(stderr, "[A830Dbg] newBufNoCopy ZERO-COPY ptr=%p len=%lu opts=0x%lx -> %p (iova=0x%llx)\n",
-                        pointer, (unsigned long)length, (unsigned long)options,
-                        (__bridge void *)zbuf, (unsigned long long)zbuf->_bo.iova);
-            }
             return reinterpret_cast<id<MTLBuffer>>(zbuf);
         }
     }
-    A830DirectMetalBuffer *buf = reinterpret_cast<A830DirectMetalBuffer *>(
-        [self newBufferWithBytes:pointer length:length options:options]);
-    if (std::getenv("A830_DEBUG_QC") != nullptr) {
-        fprintf(stderr, "[A830Dbg] newBufNoCopy MIRROR ptr=%p len=%lu opts=0x%lx -> %p (iova=0x%llx)\n",
-                pointer, (unsigned long)length, (unsigned long)options,
-                (__bridge void *)buf, buf ? (unsigned long long)buf->_bo.iova : 0ULL);
-    }
-    if (buf && pointer) {
-        buf->_callerBytes = pointer;
-        if (deallocator) buf->_callerDeallocator = [deallocator copy];
-    } else if (!buf && deallocator && pointer) {
-        deallocator(pointer, length);
-    }
-    return reinterpret_cast<id<MTLBuffer>>(buf);
+    a830LogDiag("[A830DirectMetal] newBufferWithBytesNoCopy FAIL-FAST: importUserptr failed ptr=%p len=%lu coherent=%d",
+                pointer, (unsigned long)length, _gpuCoherent ? 1 : 0);
+    return nil;
 }
 
 - (id<MTLBuffer>)newBufferWithIOSurface:(IOSurfaceRef)surface {

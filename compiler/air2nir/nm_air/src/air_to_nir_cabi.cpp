@@ -23,38 +23,6 @@
 
 namespace {
 
-bool alias_rt_disabled() {
-    static const bool sDisabled = []() {
-        const char *e = std::getenv("NM_AIR_DISABLE_ALIAS_RT");
-        return e && e[0] != '\0' && e[0] != '0';
-    }();
-    return sDisabled;
-}
-
-bool preamble_consts_disabled() {
-    static const bool sDisabled = []() {
-        const char *e = std::getenv("NM_AIR_DISABLE_PREAMBLE_CONSTS");
-        return e && e[0] != '\0' && e[0] != '0';
-    }();
-    return sDisabled;
-}
-
-bool a740_early_preamble_enabled() {
-    static const bool sEnabled = []() {
-        const char *e = std::getenv("NM_AIR_A740_EARLY_PREAMBLE");
-        return e && e[0] != '\0' && e[0] != '0';
-    }();
-    return sEnabled;
-}
-
-bool a740_preamble_consts_enabled() {
-    static const bool sEnabled = []() {
-        const char *e = std::getenv("NM_AIR_ENABLE_A740_PREAMBLE_CONSTS");
-        return e && e[0] != '\0' && e[0] != '0';
-    }();
-    return sEnabled;
-}
-
 bool a830_early_preamble_disabled() {
     static const bool sDisabled = []() {
         const char *e = std::getenv("NM_AIR_A830_NO_EARLY_PREAMBLE");
@@ -233,9 +201,7 @@ struct NmAirCompiler {
     struct fd_dev_info dev_info{};
     struct fd_dev_info dev_info_gfx{};
     struct ir3_compiler *ir3 = nullptr;
-    struct ir3_compiler *ir3_safe = nullptr;
     struct ir3_compiler *ir3_gfx = nullptr;
-    struct ir3_compiler *ir3_gfx_safe = nullptr;
 #endif
 };
 
@@ -244,9 +210,7 @@ extern "C" {
 NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compiler) {
     if (!out_compiler) return NM_AIR_ERR_INVALID_ARGUMENT;
     *out_compiler = nullptr;
-    if (chip_id != NM_AIR_CHIP_ADRENO_740 &&
-        chip_id != NM_AIR_CHIP_ADRENO_750 &&
-        chip_id != NM_AIR_CHIP_ADRENO_830) {
+    if (chip_id != NM_AIR_CHIP_ADRENO_830) {
         return NM_AIR_ERR_UNSUPPORTED_CHIP;
     }
 
@@ -258,54 +222,34 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
     ctx->dev_id.chip_id = chip_id;
     const struct fd_dev_info *info = fd_dev_info_raw(&ctx->dev_id);
     const unsigned gen = info ? fd_dev_gen(&ctx->dev_id) : 0u;
-    if (!info || !(gen == 7u || (chip_id == NM_AIR_CHIP_ADRENO_830 && gen == 8u))) {
+    if (!info || gen != 8u) {
         std::free(ctx);
         return NM_AIR_ERR_UNSUPPORTED_CHIP;
     }
     ctx->dev_info = *info;
-    if (chip_id == NM_AIR_CHIP_ADRENO_830) {
-        ctx->dev_info.props.supports_double_threadsize = false;
-        ctx->dev_info.props.has_fs_tex_prefetch = false;
-        // Stage B.4: Enable Gen8 early preamble on compute shaders (Mesa FD830 a8xx_base default;
-        // CS has no HW-VSC binning/culled-draw erratum). Graphics keeps has_early_preamble=false
-        // via dev_info_gfx below. Escape hatch: NM_AIR_A830_NO_EARLY_PREAMBLE=1.
-        ctx->dev_info.props.has_early_preamble = !a830_early_preamble_disabled();
-        ctx->dev_info.props.has_alias_rt = false;
-        ctx->dev_info.props.sysmem_vpc_pos_buf_size = 65536;
-        ctx->dev_info.cs_shared_mem_size = 32768;
-    }
-    // Compute shaders still upload CS driver params via ST6_CONSTANTS (wgoffsetConstid),
-    // so keep load_shader_consts_via_preamble disabled on the compute ir3 compiler.
+    ctx->dev_info.props.supports_double_threadsize = false;
+    ctx->dev_info.props.has_fs_tex_prefetch = false;
+    // Enable Gen8 early preamble on compute shaders (Mesa FD830 a8xx_base default;
+    // CS has no HW-VSC binning/culled-draw erratum). Graphics keeps has_early_preamble=false
+    // via dev_info_gfx below. Escape hatch: NM_AIR_A830_NO_EARLY_PREAMBLE=1.
+    ctx->dev_info.props.has_early_preamble = !a830_early_preamble_disabled();
+    ctx->dev_info.props.has_alias_rt = false;
+    ctx->dev_info.props.sysmem_vpc_pos_buf_size = 65536;
+    ctx->dev_info.cs_shared_mem_size = 32768;
+    // Compute shaders upload CS driver params via ST6_CONSTANTS (wgoffsetConstid).
     ctx->dev_info.props.load_shader_consts_via_preamble = false;
-    if (alias_rt_disabled()) {
-        ctx->dev_info.props.has_alias_rt = false;
-    }
-    if (chip_id == NM_AIR_CHIP_ADRENO_750 ||
-        (chip_id == NM_AIR_CHIP_ADRENO_740 && !a740_early_preamble_enabled())) {
-        // On Adreno 740 (a7xx_gen2) and 750 (a7xx_gen3), keep standard wave-0 preambles
-        // (`has_early_preamble = false`) because NativeMetal updates SP_GFX_BINDLESS_BASE across
-        // draws of the same PSO and HW-VSC culled draws trigger the A7xx early-preamble HW erratum.
-        ctx->dev_info.props.has_early_preamble = false;
-    }
+
     ctx->dev_info_gfx = ctx->dev_info;
-    if (chip_id == NM_AIR_CHIP_ADRENO_830) {
-        // Keep A830 VS/FS on wave-0 preambles to avoid HW-VSC culled-draw early-preamble hazard.
-        ctx->dev_info_gfx.props.has_early_preamble = false;
-    }
-    // Adreno 750 (a7xx_gen3, Mesa freedreno_devices.py:864) enables load_shader_consts_via_preamble=true
-    // by default; Adreno 740 supports opt-in A/B via NM_AIR_ENABLE_A740_PREAMBLE_CONSTS=1 (P2-2).
-    if (!preamble_consts_disabled() &&
-        (chip_id == NM_AIR_CHIP_ADRENO_750 ||
-         (chip_id == NM_AIR_CHIP_ADRENO_740 && a740_preamble_consts_enabled()))) {
-        ctx->dev_info_gfx.props.load_shader_consts_via_preamble = true;
-    }
+    // Keep A830 VS/FS on wave-0 preambles to avoid HW-VSC culled-draw early-preamble hazard.
+    ctx->dev_info_gfx.props.has_early_preamble = false;
+
     struct ir3_compiler_options opts{};
     opts.disable_cache = true;
     opts.push_ubo_with_preamble = true;
     opts.bindless_fb_read_descriptor = -1;
     opts.bindless_fb_read_slot = -1;
     opts.storage_16bit = ctx->dev_info.props.storage_16bit;
-    // NativeMetal packs a single FMT6_16_UINT descriptor per SSBO (no dedicated FMT6_8_UINT slot+1
+    // A830Direct packs a single FMT6_16_UINT descriptor per SSBO (no dedicated FMT6_8_UINT slot+1
     // descriptor), so 8-bit SSBO accesses are lowered in NIR to 16/32-bit loads and 32-bit atomic RMW.
     opts.storage_8bit = false;
     opts.uche_trap_base = 0x0001fffffffff000ull;
@@ -314,89 +258,32 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
         std::free(ctx);
         return NM_AIR_ERR_IR3_COMPILE_FAILED;
     }
-    ctx->ir3_safe = ir3_compiler_create(nullptr, &ctx->dev_id, &ctx->dev_info, &opts);
-    if (!ctx->ir3_safe) {
-        ir3_compiler_destroy(ctx->ir3);
-        std::free(ctx);
-        return NM_AIR_ERR_IR3_COMPILE_FAILED;
-    }
-    if (ctx->dev_info_gfx.props.load_shader_consts_via_preamble ||
-        ctx->dev_info_gfx.props.has_early_preamble != ctx->dev_info.props.has_early_preamble) {
+    if (ctx->dev_info_gfx.props.has_early_preamble != ctx->dev_info.props.has_early_preamble) {
         ctx->ir3_gfx = ir3_compiler_create(nullptr, &ctx->dev_id, &ctx->dev_info_gfx, &opts);
-        ctx->ir3_gfx_safe = ir3_compiler_create(nullptr, &ctx->dev_id, &ctx->dev_info_gfx, &opts);
-        if (!ctx->ir3_gfx || !ctx->ir3_gfx_safe) {
-            if (ctx->ir3_gfx_safe) ir3_compiler_destroy(ctx->ir3_gfx_safe);
-            if (ctx->ir3_gfx) ir3_compiler_destroy(ctx->ir3_gfx);
-            ir3_compiler_destroy(ctx->ir3_safe);
+        if (!ctx->ir3_gfx) {
             ir3_compiler_destroy(ctx->ir3);
             std::free(ctx);
             return NM_AIR_ERR_IR3_COMPILE_FAILED;
         }
     }
-    if (ctx->ir3->gen == 7) {
-        // Adreno 750 (0x43051401) selective hardware hazard workaround:
-        // Mesa's native Gen7 delay_slots (non_alu=5, cat3_src2_read=1) only corrupts
-        // mismatched-size full->half forwarding into mad.f16 src2 after relative GPR loads
-        // (`mov.u32u32 rX, r<a0.x+k>`, e.g. VideoToolbox VTMTSComputeFunction). Keep native
-        // Gen7 delay_slots in `ir3` for 99%+ of shaders and selectively recompile FP16+relgpr
-        // shaders with `ir3_safe` (non_alu=6, cat3_src2_read=0).
-        ctx->ir3_safe->delay_slots.non_alu = 6;
-        ctx->ir3_safe->delay_slots.cat3_src2_read = 0;
-        if (ctx->ir3_gfx_safe) {
-            ctx->ir3_gfx_safe->delay_slots.non_alu = 6;
-            ctx->ir3_gfx_safe->delay_slots.cat3_src2_read = 0;
-        }
-        const char *force_safe = std::getenv("NM_AIR_FORCE_SAFE_DELAY");
-        if (force_safe && force_safe[0] != '\0' && force_safe[0] != '0') {
-            ctx->ir3->delay_slots.non_alu = 6;
-            ctx->ir3->delay_slots.cat3_src2_read = 0;
-            if (ctx->ir3_gfx) {
-                ctx->ir3_gfx->delay_slots.non_alu = 6;
-                ctx->ir3_gfx->delay_slots.cat3_src2_read = 0;
-            }
-        }
-        // Mesa ir3 emit_predicated_branch() hardcodes REG_P0_X across predt/predf pairs, which
-        // fails ir3_ra_validate ("more than one reaching definition" on loop-invariant predicates,
-        // e.g. MPSMatrix::f16f32f32MatrixMultiplyNN_NonApple) and calls abort(). Falling back to
-        // standard ir3_BR avoids the RA crash cleanly and thread-safely at compiler init.
-        ctx->ir3->has_predication = false;
-        ctx->ir3_safe->has_predication = false;
-        if (ctx->ir3_gfx) ctx->ir3_gfx->has_predication = false;
-        if (ctx->ir3_gfx_safe) ctx->ir3_gfx_safe->has_predication = false;
-    } else if (ctx->ir3->gen >= 8) {
-        // Adreno 830 (Gen8): retain native Gen8 delay slots {alu=3, non_alu=6, cat3_src2_read=2}
-        // and avoid clobbering cat3_src2_read=0 from Gen7 workaround paths.
-        ctx->ir3->delay_slots.alu_to_alu = 3;
-        ctx->ir3->delay_slots.non_alu = 6;
-        ctx->ir3->delay_slots.cat3_src2_read = 2;
-        ctx->ir3_safe->delay_slots = ctx->ir3->delay_slots;
-        ctx->ir3->has_predication = false;
-        ctx->ir3_safe->has_predication = false;
-        if (ctx->ir3_gfx) {
-            ctx->ir3_gfx->delay_slots = ctx->ir3->delay_slots;
-            ctx->ir3_gfx->has_predication = false;
-        }
-        if (ctx->ir3_gfx_safe) {
-            ctx->ir3_gfx_safe->delay_slots = ctx->ir3->delay_slots;
-            ctx->ir3_gfx_safe->has_predication = false;
-        }
-        // Partition the shared graphics constant file statically (128 + 384 = 512,
-        // proven on X1E for QuartzCore fixed_frag_lph_cpf) and keep every Gen8 stage
-        // limit 4-vec4 aligned & <= 508 so Mesa's align(v->constlen, 4) (ir3_shader.c:170)
-        // never rounds 509..511 up to 512 and trips the Gen8 non-bindless ldc <= 511 guard
-        // or nm_air_link_vs_fs (eff_vs_cl + eff_fs_cl <= 512).
-        auto apply_gen8_const_limits = [](struct ir3_compiler *c) {
-            if (!c) return;
-            c->max_const_geom = 128;
-            c->max_const_frag = 384;
-            c->max_const_compute = 508;
-            c->max_const_pipeline = 512;
-        };
-        apply_gen8_const_limits(ctx->ir3);
-        apply_gen8_const_limits(ctx->ir3_safe);
-        apply_gen8_const_limits(ctx->ir3_gfx);
-        apply_gen8_const_limits(ctx->ir3_gfx_safe);
-    }
+    // Adreno 830 (Gen8): native Gen8 delay slots {alu=3, non_alu=6, cat3_src2_read=2}.
+    // Mesa ir3 emit_predicated_branch() hardcodes REG_P0_X across predt/predf pairs and trips
+    // ir3_ra_validate abort() on loop-invariant predicates; keep has_predication=false.
+    // Partition the shared graphics constant file statically (128 + 384 = 512) and keep every
+    // Gen8 stage limit 4-vec4 aligned & <= 508 so Mesa's align(v->constlen, 4) never exceeds 511.
+    auto configure_gen8 = [](struct ir3_compiler *c) {
+        if (!c) return;
+        c->delay_slots.alu_to_alu = 3;
+        c->delay_slots.non_alu = 6;
+        c->delay_slots.cat3_src2_read = 2;
+        c->has_predication = false;
+        c->max_const_geom = 128;
+        c->max_const_frag = 384;
+        c->max_const_compute = 508;
+        c->max_const_pipeline = 512;
+    };
+    configure_gen8(ctx->ir3);
+    configure_gen8(ctx->ir3_gfx);
     glsl_type_singleton_init_or_ref();
 #endif
 
@@ -408,9 +295,7 @@ void nm_air_compiler_destroy(NmAirCompiler *compiler) {
     if (!compiler) return;
 #ifdef NM_AIR_HAS_MESA
     glsl_type_singleton_decref();
-    if (compiler->ir3_gfx_safe) ir3_compiler_destroy(compiler->ir3_gfx_safe);
     if (compiler->ir3_gfx) ir3_compiler_destroy(compiler->ir3_gfx);
-    if (compiler->ir3_safe) ir3_compiler_destroy(compiler->ir3_safe);
     if (compiler->ir3) ir3_compiler_destroy(compiler->ir3);
 #endif
     std::free(compiler);
@@ -432,10 +317,7 @@ const char *nm_air_compiler_revision(void) {
             return e && e[0] != '\0' && e[0] != '0';
         };
         std::string r = kRevisionPrefix;
-        r += alias_rt_disabled() ? "-noaliasrt" : "-aliasrt";
-        r += preamble_consts_disabled() ? "-nopreimm" : "-preimm";
-        if (a740_early_preamble_enabled()) r += "-a740ep";
-        if (a740_preamble_consts_enabled() && !preamble_consts_disabled()) r += "-a740pre";
+        if (a830_early_preamble_disabled()) r += "-noep";
         if (env_on("NM_AIR_FORCE_FINE_DERIV")) r += "-finederiv";
         if (env_on("NM_AIR_NO_SHFL_DERIV")) r += "-noshflderiv";
         if (env_on("NM_AIR_NO_WIDEN_F16_DIV")) r += "-nof16div";
@@ -2357,13 +2239,11 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
         compiler->ir3_gfx != nullptr &&
         (entry->stage == nm::air::AirStage::Vertex || entry->stage == nm::air::AirStage::Fragment);
     void *ir3_handle = use_gfx_preamble ? compiler->ir3_gfx : compiler->ir3;
-    void *ir3_safe_handle = use_gfx_preamble ? compiler->ir3_gfx_safe : compiler->ir3_safe;
 #else
     void *ir3_handle = nullptr;
-    void *ir3_safe_handle = nullptr;
 #endif
     nm::air::LoweringResult res = nm::air::compile_air_entry_to_ir3(
-        ir3_handle, compiler->chip_id, mod, *entry, lopts, ir3_safe_handle);
+        ir3_handle, compiler->chip_id, mod, *entry, lopts);
 
     if (res.status != NM_AIR_OK) {
         out_shader->error_detail_utf8 = dup_string(res.error_detail);
@@ -2834,9 +2714,7 @@ NmAirStatus nm_air_compiler_pool_create(uint32_t chip_id,
                                         NmAirCompilerPool **out_pool) {
     if (!out_pool) return NM_AIR_ERR_INVALID_ARGUMENT;
     *out_pool = nullptr;
-    if (chip_id != NM_AIR_CHIP_ADRENO_740 &&
-        chip_id != NM_AIR_CHIP_ADRENO_750 &&
-        chip_id != NM_AIR_CHIP_ADRENO_830) {
+    if (chip_id != NM_AIR_CHIP_ADRENO_830) {
         return NM_AIR_ERR_UNSUPPORTED_CHIP;
     }
     bool use_threads = true;

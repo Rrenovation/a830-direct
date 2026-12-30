@@ -5325,7 +5325,7 @@ private:
                 if ((emit_op == nir_texop_tex || emit_op == nir_texop_txb) &&
                     entry_.stage != AirStage::Fragment) {
                     emit_op = nir_texop_txl;
-                    emit_lod = emit_min_lod ? emit_min_lod : nir_imm_float(&b_, 0.0f);
+                    emit_lod = nir_imm_float(&b_, 0.0f);
                     emit_bias = nullptr;
                     emit_min_lod = nullptr;
                 }

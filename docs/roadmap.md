@@ -74,6 +74,7 @@
 | **Phase 9：全系统 100+ fps 终极收敛（Scanout UBWC 5.0 + PSO 预烘焙状态缓存 + AIR `imgBlk`）** | `backboardd` 主显示 Swapchain 零拷贝 UBWC 5.0 直扫、PSO 145-dw `CP_SET_DRAW_STATE` 预烘焙、`nm_air` Apple `imgBlk` + `MTLPipelineReflection` 零排除接管 | ✅ 真机实测通过 | K90 零排除全系统 `kern.a830_metal=1` 实测：`98.7 fps`（活跃 `106.7 fps`、Home `113.0 fps`），`27/27` 真机回归，0 SMMU fault / 0 相机崩溃 |
 | **Phase 10：`EpochReclaimPool` + BO 池零 Miss + 默认 UBWC 5.0 直扫 + `MetalPackStore`/`AirCompilerPool`** | 锁外批量回收、256 MiB / 384 槽 BO 池、PM4 热路径打平 (`-O3`)、默认开启 `DPU 12.0 UBWC 5.0` 直扫 (`fb_planes=1`) 与原样复用 `MetalPackStore` + `AirCompilerPool` | ✅ 真机实测通过 | K90 全系统 `107.5 fps`（全面反超原厂 `99.7 fps` **+7.8 fps**，AppLib `103.8 fps`、`b->s 1.64 ms`、`tl: L=0`、`tl: f=0`） |
 | **Phase 11：Sole `A830Direct` 零旧驱动回退 + 全路径 `SDS` / `SUBPASS_SLICE_FENCE` / 12 MiB 单块 GMEM + VS-Only VPC 根治** | 彻底移除 `AnnibaleGPU`/`AnnibaleMetal` 运行时回退（`metal=1 metal_native=1` 唯一驱动 + `bindfs` 内核挂载 + `vslots=64`）；多 Surface 16 槽并发围栏 + `DEFER_ACTIVE` 零闪烁 UBWC 5.0；保留全路径 PSO `SDS` + Mesa 26.3.3 A8XX `SUBPASS_SLICE_FENCE (0x36)` 零 WFI 同步 + 1×1 优先 12 MiB GMEM 分块；根治 `fragmentFunction == nil` VS-Only `VPC_VS_CNTL.POSITIONLOC=0xFF` 死锁 | ✅ 真机实测通过 | **K90 纯 Sole-A830 冷启零故障**（`/lib/AnnibaleMetal.bundle` 为空，0 HFI fatal / 0 SMMU fault / 0 UBWC err / 0 闪烁）；10 手势 120 Hz 再创新高 **`109.9 fps`**（**+10.2 fps** vs 原厂、AppLib **`112.0 fps`** 峰值 `117.7 fps`、Home2 **`113.3 fps`**、**P99 `18.33 ms` (-45.5%)**、`>17.5ms 1.8%`），23/23 Host ASan/UBSan 全绿 |
+| **Phase 12：DPU 12.0 UBWC 5.0 真机扫出根治 + Tier-1 全系统着色器闭环 + `v0.3.15` 基座对齐 + 源头精简与空载休眠竞态根治** | 修复 SM8750 MDSS `CTRL_2=0x3→0x4` + `SSPP_UNPACK=0x03010002` + `sid=2` padding 与 5-write 快切；补齐 `MTLFunctionStitchingGraphSPI` / `EarlyReturnNode` / `simdgroup_matrix_8x8` / 浮点原子 CAS / 动态纹理选择 / `imageblock_slice` 等 v59 AIR 特性并修复 4 项运行时 bug；全栈基座对齐上游 `v0.3.15`；源头关闭 GMU `0x049b` trace timer；清理 Gen7/`ir3_safe`/`nm_pm4_a740_*`/`_callerBytes` CPU 双拷贝镜像与热路径 `fprintf`；单线程收口 `a830_feeder_thread` 空载休眠/唤醒根治 Run 1 500ms 卡死 | ✅ 真机实测通过 | **K90 `v0.3.15` 全栈实测创历史新高**：10 手势 120 Hz 达 **`112.9 fps`**（**+13.2 fps** vs 原厂、**+3.0 fps** vs Phase 11，840 步全部 `<50 ms`，AppLibrary **`108.9 fps`**、Home2 **`116.4 fps`** 峰值 `117.8`、`p50=8.29 / p95=15.95 / p99=18.07 / max=33.34 ms`、`>9.5ms=12.9%` / `>17.5ms=1.4%`、`ready->done` P99 **`4.43 ms`**）；3 轮深度空载降频（`160 MHz` + bus rest + RSCC 休眠）→ 瞬间唤醒压测 6/6 全通（`GPU is not done = 0`、新增 `freeze = 0`）；`unhandled HFI 0x049b = 0`、全部 `FAIL-FAST = 0`、编译 WARN = 0（Tier-1 清零，仅剩 `huemap` 64Mi 防 OOM 保护）；23/23 宿主 ASan/UBSan + 7 补丁零 fuzz 全绿 |
 
 #### Mesa 26.3.3 vs `Snapdragon8Elite-Hackintosh` 6 条 Gen8 Errata + Darwin 源码审计台账（2026-12-29 实查）
 
@@ -104,7 +105,7 @@
 | UBWC 5.0 GPU 编码 → DPU 12.0 双管直出 (`x=603`) | 线性直出（无硬件压缩） | **双管零错直出 + 平滑回退** | **49,856/49,856 tile 真实 GPU A2D UBWC 5.0 编码，VIG0/VIG1 `taken=1`, `ubwc_err=0/0`, `dpu_fsr=0`, 退出零回退拷贝恢复 SpringBoard** ✅ |
 | CPU 单次 draw / dispatch 录制耗时 | `annibalemetal` 同机基线 `SpringBoard` flush **668–982 µs** / `backboardd` flush **1,182 µs** (encode 2,795 µs) | **< 1.5 µs** | **Phase 2 原生 `A830DirectMetal.bundle`（全量 Gen8 `nm_air` + 64B Bindless + Format-v3 缓存）真机端到端 100 次 Compute `MTLCommandBuffer` 平均 73.01 µs / min 61.79 µs / max 79.33 µs**（快 9×–16× ✅；Host `-O3` 录制 6.89 ns/draw） |
 | 120 Hz 全屏单层显示功耗 | ~0.155 W (线性) | **~0.075 W (UBWC 5.0)** | _DPU UBWC 5.0 零错通路已闭环，待电源计 A/B 读数_ |
-| 120 Hz 桌面滑屏 P95 / 综合帧率 | 基线 10 手势 `83.7 fps`（P95 `32.64 ms`）；Phase 1 无锁底盘 `AnnibaleMetal` `99.7 fps`（P95 `17.44 ms`, P99 `37.61 ms`, `>17.5ms 5.0%`, `tl: L=4`） | **> 100 fps / P95 < 16.67 ms** | **Phase 11 纯 Sole-A830（零 `AnnibaleMetal` 回退）实测 `109.9 fps`（+10.2 fps vs 原厂，AppLib `112.0 fps` 峰值 `117.7 fps`，Home2 `113.3 fps` 峰值 `118.5 fps`），P50 `8.29 ms` / P95 `16.32 ms` / P99 `18.33 ms` / `>17.5ms 1.8%` / `tl: L=0` / `tl: f=0`（全指标大幅领先原厂 ✅）**；另真实 `QuartzCore` `1206×2622` 合成达 `335.9–435.1 fps`（`0/180` 跨拍 `< 8.33 ms` ✅） |
+| 120 Hz 桌面滑屏 P95 / 综合帧率 | 基线 10 手势 `83.7 fps`（P95 `32.64 ms`）；Phase 1 无锁底盘 `AnnibaleMetal` `99.7 fps`（P95 `17.44 ms`, P99 `37.61 ms`, `>17.5ms 5.0%`, `tl: L=4`） | **> 100 fps / P95 < 16.67 ms** | **Phase 12 (`v0.3.15` + Arch Batch 1 + IdleFix) 实测 `112.9 fps`（+13.2 fps vs 原厂，AppLib `108.9 fps`，Home2 `116.4 fps` 峰值 `117.8`，`p95=15.95 / p99=18.07 / max=33.34 ms`，`>17.5ms 1.4%`，`ready->done` P99 `4.43 ms`，`tl: L=0` / `tl: f=0` / `0x049b=0` / 3× 空载休眠唤醒 0 卡死 ✅）**；另真实 `QuartzCore` `1206×2622` 合成达 `335.9–435.1 fps`（`0/180` 跨拍 `< 8.33 ms` ✅） |
 | `nm_gpubench` 综合吞吐 | _待采_ | **全面领先** | _待 M4 实测_ |
 
 ### 2026-12-29 Stage 2 真机实测明细（`a830_llcc=1 a830_direct=1 adreno8_preempt=1`）
@@ -337,3 +338,35 @@
 1. **Sole `A830Direct` 零旧驱动架构 + 多 Surface 围栏 + 零闪烁 `DEFER_ACTIVE` UBWC 5.0（`abi/a830_ring_abi.h` + `kernel/scanout/a830_scanout_ubwc5.hpp` + `A830DirectService.cpp` + `01~06*.patch`）**：`IOAcceleratorES` 唯一发布 `A830DirectMetal`（`vslots=64`、`bindfs` 内核直挂、默认全开 LLCC/Direct/Split-TTBR/UBWC5/`fb_planes=1`）；`A830SubmitRing` 扩展至 16 槽 `pending_surf_ext` + 每槽 `A830SlotSurfaces`（8 读依赖 + 4 写发布 + `A830_SUBMIT_WAIT_ALL_READS`，仍严控单 16 KiB 页 `8448 B`）；新增 `A830_BIND_UBWC5_DEFER_ACTIVE` 与 `A830_SUBMIT_LINEAR_SCANOUT` 消除 UBWC5↔Linear 切换竞态闪烁。
 2. **保留全路径 PSO `SDS` + Gen8 A8XX 原生 `SUBPASS_SLICE_FENCE` + 12 MiB 单块优先 GMEM（`nmv2_a830_regs.h` + `nmv2_pm4_a830.h` + `nmv2_pm4_encoder.c` + `pm4_a830_cabi.cpp`）**：GMEM 模式 `nmv2_pm4_emit_fb_fetch_barrier()` 升级为 Mesa 26.3.3 A8XX 原生 `DEBUG_LABEL (0x3f)` + `SUBPASS_SLICE_FENCE (0x36)` + `DEBUG_LABEL (0x3f)`（零全 GPU `WFI`、零 `CACHE_INVALIDATE7`、零 CCU flush）；`CP_SET_DRAW_STATE` 延后至 `fb_fetch` barrier 之后发射，并把 `DISABLE_ALL` 移出重放的 GMEM `IB2` 改由 `IB1` 在所有 tile 结束后统一清一次；`nmv2_pm4_plan_gmem()` 优先匹配精确 `1×1` 单 tile（避免 `192×192` 等小 3-MRT+DS 误拆多 tile）。
 3. **根治冷启 `iconservicesagent` VS-Only PSO `HFI fatal 150` 死锁（`A830DirectMetal.mm` + `a830_pm4_batch_builder.hpp`）**：RenderBox 液态玻璃图标管线含 `fragmentFunction == nil` 的深度/模板 PSO；修复仅在 `hasVs && hasFs` 时调用 `nm_air_link_vs_fs` 导致 `SP_VS_OUTPUT_REG(0)=0` 与 `VPC_VS_CNTL.POSITIONLOC=0xFF` 卡死 Gen8 `VPC + HLSQ + BR_SP`（`RBBM_STATUS=0xfe1207`）的缺陷，并加装 VS-Only `POSITIONLOC=0` 防线与宿主回归测试。
+
+### 2026-12-31 Phase 12（DPU UBWC 5.0 扫出根治 + Tier-1 全系统着色器闭环 + `v0.3.15` 基座对齐 + 热路径瘦身与空载休眠竞态根治）— **`112.9 fps`、`p95 15.95 ms`、`0x049b=0`！**
+
+#### 阶段演进对照（K90 `Home2 ↔ AppLibrary` 10-Gesture 120 Hz，同口径 `analyze_k90_ab.py`）
+| 实测指标 | Phase 11 (`v0.3.11`) | `v0.3.15 clean1` (`0x049b=0`) | `v0.3.15 arch1` | **`v0.3.15 idlefix`（终验定版）** |
+| --- | ---: | ---: | ---: | ---: |
+| **综合 10-gesture 帧率** | `109.9 fps` | `111.2 fps` | `111.4 fps` | **`112.9 fps`（840 步全 `<50 ms`）** |
+| **AppLibrary 均值 / 峰值** | `107.3 / 109.5 fps` | `106.7 / 111.1 fps` | `106.4 / 110.0 fps` | **`108.9 / 110.6 fps`** |
+| **Home2 均值 / 峰值** | `112.3 / 116.9 fps` | `115.2 / 117.2 fps` | `116.2 / 117.9 fps` | **`116.4 / 117.8 fps`** |
+| **`p50 / p95 / p99 / max`** | `8.29 / 16.32 / 18.33 / 33.69 ms` | `8.28 / 16.22 / 18.06 / 45.32 ms` | `8.29 / 16.35 / 22.80 / 61.01 ms` | **`8.29 / 15.95 / 18.07 / 33.34 ms`** |
+| **`>9.5 ms` / `>17.5 ms`** | `37.2%` / `1.8%` | `15.9%` / `1.4%` | `11.6%` / `1.8%` | **`12.9%` / `1.4%`** |
+| **Display `ready->done` `p99 / max`** | `4.59 / 4.80 ms` | `4.44 / 7.31 ms` | `4.35 / 4.53 ms` | **`4.43 / 4.66 ms`** |
+| **`unhandled HFI 0x049b` / `FAIL-FAST` / `GPU not done`** | `~200` / N/A / `0` | **`0` / `0` / `0`** | **`0` / `0` / `0`** | **`0` / `0` / `0`（含 3× 空载休眠压测）** |
+
+**Phase 12 关键交付**：
+1. **SM8750 DPU 12.0 UBWC 5.0 扫出黑块与闪屏根治（`a4e16c9`）**：修正 `REG_MDSS_UBWC_CTRL_2` (`0x3 → 0x4`) 与 `SSPP_SRC_UNPACK_PATTERN` (`0x03010002`)，补齐 `sid=2` 顶层表面 UBWC5 backing 并引入 5-write `fastAddrOnly` 稳态翻页，真机肉眼与寄存器双确认零闪屏、零错色、`vig0/1_ubwc_err=0`。
+2. **Tier-1 全系统着色器闭环 + v59 AIR 特性 + 4 项运行时修复 + `v0.3.15` 基座对齐（`245b301`）**：合入 `MTLFunctionStitchingGraphSPI`（含 `EarlyReturnNode` 与 `controlDependencies`）、`simdgroup_matrix_8x8` + `simdgroup_async_copy_2d`（虚拟 32-lane `threadExecutionWidth`）、Mesa `nir_lower_atomics` 浮点/64-bit 原子 CAS 降级、`PtrKind::Selected` 动态纹理选择、`air.write_imageblock_slice_to_texture_2d` / `air.fast_ceil` 等；修正 `FMT6_16_UINT` 2B 对齐、MSAA 编译标志、`ext2_flags`（A2C/A2O/RasterDiscard）与分片诊断日志；全栈对齐上游 `v0.3.15`（`kernel + flashboot.apfs + ramdisk + refs`），`libannibale-hwinfo`/`libannibale-mad`/`annibale-settingsd` 零报错，Tier-1 报错全部清零（仅剩 `huemap` 64Mi 防 OOM 拦截）。
+3. **源头治理 + 架构级热路径瘦身（`clean1` + `arch1`）**：
+   - `adreno8_gmu.c` 置 `header[2]=0, header[10]=0` 源头关断 GMU 5 ms `F2H_MSG_PROCESS_TRACE (0x049b)` 中断（零分发层冗余判断，`0x049b` `571 → 0`）。
+   - 编译器锁死 Gen8 A830v2，删 Gen7 分支、`ir3_safe`/`ir3_gfx_safe` 冗余实例（每 worker 实例 `4 → 2`）、每 FP16 shader 冗余 NIR 克隆 + `relgpr` 扫描、`spill_retry_nir` 死分支、Mesa 不存在的 weak 空桩与非 FS `min_lod` 猜测；删 `nm_pm4_a740_*` 20 个零调用别名；Render/Compute 描述符打包失败改为 Fail-Fast；Sole-A830 内核无条件发布 `A830DirectMetal`。
+   - `a830ImportUserptrBo` 放开任意指针页内偏移零拷贝映射，彻底删除整套 `_callerBytes` CPU 双拷贝镜像层与 20 处热路径 `noteMirroredRead/Write`（零 `FAIL-FAST`）；`_dirtyRtIovas` 改零堆分配内联数组 `uint64_t[16]`；删除 `pm4_a830_cabi.cpp` 死代码与每 512 pass 的热路径 `fprintf`。
+4. **根治空载降频/RSCC 休眠跨线程竞态（Run 1 500ms 卡死闭环）**：Sole-A830 下禁用 `annibale_cpufreq` 异步 `AnnibaleGPUIdleSpeed` 线程，由 `a830_feeder_thread` 单线程独占空载降频/bus rest/RSCC sleep，并在首笔提交前无条件 `annibale_gpu_speed_tick_now()` 恢复带宽与频率（活跃路径零锁）。
+
+---
+
+## 核心工程教训（Lessons Learned）
+
+1. **源头治理优先于防御性兜底（已写入 `AGENTS.md` 第 7 条）**：遇到 `unhandled HFI header ...049b` 或 `newBufferWithBytesNoCopy` 指针偏移这类问题，直接修源头（关掉未消费的 GMU trace timer、让 `importUserptr` 支持 `pageBase + viewOff`）既彻底消除了中断/拷贝开销，又避免了在热路径层层叠判断。
+2. **清理兜底前必须用源码与真机数据双核实硬件边界**：审计出的候选项并非都能一刀切删除——例如 `_shadowIosurface` 在真机 `clean1` 仍有 33 次非 64B 对齐 IOSurface 命中、`hasUbwc5CpuSurface` 保护 CPU `showLayers()` 不误读 UBWC5 压缩块、`has_predication=false` 规避 Mesa `ir3_ra_validate` 通用 abort bug、`_dirtyRtIovas` 是 47-pass SYSMEM Turbo 精确屏障（应改内联数组而非删除）。
+3. **刷入持久分区前必须跑真机 10 手势回归，且不能只看 `analyze_k90_ab.py` 的单值**：`analyze_k90_ab.py` 过滤 `dt < 100 ms` 导致 Run 1 在 G06 发生 500ms×7 卡死时仍误报 `109.9 fps`。每次真机验收必须同时核对 `GPU is not done` 计数、`freeze:` 转储、全步长分布与最后 `tl: v` 时间戳——正是这轮拦截把隐蔽的跨线程 `bus_resting`/RSCC 休眠竞态堵在了刷机之前。
+4. **单线程所有权消除跨线程电源竞态**：无锁提交线程（`a830_feeder_thread`）与外部异步 `thread_call`（`gpuIdleSpeedRun`）绝不能并发操作 GMU HFI 30 / `adreno8_bus_resting` / `adreno8_unit_sleep()`；收归单线程所有权既消除 AB-BA 硬件死锁，又维持热路径零锁。
+5. **上游对齐与宿主运维纪律**：同步上游版本一律执行全栈基座对齐（`kernel + flashboot.apfs + ramdisk + refs`）；K90 bootloader 不支持 `fastboot oem touch`，统一用 `fastboot oem sh "/annibale/bin/anntouch ..."`；本机 `/tmp` 为 7.7 GiB `tmpfs`，避免堆放 GB 级反汇编/着色器转储导致编译器 `ENOSPC`。

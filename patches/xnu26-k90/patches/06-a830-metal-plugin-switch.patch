@@ -312,32 +312,31 @@ index c519121..7a20c14 100644
  	}
  	keys->reset();
  	while ((next = keys->getNextObject()) != NULL) {
-@@ -599,21 +669,22 @@ static void
+@@ -599,21 +669,14 @@ static void
  publishAccelerator(IOService * provider)
  {
  	IOAcceleratorES * accelerator = OSTypeAlloc(IOAcceleratorES);
 -	uint32_t metal = 0, metal_native = 1;
-+	uint32_t metal = 1, metal_native = 1;
  
 -	gAcceleratorTakesProperties = PE_parse_boot_argn("metal", &metal, sizeof(metal)) && metal != 0;
-+	(void)PE_parse_boot_argn("metal", &metal, sizeof(metal));
-+	gAcceleratorTakesProperties = (metal != 0);
- 	PE_parse_boot_argn("metal_native", &metal_native, sizeof(metal_native));
+-	PE_parse_boot_argn("metal_native", &metal_native, sizeof(metal_native));
++	gAcceleratorTakesProperties = true;
  	if (accelerator != NULL && accelerator->init() && accelerator->attach(provider)) {
  		accelerator->setName("sgx");
- 		if (gAcceleratorTakesProperties && metal_native != 0) {
+-		if (gAcceleratorTakesProperties && metal_native != 0) {
 -			accelerator->setProperty(kAcceleratorPluginNameKey, "AnnibaleMetal");
 -			accelerator->setProperty(kAcceleratorPluginClassNameKey, "AnnibaleMetalDevice");
-+			accelerator->setProperty(kAcceleratorPluginNameKey, "A830DirectMetal");
-+			accelerator->setProperty(kAcceleratorPluginClassNameKey, "A830DirectMetalDevice");
- 			accelerator->setProperty(kAcceleratorGLESMetalBundleNameKey, "AppleMetalGLRenderer");
- 		}
+-			accelerator->setProperty(kAcceleratorGLESMetalBundleNameKey, "AppleMetalGLRenderer");
+-		}
++		accelerator->setProperty(kAcceleratorPluginNameKey, "A830DirectMetal");
++		accelerator->setProperty(kAcceleratorPluginClassNameKey, "A830DirectMetalDevice");
++		accelerator->setProperty(kAcceleratorGLESMetalBundleNameKey, "AppleMetalGLRenderer");
  		accelerator->registerService();
- 		if (gAcceleratorTakesProperties) {
+-		if (gAcceleratorTakesProperties) {
 -			IOLog("IOAcceleratorES: metal=%u metal_native=%u: service published\n",
-+			IOLog("IOAcceleratorES: metal=%u metal_native=%u: sole driver A830DirectMetal published\n",
- 			    metal, metal_native);
- 		}
+-			    metal, metal_native);
+-		}
++		IOLog("IOAcceleratorES: sole driver A830DirectMetal published\n");
  	}
  	OSSafeReleaseNULL(accelerator);
 diff --git a/xnu26/patches/15-bsd%miscfs%bindfs%bind_vfsops.c.patch b/xnu26/patches/15-bsd%miscfs%bindfs%bind_vfsops.c.patch

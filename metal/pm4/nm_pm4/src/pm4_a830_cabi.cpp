@@ -49,10 +49,7 @@ bool nmv2_barrier_wfi_kept_from_env(const char *keep, const char *drop) {
     return true;                                  /* fix15a default: emit WFI (fix13 parity) */
 }
 
-bool nmv2_force_1x_ds_sysmem_from_env(const char *force) { return nmv2_env_switch_on(force); }
-
 int g_barrierWfiKept = -1;   /* -1 = unresolved */
-int g_force1xDsSysmem = -1;
 
 bool barrier_wfi_kept(void) {
     if (g_barrierWfiKept < 0) {
@@ -61,14 +58,6 @@ bool barrier_wfi_kept(void) {
             ? 1 : 0;
     }
     return g_barrierWfiKept == 1;
-}
-
-bool force_1x_ds_sysmem_enabled(void) {
-    if (g_force1xDsSysmem < 0) {
-        g_force1xDsSysmem =
-            nmv2_force_1x_ds_sysmem_from_env(std::getenv("NM_V2_FORCE_1X_DS_SYSMEM")) ? 1 : 0;
-    }
-    return g_force1xDsSysmem == 1;
 }
 
 struct FailSiteState {
@@ -149,7 +138,6 @@ struct NmV2FlexStats {
     std::atomic<uint64_t> by_plan_gmem{0};
 };
 NmV2FlexStats gFlexStats;
-std::atomic<uint64_t> gFlexPassSeq{0};
 
 static inline NmEmitStatus fail_at(NmEmitStatus st, const char *file, int line,
                                    uint32_t ci, uint32_t op, const char *msg) {
@@ -4144,10 +4132,6 @@ static NmEmitStatus emit_records_core(const NmCommandBatchHeader &hdr,
                      (rp.depth_surface.bo == nullptr && rp.stencil_surface.bo == nullptr))) {
                     pass_has_memoryless = true;
                 }
-                static const bool sFlexRender = []() {
-                    const char *e = std::getenv("NATIVE_METAL_FLEX_RENDER");
-                    return !(e && e[0] == '0');
-                }();
                 const uint32_t max_samples = rp.sample_count ? rp.sample_count : 1u;
                 const bool has_msaa_resolve = (rp.rp_flags & NMV2_RP_FLAG_HAS_RESOLVE) != 0u;
                 const bool has_fb_fetch = pass_uses_fb_fetch;
@@ -4242,11 +4226,7 @@ static NmEmitStatus emit_records_core(const NmCommandBatchHeader &hdr,
                         rp.rp_flags &= ~NMV2_RP_FLAG_USES_FB_FETCH;
                     }
                 }
-                static const bool sFlexLegacyLlcc = []() {
-                    const char *e = std::getenv("NMV2_FLEX_LEGACY_LLCC");
-                    return e && e[0] == '1';
-                }();
-                if (sFlexRender && rp.use_gmem != 0u && !pass_has_memoryless) {
+                if (rp.use_gmem != 0u && !pass_has_memoryless) {
                     if (pass_draws == 0u && !has_msaa_resolve) {
                         rp.use_gmem = 0u;
                         gFlexStats.by_zero_draw.fetch_add(1ULL, std::memory_order_relaxed);
@@ -4265,14 +4245,6 @@ static NmEmitStatus emit_records_core(const NmCommandBatchHeader &hdr,
                                 target_bytes += w * h * static_cast<uint64_t>(finfo.bpp);
                             }
                         }
-                        static const bool sLinearMultiTileSysmem = []() {
-                            const char *e = std::getenv("NM_A830_LINEAR_MULTI_TILE_SYSMEM");
-                            return !(e && e[0] == '0' && e[1] == '\0');
-                        }();
-                        static const bool sLargeLinearFbfSysmem = []() {
-                            const char *e = std::getenv("NM_A830_LARGE_LINEAR_FBF_SYSMEM");
-                            return !(e && e[0] == '0' && e[1] == '\0');
-                        }();
                         const uint64_t render_pixels =
                             static_cast<uint64_t>(rp.render_width) * static_cast<uint64_t>(rp.render_height);
                         // Large (>= 2 MP, e.g. K90 1206x2622 = 3.16 MP) multi-tile Linear
@@ -4280,35 +4252,9 @@ static NmEmitStatus emit_records_core(const NmCommandBatchHeader &hdr,
                         // Store GMEM replay across 7-10 interleaved QuartzCore compositor passes
                         // by executing directly in SYSMEM with CCU/UCHE feedback drain.
                         const bool fbf_route_sysmem =
-                            has_fb_fetch && sLargeLinearFbfSysmem && all_color_linear &&
-                            (render_pixels >= 2000000ULL);
+                            has_fb_fetch && all_color_linear && (render_pixels >= 2000000ULL);
                         const bool keep_gmem_for_fbf = has_fb_fetch && !fbf_route_sysmem;
-                        if (sFlexLegacyLlcc) {
-                            constexpr uint64_t kLlccHotBytes = 5ULL * 512ULL * 1024ULL; /* 2.5 MiB */
-                            if (!any_load) {
-                                const bool keep_gmem = keep_gmem_for_fbf ||
-                                    ((target_bytes <= kLlccHotBytes)
-                                         ? (pass_draws >= 16u)
-                                         : (pass_draws >= 4u || (any_clear && pass_draws >= 2u)));
-                                if (!keep_gmem) {
-                                    rp.use_gmem = 0u;
-                                    if (fbf_route_sysmem) rp.rp_flags &= ~NMV2_RP_FLAG_USES_FB_FETCH;
-                                    gFlexStats.by_small_rt.fetch_add(1ULL, std::memory_order_relaxed);
-                                }
-                            } else {
-                                const bool keep_gmem = keep_gmem_for_fbf ||
-                                    (target_bytes >= (4ULL << 20) && pass_draws >= 8u) ||
-                                    (pass_draws >= 24u);
-                                if (!keep_gmem) {
-                                    rp.use_gmem = 0u;
-                                    if (fbf_route_sysmem) rp.rp_flags &= ~NMV2_RP_FLAG_USES_FB_FETCH;
-                                    gFlexStats.by_load_low_draw.fetch_add(1ULL, std::memory_order_relaxed);
-                                }
-                            }
-                        } else if (fbf_route_sysmem) {
-                            /* Large (>= 2MP) multi-tile Linear framebuffer-fetch passes (e.g. 3200x2136
-                             * compositor glass or Weather backdrops) avoid 20-bin no-VSC GMEM Load+Store
-                             * replay by executing directly in SYSMEM with CCU/UCHE feedback drain. */
+                        if (fbf_route_sysmem) {
                             rp.use_gmem = 0u;
                             rp.rp_flags &= ~NMV2_RP_FLAG_USES_FB_FETCH;
                             if (any_load) {
@@ -4317,16 +4263,9 @@ static NmEmitStatus emit_records_core(const NmCommandBatchHeader &hdr,
                                 gFlexStats.by_small_rt.fetch_add(1ULL, std::memory_order_relaxed);
                             }
                         } else if (!any_load) {
-                            /* 1x Clear/DontCare GMEM admission calibrated for A830 without HW VSC:
-                             * - Small/medium RTs (< 4 MiB, e.g. 800x534 blur/glass quads) enter GMEM
-                             *   at >= 2 draws or (Clear + blend + >= 1 draw).
-                             * - Large multi-tile Linear RTs (>= 4 MiB, e.g. 3200x2136 20-bin scanout)
-                             *   require enough draws (>= 16, or >= 8 blended clears) to amortize 20x
-                             *   tile geometry replay without HW VSC. */
                             // On Adreno 830 (12 MiB GMEM), 1206x2622 BGRA8 (12.6 MiB) is only 2 bins;
-                            // reserve the high 16-draw SYSMEM gate for > 16 MiB (e.g. 3200x2136 27 MiB) targets.
-                            const bool large_linear = sLinearMultiTileSysmem && all_color_linear &&
-                                                      (target_bytes > (16ULL << 20));
+                            // reserve the high 16-draw SYSMEM gate for > 16 MiB targets.
+                            const bool large_linear = all_color_linear && (target_bytes > (16ULL << 20));
                             const bool keep_gmem = keep_gmem_for_fbf ||
                                 (large_linear
                                      ? (pass_draws >= 16u || (any_clear && pass_uses_blend && pass_draws >= 8u))
@@ -4337,11 +4276,9 @@ static NmEmitStatus emit_records_core(const NmCommandBatchHeader &hdr,
                             }
                         } else {
                             /* Load+Store passes on >= 4 MiB Linear targets (e.g. K90 1206x2622
-                             * 12.6 MiB scanout re-opened 7-10x/frame for 1-14 small draws) lose
-                             * heavily in GMEM due to full-screen 25.2 MiB DRAM Load+Store; execute
+                             * 12.6 MiB scanout re-opened 7-10x/frame for 1-14 small draws) execute
                              * directly in SYSMEM unless >= 24 draws amortize full-screen copy. */
-                            const bool large_linear = sLinearMultiTileSysmem && all_color_linear &&
-                                                      (target_bytes >= (4ULL << 20));
+                            const bool large_linear = all_color_linear && (target_bytes >= (4ULL << 20));
                             const bool keep_gmem = keep_gmem_for_fbf ||
                                 (large_linear
                                      ? (pass_draws >= 24u)
@@ -4355,16 +4292,12 @@ static NmEmitStatus emit_records_core(const NmCommandBatchHeader &hdr,
                         }
                     }
                 }
-                static const bool sGmemPassKeep = []() {
-                    const char *e = std::getenv("NATIVE_METAL_GMEM_PASS_KEEP");
-                    return !(e && e[0] == '0');
-                }();
-                bool use_gmem_pass_keep = sGmemPassKeep;
+                bool use_gmem_pass_keep = true;
                 static constexpr uint32_t kGmemPassBeginWords = 256u;
                 static constexpr uint32_t kGmemTileBookendWords = 384u;
                 static constexpr uint32_t kGmemPassEndReserveWords = 96u;
                 static constexpr uint32_t kIbPreambleAndTailGuard = 256u;
-                if (sGmemPassKeep && rp.use_gmem != 0u) {
+                if (rp.use_gmem != 0u) {
                     const uint64_t single_tile_budget =
                         static_cast<uint64_t>(kGmemPassBeginWords) +
                         static_cast<uint64_t>(kGmemTileBookendWords) +
@@ -4394,31 +4327,14 @@ static NmEmitStatus emit_records_core(const NmCommandBatchHeader &hdr,
                     gFlexStats.by_plan_gmem.fetch_add(1ULL, std::memory_order_relaxed);
                 }
                 rp.use_gmem = gplan.use_gmem ? 1u : 0u;
-                static const uint32_t sFlexMaxBins = []() -> uint32_t {
-                    const char *names[2] = {"NATIVE_METAL_FLEX_MAX_BINS", "NMV2_FLEX_MAX_BINS"};
-                    for (const char *name : names) {
-                        const char *e = std::getenv(name);
-                        if (e && e[0] != '\0') {
-                            unsigned long v = std::strtoul(e, nullptr, 10);
-                            if (v > 0UL && v <= 4096UL) return static_cast<uint32_t>(v);
-                        }
-                    }
-                    return 32u;
-                }();
-                static const uint32_t sFlexMaxReplayDraws = []() -> uint32_t {
-                    const char *e = std::getenv("NMV2_FLEX_MAX_REPLAY_DRAWS");
-                    if (e && e[0] != '\0') {
-                        unsigned long v = std::strtoul(e, nullptr, 10);
-                        if (v > 0UL && v <= 100000000UL) return static_cast<uint32_t>(v);
-                    }
-                    return 2400u;
-                }();
-                if (sFlexRender && gplan.use_gmem && !pass_has_memoryless && max_samples == 1u) {
+                static constexpr uint32_t kFlexMaxBins = 32u;
+                static constexpr uint32_t kFlexMaxReplayDraws = 2400u;
+                if (gplan.use_gmem && !pass_has_memoryless && max_samples == 1u) {
                     const uint32_t total_bins = gplan.nbins_x * gplan.nbins_y;
-                    const bool bins_over = total_bins > sFlexMaxBins;
+                    const bool bins_over = total_bins > kFlexMaxBins;
                     const bool replay_over =
                         (static_cast<uint64_t>(total_bins) * static_cast<uint64_t>(pass_draws)) >
-                        static_cast<uint64_t>(sFlexMaxReplayDraws);
+                        static_cast<uint64_t>(kFlexMaxReplayDraws);
                     if (bins_over || replay_over) {
                         gplan.use_gmem = 0u;
                         rp.use_gmem = 0u;
@@ -4429,67 +4345,12 @@ static NmEmitStatus emit_records_core(const NmCommandBatchHeader &hdr,
                         }
                     }
                 }
-                /* fix14 §1B B3a -> fix15a 变更1: the whole `1x` DS demotion is now OFF by default.
-                 * WindowServer's rounded-corner / Liquid Glass masks hammer `1x` Stencil/DS (many
-                 * Memoryless / DontCare): forcing them to SYSMEM both made the pass ask the BO pool
-                 * for a 3200x2136 DDR buffer and pushed on-chip traffic onto the 12.45 GB/s DDR wall
-                 * (33 FPS stalls, GB7 -15%). The fix14 rule stays available through
-                 * `NM_V2_FORCE_1X_DS_SYSMEM=1`:
-                 *   if (rp.sample_count <= 1u && rp.has_depth_stencil &&
-                 *       (ds_load_or_store || plan.total_bins > sFlexMaxBins)) force_sysmem;
-                 * A830 has no hardware VSC: a *transient* 1x depth/stencil attachment (DontCare in /
-                 * DontCare out) never leaves the pass, so GMEM stays cheapest either way. MSAA
-                 * (`max_samples > 1`) is untouched. */
-                if (force_1x_ds_sysmem_enabled() && sFlexRender && rp.use_gmem != 0u &&
-                    !pass_has_memoryless && max_samples <= 1u && has_depth_stencil) {
-                    const bool ds_load_or_store =
-                        (rp.depth_load_action == NMV2_LOAD_LOAD) ||
-                        (rp.stencil_load_action == NMV2_LOAD_LOAD) ||
-                        (rp.depth_store_action == NMV2_STORE_STORE) ||
-                        (rp.depth_store_action == NMV2_STORE_STORE_AND_RESOLVE) ||
-                        (rp.stencil_store_action == NMV2_STORE_STORE);
-                    const uint32_t ds_total_bins = gplan.nbins_x * gplan.nbins_y;
-                    const bool ds_bins_over = ds_total_bins > sFlexMaxBins;
-                    if (ds_load_or_store || ds_bins_over) {
-                        rp.use_gmem = 0u;
-                        gplan.use_gmem = 0u;
-                        gFlexStats.by_ds_persist.fetch_add(1ULL, std::memory_order_relaxed);
-                    }
-                }
                 if (gplan.use_gmem) {
                     gFlexStats.gmem.fetch_add(1ULL, std::memory_order_relaxed);
                 } else {
                     gFlexStats.sysmem.fetch_add(1ULL, std::memory_order_relaxed);
                 }
-                {
-                    const uint64_t flex_pass_no = gFlexPassSeq.fetch_add(1ULL, std::memory_order_relaxed) + 1ULL;
-                    static const bool sLogFlex = []() {
-                        const char *e = std::getenv("NMV2_LOG_FLEX");
-                        return e && e[0] == '1';
-                    }();
-                    if (sLogFlex || (flex_pass_no % 512ULL) == 0ULL) {
-                        std::fprintf(stderr,
-                                     "[nmv2-flex] passes=%llu gmem=%llu sysmem=%llu by_zero_draw=%llu by_16x4=%llu by_small_rt=%llu by_load_low_draw=%llu by_max_bins=%llu by_replay_cap=%llu by_ds_persist=%llu by_plan_sysmem=%llu by_ib_cap=%llu by_plan_gmem=%llu\n",
-                                     (unsigned long long)flex_pass_no,
-                                     (unsigned long long)gFlexStats.gmem.load(std::memory_order_relaxed),
-                                     (unsigned long long)gFlexStats.sysmem.load(std::memory_order_relaxed),
-                                     (unsigned long long)gFlexStats.by_zero_draw.load(std::memory_order_relaxed),
-                                     (unsigned long long)gFlexStats.by_16x4.load(std::memory_order_relaxed),
-                                     (unsigned long long)gFlexStats.by_small_rt.load(std::memory_order_relaxed),
-                                     (unsigned long long)gFlexStats.by_load_low_draw.load(std::memory_order_relaxed),
-                                     (unsigned long long)gFlexStats.by_max_bins.load(std::memory_order_relaxed),
-                                     (unsigned long long)gFlexStats.by_replay_cap.load(std::memory_order_relaxed),
-                                     (unsigned long long)gFlexStats.by_ds_persist.load(std::memory_order_relaxed),
-                                     (unsigned long long)gFlexStats.by_plan_sysmem.load(std::memory_order_relaxed),
-                                     (unsigned long long)gFlexStats.by_ib_cap.load(std::memory_order_relaxed),
-                                     (unsigned long long)gFlexStats.by_plan_gmem.load(std::memory_order_relaxed));
-                    }
-                }
-                static const bool sDeferSysmemEndFlush = []() {
-                    const char *e = std::getenv("NATIVE_METAL_DEFER_SYSMEM_END_FLUSH");
-                    return !(e && e[0] == '0');
-                }();
-                const bool defer_this_sysmem_end = (gplan.use_gmem == 0u) && sDeferSysmemEndFlush;
+                const bool defer_this_sysmem_end = (gplan.use_gmem == 0u);
                 if (defer_this_sysmem_end) {
                     rp.rp_flags |= NMV2_RP_FLAG_DEFER_SYSMEM_END_FLUSH;
                 }
@@ -5695,15 +5556,10 @@ static NmEmitStatus emit_records_core(const NmCommandBatchHeader &hdr,
 /* fix15a host seams: re-resolve the cached switches after setenv(), and probe the pure tables. */
 extern "C" void nmv2_a830_test_reset_env_caches(void) {
     g_barrierWfiKept = -1;
-    g_force1xDsSysmem = -1;
 }
 extern "C" int nmv2_a830_test_barrier_wfi_kept(void) { return barrier_wfi_kept() ? 1 : 0; }
-extern "C" int nmv2_a830_test_force_1x_ds_sysmem(void) { return force_1x_ds_sysmem_enabled() ? 1 : 0; }
 extern "C" int nmv2_a830_test_barrier_wfi_kept_from(const char *keep, const char *drop) {
     return nmv2_barrier_wfi_kept_from_env(keep, drop) ? 1 : 0;
-}
-extern "C" int nmv2_a830_test_force_1x_ds_sysmem_from(const char *force) {
-    return nmv2_force_1x_ds_sysmem_from_env(force) ? 1 : 0;
 }
 #endif
 
@@ -6090,7 +5946,6 @@ void nm_pm4_a830_reset_pass_emit_stats(void) {
     gFlexStats.by_plan_sysmem.store(0ULL, std::memory_order_relaxed);
     gFlexStats.by_ib_cap.store(0ULL, std::memory_order_relaxed);
     gFlexStats.by_plan_gmem.store(0ULL, std::memory_order_relaxed);
-    gFlexPassSeq.store(0ULL, std::memory_order_relaxed);
 }
 
 void nm_pm4_a830_profile_arm(uint64_t ts_bo_va, uint32_t max_slots) {
@@ -6105,88 +5960,6 @@ uint32_t nm_pm4_a830_profile_take(NmPm4PassProfileEntry *out_entries, uint32_t m
     if (out_batch_start_slot) *out_batch_start_slot = UINT32_MAX;
     if (out_batch_end_slot) *out_batch_end_slot = UINT32_MAX;
     return 0u;
-}
-
-/* --- Drop-in nm_pm4_a740_* C ABI aliases for rust/native-metal-v2-ffi & NativeAdrenoMetalV2 --- */
-NmEmitStatus nm_pm4_a740_emit_batch(const uint8_t *batch_bytes, size_t batch_len,
-                                    uint64_t expected_as_generation,
-                                    const NmPm4EmitConfig *config,
-                                    NmPm4SegmentedResult *out_result) {
-    return nm_pm4_a830_emit_batch(batch_bytes, batch_len, expected_as_generation, config, out_result);
-}
-
-NmEmitStatus nm_pm4_a740_emit_batch_inprocess(const uint8_t *batch_bytes, size_t batch_len,
-                                              uint64_t expected_as_generation,
-                                              const NmPm4EmitConfig *config,
-                                              NmPm4SegmentedResult *out_result) {
-    return nm_pm4_a830_emit_batch_inprocess(batch_bytes, batch_len, expected_as_generation, config, out_result);
-}
-
-NmEmitStatus nm_pm4_a740_emit_batch_inprocess_borrowed(const uint8_t *batch_bytes, size_t batch_len,
-                                                       uint64_t expected_as_generation,
-                                                       const NmPm4EmitConfig *config,
-                                                       NmPm4SegmentedResult *out_result) {
-    return nm_pm4_a830_emit_batch_inprocess_borrowed(batch_bytes, batch_len, expected_as_generation, config, out_result);
-}
-
-NmEmitStatus nm_pm4_a740_emit_batch_with_oq(const uint8_t *batch_bytes, size_t batch_len,
-                                            uint64_t expected_as_generation,
-                                            const NmPm4EmitConfig *config,
-                                            const NmPm4OqConfig *oq_config,
-                                            NmPm4SegmentedResult *out_result) {
-    return nm_pm4_a830_emit_batch_with_oq(batch_bytes, batch_len, expected_as_generation, config, oq_config, out_result);
-}
-
-NmEmitStatus nm_pm4_a740_emit_batch_inprocess_with_oq(
-    const uint8_t *batch_bytes, size_t batch_len, uint64_t expected_as_generation,
-    const NmPm4EmitConfig *config, const NmPm4OqConfig *oq_config,
-    NmPm4SegmentedResult *out_result) {
-    return nm_pm4_a830_emit_batch_inprocess_with_oq(batch_bytes, batch_len, expected_as_generation, config, oq_config, out_result);
-}
-
-NmEmitStatus nm_pm4_a740_emit_batch_inprocess_borrowed_with_oq(
-    const uint8_t *batch_bytes, size_t batch_len, uint64_t expected_as_generation,
-    const NmPm4EmitConfig *config, const NmPm4OqConfig *oq_config,
-    NmPm4SegmentedResult *out_result) {
-    return nm_pm4_a830_emit_batch_inprocess_borrowed_with_oq(batch_bytes, batch_len, expected_as_generation, config, oq_config, out_result);
-}
-
-void nm_pm4_a740_release_borrowed(void) { nm_pm4_a830_release_borrowed(); }
-const char *nm_pm4_a740_last_error_detail(void) { return nm_pm4_a830_last_error_detail(); }
-void nm_pm4_a740_result_free(NmPm4SegmentedResult *result) { nm_pm4_a830_result_free(result); }
-int nm_pm4_a740_take_last_failure(char *site_out, size_t site_cap,
-                                  uint32_t *cmd_index_out, uint32_t *opcode_out) {
-    return nm_pm4_a830_take_last_failure(site_out, site_cap, cmd_index_out, opcode_out);
-}
-NmEmitStatus nm_pm4_a740_write_rd(const NmPm4SegmentedResult *result, uint64_t base_ib_va,
-                                  const char *out_path) {
-    return nm_pm4_a830_write_rd(result, base_ib_va, out_path);
-}
-NmEmitStatus nm_pm4_a740_compile_pso_draw_state(
-    const NmRenderPipelinePayload *pl, const NmRenderPipelineMrtExtPayload *mrt_ext,
-    const NmRenderPipelineLinkageExtPayload *link_ext, const NmRenderPipelineExt2Payload *ext2,
-    uint32_t *out_words, uint32_t out_capacity_words, uint32_t *out_word_count) {
-    return nm_pm4_a830_compile_pso_draw_state(pl, mrt_ext, link_ext, ext2, out_words, out_capacity_words, out_word_count);
-}
-NmEmitStatus nm_pm4_a740_compile_pso_draw_state_binning(
-    const NmRenderPipelinePayload *pl, const NmRenderPipelineMrtExtPayload *mrt_ext,
-    const NmRenderPipelineLinkageExtPayload *link_ext, const NmRenderPipelineExt2Payload *ext2,
-    uint32_t *out_words, uint32_t out_capacity_words, uint32_t *out_word_count) {
-    return nm_pm4_a830_compile_pso_draw_state_binning(pl, mrt_ext, link_ext, ext2, out_words, out_capacity_words, out_word_count);
-}
-void nm_pm4_a740_get_fb_guard_stats(NmPm4FbGuardStats *out_stats) { nm_pm4_a830_get_fb_guard_stats(out_stats); }
-void nm_pm4_a740_get_pass_emit_stats(NmPm4PassEmitStats *out_stats) { nm_pm4_a830_get_pass_emit_stats(out_stats); }
-void nm_pm4_a740_get_flex_stats(NmPm4FlexStats *out_stats) { nm_pm4_a830_get_flex_stats(out_stats); }
-uint64_t nm_pm4_a740_get_msaa_gmem_emitted(void) { return nm_pm4_a830_get_msaa_gmem_emitted(); }
-void nm_pm4_a740_reset_pass_emit_stats(void) { nm_pm4_a830_reset_pass_emit_stats(); }
-void nm_pm4_a740_set_a740_gmem_clear_ubwc_override(int state) { (void)state; }
-void nm_pm4_a740_set_a740_3d_sysmem_1x_override(int state) { (void)state; }
-void nm_pm4_a740_set_a740_prefer_sysmem_1x_override(int state) { (void)state; }
-void nm_pm4_a740_profile_arm(uint64_t ts_bo_va, uint32_t max_slots) { nm_pm4_a830_profile_arm(ts_bo_va, max_slots); }
-uint32_t nm_pm4_a740_profile_take(NmPm4PassProfileEntry *out_entries, uint32_t max_entries,
-                                  uint32_t *out_total_slots, uint32_t *out_batch_start_slot,
-                                  uint32_t *out_batch_end_slot) {
-    return nm_pm4_a830_profile_take(out_entries, max_entries, out_total_slots, out_batch_start_slot, out_batch_end_slot);
 }
 
 } // extern "C"

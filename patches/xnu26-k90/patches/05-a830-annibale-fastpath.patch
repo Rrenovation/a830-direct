@@ -437,7 +437,22 @@ index eb3d02d..b219223 100644
  
  #define printf adreno8_say
  
-@@ -664,23 +668,28 @@ bool
+@@ -367,10 +371,12 @@ adreno8_gmu_hwsched_memory(void)
+ 	bank[2] = trace->gmu_address;
+ 	/* gmu_core_trace_header_init host inputs; other fields retain their zero allocation values. */
+ 	header[1] = 0x40000001; /* drop mode, header version 1 */
+-	header[2] = 80; /* buffer threshold in percent */
++	/* Host does not consume GMU trace ring: disable threshold & timer triggers (0 = disabled in KGSL)
++	 * so GMU does not emit spurious 5 ms F2H_MSG_PROCESS_TRACE (id=155 / 0x049b) IRQs. */
++	header[2] = 0; /* buffer threshold disabled */
+ 	header[3] = trace->size;
+ 	header[8] = trace->gmu_address; /* low dword of the 64-bit cookie */
+-	header[10] = 5; /* trace timeout in milliseconds */
++	header[10] = 0; /* trace timer disabled */
+ 	header[11] = 1; /* HWSCHED log type */
+ 	if (!adreno8_memory_publish(trace, 0, 48) || !adreno8_memory_publish(vrb, 0, vrb->size))
+ 		return false;
+@@ -664,23 +670,28 @@ bool
  adreno8_unit_sleep(void)
  {
  	/* RSCC sleep drops GMU-held GX/MXC/DDR votes; never sleep it when IFPC is disabled (OOB_GPU held). */
@@ -469,7 +484,7 @@ index eb3d02d..b219223 100644
  	return true;
  }
  
-@@ -689,10 +698,15 @@ adreno8_unit_wake(void)
+@@ -689,10 +700,15 @@ adreno8_unit_wake(void)
  {
  	unsigned i;
  
@@ -487,7 +502,7 @@ index eb3d02d..b219223 100644
  	annibale_busy(ANNIBALE_BUSY_GPU, true);
  	adreno8_wr(adreno8_gmu.base + GMU_RSCC_CONTROL_REQ, 2);
  	adreno8_settle();
-@@ -702,6 +716,7 @@ adreno8_unit_wake(void)
+@@ -702,6 +718,7 @@ adreno8_unit_wake(void)
  	}
  	adreno8_wr(adreno8_gmu.base + GMU_RSCC_CONTROL_REQ, 0);
  	adreno8_settle();
@@ -884,11 +899,11 @@ index 62c3474..0e9b2bd 100644
  struct gpu_pid_role {
 @@ -378,15 +388,71 @@ static uint32_t gGPUIrqsSeen;                   /* annibale_gpu_irqs() at the la
  
- #include "AnnibaleGPUWait.inc"
- 
 +typedef bool (*a830_surface_wait_fn)(uint32_t sid, uint64_t milliseconds);
 +static a830_surface_wait_fn gA830SurfaceWaitFn = NULL;
 +
+ #include "AnnibaleGPUWait.inc"
+ 
 +extern "C" void
 +AnnibaleGPUSetA830SurfaceWait(a830_surface_wait_fn fn)
 +{
@@ -2151,3 +2166,17 @@ index f8c5333..d345ba1 100644
 +	}
 +	return kIOReturnTimeout;
 +}
+diff --git a/xnu/files/iokit/Kernel/AnnibaleGPUWait.inc b/xnu/files/iokit/Kernel/AnnibaleGPUWait.inc
+index c8a9412..e1d3041 100644
+--- a/xnu/files/iokit/Kernel/AnnibaleGPUWait.inc
++++ b/xnu/files/iokit/Kernel/AnnibaleGPUWait.inc
+@@ -111,6 +111,9 @@ gpuIdleSpeedRun(thread_call_param_t, thread_call_param_t)
+ extern "C" void
+ AnnibaleGPUIdleSpeed(void)
+ {
++	if (__atomic_load_n(&gA830SurfaceWaitFn, __ATOMIC_ACQUIRE) != NULL) {
++		return; /* Sole-A830: a830_feeder_thread owns idle downclock/rest/sleep single-threaded */
++	}
+ 	thread_call_t call = __atomic_load_n(&gGPUIdleCall, __ATOMIC_ACQUIRE);
+ 
+ 	if (call == NULL || !annibale_gpu_accepting() ||

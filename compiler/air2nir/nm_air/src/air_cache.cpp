@@ -1761,7 +1761,7 @@ NmAirStatus nm_air_compile_cached(NmAirCompiler *compiler,
 
     extern uint32_t nm_air_compiler_chip_id(const NmAirCompiler *compiler);
     const uint32_t chip_id = nm_air_compiler_chip_id(compiler);
-    const uint32_t eff_chip = chip_id ? chip_id : NM_AIR_CHIP_ADRENO_740;
+    const uint32_t eff_chip = chip_id ? chip_id : NM_AIR_CHIP_ADRENO_830;
 
     NmAirCacheKey key{};
     bool have_key = false;
