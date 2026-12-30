@@ -25,8 +25,11 @@
 #include <os/lock.h>
 #include <os/log.h>
 #include <sched.h>
+#include <sys/sysctl.h>
 #include <unistd.h>
+#include <cstdarg>
 #include <deque>
+#include <unordered_map>
 
 #include "a830_ring_abi.h"
 #include "pm4_a830.hpp"
@@ -41,6 +44,8 @@
 #include "air_to_nir_gen8_errata.h"
 #include "a830_pm4_batch_builder.hpp"
 #include "pm4_a830/layout_a830.h"
+#include "a830_func_constants.hpp"
+#include "a830_mps_dag.hpp"
 
 #include <atomic>
 #include <cstdint>
@@ -108,7 +113,42 @@ typedef struct A830TargetDeviceArch {
 
 @interface NSObject (A830PrivateMTLFunctionSPI)
 - (NSData *)bitcodeData;
+- (BOOL)applyFunctionConstants;
+- (const void *)constantValueWithFunctionConstant:(id)fc;
+- (void *)serializedConstantDataForFunction:(id)function
+                                   dataSize:(NSUInteger *)size
+                               errorMessage:(NSString **)error;
 @end
+
+static NSString *a830SafeNSString(const char *s, NSString *fallback) {
+    NSString *fb = fallback ? fallback : @"";
+    if (!s || s[0] == '\0') return fb;
+    NSString *ns = [NSString stringWithUTF8String:s];
+    if (ns) return ns;
+    ns = [[NSString alloc] initWithBytes:s length:std::strlen(s) encoding:NSISOLatin1StringEncoding];
+    return ns ? ns : fb;
+}
+
+static void a830LogDiag(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void a830LogDiag(const char *fmt, ...) {
+    char raw[384]{};
+    va_list ap;
+    va_start(ap, fmt);
+    std::vsnprintf(raw, sizeof(raw), fmt, ap);
+    va_end(ap);
+
+    char clean[240]{};
+    const size_t n = a830::sanitizeDiagText(raw, clean, sizeof(clean));
+    std::fprintf(stderr, "%s\n", clean);
+
+    // Mirror non-hot-path compiler/specialization diagnostics to kern.annibale.say
+    // (capped per process) so launchd GUI apps (e.g. Geekbench 7) appear in serial log.
+    static std::atomic<uint32_t> sSayCount{0u};
+    const uint32_t seq = sSayCount.fetch_add(1u, std::memory_order_relaxed);
+    if (seq < 128u && n > 0u) {
+        (void)sysctlbyname("kern.annibale.say", nullptr, nullptr, clean, n + 1u);
+    }
+}
 
 // =========================================================================
 // 3. Low-Level A830DirectService C++ Helpers (Zero Global Lock)
@@ -5974,38 +6014,797 @@ static A830DirectMetalTextureLayout *a830CreateTextureLayout(MTLTextureDescripto
 }
 @end
 
-@interface A830DirectMetalStitchedFunction : NSObject {
+// =========================================================================
+// 12b. Function Constant Values Tracking & _MTLLibrary Specialization Proxy
+//      (Zero ObjC exceptions, Zero MTLCompilerService XPC, Full nm_air FC Forwarding)
+// =========================================================================
+static char kA830FcBoxAssocKey = 0;
+
+@interface A830FuncConstBox : NSObject {
 @public
-    id        _graph;
-    NSArray  *_functions;
-    id        _output;
-    NSString *_name;
-    NSString *_label;
+    std::mutex            _lock;
+    a830::A830FuncConstMap _map;
 }
-- (instancetype)initWithGraph:(id)graph functions:(NSArray *)functions output:(id)output;
+- (A830FuncConstBox *)a830Clone;
 @end
 
-@implementation A830DirectMetalStitchedFunction
-- (instancetype)initWithGraph:(id)graph functions:(NSArray *)functions output:(id)output {
+@implementation A830FuncConstBox
+- (A830FuncConstBox *)a830Clone {
+    A830FuncConstBox *cp = [A830FuncConstBox new];
+    std::lock_guard<std::mutex> g(_lock);
+    cp->_map = _map;
+    return cp;
+}
+@end
+
+static A830FuncConstBox *a830GetOrCreateFcBox(id obj, bool createIfMissing) {
+    if (!obj) return nil;
+    A830FuncConstBox *box = objc_getAssociatedObject(obj, &kA830FcBoxAssocKey);
+    if (!box && createIfMissing) {
+        static os_unfair_lock sAssocLock = OS_UNFAIR_LOCK_INIT;
+        os_unfair_lock_lock(&sAssocLock);
+        box = objc_getAssociatedObject(obj, &kA830FcBoxAssocKey);
+        if (!box) {
+            box = [A830FuncConstBox new];
+            objc_setAssociatedObject(obj, &kA830FcBoxAssocKey, box, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
+        os_unfair_lock_unlock(&sAssocLock);
+    }
+    return box;
+}
+
+@interface A830DirectMetalSpecializedFunction : NSObject {
+@public
+    id                               _baseFunction;
+    NSString                        *_name;
+    NSString                        *_entryName;
+    NSString                        *_label;
+    std::vector<NmAirFuncConstValue> _funcConstants;
+    BOOL                             _hasConstantValues;
+}
+- (instancetype)initWithBaseFunction:(id)base
+                                name:(NSString *)name
+                       funcConstants:(std::vector<NmAirFuncConstValue>)fcs
+                   hasConstantValues:(BOOL)hasVals;
+@end
+
+@implementation A830DirectMetalSpecializedFunction
++ (void)initialize {
+    if (self == [A830DirectMetalSpecializedFunction class]) {
+        attachProtocolIfPresent(self, "MTLFunction");
+    }
+}
+- (instancetype)initWithBaseFunction:(id)base
+                                name:(NSString *)name
+                       funcConstants:(std::vector<NmAirFuncConstValue>)fcs
+                   hasConstantValues:(BOOL)hasVals {
     self = [super init];
     if (!self) return nil;
-    _graph     = graph;
-    _functions = [functions copy];
-    _output    = output;
-    _name      = [[graph functionName] copy];
+    _baseFunction      = base;
+    _entryName         = ([base respondsToSelector:@selector(name)] && [base name])
+                             ? [[base name] copy]
+                             : (name ? [name copy] : @"");
+    _name              = (name && name.length > 0) ? [name copy] : [_entryName copy];
+    _funcConstants     = std::move(fcs);
+    _hasConstantValues = hasVals;
     return self;
 }
 - (NSString *)name { return _name; }
 - (NSString *)label { return _label; }
 - (void)setLabel:(NSString *)label { _label = [label copy]; }
+- (NSData *)bitcodeData {
+    return [_baseFunction respondsToSelector:@selector(bitcodeData)] ? [_baseFunction bitcodeData] : nil;
+}
+- (id)forwardingTargetForSelector:(SEL)sel { (void)sel; return _baseFunction; }
+- (BOOL)respondsToSelector:(SEL)sel {
+    return sel == @selector(name) || sel == @selector(label) || sel == @selector(setLabel:) ||
+           sel == @selector(bitcodeData) || [_baseFunction respondsToSelector:sel];
+}
+- (BOOL)isKindOfClass:(Class)cls { return cls == [self class] || [_baseFunction isKindOfClass:cls]; }
+- (BOOL)conformsToProtocol:(Protocol *)p { return [_baseFunction conformsToProtocol:p]; }
+@end
+
+// Extract (bitcode, module entry symbol, function constants) uniformly across
+// A830DirectMetalSpecializedFunction and Apple _MTLFunctionInternal.
+static void a830ExtractFunctionCompileInputs(id fn,
+                                             NSData * __strong *outBitcode,
+                                             std::string &outEntryName,
+                                             std::string &outPublicName,
+                                             const NmAirFuncConstValue **outFcs,
+                                             uint32_t *outFcCount) {
+    if (outBitcode) *outBitcode = nil;
+    outEntryName.clear();
+    outPublicName.clear();
+    if (outFcs) *outFcs = nullptr;
+    if (outFcCount) *outFcCount = 0u;
+    if (!fn) return;
+
+    if ([fn isKindOfClass:[A830DirectMetalSpecializedFunction class]]) {
+        A830DirectMetalSpecializedFunction *sf = reinterpret_cast<A830DirectMetalSpecializedFunction *>(fn);
+        if (outBitcode) *outBitcode = [sf bitcodeData];
+        if (sf->_entryName) outEntryName = [sf->_entryName UTF8String];
+        if (sf->_name) outPublicName = [sf->_name UTF8String];
+        if (!sf->_funcConstants.empty()) {
+            if (outFcs) *outFcs = sf->_funcConstants.data();
+            if (outFcCount) *outFcCount = static_cast<uint32_t>(sf->_funcConstants.size());
+        }
+        return;
+    }
+    if (outBitcode && [fn respondsToSelector:@selector(bitcodeData)]) {
+        *outBitcode = [fn bitcodeData];
+    }
+    NSString *nm = [fn respondsToSelector:@selector(name)] ? [fn name] : nil;
+    if (nm) {
+        outEntryName = [nm UTF8String];
+        outPublicName = outEntryName;
+    }
+}
+
+// Resolve MTLFunctionConstantValues -> NmAirFuncConstValue[] against base function's
+// declared functionConstantsDictionary (index takes precedence over name).
+static void a830ResolveFuncConstants(id baseFn,
+                                     id constantValues,
+                                     std::vector<NmAirFuncConstValue> &outFcs,
+                                     bool *outMissingRequired,
+                                     std::string *outMissingName,
+                                     bool *outUnexpectedSerialized) {
+    outFcs.clear();
+    if (outMissingRequired) *outMissingRequired = false;
+    if (outMissingName) outMissingName->clear();
+    if (outUnexpectedSerialized) *outUnexpectedSerialized = false;
+
+    NSDictionary *declDict = (baseFn && [baseFn respondsToSelector:@selector(functionConstantsDictionary)])
+                                 ? [baseFn functionConstantsDictionary]
+                                 : nil;
+    std::unordered_map<std::string, uint32_t> nameToIndex;
+    if ([declDict isKindOfClass:[NSDictionary class]]) {
+        for (id key in declDict) {
+            id fcObj = declDict[key];
+            if (![key isKindOfClass:[NSString class]] || !fcObj) continue;
+            if ([fcObj respondsToSelector:@selector(index)]) {
+                const NSUInteger idx = ((NSUInteger (*)(id, SEL))objc_msgSend)(fcObj, @selector(index));
+                nameToIndex[[static_cast<NSString *>(key) UTF8String]] = static_cast<uint32_t>(idx);
+            }
+        }
+    }
+
+    if (constantValues) {
+        // 1. Primary authoritative path: query Apple's own MTLFunctionConstantValuesInternal
+        //    reader for every declared MTLFunctionConstant so values set before bundle +load
+        //    or via any private Apple API are never missed.
+        std::unordered_map<uint32_t, NmAirFuncConstValue> merged;
+        if ([declDict isKindOfClass:[NSDictionary class]] &&
+            [constantValues respondsToSelector:@selector(constantValueWithFunctionConstant:)]) {
+            for (id key in declDict) {
+                id fcObj = declDict[key];
+                if (!fcObj || ![fcObj respondsToSelector:@selector(index)] ||
+                    ![fcObj respondsToSelector:@selector(type)]) {
+                    continue;
+                }
+                const void *valPtr = [constantValues constantValueWithFunctionConstant:fcObj];
+                if (!valPtr) continue;
+                const uint32_t idx = static_cast<uint32_t>(
+                    ((NSUInteger (*)(id, SEL))objc_msgSend)(fcObj, @selector(index)));
+                const uint64_t mtlType = static_cast<uint64_t>(
+                    ((NSUInteger (*)(id, SEL))objc_msgSend)(fcObj, @selector(type)));
+                uint32_t nmType = 0u, packed = 0u, stride = 0u;
+                if (a830::mtlDataTypeToNmAirFc(mtlType, &nmType, &packed, &stride)) {
+                    NmAirFuncConstValue v{};
+                    v.index = idx;
+                    v.type  = nmType;
+                    v.size  = packed;
+                    std::memcpy(v.data, valPtr, packed);
+                    merged[idx] = v;
+                }
+            }
+        }
+        // 2. Merge any extra bindings captured by our setter hooks (e.g. undeclared indices).
+        A830FuncConstBox *box = a830GetOrCreateFcBox(constantValues, false);
+        if (box) {
+            std::vector<NmAirFuncConstValue> boxFcs;
+            {
+                std::lock_guard<std::mutex> g(box->_lock);
+                box->_map.resolve(nameToIndex, boxFcs);
+            }
+            for (const auto &v : boxFcs) {
+                if (merged.find(v.index) == merged.end()) {
+                    merged[v.index] = v;
+                }
+            }
+        }
+        outFcs.reserve(merged.size());
+        for (const auto &[idx, val] : merged) {
+            (void)idx;
+            outFcs.push_back(val);
+        }
+        std::sort(outFcs.begin(), outFcs.end(),
+                  [](const NmAirFuncConstValue &a, const NmAirFuncConstValue &b) {
+                      return a.index < b.index;
+                  });
+        // Detect if constantValues still carries serialized entries not resolved above.
+        if (outFcs.empty() && [declDict isKindOfClass:[NSDictionary class]] && declDict.count > 0 &&
+            [constantValues respondsToSelector:@selector(serializedConstantDataForFunction:dataSize:errorMessage:)]) {
+            NSUInteger serSize = 0u;
+            NSString *serErr = nil;
+            void *serPtr = [constantValues serializedConstantDataForFunction:baseFn
+                                                                    dataSize:&serSize
+                                                                errorMessage:&serErr];
+            if (serPtr) {
+                if (serSize > 4u) {
+                    if (outUnexpectedSerialized) *outUnexpectedSerialized = true;
+                    const auto *b = static_cast<const uint8_t *>(serPtr);
+                    char hex[65]{};
+                    const size_t show = (serSize < 24u) ? serSize : 24u;
+                    for (size_t i = 0u; i < show; ++i) {
+                        std::snprintf(hex + i * 2u, 3u, "%02x", b[i]);
+                    }
+                    NSString *bn = [baseFn respondsToSelector:@selector(name)] ? [baseFn name] : @"?";
+                    a830LogDiag("[A830DirectMetal] FC box empty but serialized=%lu fn=%s hex=%s",
+                                static_cast<unsigned long>(serSize),
+                                bn ? [bn UTF8String] : "?", hex);
+                }
+                std::free(serPtr);
+            }
+        }
+    }
+
+    if ([declDict isKindOfClass:[NSDictionary class]]) {
+        for (id key in declDict) {
+            id fcObj = declDict[key];
+            if (!fcObj || ![fcObj respondsToSelector:@selector(required)] ||
+                ![fcObj respondsToSelector:@selector(index)]) {
+                continue;
+            }
+            const BOOL reqd = ((BOOL (*)(id, SEL))objc_msgSend)(fcObj, @selector(required));
+            if (!reqd) continue;
+            const uint32_t idx = static_cast<uint32_t>(
+                ((NSUInteger (*)(id, SEL))objc_msgSend)(fcObj, @selector(index)));
+            bool found = false;
+            for (const auto &v : outFcs) {
+                if (v.index == idx) { found = true; break; }
+            }
+            if (!found) {
+                if (outMissingRequired) *outMissingRequired = true;
+                if (outMissingName && [key isKindOfClass:[NSString class]]) {
+                    *outMissingName = [static_cast<NSString *>(key) UTF8String];
+                }
+                break;
+            }
+        }
+    }
+}
+
+// ---- Runtime Hooks for MTLFunctionConstantValuesInternal & _MTLLibrary ----
+namespace {
+
+using A830FcSetIdxIMP   = void (*)(id, SEL, const void *, MTLDataType, NSUInteger);
+using A830FcSetRangeIMP = void (*)(id, SEL, const void *, MTLDataType, NSRange);
+using A830FcSetNameIMP  = void (*)(id, SEL, const void *, MTLDataType, NSString *);
+using A830FcResetIMP    = void (*)(id, SEL);
+using A830CopyZoneIMP   = void *(*)(id, SEL, NSZone *);
+
+using A830LibNewFnNameIMP           = void *(*)(id, SEL, NSString *);
+using A830LibNewFnConstErrIMP       = void *(*)(id, SEL, NSString *, id, NSError * __autoreleasing *);
+using A830LibNewFnConstPlErrIMP     = void *(*)(id, SEL, NSString *, id, id, NSError * __autoreleasing *);
+using A830LibNewFnConstFcSpecErrIMP = void *(*)(id, SEL, NSString *, id, id, NSString *, NSError * __autoreleasing *);
+using A830LibNewFnDescErrIMP        = void *(*)(id, SEL, id, NSError * __autoreleasing *);
+using A830LibNewFnDescArchErrIMP    = void *(*)(id, SEL, id, id, NSError * __autoreleasing *);
+using A830LibNewFnDescIntErrIMP     = void *(*)(id, SEL, id, id, id, NSError * __autoreleasing *);
+using A830LibNewFnConstAsyncIMP     = void (*)(id, SEL, NSString *, id, void (^)(id<MTLFunction>, NSError *));
+using A830LibNewFnConstPlAsyncIMP   = void (*)(id, SEL, NSString *, id, id, void (^)(id<MTLFunction>, NSError *));
+using A830LibNewFnConstFcSpecAsyncIMP = void (*)(id, SEL, NSString *, id, id, NSString *, void (^)(id<MTLFunction>, NSError *));
+using A830LibNewFnDescAsyncIMP      = void (*)(id, SEL, id, void (^)(id<MTLFunction>, NSError *));
+using A830LibNewFnDescArchFcAsyncIMP = void (*)(id, SEL, id, id, id, void (^)(id<MTLFunction>, NSError *));
+
+A830FcSetIdxIMP   sOrigFcSetIdx   = nullptr;
+A830FcSetRangeIMP sOrigFcSetRange = nullptr;
+A830FcSetNameIMP  sOrigFcSetName  = nullptr;
+A830FcResetIMP    sOrigFcReset    = nullptr;
+A830CopyZoneIMP   sOrigFcCopyZone = nullptr;
+
+A830LibNewFnNameIMP             sOrigLibNewFnName             = nullptr;
+A830LibNewFnConstErrIMP         sOrigLibNewFnConstErr         = nullptr;
+A830LibNewFnConstPlErrIMP       sOrigLibNewFnConstPlErr       = nullptr;
+A830LibNewFnConstPlErrIMP       sOrigLibNewFnConstFcErr       = nullptr;
+A830LibNewFnConstFcSpecErrIMP   sOrigLibNewFnConstFcSpecErr   = nullptr;
+A830LibNewFnDescErrIMP          sOrigLibNewFnDescErr          = nullptr;
+A830LibNewFnDescArchErrIMP      sOrigLibNewFnDescArchErr      = nullptr;
+A830LibNewFnDescIntErrIMP       sOrigLibNewFnDescIntErr       = nullptr;
+A830LibNewFnConstAsyncIMP       sOrigLibNewFnConstAsync       = nullptr;
+A830LibNewFnConstPlAsyncIMP     sOrigLibNewFnConstPlAsync     = nullptr;
+A830LibNewFnConstFcSpecAsyncIMP sOrigLibNewFnConstFcSpecAsync = nullptr;
+A830LibNewFnDescAsyncIMP        sOrigLibNewFnDescAsync        = nullptr;
+A830LibNewFnDescArchFcAsyncIMP  sOrigLibNewFnDescArchFcAsync  = nullptr;
+
+thread_local int  sFcRangeDepth   = 0;
+thread_local bool sFcSingleCalled = false;
+
+void a830HookFcSetIdx(id self, SEL _cmd, const void *value, MTLDataType type, NSUInteger index) {
+    if (sFcRangeDepth > 0) sFcSingleCalled = true;
+    if (sOrigFcSetIdx) sOrigFcSetIdx(self, _cmd, value, type, index);
+    if (value) {
+        A830FuncConstBox *box = a830GetOrCreateFcBox(self, true);
+        if (box) {
+            std::lock_guard<std::mutex> g(box->_lock);
+            box->_map.setByIndex(value, static_cast<uint64_t>(type), static_cast<uint32_t>(index));
+        }
+    }
+}
+
+void a830HookFcSetRange(id self, SEL _cmd, const void *values, MTLDataType type, NSRange range) {
+    const bool prevSingle = sFcSingleCalled;
+    sFcSingleCalled = false;
+    ++sFcRangeDepth;
+    if (sOrigFcSetRange) sOrigFcSetRange(self, _cmd, values, type, range);
+    --sFcRangeDepth;
+    const bool delegatedToSingle = sFcSingleCalled;
+    sFcSingleCalled = prevSingle;
+    if (!delegatedToSingle && values && range.length > 0) {
+        A830FuncConstBox *box = a830GetOrCreateFcBox(self, true);
+        if (box) {
+            std::lock_guard<std::mutex> g(box->_lock);
+            box->_map.setRange(values, static_cast<uint64_t>(type),
+                               static_cast<uint32_t>(range.location),
+                               static_cast<uint32_t>(range.length));
+        }
+    }
+}
+
+void a830HookFcSetName(id self, SEL _cmd, const void *value, MTLDataType type, NSString *name) {
+    if (sOrigFcSetName) sOrigFcSetName(self, _cmd, value, type, name);
+    if (value && name && name.length > 0) {
+        A830FuncConstBox *box = a830GetOrCreateFcBox(self, true);
+        if (box) {
+            std::lock_guard<std::mutex> g(box->_lock);
+            box->_map.setByName(value, static_cast<uint64_t>(type), [name UTF8String]);
+        }
+    }
+}
+
+void a830HookFcReset(id self, SEL _cmd) {
+    if (sOrigFcReset) sOrigFcReset(self, _cmd);
+    A830FuncConstBox *box = a830GetOrCreateFcBox(self, false);
+    if (box) {
+        std::lock_guard<std::mutex> g(box->_lock);
+        box->_map.reset();
+    }
+}
+
+void *a830HookFcCopyZone(id self, SEL _cmd, NSZone *zone) {
+    void *raw = sOrigFcCopyZone ? sOrigFcCopyZone(self, _cmd, zone) : nullptr;
+    if (!raw) return nullptr;
+    id cp = (__bridge_transfer id)raw;
+    A830FuncConstBox *box = a830GetOrCreateFcBox(self, false);
+    if (box) {
+        objc_setAssociatedObject(cp, &kA830FcBoxAssocKey, [box a830Clone], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    }
+    return (__bridge_retained void *)cp;
+}
+
+bool a830IsA830Library(id lib) {
+    if (!lib || ![lib respondsToSelector:@selector(device)]) return false;
+    id dev = ((id (*)(id, SEL))objc_msgSend)(lib, @selector(device));
+    return dev && [dev isKindOfClass:[A830DirectMetalDevice class]];
+}
+
+// In-process specialization for _MTLLibrary backed by A830DirectMetalDevice:
+// looks up the base MTLFunction locally from the MTLB (zero MTLCompilerService XPC)
+// and snapshots resolved MTLFunctionConstantValues onto A830DirectMetalSpecializedFunction
+// for nm_air_compile_cached().
+id a830SpecializeFromLibrary(id lib,
+                             NSString *name,
+                             NSString *specializedName,
+                             id constantValues,
+                             BOOL applyConstants,
+                             NSError * __autoreleasing *error,
+                             bool *outHandled) {
+    if (outHandled) *outHandled = false;
+    if (!a830IsA830Library(lib) || !sOrigLibNewFnName || !name || name.length == 0) {
+        return nil;
+    }
+
+    void *rawBase = sOrigLibNewFnName(lib, @selector(newFunctionWithName:), name);
+    id base = rawBase ? (__bridge_transfer id)rawBase : nil;
+    if (!base) {
+        // Function not found by base name; let original implementation report exact error.
+        return nil;
+    }
+
+    NSData *bc = [base respondsToSelector:@selector(bitcodeData)] ? [base bitcodeData] : nil;
+    if (!bc || bc.length < 4) {
+        return nil;
+    }
+
+    std::vector<NmAirFuncConstValue> fcs;
+    bool missingReq = false;
+    bool unexpectedSer = false;
+    std::string missingName;
+    if (applyConstants) {
+        a830ResolveFuncConstants(base, constantValues, fcs, &missingReq, &missingName, &unexpectedSer);
+    }
+
+    if (unexpectedSer) {
+        // ConstantValues held data not captured by public setters; fall back to orig.
+        return nil;
+    }
+
+    if (outHandled) *outHandled = true;
+
+    if (applyConstants && missingReq) {
+        NSString *msg = [NSString stringWithFormat:@"Required function constant '%s' missing for '%@'",
+                         missingName.empty() ? "?" : missingName.c_str(), name];
+        a830LogDiag("[A830DirectMetal] specialize FAIL fn=%s: %s",
+                    [name UTF8String], [msg UTF8String]);
+        if (error) {
+            *error = [NSError errorWithDomain:@"MTLLibraryErrorDomain"
+                                         code:3 /* MTLLibraryErrorCompileFailure */
+                                     userInfo:@{NSLocalizedDescriptionKey: msg}];
+        }
+        return nil;
+    }
+
+    const BOOL hasSpecName = (specializedName && specializedName.length > 0 &&
+                              ![specializedName isEqualToString:name]);
+    if (!hasSpecName && fcs.empty() && !constantValues) {
+        return base;
+    }
+
+    NSString *effName = hasSpecName ? specializedName : name;
+    return [[A830DirectMetalSpecializedFunction alloc] initWithBaseFunction:base
+                                                                       name:effName
+                                                              funcConstants:std::move(fcs)
+                                                          hasConstantValues:(constantValues != nil)];
+}
+
+void *a830HookLibNewFnConstErr(id self, SEL _cmd, NSString *name, id vals,
+                               NSError * __autoreleasing *error) {
+    bool handled = false;
+    id res = a830SpecializeFromLibrary(self, name, nil, vals, YES, error, &handled);
+    if (handled) {
+        return res ? (__bridge_retained void *)res : nullptr;
+    }
+    return sOrigLibNewFnConstErr ? sOrigLibNewFnConstErr(self, _cmd, name, vals, error) : nullptr;
+}
+
+void *a830HookLibNewFnConstPlErr(id self, SEL _cmd, NSString *name, id vals, id pipelineLib,
+                                 NSError * __autoreleasing *error) {
+    bool handled = false;
+    id res = a830SpecializeFromLibrary(self, name, nil, vals, YES, error, &handled);
+    if (handled) {
+        return res ? (__bridge_retained void *)res : nullptr;
+    }
+    return sOrigLibNewFnConstPlErr ? sOrigLibNewFnConstPlErr(self, _cmd, name, vals, pipelineLib, error) : nullptr;
+}
+
+void *a830HookLibNewFnConstFcErr(id self, SEL _cmd, NSString *name, id vals, id fnCache,
+                                 NSError * __autoreleasing *error) {
+    bool handled = false;
+    id res = a830SpecializeFromLibrary(self, name, nil, vals, YES, error, &handled);
+    if (handled) {
+        return res ? (__bridge_retained void *)res : nullptr;
+    }
+    return sOrigLibNewFnConstFcErr ? sOrigLibNewFnConstFcErr(self, _cmd, name, vals, fnCache, error) : nullptr;
+}
+
+void *a830HookLibNewFnConstFcSpecErr(id self, SEL _cmd, NSString *name, id vals, id fnCache,
+                                     NSString *specName, NSError * __autoreleasing *error) {
+    bool handled = false;
+    id res = a830SpecializeFromLibrary(self, name, specName, vals, YES, error, &handled);
+    if (handled) {
+        return res ? (__bridge_retained void *)res : nullptr;
+    }
+    return sOrigLibNewFnConstFcSpecErr
+               ? sOrigLibNewFnConstFcSpecErr(self, _cmd, name, vals, fnCache, specName, error)
+               : nullptr;
+}
+
+void *a830HookLibNewFnDescErr(id self, SEL _cmd, id desc, NSError * __autoreleasing *error) {
+    if (desc && a830IsA830Library(self)) {
+        NSString *name = [desc respondsToSelector:@selector(name)] ? [desc name] : nil;
+        NSString *spec = [desc respondsToSelector:@selector(specializedName)] ? [desc specializedName] : nil;
+        id vals = [desc respondsToSelector:@selector(constantValues)] ? [desc constantValues] : nil;
+        BOOL apply = [desc respondsToSelector:@selector(applyFunctionConstants)]
+                         ? [desc applyFunctionConstants]
+                         : YES;
+        bool handled = false;
+        id res = a830SpecializeFromLibrary(self, name, spec, vals, apply, error, &handled);
+        if (handled) {
+            return res ? (__bridge_retained void *)res : nullptr;
+        }
+    }
+    return sOrigLibNewFnDescErr ? sOrigLibNewFnDescErr(self, _cmd, desc, error) : nullptr;
+}
+
+void *a830HookLibNewFnDescArchErr(id self, SEL _cmd, id desc, id destArchive,
+                                  NSError * __autoreleasing *error) {
+    if (desc && a830IsA830Library(self)) {
+        NSString *name = [desc respondsToSelector:@selector(name)] ? [desc name] : nil;
+        NSString *spec = [desc respondsToSelector:@selector(specializedName)] ? [desc specializedName] : nil;
+        id vals = [desc respondsToSelector:@selector(constantValues)] ? [desc constantValues] : nil;
+        BOOL apply = [desc respondsToSelector:@selector(applyFunctionConstants)]
+                         ? [desc applyFunctionConstants]
+                         : YES;
+        bool handled = false;
+        id res = a830SpecializeFromLibrary(self, name, spec, vals, apply, error, &handled);
+        if (handled) {
+            return res ? (__bridge_retained void *)res : nullptr;
+        }
+    }
+    return sOrigLibNewFnDescArchErr ? sOrigLibNewFnDescArchErr(self, _cmd, desc, destArchive, error) : nullptr;
+}
+
+void *a830HookLibNewFnDescIntErr(id self, SEL _cmd, id desc, id destArchive, id fnCache,
+                                 NSError * __autoreleasing *error) {
+    if (desc && a830IsA830Library(self)) {
+        NSString *name = [desc respondsToSelector:@selector(name)] ? [desc name] : nil;
+        NSString *spec = [desc respondsToSelector:@selector(specializedName)] ? [desc specializedName] : nil;
+        id vals = [desc respondsToSelector:@selector(constantValues)] ? [desc constantValues] : nil;
+        BOOL apply = [desc respondsToSelector:@selector(applyFunctionConstants)]
+                         ? [desc applyFunctionConstants]
+                         : YES;
+        bool handled = false;
+        id res = a830SpecializeFromLibrary(self, name, spec, vals, apply, error, &handled);
+        if (handled) {
+            return res ? (__bridge_retained void *)res : nullptr;
+        }
+    }
+    return sOrigLibNewFnDescIntErr
+               ? sOrigLibNewFnDescIntErr(self, _cmd, desc, destArchive, fnCache, error)
+               : nullptr;
+}
+
+void a830HookLibNewFnConstAsync(id self, SEL _cmd, NSString *name, id vals,
+                                void (^handler)(id<MTLFunction>, NSError *)) {
+    if (a830IsA830Library(self)) {
+        NSError *err = nil;
+        bool handled = false;
+        id res = a830SpecializeFromLibrary(self, name, nil, vals, YES, &err, &handled);
+        if (handled) {
+            if (handler) handler(res, err);
+            return;
+        }
+    }
+    if (sOrigLibNewFnConstAsync) sOrigLibNewFnConstAsync(self, _cmd, name, vals, handler);
+}
+
+void a830HookLibNewFnConstPlAsync(id self, SEL _cmd, NSString *name, id vals, id pipelineLib,
+                                  void (^handler)(id<MTLFunction>, NSError *)) {
+    if (a830IsA830Library(self)) {
+        NSError *err = nil;
+        bool handled = false;
+        id res = a830SpecializeFromLibrary(self, name, nil, vals, YES, &err, &handled);
+        if (handled) {
+            if (handler) handler(res, err);
+            return;
+        }
+    }
+    if (sOrigLibNewFnConstPlAsync) sOrigLibNewFnConstPlAsync(self, _cmd, name, vals, pipelineLib, handler);
+}
+
+void a830HookLibNewFnConstFcSpecAsync(id self, SEL _cmd, NSString *name, id vals, id fnCache,
+                                      NSString *specName, void (^handler)(id<MTLFunction>, NSError *)) {
+    if (a830IsA830Library(self)) {
+        NSError *err = nil;
+        bool handled = false;
+        id res = a830SpecializeFromLibrary(self, name, specName, vals, YES, &err, &handled);
+        if (handled) {
+            if (handler) handler(res, err);
+            return;
+        }
+    }
+    if (sOrigLibNewFnConstFcSpecAsync) {
+        sOrigLibNewFnConstFcSpecAsync(self, _cmd, name, vals, fnCache, specName, handler);
+    }
+}
+
+void a830HookLibNewFnDescAsync(id self, SEL _cmd, id desc,
+                               void (^handler)(id<MTLFunction>, NSError *)) {
+    if (desc && a830IsA830Library(self)) {
+        NSString *name = [desc respondsToSelector:@selector(name)] ? [desc name] : nil;
+        NSString *spec = [desc respondsToSelector:@selector(specializedName)] ? [desc specializedName] : nil;
+        id vals = [desc respondsToSelector:@selector(constantValues)] ? [desc constantValues] : nil;
+        BOOL apply = [desc respondsToSelector:@selector(applyFunctionConstants)]
+                         ? [desc applyFunctionConstants]
+                         : YES;
+        NSError *err = nil;
+        bool handled = false;
+        id res = a830SpecializeFromLibrary(self, name, spec, vals, apply, &err, &handled);
+        if (handled) {
+            if (handler) handler(res, err);
+            return;
+        }
+    }
+    if (sOrigLibNewFnDescAsync) sOrigLibNewFnDescAsync(self, _cmd, desc, handler);
+}
+
+void a830HookLibNewFnDescArchFcAsync(id self, SEL _cmd, id desc, id destArchive, id fnCache,
+                                    void (^handler)(id<MTLFunction>, NSError *)) {
+    if (desc && a830IsA830Library(self)) {
+        NSString *name = [desc respondsToSelector:@selector(name)] ? [desc name] : nil;
+        NSString *spec = [desc respondsToSelector:@selector(specializedName)] ? [desc specializedName] : nil;
+        id vals = [desc respondsToSelector:@selector(constantValues)] ? [desc constantValues] : nil;
+        BOOL apply = [desc respondsToSelector:@selector(applyFunctionConstants)]
+                         ? [desc applyFunctionConstants]
+                         : YES;
+        NSError *err = nil;
+        bool handled = false;
+        id res = a830SpecializeFromLibrary(self, name, spec, vals, apply, &err, &handled);
+        if (handled) {
+            if (handler) handler(res, err);
+            return;
+        }
+    }
+    if (sOrigLibNewFnDescArchFcAsync) {
+        sOrigLibNewFnDescArchFcAsync(self, _cmd, desc, destArchive, fnCache, handler);
+    }
+}
+
+void a830InstallSpecializationHooks() {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        // 1. Hook concrete MTLFunctionConstantValuesInternal setters + reset + copyWithZone:
+        id fcProbe = [[MTLFunctionConstantValues alloc] init];
+        Class fcCls = fcProbe ? object_getClass(fcProbe) : objc_getClass("MTLFunctionConstantValuesInternal");
+        if (fcCls) {
+            if (Method m = class_getInstanceMethod(fcCls, @selector(setConstantValue:type:atIndex:))) {
+                sOrigFcSetIdx = reinterpret_cast<A830FcSetIdxIMP>(
+                    method_setImplementation(m, reinterpret_cast<IMP>(a830HookFcSetIdx)));
+            }
+            if (Method m = class_getInstanceMethod(fcCls, @selector(setConstantValues:type:withRange:))) {
+                sOrigFcSetRange = reinterpret_cast<A830FcSetRangeIMP>(
+                    method_setImplementation(m, reinterpret_cast<IMP>(a830HookFcSetRange)));
+            }
+            if (Method m = class_getInstanceMethod(fcCls, @selector(setConstantValue:type:withName:))) {
+                sOrigFcSetName = reinterpret_cast<A830FcSetNameIMP>(
+                    method_setImplementation(m, reinterpret_cast<IMP>(a830HookFcSetName)));
+            }
+            if (Method m = class_getInstanceMethod(fcCls, @selector(reset))) {
+                sOrigFcReset = reinterpret_cast<A830FcResetIMP>(
+                    method_setImplementation(m, reinterpret_cast<IMP>(a830HookFcReset)));
+            }
+            if (Method m = class_getInstanceMethod(fcCls, @selector(copyWithZone:))) {
+                sOrigFcCopyZone = reinterpret_cast<A830CopyZoneIMP>(
+                    method_setImplementation(m, reinterpret_cast<IMP>(a830HookFcCopyZone)));
+            }
+        }
+
+        // 2. Hook all _MTLLibrary specialization entry points (public + MPS/CoreImage SPIs)
+        Class libCls = objc_getClass("_MTLLibrary");
+        if (libCls) {
+            if (Method m = class_getInstanceMethod(libCls, @selector(newFunctionWithName:))) {
+                sOrigLibNewFnName = reinterpret_cast<A830LibNewFnNameIMP>(method_getImplementation(m));
+            }
+            if (sOrigLibNewFnName) {
+                if (Method m = class_getInstanceMethod(libCls, @selector(newFunctionWithName:constantValues:error:))) {
+                    sOrigLibNewFnConstErr = reinterpret_cast<A830LibNewFnConstErrIMP>(
+                        method_setImplementation(m, reinterpret_cast<IMP>(a830HookLibNewFnConstErr)));
+                }
+                if (Method m = class_getInstanceMethod(libCls, sel_getUid("newFunctionWithName:constantValues:pipelineLibrary:error:"))) {
+                    sOrigLibNewFnConstPlErr = reinterpret_cast<A830LibNewFnConstPlErrIMP>(
+                        method_setImplementation(m, reinterpret_cast<IMP>(a830HookLibNewFnConstPlErr)));
+                }
+                if (Method m = class_getInstanceMethod(libCls, sel_getUid("newFunctionWithName:constantValues:functionCache:error:"))) {
+                    sOrigLibNewFnConstFcErr = reinterpret_cast<A830LibNewFnConstPlErrIMP>(
+                        method_setImplementation(m, reinterpret_cast<IMP>(a830HookLibNewFnConstFcErr)));
+                }
+                if (Method m = class_getInstanceMethod(libCls, sel_getUid("newFunctionWithName:constantValues:functionCache:specializedName:error:"))) {
+                    sOrigLibNewFnConstFcSpecErr = reinterpret_cast<A830LibNewFnConstFcSpecErrIMP>(
+                        method_setImplementation(m, reinterpret_cast<IMP>(a830HookLibNewFnConstFcSpecErr)));
+                }
+                if (Method m = class_getInstanceMethod(libCls, @selector(newFunctionWithDescriptor:error:))) {
+                    sOrigLibNewFnDescErr = reinterpret_cast<A830LibNewFnDescErrIMP>(
+                        method_setImplementation(m, reinterpret_cast<IMP>(a830HookLibNewFnDescErr)));
+                }
+                if (Method m = class_getInstanceMethod(libCls, sel_getUid("newFunctionWithDescriptor:destinationArchive:error:"))) {
+                    sOrigLibNewFnDescArchErr = reinterpret_cast<A830LibNewFnDescArchErrIMP>(
+                        method_setImplementation(m, reinterpret_cast<IMP>(a830HookLibNewFnDescArchErr)));
+                }
+                if (Method m = class_getInstanceMethod(libCls, sel_getUid("newSpecializedFunctionWithDescriptorInternal:destinationArchive:functionCache:error:"))) {
+                    sOrigLibNewFnDescIntErr = reinterpret_cast<A830LibNewFnDescIntErrIMP>(
+                        method_setImplementation(m, reinterpret_cast<IMP>(a830HookLibNewFnDescIntErr)));
+                }
+                if (Method m = class_getInstanceMethod(libCls, @selector(newFunctionWithName:constantValues:completionHandler:))) {
+                    sOrigLibNewFnConstAsync = reinterpret_cast<A830LibNewFnConstAsyncIMP>(
+                        method_setImplementation(m, reinterpret_cast<IMP>(a830HookLibNewFnConstAsync)));
+                }
+                if (Method m = class_getInstanceMethod(libCls, sel_getUid("newFunctionWithName:constantValues:pipelineLibrary:completionHandler:"))) {
+                    sOrigLibNewFnConstPlAsync = reinterpret_cast<A830LibNewFnConstPlAsyncIMP>(
+                        method_setImplementation(m, reinterpret_cast<IMP>(a830HookLibNewFnConstPlAsync)));
+                }
+                if (Method m = class_getInstanceMethod(libCls, sel_getUid("newFunctionWithName:constantValues:functionCache:specializedName:completionHandler:"))) {
+                    sOrigLibNewFnConstFcSpecAsync = reinterpret_cast<A830LibNewFnConstFcSpecAsyncIMP>(
+                        method_setImplementation(m, reinterpret_cast<IMP>(a830HookLibNewFnConstFcSpecAsync)));
+                }
+                if (Method m = class_getInstanceMethod(libCls, @selector(newFunctionWithDescriptor:completionHandler:))) {
+                    sOrigLibNewFnDescAsync = reinterpret_cast<A830LibNewFnDescAsyncIMP>(
+                        method_setImplementation(m, reinterpret_cast<IMP>(a830HookLibNewFnDescAsync)));
+                }
+                if (Method m = class_getInstanceMethod(libCls, sel_getUid("newFunctionWithDescriptor:destinationArchive:functionCache:completionHandler:"))) {
+                    sOrigLibNewFnDescArchFcAsync = reinterpret_cast<A830LibNewFnDescArchFcAsyncIMP>(
+                        method_setImplementation(m, reinterpret_cast<IMP>(a830HookLibNewFnDescArchFcAsync)));
+                }
+            }
+        }
+    });
+}
+
+} // anonymous namespace
+
+@interface A830DirectMetalStitchedFunction : NSObject {
+@public
+    __weak A830DirectMetalDevice *_device;
+    id                            _graph;
+    a830::A830MpsDagGraph         _dagGraph;
+    BOOL                          _hasDagGraph;
+    NSArray                      *_functions;
+    id                            _output;
+    NSString                     *_name;
+    NSString                     *_label;
+}
+- (instancetype)initWithDevice:(A830DirectMetalDevice *)dev
+                         graph:(id)graph
+                     functions:(NSArray *)functions
+                        output:(id)output;
+- (instancetype)initWithDevice:(A830DirectMetalDevice *)dev
+                      dagGraph:(a830::A830MpsDagGraph)dagGraph
+                     functions:(NSArray *)functions
+                        output:(id)output;
+@end
+
+@implementation A830DirectMetalStitchedFunction
++ (void)initialize {
+    if (self == [A830DirectMetalStitchedFunction class]) {
+        attachProtocolIfPresent(self, "MTLFunction");
+    }
+}
+- (instancetype)initWithDevice:(A830DirectMetalDevice *)dev
+                         graph:(id)graph
+                     functions:(NSArray *)functions
+                        output:(id)output {
+    self = [super init];
+    if (!self) return nil;
+    _device      = dev;
+    _graph       = graph;
+    _hasDagGraph = NO;
+    _functions   = [functions copy];
+    _output      = output;
+    _name        = [[graph functionName] copy];
+    return self;
+}
+- (instancetype)initWithDevice:(A830DirectMetalDevice *)dev
+                      dagGraph:(a830::A830MpsDagGraph)dagGraph
+                     functions:(NSArray *)functions
+                        output:(id)output {
+    self = [super init];
+    if (!self) return nil;
+    _device      = dev;
+    _graph       = nil;
+    _dagGraph    = std::move(dagGraph);
+    _hasDagGraph = YES;
+    _functions   = [functions copy];
+    _output      = output;
+    _name        = a830SafeNSString(_dagGraph.name.c_str(), @"mps_dag");
+    return self;
+}
+- (id<MTLDevice>)device {
+    if (_device) return reinterpret_cast<id<MTLDevice>>(_device);
+    return [_output respondsToSelector:@selector(device)] ? [_output device] : nil;
+}
+- (NSString *)name { return _name; }
+- (NSString *)label { return _label; }
+- (void)setLabel:(NSString *)label { _label = [label copy]; }
+- (NSDictionary *)functionConstantsDictionary { return @{}; }
 - (NSUInteger)functionType {
+    if (_hasDagGraph) return 5; // MTLFunctionTypeVisible
     Class spiCls = NSClassFromString(@"MTLFunctionStitchingGraphSPI");
     return (spiCls && [_graph isKindOfClass:spiCls]) ? 3 : 5;
 }
 - (id)forwardingTargetForSelector:(SEL)sel { (void)sel; return _output; }
 - (BOOL)respondsToSelector:(SEL)sel {
-    return sel == @selector(name) || sel == @selector(label) || sel == @selector(setLabel:) ||
-           sel == @selector(functionType) || [_output respondsToSelector:sel];
+    return sel == @selector(device) || sel == @selector(name) || sel == @selector(label) ||
+           sel == @selector(setLabel:) || sel == @selector(functionType) ||
+           sel == @selector(functionConstantsDictionary) ||
+           [_output respondsToSelector:sel];
 }
 - (BOOL)isKindOfClass:(Class)cls { return cls == [self class] || [_output isKindOfClass:cls]; }
 - (BOOL)conformsToProtocol:(Protocol *)p { return [_output conformsToProtocol:p]; }
@@ -6047,20 +6846,96 @@ static A830DirectMetalTextureLayout *a830CreateTextureLayout(MTLTextureDescripto
 }
 - (id<MTLFunction>)newFunctionWithDescriptor:(MTLFunctionDescriptor *)desc error:(NSError **)error {
     id<MTLFunction> fn = [self newFunctionWithName:desc.name];
-    if (!fn && error) {
-        *error = [NSError errorWithDomain:@"A830DirectMetal" code:1
-                                 userInfo:@{NSLocalizedDescriptionKey: @"stitched function not found"}];
+    if (!fn) {
+        if (error) {
+            *error = [NSError errorWithDomain:@"A830DirectMetal" code:1
+                                     userInfo:@{NSLocalizedDescriptionKey: @"stitched function not found"}];
+        }
+        return nil;
+    }
+    if (desc.constantValues || (desc.specializedName && desc.specializedName.length > 0)) {
+        std::vector<NmAirFuncConstValue> fcs;
+        a830ResolveFuncConstants(fn, desc.constantValues, fcs, nullptr, nullptr, nullptr);
+        NSString *eff = (desc.specializedName && desc.specializedName.length > 0) ? desc.specializedName : desc.name;
+        if (!fcs.empty() || ![eff isEqualToString:fn.name]) {
+            return reinterpret_cast<id<MTLFunction>>(
+                [[A830DirectMetalSpecializedFunction alloc] initWithBaseFunction:fn
+                                                                            name:eff
+                                                                   funcConstants:std::move(fcs)
+                                                               hasConstantValues:(desc.constantValues != nil)]);
+        }
     }
     return fn;
 }
+- (id<MTLFunction>)newFunctionWithDescriptor:(MTLFunctionDescriptor *)desc
+                          destinationArchive:(id)archive
+                                       error:(NSError **)error {
+    (void)archive;
+    return [self newFunctionWithDescriptor:desc error:error];
+}
+- (id<MTLFunction>)newSpecializedFunctionWithDescriptorInternal:(MTLFunctionDescriptor *)desc
+                                             destinationArchive:(id)archive
+                                                  functionCache:(id)fnCache
+                                                          error:(NSError **)error {
+    (void)archive; (void)fnCache;
+    return [self newFunctionWithDescriptor:desc error:error];
+}
 - (id<MTLFunction>)newFunctionWithName:(NSString *)name constantValues:(MTLFunctionConstantValues *)vals error:(NSError **)error {
-    (void)vals;
     id<MTLFunction> fn = [self newFunctionWithName:name];
-    if (!fn && error) {
-        *error = [NSError errorWithDomain:@"A830DirectMetal" code:1
-                                 userInfo:@{NSLocalizedDescriptionKey: @"stitched function not found"}];
+    if (!fn) {
+        if (error) {
+            *error = [NSError errorWithDomain:@"A830DirectMetal" code:1
+                                     userInfo:@{NSLocalizedDescriptionKey: @"stitched function not found"}];
+        }
+        return nil;
+    }
+    if (vals) {
+        std::vector<NmAirFuncConstValue> fcs;
+        a830ResolveFuncConstants(fn, vals, fcs, nullptr, nullptr, nullptr);
+        if (!fcs.empty()) {
+            return reinterpret_cast<id<MTLFunction>>(
+                [[A830DirectMetalSpecializedFunction alloc] initWithBaseFunction:fn
+                                                                            name:name
+                                                                   funcConstants:std::move(fcs)
+                                                               hasConstantValues:YES]);
+        }
     }
     return fn;
+}
+- (id<MTLFunction>)newFunctionWithName:(NSString *)name
+                        constantValues:(MTLFunctionConstantValues *)vals
+                         functionCache:(id)fnCache
+                                 error:(NSError **)error {
+    (void)fnCache;
+    return [self newFunctionWithName:name constantValues:vals error:error];
+}
+- (id<MTLFunction>)newFunctionWithName:(NSString *)name
+                        constantValues:(MTLFunctionConstantValues *)vals
+                         functionCache:(id)fnCache
+                       specializedName:(NSString *)specName
+                                 error:(NSError **)error {
+    (void)fnCache;
+    if (specName && specName.length > 0) {
+        MTLFunctionDescriptor *d = [MTLFunctionDescriptor new];
+        d.name = name;
+        d.specializedName = specName;
+        d.constantValues = vals;
+        return [self newFunctionWithDescriptor:d error:error];
+    }
+    return [self newFunctionWithName:name constantValues:vals error:error];
+}
+- (void)newFunctionWithName:(NSString *)name
+             constantValues:(MTLFunctionConstantValues *)vals
+          completionHandler:(void (^)(id<MTLFunction>, NSError *))handler {
+    NSError *err = nil;
+    id<MTLFunction> fn = [self newFunctionWithName:name constantValues:vals error:&err];
+    if (handler) handler(fn, err);
+}
+- (void)newFunctionWithDescriptor:(MTLFunctionDescriptor *)desc
+                completionHandler:(void (^)(id<MTLFunction>, NSError *))handler {
+    NSError *err = nil;
+    id<MTLFunction> fn = [self newFunctionWithDescriptor:desc error:&err];
+    if (handler) handler(fn, err);
 }
 @end
 
@@ -6069,80 +6944,125 @@ struct A830StitchStorage {
     std::vector<std::string>         calleeNames;
     std::vector<std::vector<NmAirStitchArg>> nodeArgs;
     std::vector<NmAirStitchNode>     nodes;
-    std::vector<std::string>         fnNames;
+    std::deque<std::string>          fnNames;
+    std::deque<std::string>          fnEntryNames;
     std::vector<NSData *>            fnBitcodes;
+    std::deque<std::vector<NmAirFuncConstValue>> fnFcs;
     std::vector<NmAirLinkedFunction> fns;
     uint32_t                         outputNodeIndex = 0u;
 };
 
 struct A830LinkedCompileStorage {
-    std::vector<std::string>         linkedNames;
+    std::deque<std::string>          linkedNames;
+    std::deque<std::string>          linkedEntryNames;
     std::vector<NSData *>            linkedBitcodes;
+    std::deque<std::vector<NmAirFuncConstValue>> linkedFcs;
     std::vector<NmAirLinkedFunction> linked;
     std::deque<A830StitchStorage>    stitchKeep;
     std::vector<NmAirStitchGraph>    stitched;
 };
 
 static bool a830AppendStitchGraph(A830DirectMetalStitchedFunction *sf, A830LinkedCompileStorage &st) {
-    if (!sf || !sf->_graph || !sf->_name) return false;
-    id graph = sf->_graph;
-    NSMutableArray *list = [NSMutableArray array];
-    NSArray *gnodes = [graph respondsToSelector:@selector(nodes)] ? [graph nodes] : nil;
-    if (gnodes) [list addObjectsFromArray:gnodes];
-    id outNode = [graph respondsToSelector:@selector(outputNode)] ? [graph outputNode] : nil;
-    if (outNode && [list indexOfObjectIdenticalTo:outNode] == NSNotFound) {
-        [list addObject:outNode];
-    }
-    if (list.count == 0) return false;
+    if (!sf || !sf->_name) return false;
+    if (!sf->_hasDagGraph && !sf->_graph) return false;
 
     st.stitchKeep.emplace_back();
     A830StitchStorage &ss = st.stitchKeep.back();
     ss.symbolName = [sf->_name UTF8String];
-    ss.outputNodeIndex = outNode ? static_cast<uint32_t>([list indexOfObjectIdenticalTo:outNode])
-                                 : static_cast<uint32_t>(list.count - 1);
-    ss.calleeNames.reserve(list.count);
-    ss.nodeArgs.resize(list.count);
-    ss.nodes.resize(list.count);
 
-    for (NSUInteger k = 0; k < list.count; ++k) {
-        id node = list[k];
-        NSString *cname = [node respondsToSelector:@selector(name)] ? [node name] : nil;
-        if (!cname || cname.length == 0) return false;
-        ss.calleeNames.emplace_back([cname UTF8String]);
-        NSArray *args = [node respondsToSelector:@selector(arguments)] ? [node arguments] : nil;
-        auto &avec = ss.nodeArgs[k];
-        avec.reserve(args ? args.count : 0);
-        for (id arg in args) {
-            NSUInteger at = [list indexOfObjectIdenticalTo:arg];
-            if (at != NSNotFound) {
-                avec.push_back(NmAirStitchArg{ 0u, static_cast<uint32_t>(at) });
-            } else if ([arg respondsToSelector:@selector(argumentIndex)]) {
-                const NSUInteger idx = ((NSUInteger (*)(id, SEL))objc_msgSend)(arg, @selector(argumentIndex));
-                avec.push_back(NmAirStitchArg{ 1u, static_cast<uint32_t>(idx) });
-            } else {
+    if (sf->_hasDagGraph) {
+        const auto &dg = sf->_dagGraph;
+        if (dg.nodes.empty()) {
+            st.stitchKeep.pop_back();
+            return false;
+        }
+        ss.outputNodeIndex = dg.outputNodeIndex;
+        ss.calleeNames.reserve(dg.nodes.size());
+        ss.nodeArgs.resize(dg.nodes.size());
+        ss.nodes.resize(dg.nodes.size());
+        for (size_t k = 0u; k < dg.nodes.size(); ++k) {
+            const auto &dn = dg.nodes[k];
+            ss.calleeNames.push_back(dn.calleeName);
+            auto &avec = ss.nodeArgs[k];
+            avec.reserve(dn.args.size());
+            for (const auto &a : dn.args) {
+                avec.push_back(NmAirStitchArg{ a.isInput ? 1u : 0u, a.index });
+            }
+            ss.nodes[k].callee_name = ss.calleeNames.back().c_str();
+            ss.nodes[k].args        = avec.empty() ? nullptr : avec.data();
+            ss.nodes[k].arg_count   = static_cast<uint32_t>(avec.size());
+        }
+    } else {
+        id graph = sf->_graph;
+        NSMutableArray *list = [NSMutableArray array];
+        NSArray *gnodes = [graph respondsToSelector:@selector(nodes)] ? [graph nodes] : nil;
+        if (gnodes) [list addObjectsFromArray:gnodes];
+        id outNode = [graph respondsToSelector:@selector(outputNode)] ? [graph outputNode] : nil;
+        if (outNode && [list indexOfObjectIdenticalTo:outNode] == NSNotFound) {
+            [list addObject:outNode];
+        }
+        if (list.count == 0) {
+            st.stitchKeep.pop_back();
+            return false;
+        }
+        ss.outputNodeIndex = outNode ? static_cast<uint32_t>([list indexOfObjectIdenticalTo:outNode])
+                                     : static_cast<uint32_t>(list.count - 1);
+        ss.calleeNames.reserve(list.count);
+        ss.nodeArgs.resize(list.count);
+        ss.nodes.resize(list.count);
+
+        for (NSUInteger k = 0; k < list.count; ++k) {
+            id node = list[k];
+            NSString *cname = [node respondsToSelector:@selector(name)] ? [node name] : nil;
+            if (!cname || cname.length == 0) {
+                st.stitchKeep.pop_back();
                 return false;
             }
+            ss.calleeNames.emplace_back([cname UTF8String]);
+            NSArray *args = [node respondsToSelector:@selector(arguments)] ? [node arguments] : nil;
+            auto &avec = ss.nodeArgs[k];
+            avec.reserve(args ? args.count : 0);
+            for (id arg in args) {
+                NSUInteger at = [list indexOfObjectIdenticalTo:arg];
+                if (at != NSNotFound) {
+                    avec.push_back(NmAirStitchArg{ 0u, static_cast<uint32_t>(at) });
+                } else if ([arg respondsToSelector:@selector(argumentIndex)]) {
+                    const NSUInteger idx = ((NSUInteger (*)(id, SEL))objc_msgSend)(arg, @selector(argumentIndex));
+                    avec.push_back(NmAirStitchArg{ 1u, static_cast<uint32_t>(idx) });
+                } else {
+                    st.stitchKeep.pop_back();
+                    return false;
+                }
+            }
+            ss.nodes[k].callee_name = ss.calleeNames.back().c_str();
+            ss.nodes[k].args        = avec.empty() ? nullptr : avec.data();
+            ss.nodes[k].arg_count   = static_cast<uint32_t>(avec.size());
         }
-        ss.nodes[k].callee_name = ss.calleeNames.back().c_str();
-        ss.nodes[k].args        = avec.empty() ? nullptr : avec.data();
-        ss.nodes[k].arg_count   = static_cast<uint32_t>(avec.size());
     }
 
     if (sf->_functions) {
-        ss.fnNames.reserve(sf->_functions.count);
         ss.fnBitcodes.reserve(sf->_functions.count);
         ss.fns.reserve(sf->_functions.count);
         for (id fn in sf->_functions) {
-            NSData *bc = [fn respondsToSelector:@selector(bitcodeData)] ? [fn bitcodeData] : nil;
-            NSString *fname = [fn respondsToSelector:@selector(name)] ? [fn name] : nil;
-            if (!bc || bc.length < 4 || !fname) continue;
-            ss.fnNames.emplace_back([fname UTF8String]);
+            NSData *bc = nil;
+            std::string entryName, pubName;
+            const NmAirFuncConstValue *fcs = nullptr;
+            uint32_t fcCount = 0u;
+            a830ExtractFunctionCompileInputs(fn, &bc, entryName, pubName, &fcs, &fcCount);
+            if (!bc || bc.length < 4 || pubName.empty()) continue;
+            ss.fnNames.push_back(std::move(pubName));
+            ss.fnEntryNames.push_back(entryName.empty() ? ss.fnNames.back() : std::move(entryName));
             ss.fnBitcodes.push_back(bc);
             NmAirLinkedFunction lf{};
             lf.symbol_name   = ss.fnNames.back().c_str();
             lf.bitcode_bytes = reinterpret_cast<const uint8_t *>(bc.bytes);
             lf.bitcode_size  = bc.length;
-            lf.entry_name    = lf.symbol_name;
+            lf.entry_name    = ss.fnEntryNames.back().c_str();
+            if (fcs && fcCount > 0u) {
+                ss.fnFcs.emplace_back(fcs, fcs + fcCount);
+                lf.func_constants      = ss.fnFcs.back().data();
+                lf.func_constant_count = fcCount;
+            }
             ss.fns.push_back(lf);
         }
     }
@@ -6195,16 +7115,25 @@ static void a830PopulateLinkedAndStitched(id linkedObj, id<MTLFunction> entryFn,
                 }
                 continue;
             }
-            NSData *bc = [fn respondsToSelector:@selector(bitcodeData)] ? [fn bitcodeData] : nil;
-            NSString *fname = [fn respondsToSelector:@selector(name)] ? [fn name] : nil;
-            if (!bc || bc.length < 4 || !fname) continue;
-            st.linkedNames.emplace_back([fname UTF8String]);
+            NSData *bc = nil;
+            std::string entryName, pubName;
+            const NmAirFuncConstValue *fcs = nullptr;
+            uint32_t fcCount = 0u;
+            a830ExtractFunctionCompileInputs(fn, &bc, entryName, pubName, &fcs, &fcCount);
+            if (!bc || bc.length < 4 || pubName.empty()) continue;
+            st.linkedNames.push_back(std::move(pubName));
+            st.linkedEntryNames.push_back(entryName.empty() ? st.linkedNames.back() : std::move(entryName));
             st.linkedBitcodes.push_back(bc);
             NmAirLinkedFunction lf{};
             lf.symbol_name   = st.linkedNames.back().c_str();
             lf.bitcode_bytes = reinterpret_cast<const uint8_t *>(bc.bytes);
             lf.bitcode_size  = bc.length;
-            lf.entry_name    = lf.symbol_name;
+            lf.entry_name    = st.linkedEntryNames.back().c_str();
+            if (fcs && fcCount > 0u) {
+                st.linkedFcs.emplace_back(fcs, fcs + fcCount);
+                lf.func_constants      = st.linkedFcs.back().data();
+                lf.func_constant_count = fcCount;
+            }
             st.linked.push_back(lf);
         }
     }
@@ -6301,7 +7230,7 @@ static NSArray *a830BuildReflectionBindings(const NmAirReflection &r) {
 
         NSString *name = nil;
         if (b.name[0] != '\0') {
-            name = [NSString stringWithUTF8String:b.name];
+            name = a830SafeNSString(b.name, nil);
         }
         if (!name) {
             const char *pfx = "arg";
@@ -6392,15 +7321,21 @@ static NSArray *a830BuildReflectionBindings(const NmAirReflection &r) {
 
 @implementation A830DirectMetalDevice
 
++ (void)load {
+    a830InstallSpecializationHooks();
+}
+
 + (void)initialize {
     if (self == [A830DirectMetalDevice class]) {
         attachProtocolIfPresent(self, "MTLDevice");
         attachProtocolIfPresent(self, "MTLDeviceSPI");
+        a830InstallSpecializationHooks();
     }
 }
 
 - (instancetype)initWithAcceleratorPort:(io_service_t)port {
     attachProtocolIfPresent([self class], "MTLDeviceSPI");
+    a830InstallSpecializationHooks();
     self = [super init];
     if (!self) return nil;
 
@@ -7002,10 +7937,17 @@ finish_evict:
             return nil;
         }
         A830DirectMetalStitchedFunction *sf =
-            [[A830DirectMetalStitchedFunction alloc] initWithGraph:graph functions:functions output:outFn];
+            [[A830DirectMetalStitchedFunction alloc] initWithDevice:self graph:graph functions:functions output:outFn];
         if (sf) [made addObject:sf];
     }
     return reinterpret_cast<id<MTLLibrary>>([[A830DirectMetalStitchedLibrary alloc] initWithDevice:self functions:made]);
+}
+
+- (id<MTLLibrary>)newLibraryWithStitchedDescriptor:(MTLStitchedLibraryDescriptor *)descriptor
+                          destinationBinaryArchive:(id)archive
+                                             error:(NSError **)error {
+    (void)archive;
+    return [self newLibraryWithStitchedDescriptor:descriptor error:error];
 }
 
 - (id<MTLLibrary>)newLibraryWithStitchedDescriptorSPI:(id)descriptor error:(NSError **)error {
@@ -7017,6 +7959,56 @@ finish_evict:
     NSError *err = nil;
     id<MTLLibrary> lib = [self newLibraryWithStitchedDescriptor:descriptor error:&err];
     if (completionHandler) completionHandler(lib, err);
+}
+
+// ---- MPSKernelDAG Text Stitch Library (MPSGraph / MPSCore Conv2D / Uber-Shaders) ----
+- (id<MTLLibrary>)newLibraryWithDAG:(NSString *)dag
+                          functions:(NSArray<id<MTLFunction>> *)functions
+                              error:(NSError **)error {
+    if (!dag || ![dag isKindOfClass:[NSString class]] || dag.length == 0) {
+        if (error) {
+            *error = [NSError errorWithDomain:@"MTLLibraryErrorDomain" code:3
+                                     userInfo:@{NSLocalizedDescriptionKey: @"empty MPS DAG script"}];
+        }
+        return nil;
+    }
+    std::vector<a830::A830MpsDagGraph> parsed;
+    std::string parseErr;
+    const char *dagUtf8 = [dag UTF8String];
+    if (!dagUtf8 || !a830::parseMpsDag(std::string(dagUtf8), parsed, parseErr)) {
+        a830LogDiag("[A830DirectMetal] newLibraryWithDAG parse FAIL: %s",
+                    parseErr.empty() ? "unknown" : parseErr.c_str());
+        if (error) {
+            *error = [NSError errorWithDomain:@"MTLLibraryErrorDomain" code:3
+                                     userInfo:@{NSLocalizedDescriptionKey: a830SafeNSString(parseErr.c_str(), @"MPS DAG parse failed")}];
+        }
+        return nil;
+    }
+
+    NSMutableDictionary<NSString *, id> *fnByName = [NSMutableDictionary dictionaryWithCapacity:functions.count];
+    for (id f in functions) {
+        NSString *nm = [f respondsToSelector:@selector(name)] ? [f name] : nil;
+        if (nm && nm.length > 0) fnByName[nm] = f;
+    }
+
+    NSMutableArray *made = [NSMutableArray arrayWithCapacity:parsed.size()];
+    for (auto &dg : parsed) {
+        id outFn = nil;
+        if (dg.outputNodeIndex < dg.nodes.size()) {
+            NSString *cname = a830SafeNSString(dg.nodes[dg.outputNodeIndex].calleeName.c_str(), @"");
+            outFn = fnByName[cname];
+        }
+        if (!outFn && functions.count > 0) {
+            outFn = functions[0];
+        }
+        A830DirectMetalStitchedFunction *sf =
+            [[A830DirectMetalStitchedFunction alloc] initWithDevice:self
+                                                           dagGraph:std::move(dg)
+                                                          functions:functions
+                                                             output:outFn];
+        if (sf) [made addObject:sf];
+    }
+    return reinterpret_cast<id<MTLLibrary>>([[A830DirectMetalStitchedLibrary alloc] initWithDevice:self functions:made]);
 }
 
 // ---- Heaps & Shared Events (QuartzCore / RenderBox) ----
@@ -7303,10 +8295,20 @@ finish_evict:
     }
 
     const BOOL isStitchedEntry = [computeFunction isKindOfClass:[A830DirectMetalStitchedFunction class]];
-    NSData *bc = (!isStitchedEntry && [computeFunction respondsToSelector:@selector(bitcodeData)])
-                     ? [static_cast<id>(computeFunction) bitcodeData]
-                     : nil;
+    NSData *bc = nil;
+    std::string csEntryName, csPubName;
+    const NmAirFuncConstValue *csFcs = nullptr;
+    uint32_t csFcCount = 0u;
+    if (!isStitchedEntry) {
+        a830ExtractFunctionCompileInputs(computeFunction, &bc, csEntryName, csPubName, &csFcs, &csFcCount);
+    } else if (computeFunction.name) {
+        csEntryName = [computeFunction.name UTF8String];
+        csPubName = csEntryName;
+    }
     if (!isStitchedEntry && (!bc || bc.length < 4)) {
+        a830LogDiag("[A830DirectMetal] CS missing bitcode fn=%s cls=%s",
+                    csPubName.empty() ? "(null)" : csPubName.c_str(),
+                    class_getName(object_getClass(computeFunction)));
         if (error) {
             *error = [NSError errorWithDomain:@"A830DirectMetal" code:2
                                      userInfo:@{NSLocalizedDescriptionKey: @"MTLFunction returned no AIR bitcodeData"}];
@@ -7324,19 +8326,23 @@ finish_evict:
             req.bitcode_bytes = reinterpret_cast<const uint8_t *>(bc.bytes);
             req.bitcode_size  = bc.length;
         }
-        req.function_name = computeFunction.name ? [computeFunction.name UTF8String] : nullptr;
-        req.flags         = NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS;
+        req.function_name       = csEntryName.empty() ? nullptr : csEntryName.c_str();
+        req.flags               = NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS;
+        req.func_constants      = csFcs;
+        req.func_constant_count = csFcCount;
         a830PopulateLinkedAndStitched(linkedFunctions, computeFunction, linkedStore, req);
 
         const char *cacheDir = _airCacheDir.empty() ? nullptr : _airCacheDir.c_str();
         const NmAirStatus st = nm_air_compile_cached(_nmAirCompiler, cacheDir, &req, &compiled, &cacheHit);
         if (st != NM_AIR_OK || !compiled.ir3_bytes || compiled.ir3_byte_count == 0u) {
-            NSString *detail = compiled.error_detail_utf8
-                ? [NSString stringWithUTF8String:compiled.error_detail_utf8]
-                : @"nm_air_compile_cached failed";
-            fprintf(stderr, "[A830DirectMetal] CS compile FAIL fn=%s st=%d: %s\n",
-                    computeFunction.name ? [computeFunction.name UTF8String] : "(null)",
-                    static_cast<int>(st), [detail UTF8String]);
+            NSString *detail = a830SafeNSString(compiled.error_detail_utf8, @"nm_air_compile_cached failed");
+            a830LogDiag("[A830DirectMetal] CS compile FAIL fn=%s entry=%s cls=%s st=%d fc=%u bc=%lu: %s",
+                        csPubName.empty() ? "(null)" : csPubName.c_str(),
+                        csEntryName.empty() ? "(null)" : csEntryName.c_str(),
+                        class_getName(object_getClass(computeFunction)),
+                        static_cast<int>(st), csFcCount,
+                        static_cast<unsigned long>(bc ? bc.length : 0u),
+                        compiled.error_detail_utf8 ? compiled.error_detail_utf8 : "nm_air_compile_cached failed");
             nm_air_shader_free(&compiled);
             if (error) {
                 *error = [NSError errorWithDomain:@"A830DirectMetal" code:static_cast<NSInteger>(st)
@@ -7370,17 +8376,22 @@ finish_evict:
         edesc.ssbo_desc_dw4_to_15_zero      = 1u;
         char errBuf[256]{};
         if (nm_air_gen8_verify_shader_errata(&edesc, errBuf, sizeof(errBuf)) != 0) {
+            NSString *detail = a830SafeNSString(errBuf, @"Gen8 errata verification failed");
+            a830LogDiag("[A830DirectMetal] CS errata FAIL fn=%s: %s",
+                        csPubName.empty() ? "(null)" : csPubName.c_str(), errBuf);
             nm_air_shader_free(&compiled);
             if (error) {
                 *error = [NSError errorWithDomain:@"A830DirectMetal" code:3
-                                         userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithUTF8String:errBuf]}];
+                                         userInfo:@{NSLocalizedDescriptionKey: detail}];
             }
             return nil;
         }
     }
 
     MTLComputePipelineDescriptor *desc = [MTLComputePipelineDescriptor new];
-    desc.computeFunction = computeFunction;
+    desc.computeFunction = [computeFunction isKindOfClass:[A830DirectMetalSpecializedFunction class]]
+                               ? reinterpret_cast<A830DirectMetalSpecializedFunction *>(computeFunction)->_baseFunction
+                               : computeFunction;
     A830DirectMetalComputePipeline *pso =
         [[A830DirectMetalComputePipeline alloc] initWithDevice:reinterpret_cast<id<MTLDevice>>(self)
                                        pipelineStateDescriptor:desc];
@@ -7441,7 +8452,13 @@ finish_evict:
     // Upload 128B-aligned Adreno 830v2 Gen8 ISA into GPU BO
     if (!a830AllocBo(_boConn, _boCtxHandle, compiled.ir3_byte_count, A830_BO_CPU_MAP, pso->_shaderBo) ||
         !a830AllocBo(_boConn, _boCtxHandle, 4096ULL, A830_BO_CPU_MAP | A830_BO_IB1, pso->_pm4Bo)) {
+        a830LogDiag("[A830DirectMetal] CS BO alloc FAIL fn=%s ir3=%zu",
+                    csPubName.empty() ? "(null)" : csPubName.c_str(), compiled.ir3_byte_count);
         nm_air_shader_free(&compiled);
+        if (error) {
+            *error = [NSError errorWithDomain:@"A830DirectMetal" code:4
+                                     userInfo:@{NSLocalizedDescriptionKey: @"Failed to allocate GPU BO for compute pipeline"}];
+        }
         return nil;
     }
     std::memcpy(pso->_shaderBo.cpuPtr, compiled.ir3_bytes, compiled.ir3_byte_count);
@@ -7543,6 +8560,13 @@ finish_evict:
 }
 
 - (void)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)desc
+                            completionHandler:(MTLNewComputePipelineStateCompletionHandler)handler {
+    NSError *err = nil;
+    id<MTLComputePipelineState> pso = [self newComputePipelineStateWithDescriptor:desc error:&err];
+    if (handler) handler(pso, err);
+}
+
+- (void)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)desc
                                       options:(MTLPipelineOption)options
                             completionHandler:(MTLNewComputePipelineStateWithReflectionCompletionHandler)handler {
     NSError *err = nil;
@@ -7570,10 +8594,13 @@ finish_evict:
 
     id<MTLFunction> vsFn = desc.vertexFunction;
     id<MTLFunction> fsFn = desc.fragmentFunction;
-    NSData *vsBc = (vsFn && [vsFn respondsToSelector:@selector(bitcodeData)])
-                       ? [static_cast<id>(vsFn) bitcodeData] : nil;
-    NSData *fsBc = (fsFn && [fsFn respondsToSelector:@selector(bitcodeData)])
-                       ? [static_cast<id>(fsFn) bitcodeData] : nil;
+    NSData *vsBc = nil;
+    NSData *fsBc = nil;
+    std::string vsEntryName, vsPubName, fsEntryName, fsPubName;
+    const NmAirFuncConstValue *vsFcs = nullptr, *fsFcs = nullptr;
+    uint32_t vsFcCount = 0u, fsFcCount = 0u;
+    if (vsFn) a830ExtractFunctionCompileInputs(vsFn, &vsBc, vsEntryName, vsPubName, &vsFcs, &vsFcCount);
+    if (fsFn) a830ExtractFunctionCompileInputs(fsFn, &fsBc, fsEntryName, fsPubName, &fsFcs, &fsFcCount);
 
     if ((vsBc && vsBc.length >= 4) || (fsBc && fsBc.length >= 4)) {
         if (!_nmAirCompiler) {
@@ -7588,20 +8615,22 @@ finish_evict:
         if (vsBc && vsBc.length >= 4) {
             A830LinkedCompileStorage vsLinkedStore{};
             NmAirCompileRequest req{};
-            req.bitcode_bytes = reinterpret_cast<const uint8_t *>(vsBc.bytes);
-            req.bitcode_size  = vsBc.length;
-            req.function_name = vsFn.name ? [vsFn.name UTF8String] : nullptr;
-            req.flags         = NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS;
+            req.bitcode_bytes       = reinterpret_cast<const uint8_t *>(vsBc.bytes);
+            req.bitcode_size        = vsBc.length;
+            req.function_name       = vsEntryName.empty() ? nullptr : vsEntryName.c_str();
+            req.flags               = NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS;
+            req.func_constants      = vsFcs;
+            req.func_constant_count = vsFcCount;
             id vsLinked = [desc respondsToSelector:@selector(vertexLinkedFunctions)] ? desc.vertexLinkedFunctions : nil;
             a830PopulateLinkedAndStitched(vsLinked, vsFn, vsLinkedStore, req);
             const NmAirStatus st = nm_air_compile_cached(_nmAirCompiler, cacheDir, &req, &vsShader, &vsCacheHit);
             if (st != NM_AIR_OK || !vsShader.ir3_bytes || vsShader.ir3_byte_count == 0u) {
-                NSString *detail = vsShader.error_detail_utf8
-                    ? [NSString stringWithUTF8String:vsShader.error_detail_utf8]
-                    : @"VS nm_air_compile_cached failed";
-                fprintf(stderr, "[A830DirectMetal] VS compile FAIL fn=%s st=%d: %s\n",
-                        vsFn.name ? [vsFn.name UTF8String] : "(null)",
-                        static_cast<int>(st), [detail UTF8String]);
+                NSString *detail = a830SafeNSString(vsShader.error_detail_utf8, @"VS nm_air_compile_cached failed");
+                a830LogDiag("[A830DirectMetal] VS compile FAIL fn=%s entry=%s st=%d fc=%u: %s",
+                            vsPubName.empty() ? "(null)" : vsPubName.c_str(),
+                            vsEntryName.empty() ? "(null)" : vsEntryName.c_str(),
+                            static_cast<int>(st), vsFcCount,
+                            vsShader.error_detail_utf8 ? vsShader.error_detail_utf8 : "VS nm_air_compile_cached failed");
                 nm_air_shader_free(&vsShader);
                 if (error) {
                     *error = [NSError errorWithDomain:@"A830DirectMetal" code:static_cast<NSInteger>(st)
@@ -7614,20 +8643,22 @@ finish_evict:
         if (fsBc && fsBc.length >= 4) {
             A830LinkedCompileStorage fsLinkedStore{};
             NmAirCompileRequest req{};
-            req.bitcode_bytes = reinterpret_cast<const uint8_t *>(fsBc.bytes);
-            req.bitcode_size  = fsBc.length;
-            req.function_name = fsFn.name ? [fsFn.name UTF8String] : nullptr;
-            req.flags         = NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS | NM_AIR_FLAG_FS_DESC_SET_1;
+            req.bitcode_bytes       = reinterpret_cast<const uint8_t *>(fsBc.bytes);
+            req.bitcode_size        = fsBc.length;
+            req.function_name       = fsEntryName.empty() ? nullptr : fsEntryName.c_str();
+            req.flags               = NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS | NM_AIR_FLAG_FS_DESC_SET_1;
+            req.func_constants      = fsFcs;
+            req.func_constant_count = fsFcCount;
             id fsLinked = [desc respondsToSelector:@selector(fragmentLinkedFunctions)] ? desc.fragmentLinkedFunctions : nil;
             a830PopulateLinkedAndStitched(fsLinked, fsFn, fsLinkedStore, req);
             const NmAirStatus st = nm_air_compile_cached(_nmAirCompiler, cacheDir, &req, &fsShader, &fsCacheHit);
             if (st != NM_AIR_OK || !fsShader.ir3_bytes || fsShader.ir3_byte_count == 0u) {
-                NSString *detail = fsShader.error_detail_utf8
-                    ? [NSString stringWithUTF8String:fsShader.error_detail_utf8]
-                    : @"FS nm_air_compile_cached failed";
-                fprintf(stderr, "[A830DirectMetal] FS compile FAIL fn=%s st=%d: %s\n",
-                        fsFn.name ? [fsFn.name UTF8String] : "(null)",
-                        static_cast<int>(st), [detail UTF8String]);
+                NSString *detail = a830SafeNSString(fsShader.error_detail_utf8, @"FS nm_air_compile_cached failed");
+                a830LogDiag("[A830DirectMetal] FS compile FAIL fn=%s entry=%s st=%d fc=%u: %s",
+                            fsPubName.empty() ? "(null)" : fsPubName.c_str(),
+                            fsEntryName.empty() ? "(null)" : fsEntryName.c_str(),
+                            static_cast<int>(st), fsFcCount,
+                            fsShader.error_detail_utf8 ? fsShader.error_detail_utf8 : "FS nm_air_compile_cached failed");
                 nm_air_shader_free(&vsShader);
                 nm_air_shader_free(&fsShader);
                 if (error) {
@@ -7656,9 +8687,20 @@ finish_evict:
         }
     }
 
+    MTLRenderPipelineDescriptor *baseDesc = desc;
+    if ((vsFn && [vsFn isKindOfClass:[A830DirectMetalSpecializedFunction class]]) ||
+        (fsFn && [fsFn isKindOfClass:[A830DirectMetalSpecializedFunction class]])) {
+        baseDesc = [desc copy];
+        if (vsFn && [vsFn isKindOfClass:[A830DirectMetalSpecializedFunction class]]) {
+            baseDesc.vertexFunction = reinterpret_cast<A830DirectMetalSpecializedFunction *>(vsFn)->_baseFunction;
+        }
+        if (fsFn && [fsFn isKindOfClass:[A830DirectMetalSpecializedFunction class]]) {
+            baseDesc.fragmentFunction = reinterpret_cast<A830DirectMetalSpecializedFunction *>(fsFn)->_baseFunction;
+        }
+    }
     A830DirectMetalRenderPipeline *pso =
         [[A830DirectMetalRenderPipeline alloc] initWithDevice:reinterpret_cast<id<MTLDevice>>(self)
-                                      pipelineStateDescriptor:desc];
+                                      pipelineStateDescriptor:baseDesc];
     if (!pso) {
         nm_air_shader_free(&vsShader);
         nm_air_shader_free(&fsShader);

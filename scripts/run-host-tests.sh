@@ -224,8 +224,23 @@ clang++ -std=c++20 -O2 -fsanitize=address,undefined -DNM_V2_HOST_TEST=1 -Wall -W
   -o "$OUT/test_a830_v59_ubwc5_and_compositor"
 "$OUT/test_a830_v59_ubwc5_and_compositor"
 
+echo "==> [19/21] C++20 Function Constant Values & Diag Sanitization suite (ASan + UBSan)"
+clang++ -std=c++20 -Wall -Wextra -Werror -O2 -fsanitize=address,undefined \
+  -I"$ROOT/compiler/air2nir/nm_air/include" \
+  -I"$ROOT/metal/bundle" \
+  "$ROOT/tests/test_a830_func_constants.cpp" \
+  -o "$OUT/test_a830_func_constants"
+"$OUT/test_a830_func_constants"
+
+echo "==> [20/21] C++20 MPSKernelDAG Stitch Script Parser suite (ASan + UBSan)"
+clang++ -std=c++20 -Wall -Wextra -Werror -O2 -fsanitize=address,undefined \
+  -I"$ROOT/metal/bundle" \
+  "$ROOT/tests/test_a830_mps_dag.cpp" \
+  -o "$OUT/test_a830_mps_dag"
+"$OUT/test_a830_mps_dag"
+
 if [[ -d "/root/K90/refs/hackios-xnu-kernel-redmi-k90-annibale/xnu" ]]; then
-  echo "==> [19/19] K90 XNU 6-Patch Dry-Run, Apply, Idempotency & Revert check"
+  echo "==> [21/21] K90 XNU 6-Patch Dry-Run, Apply, Idempotency & Revert check"
   TMP_XNU="$(mktemp -d)"
   trap 'rm -rf "$TMP_XNU"' EXIT
   cp -R /root/K90/refs/hackios-xnu-kernel-redmi-k90-annibale/xnu "$TMP_XNU/xnu"
