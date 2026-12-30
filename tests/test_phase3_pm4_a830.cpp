@@ -83,8 +83,8 @@ void test_descriptors_ssbo_ubo_ycbcr() {
 void test_3d_sysmem_and_gmem_batch_emit() {
     for (uint32_t mode : { uint32_t(NM_RENDER_MODE_SYSMEM), uint32_t(NM_RENDER_MODE_GMEM) }) {
         nm_pm4_a830_reset_pass_emit_stats();
-        const uint32_t rtW = (mode == NM_RENDER_MODE_GMEM) ? 1024u : 256u;
-        const uint32_t rtH = (mode == NM_RENDER_MODE_GMEM) ? 640u  : 256u;
+        const uint32_t rtW = (mode == NM_RENDER_MODE_GMEM) ? 2560u : 256u;
+        const uint32_t rtH = (mode == NM_RENDER_MODE_GMEM) ? 1600u : 256u;
         const uint32_t stride = rtW * 4u;
 
         a830::pm4::A830Pm4BatchBuilder b;
@@ -171,7 +171,7 @@ void test_3d_sysmem_and_gmem_batch_emit() {
         b.setGraphicsBindless(1u, 0x85001000ULL);
         b.drawPrimitives(NM_PRIM_TRIANGLE_LIST, 0u, 3u, 1u, 0u);
         if (mode == NM_RENDER_MODE_GMEM) {
-            // >= 2 draws on 1024x640 (2x2 = 4 tiles @ 960x512) triggers flex GMEM + IB2 replay!
+            // >= 2 draws on 2560x1600 (15.6 MiB > 9.8 MiB usable GMEM -> 2x2 = 4 tiles @ 1344x1312) triggers IB2 replay!
             b.drawPrimitives(NM_PRIM_TRIANGLE_LIST, 0u, 3u, 1u, 0u);
         }
         b.endRenderPass();

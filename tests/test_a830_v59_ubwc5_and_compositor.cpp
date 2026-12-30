@@ -16,6 +16,7 @@
 #include "a830_pm4_batch_builder.hpp"
 #include "pm4_a830/descriptors_a830.h"
 #include "pm4_a830/layout_a830.h"
+#include "pm4_a830/pm4_a830_regs_ext.h"
 
 #define NMV2_PM4_NO_ADRENO_ALIASES 1
 #include "nmv2_a830_regs.h"
@@ -795,15 +796,345 @@ static void test_phase9_pso_sds_and_zero_copy_records() {
                 scSds.sdsPktCount);
 }
 
+static void test_phase11_multi_surface_ring_and_16_pending_surfs() {
+    A830SubmitRing ring{};
+    a830_ring_init(&ring);
+
+    // 1. Verify all 16 pending_surf entries persist concurrently without premature overwrite
+    for (uint32_t i = 1u; i <= A830_RING_PENDING_SURFS; ++i) {
+        a830_ring_publish_pending_surface(&ring, 100u + i, 1000ULL + i);
+    }
+    for (uint32_t i = 1u; i <= A830_RING_PENDING_SURFS; ++i) {
+        uint32_t maxF = 0u;
+        CHECK(a830_ring_max_pending_surface_fence(&ring, 100u + i, &maxF));
+        CHECK(maxF == 1000u + i);
+    }
+    CHECK(a830_ring_has_any_pending_surface_after(&ring, 1015u));
+    CHECK(!a830_ring_has_any_pending_surface_after(&ring, 1016u));
+
+    // 2. Verify a830_ring_push_ex / a830_ring_pop_ex round-trip 8 wait_sids + 4 write_sids + flags
+    A830SubmitSlot inSlot{};
+    inSlot.ib1_iova          = 0x180000000ULL;
+    inSlot.ib1_dwords        = 64u;
+    inSlot.flags             = A830_SUBMIT_HAS_WAIT_SURFACE | A830_SUBMIT_WAIT_ALL_READS | A830_SUBMIT_UBWC5_SCANOUT;
+    inSlot.fence_seq         = 2001ULL;
+    inSlot.wait_surface_id   = 501u;
+    inSlot.target_surface_id = 901ULL;
+    A830SlotSurfaces inSurfs{};
+    inSurfs.wait_count  = A830_SLOT_MAX_WAIT_SURFS;
+    inSurfs.write_count = A830_SLOT_MAX_WRITE_SURFS;
+    for (uint32_t i = 0u; i < A830_SLOT_MAX_WAIT_SURFS; ++i)  inSurfs.wait_sids[i]  = 501u + i;
+    for (uint32_t i = 0u; i < A830_SLOT_MAX_WRITE_SURFS; ++i) inSurfs.write_sids[i] = 901u + i;
+
+    CHECK(a830_ring_push_ex(&ring, &inSlot, &inSurfs));
+    A830SubmitSlot outSlot{};
+    A830SlotSurfaces outSurfs{};
+    CHECK(a830_ring_pop_ex(&ring, &outSlot, &outSurfs));
+    CHECK(outSlot.fence_seq == 2001ULL);
+    CHECK((outSlot.flags & A830_SUBMIT_WAIT_ALL_READS) != 0u);
+    CHECK((outSlot.flags & A830_SUBMIT_UBWC5_SCANOUT) != 0u);
+    CHECK(outSurfs.wait_count == A830_SLOT_MAX_WAIT_SURFS);
+    CHECK(outSurfs.write_count == A830_SLOT_MAX_WRITE_SURFS);
+    for (uint32_t i = 0u; i < A830_SLOT_MAX_WAIT_SURFS; ++i)  CHECK(outSurfs.wait_sids[i]  == 501u + i);
+    for (uint32_t i = 0u; i < A830_SLOT_MAX_WRITE_SURFS; ++i) CHECK(outSurfs.write_sids[i] == 901u + i);
+
+    std::printf("  [PASS] test_phase11_multi_surface_ring_and_16_pending_surfs (16 pending_surfs, 8 wait + 4 write sids, WAIT_ALL_READS)\n");
+}
+
+static void test_phase11_gmem_sds_subpass_slice_fence_and_12mb_tiling() {
+    // Verify GMEM IB2 + fb_fetch + alternating SDS PSOs on:
+    //   (a) 192x192 3-MRT (RGBA16F + RGBA8 + BGRA8) + D32F + S8 (~624 KiB): must plan as
+    //       1x1 single tile (ib2Calls == 1), NOT split into 2 tiles!
+    //   (b) 1206x2622 1-MRT BGRA8: plans as 1x2 multi-tile (1344x1312, ib2Calls == 2).
+    // Both must satisfy Gen8 A8XX invariants:
+    //   - Native A8XX DEBUG_LABEL + SUBPASS_SLICE_FENCE (0x36) + DEBUG_LABEL in IB2
+    //   - ZERO CACHE_INVALIDATE7 (0x33) and ZERO CP_WAIT_FOR_IDLE inside IB2
+    //   - SUBPASS_SLICE_FENCE emitted STRICTLY BEFORE Draw #2's CP_SET_DRAW_STATE
+    //   - ZERO CP_SET_DRAW_STATE(DISABLE_ALL) inside IB2; 1x DISABLE_ALL in IB1 after tiles!
+    auto makeFbPipe = [](uint64_t vsVa, uint64_t fsVa, uint32_t colorCnt) {
+        NmAirReflection vs{}, fs{};
+        vs.instrlen_blocks = 1u; vs.constlen_vec4s = 4u; vs.full_reg_footprint = 4u; vs.branchstack = 2u;
+        vs.vs_vertex_id_regid = 0u; vs.vs_instance_id_regid = NM_AIR_INVALID_REGID; vs.vs_pos_regid = 0u;
+        fs.instrlen_blocks = 1u; fs.constlen_vec4s = 4u; fs.full_reg_footprint = 4u; fs.branchstack = 2u;
+        for (uint32_t i = 0u; i < colorCnt; ++i) fs.fs_mrt_regid[i] = i * 4u;
+        fs.fs_mrt_written_mask = (1u << colorCnt) - 1u;
+        fs.fb_fetch_mask = 1u;
+        fs.fs_depth_regid = NM_AIR_INVALID_REGID; fs.fs_smask_out_regid = NM_AIR_INVALID_REGID;
+        fs.fs_face_regid = NM_AIR_INVALID_REGID; fs.fs_sample_id_regid = NM_AIR_INVALID_REGID;
+        fs.fs_sample_mask_in_regid = NM_AIR_INVALID_REGID; fs.fs_coord_xy_regid = NM_AIR_INVALID_REGID;
+        fs.fs_coord_zw_regid = NM_AIR_INVALID_REGID; fs.fs_stencilref_regid = NM_AIR_INVALID_REGID;
+        for (int k = 0; k < 7; ++k) fs.fs_ij_regid[k] = NM_AIR_INVALID_REGID;
+
+        NmAirVsFsLinkage link{};
+        link.stride_in_vpc = 4u; link.pos_loc = 0u;
+        link.psize_loc = link.layer_loc = link.viewport_loc = link.primid_loc = link.viewid_loc = 0xFFu;
+        link.clip_dist_03_loc = link.clip_dist_47_loc = 0xFFu;
+        link.vs_out_count = link.sp_out_reg_count = link.sp_vpc_dst_count = 1u;
+        link.vs_out_reg[0] = (0u) | (0xFu << 8);
+        link.vs_vpc_dst[0] = 0u;
+
+        NmRenderPipelineMrtState mrts[3]{};
+        const NmPixelFormat fmts[3] = { NM_FMT_RGBA16_FLOAT, NM_FMT_RGBA8_UNORM, NM_FMT_BGRA8_UNORM };
+        for (uint32_t i = 0u; i < colorCnt; ++i) {
+            mrts[i].pixel_format = (colorCnt == 1u) ? NM_FMT_BGRA8_UNORM : fmts[i];
+            mrts[i].color_write_mask = 0xFu;
+        }
+        return a830::pm4::buildNmRenderPipelineBundle(vsVa, vs, fsVa, &fs, &link, 1u, colorCnt, mrts);
+    };
+
+    auto verifyGmemSdsFbPass = [&](uint32_t w, uint32_t h, uint32_t colorCnt, bool withDs, uint32_t expectedIb2Calls) {
+        const auto pipeA = makeFbPipe(0x85000000ULL, 0x85001000ULL, colorCnt);
+        const auto pipeB = makeFbPipe(0x85002000ULL, 0x85003000ULL, colorCnt);
+        uint32_t sdsA[256]{}, sdsB[256]{};
+        uint32_t sdsCntA = 0u, sdsCntB = 0u;
+        CHECK(nm_pm4_a830_compile_pso_draw_state(&pipeA.pl, &pipeA.mrt, &pipeA.link, &pipeA.ext2,
+                                                 sdsA, 256u, &sdsCntA) == NM_EMIT_OK);
+        CHECK(nm_pm4_a830_compile_pso_draw_state(&pipeB.pl, &pipeB.mrt, &pipeB.link, &pipeB.ext2,
+                                                 sdsB, 256u, &sdsCntB) == NM_EMIT_OK);
+
+        a830::pm4::A830Pm4BatchBuilder b;
+        b.reset(1ULL, 950ULL + colorCnt, true);
+        NmRenderPassBeginPayload rp{};
+        rp.color_count            = colorCnt;
+        rp.has_depth_stencil      = withDs ? 1u : 0u;
+        rp.render_width           = w;
+        rp.render_height          = h;
+        rp.sample_count           = 1u;
+        rp.render_mode            = NM_RENDER_MODE_GMEM;
+        const NmPixelFormat fmts[3] = { NM_FMT_RGBA16_FLOAT, NM_FMT_RGBA8_UNORM, NM_FMT_BGRA8_UNORM };
+        const uint32_t bpps[3]      = { 8u, 4u, 4u };
+        for (uint32_t i = 0u; i < colorCnt; ++i) {
+            const uint32_t bpp = (colorCnt == 1u) ? 4u : bpps[i];
+            rp.colors[i].va           = 0x1A0000000ULL + i * 0x2000000ULL;
+            rp.colors[i].stride_bytes = ((w + 63u) & ~63u) * bpp;
+            rp.colors[i].size_bytes   = static_cast<uint64_t>(rp.colors[i].stride_bytes) *
+                                        static_cast<uint64_t>((h + 15u) & ~15u);
+            rp.colors[i].width        = w;
+            rp.colors[i].height       = h;
+            rp.colors[i].pixel_format = (colorCnt == 1u) ? NM_FMT_BGRA8_UNORM : fmts[i];
+            rp.colors[i].layout       = NM_LAYOUT_TILED_6_3;
+            rp.colors[i].load_action  = NM_LOAD_ACTION_CLEAR;
+            rp.colors[i].store_action = NM_STORE_ACTION_STORE;
+            rp.colors[i].sample_count = 1u;
+        }
+        if (withDs) {
+            rp.depth_stencil.va           = 0x1A8000000ULL;
+            rp.depth_stencil.stride_bytes = ((w + 63u) & ~63u) * 4u;
+            rp.depth_stencil.size_bytes   = static_cast<uint64_t>(rp.depth_stencil.stride_bytes) *
+                                            static_cast<uint64_t>((h + 15u) & ~15u);
+            rp.depth_stencil.width        = w;
+            rp.depth_stencil.height       = h;
+            rp.depth_stencil.pixel_format = NM_FMT_DEPTH32_FLOAT;
+            rp.depth_stencil.layout       = NM_LAYOUT_TILED_6_3;
+            rp.depth_stencil.load_action  = NM_LOAD_ACTION_CLEAR;
+            rp.depth_stencil.store_action = NM_STORE_ACTION_DONT_CARE;
+            rp.depth_stencil.sample_count = 1u;
+        }
+        b.beginRenderPass(rp);
+        b.bindRenderPipeline(pipeA, 0x1B1000000ULL, sdsCntA);
+        b.drawPrimitives(NM_PRIM_TRIANGLE_LIST, 0u, 3u, 1u, 0u);
+        b.bindRenderPipeline(pipeB, 0x1B1001000ULL, sdsCntB);
+        b.drawPrimitives(NM_PRIM_TRIANGLE_LIST, 0u, 3u, 1u, 0u);
+        b.endRenderPass();
+
+        NmPm4EmitConfig cfg{};
+        cfg.max_dwords_per_ib = 262144u; cfg.max_bo_refs_per_ib = 1024u;
+        cfg.max_relocs_per_ib = 1024u;   cfg.max_segments = 16u;
+        cfg.chip_id = NM_ADRENO830_CHIP_ID;
+        cfg.flags = NM_PM4_EMIT_FLAG_GMEM_IB2 | NM_PM4_EMIT_FLAG_NO_RELOC_TABLES;
+
+        NmPm4SegmentedResult res{};
+        CHECK(nm_pm4_a830_emit_records_inprocess_borrowed(
+                  b.commandsData(), static_cast<uint32_t>(b.commandCount()),
+                  b.payloadData(), b.payloadBytes(),
+                  b.batchFlags(), b.asGen(), b.batchId(),
+                  &cfg, &res) == NM_EMIT_OK);
+
+        // Locate the GMEM IB2 draw-body slice (when num_tiles >= 2) or scan IB1 directly (1x1 tile).
+        uint32_t ib2Off = UINT32_MAX, ib2Cnt = 0u, ib2Calls = 0u;
+        for (uint32_t pi = 0u; pi < res.ib2_patch_count; ++pi) {
+            const auto &p = res.ib2_patches[pi];
+            if (p.segment_index != UINT32_MAX && p.ib2_word_count > 32u) {
+                ib2Off = p.ib2_word_offset;
+                ib2Cnt = p.ib2_word_count;
+                ib2Calls++;
+            }
+        }
+        if (expectedIb2Calls == 0u) {
+            // 1x1 single tile: zero IB2 indirection overhead; draw body is emitted inline in IB1!
+            CHECK(ib2Calls == 0u);
+            uint32_t binStartCnt = 0u, sdsEnableCnt = 0u, sdsDisableAllCnt = 0u;
+            uint32_t sliceFenceCnt = 0u, dbgLabelCnt = 0u;
+            uint32_t firstSdsPos = UINT32_MAX, secondSdsPos = UINT32_MAX;
+            uint32_t sliceFencePos = UINT32_MAX, disableAllPos = 0u;
+            for (uint32_t i = 0u; i < res.word_count; ) {
+                const uint32_t hdr = res.words[i];
+                const uint32_t type = hdr >> 28u;
+                if (type == 4u) {
+                    i += 1u + (hdr & 0x7Fu);
+                } else if (type == 7u) {
+                    const uint32_t n = hdr & 0x7FFFu;
+                    const uint32_t op = (hdr >> 16u) & 0x7Fu;
+                    if (op == NMV2_CP_SET_MARKER && n >= 1u && (res.words[i + 1u] & 0x1Fu) == NMV2_RM6_BIN_RENDER_START) {
+                        binStartCnt++;
+                    }
+                    if (op == NMV2_CP_EVENT_WRITE7 && n >= 1u) {
+                        const uint32_t ev = res.words[i + 1u] & 0xFFu;
+                        if (ev == NMV2_EV_SUBPASS_SLICE_FENCE) { sliceFenceCnt++; sliceFencePos = i; }
+                        if (ev == NMV2_EV_DEBUG_LABEL) dbgLabelCnt++;
+                    }
+                    if (op == NMV2_CP_SET_DRAW_STATE && n >= 3u) {
+                        const uint32_t dw0 = res.words[i + 1u];
+                        if ((dw0 & PM4_A830_CP_SET_DRAW_STATE_DISABLE_ALL) != 0u) {
+                            sdsDisableAllCnt++;
+                            disableAllPos = i;
+                        } else if ((dw0 & 0xFFFFu) > 0u) {
+                            sdsEnableCnt++;
+                            if (firstSdsPos == UINT32_MAX) firstSdsPos = i;
+                            else secondSdsPos = i;
+                        }
+                    }
+                    i += 1u + n;
+                } else {
+                    CHECK(false && "Unexpected PM4 type in IB1");
+                }
+            }
+            CHECK(binStartCnt == 1u);
+            CHECK(sdsEnableCnt == 2u);
+            CHECK(sdsDisableAllCnt == 1u);
+            CHECK(sliceFenceCnt == 1u);
+            CHECK(dbgLabelCnt == 2u);
+            CHECK(firstSdsPos < sliceFencePos && sliceFencePos < secondSdsPos && secondSdsPos < disableAllPos);
+            nm_pm4_a830_release_borrowed();
+            return;
+        }
+        CHECK(ib2Off != UINT32_MAX && ib2Cnt > 0u);
+        CHECK(ib2Calls == expectedIb2Calls);
+
+        // Scan IB2 draw body: check SUBPASS_SLICE_FENCE + DEBUG_LABEL, zero WFI/INV7/DISABLE_ALL,
+        // and strict order: SDS(A) < SUBPASS_SLICE_FENCE < SDS(B)!
+        const uint32_t *ib2 = res.ib2_words + ib2Off;
+        uint32_t sdsEnableCnt = 0u, sdsDisableAllInIb2 = 0u;
+        uint32_t wfiInIb2 = 0u, inv7InIb2 = 0u, sliceFenceCnt = 0u, dbgLabelCnt = 0u;
+        uint32_t firstSdsPos = UINT32_MAX, secondSdsPos = UINT32_MAX, sliceFencePos = UINT32_MAX;
+        for (uint32_t i = 0u; i < ib2Cnt; ) {
+            const uint32_t hdr = ib2[i];
+            const uint32_t type = hdr >> 28u;
+            if (type == 4u) {
+                i += 1u + (hdr & 0x7Fu);
+            } else if (type == 7u) {
+                const uint32_t n = hdr & 0x7FFFu;
+                const uint32_t op = (hdr >> 16u) & 0x7Fu;
+                if (op == NMV2_CP_WAIT_FOR_IDLE) wfiInIb2++;
+                if (op == NMV2_CP_EVENT_WRITE7 && n >= 1u) {
+                    const uint32_t ev = ib2[i + 1u] & 0xFFu;
+                    if (ev == NMV2_EV_CACHE_INVALIDATE7) inv7InIb2++;
+                    if (ev == NMV2_EV_SUBPASS_SLICE_FENCE) { sliceFenceCnt++; sliceFencePos = i; }
+                    if (ev == NMV2_EV_DEBUG_LABEL) dbgLabelCnt++;
+                }
+                if (op == NMV2_CP_SET_DRAW_STATE && n >= 3u) {
+                    const uint32_t dw0 = ib2[i + 1u];
+                    if ((dw0 & PM4_A830_CP_SET_DRAW_STATE_DISABLE_ALL) != 0u) {
+                        sdsDisableAllInIb2++;
+                    } else if ((dw0 & 0xFFFFu) > 0u) {
+                        sdsEnableCnt++;
+                        if (firstSdsPos == UINT32_MAX) firstSdsPos = i;
+                        else secondSdsPos = i;
+                    }
+                }
+                i += 1u + n;
+            } else {
+                CHECK(false && "Unexpected PM4 type in IB2");
+            }
+        }
+        CHECK(sdsEnableCnt == 2u);
+        CHECK(sdsDisableAllInIb2 == 0u);
+        CHECK(wfiInIb2 == 0u);
+        CHECK(inv7InIb2 == 0u);
+        CHECK(sliceFenceCnt == 1u);
+        CHECK(dbgLabelCnt == 2u);
+        CHECK(firstSdsPos < sliceFencePos && sliceFencePos < secondSdsPos);
+
+        // Scan IB1: must contain 1x CP_SET_DRAW_STATE(DISABLE_ALL) AFTER the last CP_INDIRECT_BUFFER!
+        uint32_t ib1LastIb2Pos = 0u, ib1DisableAllCnt = 0u, ib1DisableAllPos = 0u;
+        for (uint32_t i = 0u; i < res.word_count; ) {
+            const uint32_t hdr = res.words[i];
+            const uint32_t type = hdr >> 28u;
+            if (type == 4u) {
+                i += 1u + (hdr & 0x7Fu);
+            } else if (type == 7u) {
+                const uint32_t n = hdr & 0x7FFFu;
+                const uint32_t op = (hdr >> 16u) & 0x7Fu;
+                if (op == NMV2_CP_INDIRECT_BUFFER) ib1LastIb2Pos = i;
+                if (op == NMV2_CP_SET_DRAW_STATE && n >= 3u &&
+                    (res.words[i + 1u] & PM4_A830_CP_SET_DRAW_STATE_DISABLE_ALL) != 0u) {
+                    ib1DisableAllCnt++;
+                    ib1DisableAllPos = i;
+                }
+                i += 1u + n;
+            } else {
+                CHECK(false && "Unexpected PM4 type in IB1");
+            }
+        }
+        CHECK(ib1DisableAllCnt == 1u);
+        CHECK(ib1DisableAllPos > ib1LastIb2Pos);
+        nm_pm4_a830_release_borrowed();
+    };
+
+    verifyGmemSdsFbPass(192u, 192u, 3u, true, 0u);   // exact iconservicesagent 192x192 3-MRT+DS -> 1x1 inline tile!
+    verifyGmemSdsFbPass(1206u, 2622u, 1u, false, 2u); // full K90 display -> 1x2 multi-tile IB2 (1344x1312)!
+
+    // 3. VS-only (depth/stencil, fs == nullptr) pipeline linkage invariant:
+    //    must never emit SP_VS_OUTPUT_REG(0) == 0 or VPC_VS_CNTL.POSITIONLOC == 0xFF!
+    {
+        NmAirReflection vsOnly{};
+        vsOnly.stage = NM_AIR_STAGE_VERTEX;
+        vsOnly.instrlen_blocks = 2u; vsOnly.constlen_vec4s = 8u;
+        vsOnly.full_reg_footprint = 4u; vsOnly.branchstack = 2u;
+        vsOnly.vs_vertex_id_regid = 0u; vsOnly.vs_instance_id_regid = NM_AIR_INVALID_REGID;
+        vsOnly.vs_pos_regid = 6u; // r1.z..r2.y
+        const auto vsOnlyPipe = a830::pm4::buildNmRenderPipelineBundle(
+            0x86000000ULL, vsOnly, 0ULL, nullptr, nullptr, 1u, 1u, nullptr);
+        CHECK(vsOnlyPipe.pl.pos_loc == 0u);
+        CHECK(vsOnlyPipe.pl.vpc_stride == 4u);
+        CHECK(vsOnlyPipe.pl.vs_out_count == 1u);
+        CHECK(vsOnlyPipe.link.vs_out_reg[0] == (6u | (0xFu << 8u)));
+        uint32_t sdsVsOnly[256]{};
+        uint32_t sdsVsCnt = 0u;
+        CHECK(nm_pm4_a830_compile_pso_draw_state(&vsOnlyPipe.pl, &vsOnlyPipe.mrt,
+                                                 &vsOnlyPipe.link, &vsOnlyPipe.ext2,
+                                                 sdsVsOnly, 256u, &sdsVsCnt) == NM_EMIT_OK);
+        uint32_t gotOutReg = 0u, gotVpcVsCntl = 0u;
+        for (uint32_t i = 0u; i < sdsVsCnt; ) {
+            const uint32_t hdr = sdsVsOnly[i];
+            CHECK((hdr >> 28u) == 4u);
+            const uint32_t n = hdr & 0x7Fu;
+            const uint32_t reg = (hdr >> 8u) & 0x3FFFFu;
+            for (uint32_t k = 0u; k < n; ++k) {
+                if (reg + k == NMV2_REG_A6XX_SP_VS_OUTPUT_REG(0)) gotOutReg = sdsVsOnly[i + 1u + k];
+                if (reg + k == NMV2_REG_A8XX_VPC_VS_CNTL)         gotVpcVsCntl = sdsVsOnly[i + 1u + k];
+            }
+            i += 1u + n;
+        }
+        CHECK(gotOutReg == (6u | (0xFu << 8u)));
+        CHECK(((gotVpcVsCntl >> 8u) & 0xFFu) == 0u); // POSITIONLOC == 0, never 0xFF!
+        CHECK((gotVpcVsCntl & 0xFFu) == 4u);         // STRIDE_IN_VPC == 4
+    }
+
+    std::printf("  [PASS] test_phase11_gmem_sds_subpass_slice_fence_and_12mb_tiling (192x192 3-MRT+DS=1x1 tile, SUBPASS_SLICE_FENCE<SDS, post-tile IB1 DISABLE_ALL, VS-only POS_LOC=0)\n");
+}
+
 } // namespace
 
 int main() {
-    std::printf("Running Phase 7/8/9 SM8750 UBWC 5.0 + 47-Pass Compositor + LRZ + SDS Host gates...\n");
+    std::printf("Running Phase 7/8/9/11 SM8750 UBWC 5.0 + 47-Pass Compositor + LRZ + SDS + MultiSurf Host gates...\n");
     test_ubwc5_layout_and_tpl1_descriptors();
     test_pm4_ubwc5_all_four_engines();
     test_47pass_app_library_compositor_sysmem_turbo();
     test_phase8_async_surface_fence_and_lrz();
     test_phase9_pso_sds_and_zero_copy_records();
-    std::printf("ALL PHASE 7/8/9 UBWC 5.0 + COMPOSITOR + LRZ + SDS HOST GATES PASSED!\n");
+    test_phase11_multi_surface_ring_and_16_pending_surfs();
+    test_phase11_gmem_sds_subpass_slice_fence_and_12mb_tiling();
+    std::printf("ALL PHASE 7/8/9/11 HOST GATES PASSED!\n");
     return 0;
 }

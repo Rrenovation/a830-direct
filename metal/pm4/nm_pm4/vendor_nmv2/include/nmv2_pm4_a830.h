@@ -418,6 +418,14 @@ nmv2_status_t nmv2_pm4_emit_rb_to_tpl1_barrier(nmv2_pm4_stream_t *stream,
                                                bool clean_uche,
                                                bool inv_uche);
 
+/* Gen8 A830 draw-between fb_fetch barrier:
+ * - GMEM: native A8XX DEBUG_LABEL + SUBPASS_SLICE_FENCE (0x36) + DEBUG_LABEL
+ *   (Mesa 26.3.3 tu_cmd_buffer.cc:441-496 — per-slice RB->FS sync + UCHE GMEM
+ *   aperture invalidate, zero full UCHE inv and zero full-GPU WFI).
+ * - SYSMEM: CCU_FLUSH_COLOR + CACHE_CLEAN + CACHE_INVALIDATE7 + CP_WAIT_FOR_IDLE. */
+nmv2_status_t nmv2_pm4_emit_fb_fetch_barrier(nmv2_pm4_stream_t *stream,
+                                             bool use_gmem);
+
 /* Stage B.3: Top-level IB1 segment-end CCU + UCHE clean (Turnip vkEndCommandBuffer
  * parity; prevents next segment's CCU_INVALIDATE_COLOR/DEPTH preamble from discarding
  * out-of-pass A2D blit or SYSMEM render writes). */

@@ -338,14 +338,31 @@ inline NmRenderPipelineBundle buildNmRenderPipelineBundle(
         ext2.clip_dist_03_loc = linkage->clip_dist_03_loc;
         ext2.clip_dist_47_loc = linkage->clip_dist_47_loc;
     } else {
-        pl.pos_loc        = 0xFFu;
-        pl.psize_loc      = 0xFFu;
-        link.layer_loc    = 0xFFu;
-        link.viewport_loc = 0xFFu;
-        link.primid_loc   = 0xFFu;
-        link.viewid_loc   = 0xFFu;
+        /* Defense-in-depth for VS-only (depth/stencil) PSOs when caller omits linkage:
+         * export VS position at VPC loc 0 so VPC_VS_CNTL.POSITIONLOC is never 0xFF with
+         * SP_VS_OUTPUT_REG(0) == 0 (which deadlocks Gen8 VPC + HLSQ + BR_SP). */
+        const uint32_t posReg = vs.vs_pos_regid & 0xFFu;
+        pl.psize_loc          = 0xFFu;
+        link.layer_loc        = 0xFFu;
+        link.viewport_loc     = 0xFFu;
+        link.primid_loc       = 0xFFu;
+        link.viewid_loc       = 0xFFu;
         ext2.clip_dist_03_loc = 0xFFu;
         ext2.clip_dist_47_loc = 0xFFu;
+        if (posReg != NM_AIR_INVALID_REGID) {
+            pl.pos_loc             = 0u;
+            pl.vpc_stride          = 4u;
+            pl.vs_out_count        = 1u;
+            pl.vs_out_reg[0]       = posReg | (0xFu << 8u);
+            pl.vs_vpc_dst[0]       = 0u;
+            link.sp_out_reg_count  = 1u;
+            link.sp_vpc_dst_count  = 1u;
+            link.vs_out_reg[0]     = pl.vs_out_reg[0];
+            link.vs_vpc_dst[0]     = 0u;
+            link.flags            |= NM_LINK_FLAG_HAS_VARMASK;
+        } else {
+            pl.pos_loc             = 0xFFu;
+        }
     }
 
     if (fs) {

@@ -111,7 +111,9 @@ enum nmv2_vgt_event_type {
     NMV2_EV_VSC_BINNING_END          = 45u, /* 0x2d */
     NMV2_EV_CACHE_CLEAN              = 49u, /* 0x31 (CHANGED vs A6xx!) */
     NMV2_EV_CACHE_FLUSH7             = 50u, /* 0x32 */
-    NMV2_EV_CACHE_INVALIDATE7        = 51u  /* 0x33 */
+    NMV2_EV_CACHE_INVALIDATE7        = 51u, /* 0x33 */
+    NMV2_EV_SUBPASS_SLICE_FENCE      = 54u, /* 0x36 (A8XX- GMEM subpass/fb_fetch slice fence) */
+    NMV2_EV_DEBUG_LABEL              = 63u  /* 0x3f (A6XX- label bookend for A8XX SUBPASS_SLICE_FENCE) */
 };
 
 enum nmv2_a8xx_marker {

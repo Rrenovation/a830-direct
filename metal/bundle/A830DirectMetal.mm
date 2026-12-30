@@ -597,8 +597,11 @@ static inline uint8_t mtlSwizzleToNm(MTLTextureSwizzle s) {
 - (void)a830SyncShadowFromIOSurface;
 - (void)a830SyncShadowToIOSurface;
 - (BOOL)a830BindUbwc5Scanout;
+- (BOOL)a830BindUbwc5ScanoutDeferred:(BOOL)deferActive;
 - (void)a830UnbindUbwc5Scanout;
-- (void)a830SyncScanoutUbwc5WithStat:(const A830StatPage *)stat;
+- (void)a830SyncScanoutUbwc5WithStat:(const A830StatPage *)stat
+                          loadAction:(MTLLoadAction)loadAction
+                              cmdBuf:(A830DirectMetalCommandBuffer *)cb;
 - (uint16_t)a830EffectiveLayout;
 - (A830DirectMetalTexture *)a830RootTexture;
 - (void)a830BakeTextureDescriptor;
@@ -886,6 +889,12 @@ struct A830EpochOverflowEntry {
                                    flags:(uint32_t)flags
                            targetSurface:(uint32_t)targetSurfId
                              waitSurface:(uint32_t)waitSurfId;
+- (a830::runtime::CommitResult)submitIb1:(uint64_t)ib1Iova
+                                  dwords:(uint32_t)ib1Dwords
+                                 ib2Iova:(uint64_t)ib2Iova
+                               ib2Dwords:(uint32_t)ib2Dwords
+                                   flags:(uint32_t)flags
+                                surfaces:(const A830SlotSurfaces *)surfs;
 - (void)waitForFenceSeq:(uint64_t)fenceSeq scheduledOnly:(BOOL)scheduledOnly;
 @end
 
@@ -921,8 +930,13 @@ struct A830PendingEventSignal {
     uint64_t                       _submittedFence;
     uint64_t                       _commitNs;
     uint64_t                       _completeNs;
-    uint32_t                       _writeIOSurfaceID;
-    uint32_t                       _readIOSurfaceID;
+    uint32_t                       _writeIOSurfaces[A830_SLOT_MAX_WRITE_SURFS];
+    uint8_t                        _writeIOSurfaceCount;
+    uint32_t                       _readIOSurfaces[A830_SLOT_MAX_WAIT_SURFS];
+    uint8_t                        _readIOSurfaceCount;
+    BOOL                           _readIOSurfaceOverflow;
+    BOOL                           _writeScanoutUbwc5;
+    BOOL                           _writeScanoutLinear;
     uint8_t                        _scratchSliceMask;
     uint8_t                        _ibSliceMask;
     NSMutableArray<A830DirectMetalTexture *> *_shadowWriteTextures;
@@ -951,6 +965,7 @@ struct A830PendingEventSignal {
 - (void)appendIb:(const A830RecordedIb &)ib;
 - (void)retainResourceIfNeeded:(id)res;
 - (void)noteWriteIOSurface:(IOSurfaceRef)surf;
+- (void)noteWriteIOSurface:(IOSurfaceRef)surf isScanoutUbwc5:(BOOL)isScanout isUbwc5Now:(BOOL)isUbwc5Now;
 - (void)noteReadIOSurface:(IOSurfaceRef)surf;
 - (void)noteShadowWriteTexture:(A830DirectMetalTexture *)tex;
 - (void)noteMirroredRead:(id)res;
@@ -1065,9 +1080,11 @@ struct A830PendingEventSignal {
     size_t                             _beginPassCmdIdx;
     BOOL                               _prePassBarrierInserted;
     uint64_t                           _ownRtIovas[8];
+    BOOL                               _ownRtStore[8];
     uint32_t                           _ownRtCount;
     uint64_t                           _resolveRtIovas[8];
     uint32_t                           _resolveRtCount;
+    uint64_t                           _depthRtRootIova;
     BOOL                               _ended;
 }
 - (instancetype)initWithA830CommandBuffer:(A830DirectMetalCommandBuffer *)cmdBuf
@@ -1110,6 +1127,8 @@ struct A830PendingEventSignal {
         uint32_t         liveRefs;
         uint64_t         lastUseSeq;
         bool             ubwc5Bound;
+        bool             ubwc5Active;
+        bool             ubwc5Initialized;
     };
     std::mutex                       _iosurfCacheLock;
     std::vector<A830CachedIOSurfaceEntry> _iosurfCache;
@@ -1124,7 +1143,10 @@ struct A830PendingEventSignal {
                          outBo:(A830BoAllocation *)outBo
                       outCached:(BOOL *)outCached;
 - (BOOL)a830IsIOSurfaceUbwc5Bound:(uint32_t)surfId;
+- (BOOL)a830GetIOSurfaceUbwc5State:(uint32_t)surfId outActive:(BOOL *)outActive outInitialized:(BOOL *)outInit;
 - (void)a830MarkIOSurfaceUbwc5Bound:(uint32_t)surfId bound:(BOOL)bound;
+- (void)a830SetIOSurfaceUbwc5State:(uint32_t)surfId bound:(BOOL)bound active:(BOOL)active initialized:(BOOL)initialized;
+- (void)a830MarkIOSurfaceUbwc5Initialized:(uint32_t)surfId;
 - (void)a830ReleaseIOSurfaceBo:(uint32_t)surfId
                         handle:(uint64_t)boHandle;
 - (BOOL)a830AcquirePooledBo:(uint64_t)sizeBytes
@@ -2014,7 +2036,11 @@ static bool a830FormatBlock(MTLPixelFormat format, uint32_t *outW, uint32_t *out
                         const BOOL forceLinearNow = (pq && pq->_stat &&
                             (__atomic_load_n(&pq->_stat->scanout_flags, __ATOMIC_ACQUIRE) &
                              A830_STAT_UBWC5_FORCE_LINEAR) != 0u);
-                        const BOOL alreadyBound = !forceLinearNow && [dev a830IsIOSurfaceUbwc5Bound:sid];
+                        BOOL cachedActive = NO;
+                        BOOL cachedInit = NO;
+                        const BOOL alreadyBound = [dev a830GetIOSurfaceUbwc5State:sid
+                                                                        outActive:&cachedActive
+                                                                   outInitialized:&cachedInit];
                         _isScanoutUbwc5 = YES;
                         _nmUbwcLayout   = scanLay;
                         _tiled63Layout.cpp                  = scanLay.cpp;
@@ -2033,27 +2059,32 @@ static bool a830FormatBlock(MTLPixelFormat format, uint32_t *outW, uint32_t *out
                         _ubwcLayout.pixelSize               = scanLay.pixel_layer_size;
                         _ubwcLayout.totalBytes              = static_cast<uint32_t>(scanLay.total_bo_bytes);
                         _ubwcLayout.valid                   = true;
-                        if (forceLinearNow) {
-                            _isUbwc5     = NO;
-                            _isTiled63   = NO;
-                            _bytesPerRow = origBpr;
-                        } else if (alreadyBound) {
-                            _isUbwc5        = YES;
-                            _isTiled63      = YES;
-                            _bytesPerRow    = scanLay.pixel_pitch;
+                        if (alreadyBound) {
+                            // Preserve the surface's exact current DRAM layout (UBWC5 or linear)
+                            // so RenderEncoder's loadAction-aware transition never loses pixels or
+                            // falsely wipes an already-initialized swapchain frame to black.
+                            _isUbwc5        = cachedActive;
+                            _isTiled63      = cachedActive;
+                            _bytesPerRow    = cachedActive ? scanLay.pixel_pitch : origBpr;
+                            _ubwcNeedsClear = (cachedActive && !cachedInit) ? YES : NO;
+                        } else if (forceLinearNow) {
+                            _isUbwc5        = NO;
+                            _isTiled63      = NO;
+                            _bytesPerRow    = origBpr;
                             _ubwcNeedsClear = NO;
                         } else {
                             _isUbwc5 = YES;
-                            if ([self a830BindUbwc5Scanout]) {
+                            if ([self a830BindUbwc5ScanoutDeferred:YES]) {
                                 _isTiled63      = YES;
                                 _bytesPerRow    = scanLay.pixel_pitch;
                                 _ubwcNeedsClear = YES;
-                                [dev a830MarkIOSurfaceUbwc5Bound:sid bound:YES];
+                                [dev a830SetIOSurfaceUbwc5State:sid bound:YES active:YES initialized:NO];
                             } else {
                                 // Graceful fallback to linear scanout if kernel rejects bind
-                                _isUbwc5     = NO;
-                                _isTiled63   = NO;
-                                _bytesPerRow = origBpr;
+                                _isUbwc5        = NO;
+                                _isTiled63      = NO;
+                                _bytesPerRow    = origBpr;
+                                _ubwcNeedsClear = NO;
                             }
                         }
                     }
@@ -2262,6 +2293,8 @@ static bool a830FormatBlock(MTLPixelFormat format, uint32_t *outW, uint32_t *out
     _nmPixelFormat       = a830::pm4::mtlPixelFormatToNm(static_cast<uint32_t>(fmt));
     _isMemoryless        = parent->_isMemoryless;
     _isUbwc5             = (parent->_isUbwc5 && numLvls == 1 && numSlices == 1) ? YES : NO;
+    _isScanoutUbwc5      = (parent->_isScanoutUbwc5 && numLvls == 1 && numSlices == 1) ? YES : NO;
+    _linearBytesPerRow   = parent->_linearBytesPerRow;
     _ubwcNeedsClear      = NO;
     _isTiled63           = (parent->_isTiled63 && numLvls == 1) ? YES : NO;
     _tiled63Layout       = parent->_tiled63Layout;
@@ -2598,6 +2631,10 @@ static bool a830FormatBlock(MTLPixelFormat format, uint32_t *outW, uint32_t *out
 }
 
 - (BOOL)a830BindUbwc5Scanout {
+    return [self a830BindUbwc5ScanoutDeferred:NO];
+}
+
+- (BOOL)a830BindUbwc5ScanoutDeferred:(BOOL)deferActive {
     if (!_conn || !_ctxHandle || !_iosurface || !_isUbwc5 || !_ubwcLayout.valid) return NO;
     A830BindScanoutUbwc5Req req{};
     req.ctx_handle   = _ctxHandle;
@@ -2608,7 +2645,7 @@ static bool a830FormatBlock(MTLPixelFormat format, uint32_t *outW, uint32_t *out
     req.pixel_offset = _ubwcLayout.pixelOffset;
     req.pixel_stride = _ubwcLayout.pixelStride;
     req.meta_stride  = _ubwcLayout.metaStride;
-    req.format       = 0u; // BGRA8
+    req.format       = deferActive ? A830_BIND_UBWC5_DEFER_ACTIVE : 0u; // BGRA8
     auto &io = a830::iokit::api();
     if (!io.loaded()) return NO;
     kern_return_t kr = io.callStruct(_conn, A830_METHOD_BIND_SCANOUT_UBWC5,
@@ -2630,31 +2667,91 @@ static bool a830FormatBlock(MTLPixelFormat format, uint32_t *outW, uint32_t *out
                         &req, sizeof(req), nullptr, nullptr);
 }
 
-- (void)a830SyncScanoutUbwc5WithStat:(const A830StatPage *)stat {
-    if (!_isScanoutUbwc5 || !stat || !_iosurface || !_ubwcLayout.valid) return;
+- (void)a830SyncScanoutUbwc5WithStat:(const A830StatPage *)stat
+                          loadAction:(MTLLoadAction)loadAction
+                              cmdBuf:(A830DirectMetalCommandBuffer *)cb {
+    A830DirectMetalTexture *root = [self a830RootTexture];
+    if (!root->_isScanoutUbwc5 || !stat || !root->_iosurface || !root->_ubwcLayout.valid) return;
     const BOOL wantLinear = (__atomic_load_n(&stat->scanout_flags, __ATOMIC_ACQUIRE) &
                              A830_STAT_UBWC5_FORCE_LINEAR) != 0u;
-    if (wantLinear == !_isUbwc5) return;
-    A830DirectMetalDevice *dev = _device;
-    const uint32_t sid = IOSurfaceGetID(_iosurface);
-    if (wantLinear) {
-        [self a830UnbindUbwc5Scanout];
-        if (dev) [dev a830MarkIOSurfaceUbwc5Bound:sid bound:NO];
-        _isUbwc5     = NO;
-        _isTiled63   = NO;
-        _bytesPerRow = _linearBytesPerRow;
-        [self a830BakeTextureDescriptor];
-    } else {
-        _isUbwc5 = YES;
-        if ([self a830BindUbwc5Scanout]) {
-            _isTiled63      = YES;
-            _bytesPerRow    = _nmUbwcLayout.pixel_pitch;
-            _ubwcNeedsClear = YES;
-            if (dev) [dev a830MarkIOSurfaceUbwc5Bound:sid bound:YES];
+    A830DirectMetalDevice *dev = root->_device;
+    const uint32_t sid = IOSurfaceGetID(root->_iosurface);
+
+    auto syncViewFromRoot = [&]() {
+        if (self != root) {
+            _isUbwc5     = root->_isUbwc5;
+            _isTiled63   = root->_isTiled63;
+            _bytesPerRow = root->_bytesPerRow;
             [self a830BakeTextureDescriptor];
-        } else {
-            _isUbwc5 = NO;
         }
+    };
+
+    if (wantLinear == !root->_isUbwc5) {
+        syncViewFromRoot();
+        return;
+    }
+
+    if (wantLinear) {
+        // UBWC5 -> Linear transition: NEVER synchronously unbind the kernel sidecar while DPU
+        // may still be scanning the previous UBWC5 frame! Instead, if this pass is partial-damage
+        // (MTLLoadActionLoad), preserve existing UBWC5 pixels into linear layout via a pooled
+        // staging BO before switching, and let drainFeederSlot atomically mark activeUbwc5=false
+        // via A830_SUBMIT_LINEAR_SCANOUT when this CB submits!
+        if (loadAction == MTLLoadActionLoad && cb && dev && root->_bo.iova != 0ULL &&
+            !root->_ubwcNeedsClear && root->_linearBytesPerRow > 0 && root->_height > 0) {
+            const uint64_t linBytes = static_cast<uint64_t>(root->_linearBytesPerRow) * root->_height;
+            A830DirectMetalBuffer *tmpBuf = [[A830DirectMetalBuffer alloc]
+                initWithDevice:dev conn:root->_conn ctxHandle:root->_ctxHandle
+                        length:linBytes options:MTLResourceStorageModePrivate];
+            if (tmpBuf && tmpBuf->_bo.iova != 0ULL) {
+                const uint32_t w = static_cast<uint32_t>(root->_width);
+                const uint32_t h = static_cast<uint32_t>(root->_height);
+                const uint32_t uPitch = root->_nmUbwcLayout.pixel_pitch;
+                const uint32_t lPitch = static_cast<uint32_t>(root->_linearBytesPerRow);
+                cb->_batch.blitCopyTexture(root->_bo.iova, tmpBuf->_bo.iova, w, h, uPitch, lPitch,
+                                           NM_FMT_BGRA8_UNORM, NM_FMT_BGRA8_UNORM,
+                                           NM_LAYOUT_UBWC_4, NM_LAYOUT_LINEAR);
+                cb->_batch.barrierRbToTpl1(false);
+                cb->_batch.blitCopyTexture(tmpBuf->_bo.iova, root->_bo.iova, w, h, lPitch, lPitch,
+                                           NM_FMT_BGRA8_UNORM, NM_FMT_BGRA8_UNORM,
+                                           NM_LAYOUT_LINEAR, NM_LAYOUT_LINEAR);
+                cb->_batch.barrierRbToTpl1(false);
+                [cb retainResourceIfNeeded:tmpBuf];
+            }
+        }
+        root->_isUbwc5        = NO;
+        root->_isTiled63      = NO;
+        root->_bytesPerRow    = root->_linearBytesPerRow;
+        root->_ubwcNeedsClear = NO;
+        if (dev) {
+            const BOOL wasBound = [dev a830IsIOSurfaceUbwc5Bound:sid];
+            [dev a830SetIOSurfaceUbwc5State:sid bound:wasBound active:NO initialized:NO];
+        }
+        [root a830BakeTextureDescriptor];
+        syncViewFromRoot();
+    } else {
+        // Linear -> UBWC5 recovery: ONLY switch on full-frame overwrite (Clear / DontCare),
+        // NEVER during a partial-damage MTLLoadActionLoad pass (which would wipe untouched UI black!).
+        if (loadAction == MTLLoadActionLoad) {
+            syncViewFromRoot();
+            return;
+        }
+        const BOOL wasBound = dev ? [dev a830IsIOSurfaceUbwc5Bound:sid] : NO;
+        root->_isUbwc5 = YES;
+        if (!wasBound && ![root a830BindUbwc5ScanoutDeferred:YES]) {
+            root->_isUbwc5 = NO;
+            syncViewFromRoot();
+            return;
+        }
+        root->_isTiled63      = YES;
+        root->_bytesPerRow    = root->_nmUbwcLayout.pixel_pitch;
+        root->_ubwcNeedsClear = (loadAction != MTLLoadActionClear) ? YES : NO;
+        if (dev) {
+            [dev a830SetIOSurfaceUbwc5State:sid bound:YES active:YES
+                                initialized:(loadAction == MTLLoadActionClear)];
+        }
+        [root a830BakeTextureDescriptor];
+        syncViewFromRoot();
     }
 }
 
@@ -3480,35 +3577,63 @@ static bool a830FormatBlock(MTLPixelFormat format, uint32_t *outW, uint32_t *out
                                    flags:(uint32_t)flags
                            targetSurface:(uint32_t)targetSurfId
                              waitSurface:(uint32_t)waitSurfId {
+    A830SlotSurfaces surfs{};
+    if (targetSurfId != 0u) {
+        surfs.write_sids[0] = targetSurfId;
+        surfs.write_count   = 1u;
+    }
+    if (waitSurfId != 0u && waitSurfId != targetSurfId) {
+        surfs.wait_sids[0] = waitSurfId;
+        surfs.wait_count   = 1u;
+    }
+    return [self submitIb1:ib1Iova dwords:ib1Dwords ib2Iova:ib2Iova ib2Dwords:ib2Dwords
+                     flags:flags surfaces:&surfs];
+}
+
+- (a830::runtime::CommitResult)submitIb1:(uint64_t)ib1Iova
+                                  dwords:(uint32_t)ib1Dwords
+                                 ib2Iova:(uint64_t)ib2Iova
+                               ib2Dwords:(uint32_t)ib2Dwords
+                                   flags:(uint32_t)flags
+                                surfaces:(const A830SlotSurfaces *)surfs {
     if (_sharedTarget) {
         return [_sharedTarget submitIb1:ib1Iova dwords:ib1Dwords ib2Iova:ib2Iova ib2Dwords:ib2Dwords
-                                  flags:flags targetSurface:targetSurfId waitSurface:waitSurfId];
+                                  flags:flags surfaces:surfs];
     }
     a830::runtime::CommitResult res{};
     if (!_ring || !_stat || ib1Dwords == 0u) return res;
+
+    A830SlotSurfaces localSurfs{};
+    if (surfs) localSurfs = *surfs;
+    const uint32_t firstWrite = (localSurfs.write_count > 0u) ? localSurfs.write_sids[0] : 0u;
+    const uint32_t firstWait  = (localSurfs.wait_count > 0u) ? localSurfs.wait_sids[0] : 0u;
 
     std::lock_guard<std::mutex> g(_arenaLock);
     const uint64_t fence = _nextFence.fetch_add(1ULL, std::memory_order_relaxed);
     A830SubmitSlot slot{};
     slot.ib1_iova          = ib1Iova;
     slot.ib1_dwords        = ib1Dwords;
-    slot.flags             = flags | ((waitSurfId != 0u && waitSurfId != targetSurfId) ? A830_SUBMIT_HAS_WAIT_SURFACE : 0u);
+    slot.flags             = flags | ((localSurfs.wait_count > 0u) ? A830_SUBMIT_HAS_WAIT_SURFACE : 0u);
     slot.fence_seq         = fence;
     slot.ib2_iova          = ib2Iova;
     slot.ib2_dwords        = ib2Dwords;
-    slot.target_surface_id = static_cast<uint64_t>(targetSurfId);
-    slot.wait_surface_id   = (waitSurfId != targetSurfId) ? static_cast<uint64_t>(waitSurfId) : 0ULL;
+    slot.target_surface_id = static_cast<uint64_t>(firstWrite);
+    slot.wait_surface_id   = firstWait;
     slot.submit_ts_ns      = nowNs();
 
-    // Phase 8 Async SurfaceFence: publish target IOSurface write fence in CL0 BEFORE
-    // ring push so MiniIOSurfaceDrawn() and cross-slot hazard checks see it immediately
-    // with ZERO syscalls and ZERO synchronous wait in -commit!
-    if (targetSurfId != 0u) {
-        a830_ring_publish_pending_surface(_ring, targetSurfId, fence);
+    // Async SurfaceFence: publish ALL target IOSurface write fences into the 16-entry
+    // shared table BEFORE ring push so MiniIOSurfaceDrawn() and cross-slot hazard checks
+    // observe every written surface immediately with ZERO syscalls!
+    const uint32_t wn = (localSurfs.write_count <= A830_SLOT_MAX_WRITE_SURFS)
+                            ? localSurfs.write_count : A830_SLOT_MAX_WRITE_SURFS;
+    for (uint32_t wi = 0u; wi < wn; ++wi) {
+        if (localSurfs.write_sids[wi] != 0u) {
+            a830_ring_publish_pending_surface(_ring, localSurfs.write_sids[wi], fence);
+        }
     }
 
-    // Lock-free SPSC ring push (spin briefly only if ring is momentarily full)
-    while (!a830_ring_push(_ring, &slot)) {
+    // Lock-free SPSC ring push (with per-slot multi-surface sidecar)
+    while (!a830_ring_push_ex(_ring, &slot, &localSurfs)) {
         sched_yield();
     }
     _lastSubmittedFence.store(fence, std::memory_order_release);
@@ -3592,11 +3717,14 @@ static bool a830FormatBlock(MTLPixelFormat format, uint32_t *outW, uint32_t *out
     [queue borrowBatch:_batch retVec:_retainedPtrs];
     _batch.reset(1ULL, 1ULL, true);
     _retainedPtrs.clear();
-    _cbLock             = OS_UNFAIR_LOCK_INIT;
-    _status             = MTLCommandBufferStatusNotEnqueued;
-    _writeIOSurfaceID   = 0u;
-    _readIOSurfaceID    = 0u;
-    _scratchSliceMask   = 0u;
+    _cbLock                 = OS_UNFAIR_LOCK_INIT;
+    _status                 = MTLCommandBufferStatusNotEnqueued;
+    _writeIOSurfaceCount    = 0u;
+    _readIOSurfaceCount     = 0u;
+    _readIOSurfaceOverflow  = NO;
+    _writeScanoutUbwc5      = NO;
+    _writeScanoutLinear     = NO;
+    _scratchSliceMask       = 0u;
     _ibSliceMask        = 0u;
     _localScratchIova   = 0ULL;
     _localScratchCpu    = nullptr;
@@ -3778,15 +3906,43 @@ static inline uint64_t a830AllocCmdBufScratch(A830DirectMetalCommandBuffer *cb,
 }
 
 - (void)noteWriteIOSurface:(IOSurfaceRef)surf {
+    [self noteWriteIOSurface:surf isScanoutUbwc5:NO isUbwc5Now:NO];
+}
+
+- (void)noteWriteIOSurface:(IOSurfaceRef)surf isScanoutUbwc5:(BOOL)isScanout isUbwc5Now:(BOOL)isUbwc5Now {
     if (!surf) return;
     const uint32_t sid = IOSurfaceGetID(surf);
-    if (sid != 0u) _writeIOSurfaceID = sid;
+    if (sid == 0u) return;
+    if (isScanout) {
+        if (isUbwc5Now) _writeScanoutUbwc5  = YES;
+        else            _writeScanoutLinear = YES;
+    }
+    for (uint8_t i = 0u; i < _writeIOSurfaceCount; ++i) {
+        if (_writeIOSurfaces[i] == sid) return;
+    }
+    if (_writeIOSurfaceCount < A830_SLOT_MAX_WRITE_SURFS) {
+        _writeIOSurfaces[_writeIOSurfaceCount++] = sid;
+    } else {
+        // Always keep the last written surface (e.g. primary swapchain) tracked.
+        _writeIOSurfaces[A830_SLOT_MAX_WRITE_SURFS - 1u] = sid;
+    }
 }
 
 - (void)noteReadIOSurface:(IOSurfaceRef)surf {
-    if (!surf || _readIOSurfaceID != 0u) return;
+    if (!surf) return;
     const uint32_t sid = IOSurfaceGetID(surf);
-    if (sid != 0u && sid != _writeIOSurfaceID) _readIOSurfaceID = sid;
+    if (sid == 0u) return;
+    for (uint8_t i = 0u; i < _writeIOSurfaceCount; ++i) {
+        if (_writeIOSurfaces[i] == sid) return;
+    }
+    for (uint8_t i = 0u; i < _readIOSurfaceCount; ++i) {
+        if (_readIOSurfaces[i] == sid) return;
+    }
+    if (_readIOSurfaceCount < A830_SLOT_MAX_WAIT_SURFS) {
+        _readIOSurfaces[_readIOSurfaceCount++] = sid;
+    } else {
+        _readIOSurfaceOverflow = YES;
+    }
 }
 
 - (void)noteShadowWriteTexture:(A830DirectMetalTexture *)tex {
@@ -3982,11 +4138,31 @@ static thread_local const void *sA830DeliveringCb = nullptr;
     }
     for (size_t idx = 0; idx < ibCount; ++idx) {
         const auto &ib = _ibs[idx];
-        const uint32_t wSurf = (idx + 1u == ibCount) ? _writeIOSurfaceID : 0u;
-        const uint32_t rSurf = (idx == 0u) ? _readIOSurfaceID : 0u;
+        A830SlotSurfaces surfs{};
+        uint32_t sFlags = ib.flags;
+        if (idx == 0u) {
+            surfs.wait_count = _readIOSurfaceCount;
+            for (uint8_t k = 0u; k < _readIOSurfaceCount; ++k) {
+                surfs.wait_sids[k] = _readIOSurfaces[k];
+            }
+            if (_readIOSurfaceOverflow) {
+                sFlags |= A830_SUBMIT_WAIT_ALL_READS;
+            }
+        }
+        if (idx + 1u == ibCount) {
+            surfs.write_count = _writeIOSurfaceCount;
+            for (uint8_t k = 0u; k < _writeIOSurfaceCount; ++k) {
+                surfs.write_sids[k] = _writeIOSurfaces[k];
+            }
+            if (_writeScanoutLinear) {
+                sFlags |= A830_SUBMIT_LINEAR_SCANOUT;
+            } else if (_writeScanoutUbwc5) {
+                sFlags |= A830_SUBMIT_UBWC5_SCANOUT;
+            }
+        }
         auto res = [_queue submitIb1:ib.ib1Iova dwords:ib.ib1Dwords
                              ib2Iova:ib.ib2Iova ib2Dwords:ib.ib2Dwords
-                               flags:ib.flags targetSurface:wSurf waitSurface:rSurf];
+                               flags:sFlags surfaces:&surfs];
         if (res.ok) lastFence = res.fenceSeq;
     }
     if (lastFence == 0ULL) {
@@ -4015,7 +4191,7 @@ static thread_local const void *sA830DeliveringCb = nullptr;
     // which `MiniIOSurfaceDrawn()` and `isCrossSlotHazard()` observe lock-free without
     // stalling backboardd's CPU thread behind cross-slot waits or DCVS transitions.
     // (`A830_SYNC_COMMIT_SURFACE=1` restores Phase 7 synchronous wait for debugging.)
-    if (a830SyncCommitSurface() && _writeIOSurfaceID != 0u && lastFence > 0ULL) {
+    if (a830SyncCommitSurface() && _writeIOSurfaceCount > 0u && lastFence > 0ULL) {
         [_queue waitForFenceSeq:lastFence scheduledOnly:YES];
     }
 
@@ -4319,6 +4495,7 @@ static thread_local const void *sA830DeliveringCb = nullptr;
     A830DirectMetalTexture *t = reinterpret_cast<A830DirectMetalTexture *>(texture);
     _csTextures[index] = t;
     if (t) {
+        if (t->_shadowIosurface) [t a830SyncShadowFromIOSurface];
         [_cmdBuf noteMirroredRead:t];
         if ((t->_usage & MTLTextureUsageShaderWrite) != 0) {
             [_cmdBuf noteMirroredWrite:t];
@@ -4327,7 +4504,9 @@ static thread_local const void *sA830DeliveringCb = nullptr;
     if (t && t->_iosurface) {
         [_cmdBuf noteReadIOSurface:t->_iosurface];
         if ((t->_usage & MTLTextureUsageShaderWrite) != 0) {
-            [_cmdBuf noteWriteIOSurface:t->_iosurface];
+            [_cmdBuf noteWriteIOSurface:t->_iosurface
+                         isScanoutUbwc5:t->_isScanoutUbwc5
+                             isUbwc5Now:t->_isUbwc5];
             if (t->_shadowIosurface) [_cmdBuf noteShadowWriteTexture:t];
         }
     }
@@ -4676,7 +4855,19 @@ static thread_local const void *sA830DeliveringCb = nullptr;
     A830DirectMetalBuffer *sb = reinterpret_cast<A830DirectMetalBuffer *>(src);
     A830DirectMetalTexture *dt = reinterpret_cast<A830DirectMetalTexture *>(dst);
     if (dt->_isMemoryless || dt->_bo.iova == 0ULL) return;
+    if (dt->_isScanoutUbwc5 && _cmdBuf->_queue && _cmdBuf->_queue->_stat) {
+        const BOOL fullCoverCheck = (dstOrig.x == 0 && dstOrig.y == 0 &&
+                                     size.width == dt->_width && size.height == dt->_height);
+        [dt a830SyncScanoutUbwc5WithStat:_cmdBuf->_queue->_stat
+                              loadAction:(fullCoverCheck ? MTLLoadActionDontCare : MTLLoadActionLoad)
+                                  cmdBuf:_cmdBuf];
+    }
     if (dt->_shadowIosurface) [_cmdBuf noteShadowWriteTexture:dt];
+    if (dt->_iosurface) {
+        [_cmdBuf noteWriteIOSurface:dt->_iosurface
+                     isScanoutUbwc5:dt->_isScanoutUbwc5
+                         isUbwc5Now:dt->_isUbwc5];
+    }
     [_cmdBuf noteMirroredRead:sb];
     [_cmdBuf noteMirroredWrite:dt];
     [_cmdBuf retainResourceIfNeeded:sb];
@@ -4696,7 +4887,12 @@ static thread_local const void *sA830DeliveringCb = nullptr;
             _cmdBuf->_batch.blitClearTexture(dt->_bo.iova + texOff, lvlW, lvlH, texPitch,
                                              dt->_nmPixelFormat, NM_LAYOUT_UBWC_4, kZeroRgba);
         }
-        dtRoot->_ubwcNeedsClear = NO;
+        if (dtRoot->_ubwcNeedsClear) {
+            dtRoot->_ubwcNeedsClear = NO;
+            if (dtRoot->_isScanoutUbwc5 && dtRoot->_iosurface && dtRoot->_device) {
+                [dtRoot->_device a830MarkIOSurfaceUbwc5Initialized:IOSurfaceGetID(dtRoot->_iosurface)];
+            }
+        }
     }
 
     NmBufferTextureCopyPayload cp{};
@@ -4714,7 +4910,7 @@ static thread_local const void *sA830DeliveringCb = nullptr;
     cp.pixel_format      = dt->_nmPixelFormat;
     cp.tex_layout        = [dt a830EffectiveLayout];
     _cmdBuf->_batch.blitCopyBufferToTexture(cp);
-    [_cmdBuf markDirtyRtIova:(dt->_bo.iova + texOff) isDepth:NO];
+    [_cmdBuf markDirtyRtIova:dtRoot->_bo.iova isDepth:NO];
 }
 
 - (void)copyFromBuffer:(id<MTLBuffer>)src sourceOffset:(NSUInteger)srcOff
@@ -4738,6 +4934,7 @@ static thread_local const void *sA830DeliveringCb = nullptr;
     A830DirectMetalBuffer *db = reinterpret_cast<A830DirectMetalBuffer *>(dst);
     if (st->_isMemoryless || st->_bo.iova == 0ULL) return;
     if (st->_shadowIosurface) [st a830SyncShadowFromIOSurface];
+    if (st->_iosurface) [_cmdBuf noteReadIOSurface:st->_iosurface];
     [_cmdBuf noteMirroredRead:st];
     [_cmdBuf noteMirroredWrite:db];
     [_cmdBuf retainResourceIfNeeded:st];
@@ -4747,7 +4944,8 @@ static thread_local const void *sA830DeliveringCb = nullptr;
     const uint64_t texOff = [st a830OffsetForLevel:srcLevel slice:srcSlice outPitch:&texPitch];
     const uint32_t lvlW = (st->_width >> srcLevel) ? static_cast<uint32_t>(st->_width >> srcLevel) : 1u;
     const uint32_t lvlH = (st->_height >> srcLevel) ? static_cast<uint32_t>(st->_height >> srcLevel) : 1u;
-    if ([_cmdBuf isDirtyRtIova:(st->_bo.iova + texOff)] || [_cmdBuf isDirtyRtIova:st->_bo.iova]) {
+    A830DirectMetalTexture *stRoot = [st a830RootTexture];
+    if ([_cmdBuf isDirtyRtIova:stRoot->_bo.iova] || [_cmdBuf isDirtyRtIova:(st->_bo.iova + texOff)]) {
         _cmdBuf->_batch.barrierRbToTpl1(_cmdBuf->_dirtyRtHasDepth);
         [_cmdBuf clearDirtyRts];
     }
@@ -4786,14 +4984,25 @@ static thread_local const void *sA830DeliveringCb = nullptr;
     A830DirectMetalTexture *st = reinterpret_cast<A830DirectMetalTexture *>(src);
     A830DirectMetalTexture *dt = reinterpret_cast<A830DirectMetalTexture *>(dst);
     if (st->_isMemoryless || dt->_isMemoryless || st->_bo.iova == 0ULL || dt->_bo.iova == 0ULL) return;
+    if (dt->_isScanoutUbwc5 && _cmdBuf->_queue && _cmdBuf->_queue->_stat) {
+        const BOOL fullCoverCheck = (dstOrig.x == 0 && dstOrig.y == 0 &&
+                                     size.width == dt->_width && size.height == dt->_height);
+        [dt a830SyncScanoutUbwc5WithStat:_cmdBuf->_queue->_stat
+                              loadAction:(fullCoverCheck ? MTLLoadActionDontCare : MTLLoadActionLoad)
+                                  cmdBuf:_cmdBuf];
+    }
     if (st->_shadowIosurface) [st a830SyncShadowFromIOSurface];
     if (dt->_shadowIosurface) [_cmdBuf noteShadowWriteTexture:dt];
     [_cmdBuf noteMirroredRead:st];
     [_cmdBuf noteMirroredWrite:dt];
     [_cmdBuf retainResourceIfNeeded:st];
     [_cmdBuf retainResourceIfNeeded:dt];
-    if (dt->_iosurface) [_cmdBuf noteWriteIOSurface:dt->_iosurface];
     if (st->_iosurface) [_cmdBuf noteReadIOSurface:st->_iosurface];
+    if (dt->_iosurface) {
+        [_cmdBuf noteWriteIOSurface:dt->_iosurface
+                     isScanoutUbwc5:dt->_isScanoutUbwc5
+                         isUbwc5Now:dt->_isUbwc5];
+    }
 
     uint32_t sPitch = static_cast<uint32_t>(st->_bytesPerRow);
     uint32_t dPitch = static_cast<uint32_t>(dt->_bytesPerRow);
@@ -4806,11 +5015,12 @@ static thread_local const void *sA830DeliveringCb = nullptr;
     const uint32_t dLvlW = (dt->_width >> dstLevel) ? static_cast<uint32_t>(dt->_width >> dstLevel) : 1u;
     const uint32_t dLvlH = (dt->_height >> dstLevel) ? static_cast<uint32_t>(dt->_height >> dstLevel) : 1u;
 
-    if ([_cmdBuf isDirtyRtIova:sBase] || [_cmdBuf isDirtyRtIova:st->_bo.iova]) {
+    A830DirectMetalTexture *stRoot = [st a830RootTexture];
+    A830DirectMetalTexture *dtRoot = [dt a830RootTexture];
+    if ([_cmdBuf isDirtyRtIova:stRoot->_bo.iova] || [_cmdBuf isDirtyRtIova:sBase]) {
         _cmdBuf->_batch.barrierRbToTpl1(_cmdBuf->_dirtyRtHasDepth);
         [_cmdBuf clearDirtyRts];
     }
-    A830DirectMetalTexture *dtRoot = [dt a830RootTexture];
     if (dt->_isUbwc5) {
         const BOOL fullCover = (dstOrig.x == 0 && dstOrig.y == 0 &&
                                 size.width == dLvlW && size.height == dLvlH);
@@ -4819,7 +5029,12 @@ static thread_local const void *sA830DeliveringCb = nullptr;
             _cmdBuf->_batch.blitClearTexture(dBase, dLvlW, dLvlH, dPitch,
                                              dt->_nmPixelFormat, NM_LAYOUT_UBWC_4, kZeroRgba);
         }
-        dtRoot->_ubwcNeedsClear = NO;
+        if (dtRoot->_ubwcNeedsClear) {
+            dtRoot->_ubwcNeedsClear = NO;
+            if (dtRoot->_isScanoutUbwc5 && dtRoot->_iosurface && dtRoot->_device) {
+                [dtRoot->_device a830MarkIOSurfaceUbwc5Initialized:IOSurfaceGetID(dtRoot->_iosurface)];
+            }
+        }
     }
 
     if ((sBase & 63ULL) == 0ULL && (dBase & 63ULL) == 0ULL &&
@@ -4841,7 +5056,7 @@ static thread_local const void *sA830DeliveringCb = nullptr;
                                    st->_nmPixelFormat, dt->_nmPixelFormat,
                                    sLayout, dLayout);
         }
-        [_cmdBuf markDirtyRtIova:dBase isDepth:NO];
+        [_cmdBuf markDirtyRtIova:dtRoot->_bo.iova isDepth:NO];
     } else if (!st->_isTiled63 && !dt->_isTiled63 && !st->_isUbwc5 && !dt->_isUbwc5 && st->_bo.cpuPtr && dt->_bo.cpuPtr) {
         const uint32_t sbpp = pixelFormatBytesPerPixel(st->_pixelFormat);
         const uint32_t dbpp = pixelFormatBytesPerPixel(dt->_pixelFormat);
@@ -4913,7 +5128,8 @@ static thread_local const void *sA830DeliveringCb = nullptr;
     [_cmdBuf noteMirroredRead:t];
     [_cmdBuf noteMirroredWrite:t];
     [_cmdBuf retainResourceIfNeeded:t];
-    if ([_cmdBuf isDirtyRtIova:t->_bo.iova]) {
+    A830DirectMetalTexture *tRoot = [t a830RootTexture];
+    if ([_cmdBuf isDirtyRtIova:tRoot->_bo.iova]) {
         _cmdBuf->_batch.barrierRbToTpl1(_cmdBuf->_dirtyRtHasDepth);
         [_cmdBuf clearDirtyRts];
     }
@@ -4930,6 +5146,7 @@ static thread_local const void *sA830DeliveringCb = nullptr;
     mp.array_layers     = static_cast<uint16_t>(t->_arrayLength ? t->_arrayLength : 1u);
     mp.pitchalign_shift = 6u;
     _cmdBuf->_batch.blitGenerateMipmaps(mp);
+    [_cmdBuf markDirtyRtIova:tRoot->_bo.iova isDepth:NO];
 }
 
 - (BOOL)a830CompressLinearTexture:(id<MTLTexture>)src toUbwc5Texture:(id<MTLTexture>)dst {
@@ -5049,6 +5266,8 @@ static thread_local const void *sA830DeliveringCb = nullptr;
     _prePassBarrierInserted = NO;
     _ownRtCount       = 0u;
     _resolveRtCount   = 0u;
+    _depthRtRootIova  = 0ULL;
+    std::memset(_ownRtStore, 0, sizeof(_ownRtStore));
 
     NmRenderPassBeginPayload rp{};
     NmRenderPassAttachmentDesc resolveDescs[8]{};
@@ -5064,14 +5283,18 @@ static thread_local const void *sA830DeliveringCb = nullptr;
         if (!ca || !ca.texture) continue;
         A830DirectMetalTexture *t = reinterpret_cast<A830DirectMetalTexture *>(ca.texture);
         if (t->_isScanoutUbwc5 && _cmdBuf->_queue && _cmdBuf->_queue->_stat) {
-            [t a830SyncScanoutUbwc5WithStat:_cmdBuf->_queue->_stat];
+            [t a830SyncScanoutUbwc5WithStat:_cmdBuf->_queue->_stat
+                                 loadAction:ca.loadAction
+                                     cmdBuf:_cmdBuf];
         }
         if (t->_shadowIosurface) {
             if (ca.loadAction == MTLLoadActionLoad) [t a830SyncShadowFromIOSurface];
             if (ca.storeAction != MTLStoreActionDontCare) [_cmdBuf noteShadowWriteTexture:t];
         }
         if (t->_iosurface && ca.storeAction != MTLStoreActionDontCare) {
-            [_cmdBuf noteWriteIOSurface:t->_iosurface];
+            [_cmdBuf noteWriteIOSurface:t->_iosurface
+                         isScanoutUbwc5:t->_isScanoutUbwc5
+                             isUbwc5Now:t->_isUbwc5];
         }
         if (!t->_isMemoryless) {
             if (ca.loadAction == MTLLoadActionLoad) [_cmdBuf noteMirroredRead:t];
@@ -5093,15 +5316,27 @@ static thread_local const void *sA830DeliveringCb = nullptr;
         A830DirectMetalTexture *tRoot = [t a830RootTexture];
         if (t->_isUbwc5 && !t->_isMemoryless && attVa != 0ULL) {
             if (ca.loadAction == MTLLoadActionClear) {
-                tRoot->_ubwcNeedsClear = NO;
+                if (tRoot->_ubwcNeedsClear) {
+                    tRoot->_ubwcNeedsClear = NO;
+                    if (tRoot->_isScanoutUbwc5 && tRoot->_iosurface && tRoot->_device) {
+                        [tRoot->_device a830MarkIOSurfaceUbwc5Initialized:IOSurfaceGetID(tRoot->_iosurface)];
+                    }
+                }
             } else if (tRoot->_ubwcNeedsClear) {
                 static const float kZeroRgba[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
                 _cmdBuf->_batch.blitClearTexture(attVa, attW, attH, pitch,
                                                  t->_nmPixelFormat, NM_LAYOUT_UBWC_4, kZeroRgba);
                 tRoot->_ubwcNeedsClear = NO;
+                if (tRoot->_isScanoutUbwc5 && tRoot->_iosurface && tRoot->_device) {
+                    [tRoot->_device a830MarkIOSurfaceUbwc5Initialized:IOSurfaceGetID(tRoot->_iosurface)];
+                }
             }
         }
-        if (attVa != 0ULL && _ownRtCount < 8u) _ownRtIovas[_ownRtCount++] = attVa;
+        const uint64_t rootVa = t->_isMemoryless ? 0ULL : tRoot->_bo.iova;
+        if (rootVa != 0ULL && _ownRtCount < 8u) {
+            _ownRtStore[_ownRtCount] = (ca.storeAction != MTLStoreActionDontCare) ? YES : NO;
+            _ownRtIovas[_ownRtCount++] = rootVa;
+        }
         auto &dst = rp.colors[i];
         dst.va           = attVa;
         dst.size_bytes   = t->_isMemoryless ? 0ULL : ((t->_bo.sizeBytes > byteOff) ? (t->_bo.sizeBytes - byteOff) : 0ULL);
@@ -5118,13 +5353,24 @@ static thread_local const void *sA830DeliveringCb = nullptr;
                                 ca.storeAction == MTLStoreActionStoreAndMultisampleResolve);
         if (hasResTex) {
             A830DirectMetalTexture *rt = reinterpret_cast<A830DirectMetalTexture *>(ca.resolveTexture);
+            if (rt->_isScanoutUbwc5 && _cmdBuf->_queue && _cmdBuf->_queue->_stat) {
+                [rt a830SyncScanoutUbwc5WithStat:_cmdBuf->_queue->_stat
+                                      loadAction:MTLLoadActionDontCare
+                                          cmdBuf:_cmdBuf];
+            }
             const NSUInteger rlvl = ca.resolveLevel;
             const NSUInteger rslc = ca.resolveSlice;
             uint32_t rpitch = static_cast<uint32_t>(rt->_bytesPerRow);
             const uint64_t rOff = [rt a830OffsetForLevel:rlvl slice:rslc outPitch:&rpitch];
             const uint64_t rVa  = rt->_bo.iova ? (rt->_bo.iova + rOff) : 0ULL;
-            if (rt->_isUbwc5) [rt a830RootTexture]->_ubwcNeedsClear = NO;
-            if (rVa != 0ULL && _resolveRtCount < 8u) _resolveRtIovas[_resolveRtCount++] = rVa;
+            A830DirectMetalTexture *rtRoot = [rt a830RootTexture];
+            if (rt->_isUbwc5 && rtRoot->_ubwcNeedsClear) {
+                rtRoot->_ubwcNeedsClear = NO;
+                if (rtRoot->_isScanoutUbwc5 && rtRoot->_iosurface && rtRoot->_device) {
+                    [rtRoot->_device a830MarkIOSurfaceUbwc5Initialized:IOSurfaceGetID(rtRoot->_iosurface)];
+                }
+            }
+            if (rtRoot->_bo.iova != 0ULL && _resolveRtCount < 8u) _resolveRtIovas[_resolveRtCount++] = rtRoot->_bo.iova;
             auto &rd = resolveDescs[resolveCount++];
             rd.va           = rVa;
             rd.size_bytes   = (rt->_bo.sizeBytes > rOff) ? (rt->_bo.sizeBytes - rOff) : 0ULL;
@@ -5138,7 +5384,11 @@ static thread_local const void *sA830DeliveringCb = nullptr;
             dst.store_action = (ca.storeAction == MTLStoreActionStoreAndMultisampleResolve && !t->_isMemoryless)
                                    ? NM_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE
                                    : NM_STORE_ACTION_MULTISAMPLE_RESOLVE;
-            if (rt->_iosurface) [_cmdBuf noteWriteIOSurface:rt->_iosurface];
+            if (rt->_iosurface) {
+                [_cmdBuf noteWriteIOSurface:rt->_iosurface
+                             isScanoutUbwc5:rt->_isScanoutUbwc5
+                                 isUbwc5Now:rt->_isUbwc5];
+            }
             if (rt->_shadowIosurface) [_cmdBuf noteShadowWriteTexture:rt];
             [_cmdBuf noteMirroredWrite:rt];
             [_cmdBuf retainResourceIfNeeded:rt];
@@ -5177,6 +5427,7 @@ static thread_local const void *sA830DeliveringCb = nullptr;
         const uint64_t byteOff = dt->_isMemoryless ? 0ULL : [dt a830OffsetForLevel:lvl slice:slc outPitch:&pitch];
         rp.has_depth_stencil          = 1u;
         rp.depth_stencil.va           = dt->_isMemoryless ? 0ULL : (dt->_bo.iova ? (dt->_bo.iova + byteOff) : 0ULL);
+        _depthRtRootIova              = dt->_isMemoryless ? 0ULL : [dt a830RootTexture]->_bo.iova;
         rp.depth_stencil.size_bytes   = dt->_isMemoryless ? 0ULL : ((dt->_bo.sizeBytes > byteOff) ? (dt->_bo.sizeBytes - byteOff) : 0ULL);
         rp.depth_stencil.width        = attW;
         rp.depth_stencil.height       = attH;
@@ -5265,6 +5516,7 @@ static thread_local const void *sA830DeliveringCb = nullptr;
         const uint64_t byteOff = st->_isMemoryless ? 0ULL : [st a830OffsetForLevel:lvl slice:slc outPitch:&pitch];
         rp.has_depth_stencil          = 1u;
         rp.depth_stencil.va           = st->_isMemoryless ? 0ULL : (st->_bo.iova ? (st->_bo.iova + byteOff) : 0ULL);
+        _depthRtRootIova              = st->_isMemoryless ? 0ULL : [st a830RootTexture]->_bo.iova;
         rp.depth_stencil.size_bytes   = st->_isMemoryless ? 0ULL : ((st->_bo.sizeBytes > byteOff) ? (st->_bo.sizeBytes - byteOff) : 0ULL);
         rp.depth_stencil.width        = attW;
         rp.depth_stencil.height       = attH;
@@ -5760,7 +6012,7 @@ static thread_local const void *sA830DeliveringCb = nullptr;
 
 - (void)checkDirtyRtTextureRead:(A830DirectMetalTexture *)t {
     if (!t || _prePassBarrierInserted || !_hasRenderPass) return;
-    const uint64_t tva = t->_bo.iova;
+    const uint64_t tva = [t a830RootTexture]->_bo.iova;
     if (tva == 0ULL) return;
     for (uint32_t k = 0u; k < _ownRtCount; ++k) {
         if (_ownRtIovas[k] == tva) return; // Self-RT read uses fb-fetch path
@@ -6146,17 +6398,17 @@ static thread_local const void *sA830DeliveringCb = nullptr;
         _cmdBuf->_batch.updateRenderPassBegin(_rp);
         if (_hasSepStencil) _cmdBuf->_batch.updateRenderPassSepStencil(_sepStencil);
         _cmdBuf->_batch.endRenderPass();
-        for (uint32_t i = 0u; i < _rp.color_count && i < 8u; ++i) {
-            if (_rp.colors[i].va != 0ULL && _rp.colors[i].store_action != NM_STORE_ACTION_DONT_CARE) {
-                [_cmdBuf markDirtyRtIova:_rp.colors[i].va isDepth:NO];
+        for (uint32_t i = 0u; i < _ownRtCount; ++i) {
+            if (_ownRtIovas[i] != 0ULL && _ownRtStore[i]) {
+                [_cmdBuf markDirtyRtIova:_ownRtIovas[i] isDepth:NO];
             }
         }
         for (uint32_t i = 0u; i < _resolveRtCount; ++i) {
             [_cmdBuf markDirtyRtIova:_resolveRtIovas[i] isDepth:NO];
         }
-        if (_rp.has_depth_stencil && _rp.depth_stencil.va != 0ULL &&
+        if (_rp.has_depth_stencil && _depthRtRootIova != 0ULL &&
             _rp.depth_stencil.store_action != NM_STORE_ACTION_DONT_CARE) {
-            [_cmdBuf markDirtyRtIova:_rp.depth_stencil.va isDepth:YES];
+            [_cmdBuf markDirtyRtIova:_depthRtRootIova isDepth:YES];
         }
     }
     if (rpe0) gA830Prof.rpEndNs.fetch_add(nowNs() - rpe0, std::memory_order_relaxed);
@@ -7905,10 +8157,11 @@ static NmAirStatus a830CompileAirPooled(A830DirectMetalDevice *dev,
     const char *progName = getprogname();
     const bool isCompositor = (progName != nullptr && std::strcmp(progName, "backboardd") == 0);
     _isCompositor = isCompositor ? YES : NO;
+    kern_return_t lastKr = KERN_SUCCESS;
     if (io.loaded()) {
         io_service_t svc = io.getService(0, io.matching("A830DirectService"));
         if (svc) {
-            io.open(svc, mach_task_self(), 0, &_boConn);
+            lastKr = io.open(svc, mach_task_self(), 0, &_boConn);
             io.release(svc);
             if (_boConn) {
                 A830CreateContextReq creq{};
@@ -7918,11 +8171,12 @@ static NmAirStatus a830CompileAirPooled(A830DirectMetalDevice *dev,
                 size_t crsz = sizeof(crep);
                 kern_return_t kr = io.callStruct(_boConn, A830_METHOD_CREATE_CONTEXT, &creq, sizeof(creq), &crep, &crsz);
                 if (kr != KERN_SUCCESS && isCompositor) {
-                    // Fallback to normal RB1 slot if RB0 is temporarily occupied during canary handoff
+                    // Fallback to normal RB1 slot if RB0 is temporarily occupied
                     creq.flags = A830_CTX_PRIO_NORMAL;
                     crsz = sizeof(crep);
                     kr = io.callStruct(_boConn, A830_METHOD_CREATE_CONTEXT, &creq, sizeof(creq), &crep, &crsz);
                 }
+                lastKr = kr;
                 if (kr == KERN_SUCCESS && crep.ctx_handle != 0u) {
                     _boCtxHandle = crep.ctx_handle;
                     _boCtxReply  = crep;
@@ -7937,8 +8191,8 @@ static NmAirStatus a830CompileAirPooled(A830DirectMetalDevice *dev,
         }
     }
     if (!_boConn || _boCtxHandle == 0u) {
-        fprintf(stderr, "[A830DirectMetal] init FAIL prog=%s pid=%d conn=0x%x ctx=%u\n",
-                progName ? progName : "?", (int)getpid(), (unsigned)_boConn, _boCtxHandle);
+        fprintf(stderr, "[A830DirectMetal] init FAIL prog=%s pid=%d conn=0x%x ctx=%u kr=0x%x\n",
+                progName ? progName : "?", (int)getpid(), (unsigned)_boConn, _boCtxHandle, (unsigned)lastKr);
         return nil;
     }
 
@@ -8135,36 +8389,47 @@ static inline uint32_t a830PoolKeyFlags(uint32_t flags) {
         _iosurfCache.push_back(entry);
         *outBo = imported;
         if (outCached) *outCached = YES;
-        // Evict oldest idle entries beyond kMaxIdleEntries
+        // Evict oldest idle NON-scanout entries beyond kMaxIdleEntries.
+        // Active swapchain UBWC5 entries stay pinned (capped at 8 idle) and NEVER trigger
+        // synchronous kernel sidecar unbind — MiniIOSurface::free() unbinds safely after DPU!
+        static constexpr size_t kMaxIdlePinnedUbwc5 = 8u;
         for (;;) {
             size_t idleCnt = 0u;
             size_t oldestIdx = SIZE_MAX;
             uint64_t oldestSeq = UINT64_MAX;
+            size_t pinnedIdleCnt = 0u;
+            size_t oldestPinnedIdx = SIZE_MAX;
+            uint64_t oldestPinnedSeq = UINT64_MAX;
             for (size_t i = 0u; i < _iosurfCache.size(); ++i) {
                 if (_iosurfCache[i].liveRefs == 0u) {
-                    idleCnt++;
-                    if (_iosurfCache[i].lastUseSeq < oldestSeq) {
-                        oldestSeq = _iosurfCache[i].lastUseSeq;
-                        oldestIdx = i;
+                    if (_iosurfCache[i].ubwc5Bound) {
+                        pinnedIdleCnt++;
+                        if (_iosurfCache[i].lastUseSeq < oldestPinnedSeq) {
+                            oldestPinnedSeq = _iosurfCache[i].lastUseSeq;
+                            oldestPinnedIdx = i;
+                        }
+                    } else {
+                        idleCnt++;
+                        if (_iosurfCache[i].lastUseSeq < oldestSeq) {
+                            oldestSeq = _iosurfCache[i].lastUseSeq;
+                            oldestIdx = i;
+                        }
                     }
                 }
             }
-            if (idleCnt <= kMaxIdleEntries || oldestIdx == SIZE_MAX) break;
-            evicted.push_back(_iosurfCache[oldestIdx]);
-            _iosurfCache.erase(_iosurfCache.begin() + static_cast<ptrdiff_t>(oldestIdx));
+            if (idleCnt > kMaxIdleEntries && oldestIdx != SIZE_MAX) {
+                evicted.push_back(_iosurfCache[oldestIdx]);
+                _iosurfCache.erase(_iosurfCache.begin() + static_cast<ptrdiff_t>(oldestIdx));
+            } else if (pinnedIdleCnt > kMaxIdlePinnedUbwc5 && oldestPinnedIdx != SIZE_MAX) {
+                evicted.push_back(_iosurfCache[oldestPinnedIdx]);
+                _iosurfCache.erase(_iosurfCache.begin() + static_cast<ptrdiff_t>(oldestPinnedIdx));
+            } else {
+                break;
+            }
         }
     }
 finish_evict:
     for (auto &ev : evicted) {
-        if (ev.ubwc5Bound && ev.surfId != 0u) {
-            A830BindScanoutUbwc5Req ureq{};
-            ureq.ctx_handle   = ctxHandle;
-            ureq.iosurface_id = ev.surfId;
-            auto &io = a830::iokit::api();
-            if (io.loaded() && conn) {
-                (void)io.callStruct(conn, A830_METHOD_BIND_SCANOUT_UBWC5, &ureq, sizeof(ureq), nullptr, nullptr);
-            }
-        }
         a830FreeBo(conn, ctxHandle, ev.bo);
         if (ev.surf) CFRelease(ev.surf);
     }
@@ -8180,19 +8445,51 @@ finish_evict:
     return NO;
 }
 
+- (BOOL)a830GetIOSurfaceUbwc5State:(uint32_t)surfId outActive:(BOOL *)outActive outInitialized:(BOOL *)outInit {
+    if (outActive) *outActive = NO;
+    if (outInit) *outInit = NO;
+    if (surfId == 0u) return NO;
+    std::lock_guard<std::mutex> g(_iosurfCacheLock);
+    for (const auto &e : _iosurfCache) {
+        if (e.surfId == surfId && e.ubwc5Bound) {
+            if (outActive) *outActive = e.ubwc5Active ? YES : NO;
+            if (outInit)   *outInit   = e.ubwc5Initialized ? YES : NO;
+            return YES;
+        }
+    }
+    return NO;
+}
+
 - (void)a830MarkIOSurfaceUbwc5Bound:(uint32_t)surfId bound:(BOOL)bound {
+    [self a830SetIOSurfaceUbwc5State:surfId bound:bound active:bound initialized:NO];
+}
+
+- (void)a830SetIOSurfaceUbwc5State:(uint32_t)surfId bound:(BOOL)bound active:(BOOL)active initialized:(BOOL)initialized {
     if (surfId == 0u) return;
     std::lock_guard<std::mutex> g(_iosurfCacheLock);
     for (auto &e : _iosurfCache) {
         if (e.surfId == surfId) {
-            e.ubwc5Bound = bound ? true : false;
+            e.ubwc5Bound       = bound ? true : false;
+            e.ubwc5Active      = active ? true : false;
+            e.ubwc5Initialized = initialized ? true : false;
+        }
+    }
+}
+
+- (void)a830MarkIOSurfaceUbwc5Initialized:(uint32_t)surfId {
+    if (surfId == 0u) return;
+    std::lock_guard<std::mutex> g(_iosurfCacheLock);
+    for (auto &e : _iosurfCache) {
+        if (e.surfId == surfId) {
+            e.ubwc5Initialized = true;
         }
     }
 }
 
 - (void)a830ReleaseIOSurfaceBo:(uint32_t)surfId handle:(uint64_t)boHandle {
     if (surfId == 0u || boHandle == 0ULL) return;
-    static constexpr size_t kMaxIdleEntries = 16u;
+    static constexpr size_t kMaxIdleEntries     = 24u;
+    static constexpr size_t kMaxIdlePinnedUbwc5 = 8u;
     std::vector<A830CachedIOSurfaceEntry> evicted;
     {
         std::lock_guard<std::mutex> g(_iosurfCacheLock);
@@ -8207,30 +8504,38 @@ finish_evict:
             size_t idleCnt = 0u;
             size_t oldestIdx = SIZE_MAX;
             uint64_t oldestSeq = UINT64_MAX;
+            size_t pinnedIdleCnt = 0u;
+            size_t oldestPinnedIdx = SIZE_MAX;
+            uint64_t oldestPinnedSeq = UINT64_MAX;
             for (size_t i = 0u; i < _iosurfCache.size(); ++i) {
                 if (_iosurfCache[i].liveRefs == 0u) {
-                    idleCnt++;
-                    if (_iosurfCache[i].lastUseSeq < oldestSeq) {
-                        oldestSeq = _iosurfCache[i].lastUseSeq;
-                        oldestIdx = i;
+                    if (_iosurfCache[i].ubwc5Bound) {
+                        pinnedIdleCnt++;
+                        if (_iosurfCache[i].lastUseSeq < oldestPinnedSeq) {
+                            oldestPinnedSeq = _iosurfCache[i].lastUseSeq;
+                            oldestPinnedIdx = i;
+                        }
+                    } else {
+                        idleCnt++;
+                        if (_iosurfCache[i].lastUseSeq < oldestSeq) {
+                            oldestSeq = _iosurfCache[i].lastUseSeq;
+                            oldestIdx = i;
+                        }
                     }
                 }
             }
-            if (idleCnt <= kMaxIdleEntries || oldestIdx == SIZE_MAX) break;
-            evicted.push_back(_iosurfCache[oldestIdx]);
-            _iosurfCache.erase(_iosurfCache.begin() + static_cast<ptrdiff_t>(oldestIdx));
+            if (idleCnt > kMaxIdleEntries && oldestIdx != SIZE_MAX) {
+                evicted.push_back(_iosurfCache[oldestIdx]);
+                _iosurfCache.erase(_iosurfCache.begin() + static_cast<ptrdiff_t>(oldestIdx));
+            } else if (pinnedIdleCnt > kMaxIdlePinnedUbwc5 && oldestPinnedIdx != SIZE_MAX) {
+                evicted.push_back(_iosurfCache[oldestPinnedIdx]);
+                _iosurfCache.erase(_iosurfCache.begin() + static_cast<ptrdiff_t>(oldestPinnedIdx));
+            } else {
+                break;
+            }
         }
     }
     for (auto &ev : evicted) {
-        if (ev.ubwc5Bound && ev.surfId != 0u) {
-            A830BindScanoutUbwc5Req ureq{};
-            ureq.ctx_handle   = _boCtxHandle;
-            ureq.iosurface_id = ev.surfId;
-            auto &io = a830::iokit::api();
-            if (io.loaded() && _boConn) {
-                (void)io.callStruct(_boConn, A830_METHOD_BIND_SCANOUT_UBWC5, &ureq, sizeof(ureq), nullptr, nullptr);
-            }
-        }
         a830FreeBo(_boConn, _boCtxHandle, ev.bo);
         if (ev.surf) CFRelease(ev.surf);
     }
@@ -8244,15 +8549,6 @@ finish_evict:
             drainIso.swap(_iosurfCache);
         }
         for (auto &ev : drainIso) {
-            if (ev.ubwc5Bound && ev.surfId != 0u) {
-                A830BindScanoutUbwc5Req ureq{};
-                ureq.ctx_handle   = _boCtxHandle;
-                ureq.iosurface_id = ev.surfId;
-                auto &io = a830::iokit::api();
-                if (io.loaded() && _boConn) {
-                    (void)io.callStruct(_boConn, A830_METHOD_BIND_SCANOUT_UBWC5, &ureq, sizeof(ureq), nullptr, nullptr);
-                }
-            }
             a830FreeBo(_boConn, _boCtxHandle, ev.bo);
             if (ev.surf) CFRelease(ev.surf);
         }
@@ -9233,8 +9529,9 @@ finish_evict:
             }
             hasFs = true;
         }
-        if (hasVs && hasFs) {
-            const NmAirStatus lst = nm_air_link_vs_fs(&vsShader.reflection, &fsShader.reflection, &linkage);
+        if (hasVs) {
+            const NmAirStatus lst = nm_air_link_vs_fs(
+                &vsShader.reflection, hasFs ? &fsShader.reflection : nullptr, &linkage);
             if (lst != NM_AIR_OK) {
                 fprintf(stderr, "[A830DirectMetal] VS+FS link FAIL vs=%s fs=%s st=%d\n",
                         vsFn.name ? [vsFn.name UTF8String] : "(null)",
@@ -9405,7 +9702,7 @@ finish_evict:
             pso->_pipeBundle = a830::pm4::buildNmRenderPipelineBundle(
                 pso->_vsBo.iova, vsShader.reflection,
                 hasFs ? pso->_fsBo.iova : 0ULL, hasFs ? &fsShader.reflection : nullptr,
-                (hasVs && hasFs) ? &linkage : nullptr,
+                hasVs ? &linkage : nullptr,
                 static_cast<uint32_t>(desc.rasterSampleCount ? desc.rasterSampleCount : 1),
                 mrtCount, mrts);
             // Allocate 6-SP private scratch memory BOs if VS or FS spills registers (pvtmem_size_bytes > 0).

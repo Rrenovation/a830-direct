@@ -9,15 +9,16 @@ diff --git a/xnu/files/bsd/dev/adreno8/adreno8.c b/xnu/files/bsd/dev/adreno8/adr
  bool adreno8_cb0_actlr;                        /* adreno8_cb0_actlr=1 */
  bool adreno8_gmu_ab_asked;                     /* adreno8_gmu_ab=1 */
  bool adreno8_gpu_recover_enabled;              /* gpu_recover=1 */
-@@ -450,6 +451,11 @@
+@@ -450,6 +451,12 @@
  	one = 0;
  	adreno8_gpu_coherent = PE_parse_boot_argn("gpu_coherent", &one, sizeof(one)) && one == 1;
- 	one = 0;
-+	adreno8_a830_llcc = PE_parse_boot_argn("a830_llcc", &one, sizeof(one)) && one == 1;
++	one = 1;
++	(void)PE_parse_boot_argn("a830_llcc", &one, sizeof(one));
++	adreno8_a830_llcc = (one != 0);
 +	if (adreno8_a830_llcc && !adreno8_gpu_coherent) {
 +		printf("adreno8: a830_llcc=1 active: GPU WC BOs use MAIR idx3 (0xF4, Outer-WBRWA -> LLCC SCID 9)\n");
 +	}
-+	one = 0;
+ 	one = 0;
  	adreno8_cb0_actlr = PE_parse_boot_argn("adreno8_cb0_actlr", &one, sizeof(one)) && one == 1;
  	one = 0;
  	adreno8_gmu_ab_asked = PE_parse_boot_argn("adreno8_gmu_ab", &one, sizeof(one)) && one == 1;

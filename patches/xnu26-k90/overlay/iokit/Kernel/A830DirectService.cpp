@@ -120,7 +120,7 @@ static constexpr uint64_t kK90BoVaStart         = 0x100000000ULL;  // ADRENO8_GP
 static constexpr uint64_t kK90BoVaEnd           = 0x1000000000ULL; // ADRENO8_GPU_BO_END (64 GiB)
 static constexpr uint64_t kMaxBoBytes           = 512ULL * 1024ULL * 1024ULL;
 static constexpr uint32_t kMaxHwSlots           = 16u;             // Hardware HWSCHED slots (0=RB0, 1=shared RB1, 2..15=dedicated RB1)
-static constexpr uint32_t kMaxFeederSlots       = 32u;             // Virtual SPSC feeder slots multiplexing onto 16 HW slots for a830_metal=1
+static constexpr uint32_t kMaxFeederSlots       = 64u;             // Virtual SPSC feeder slots multiplexing onto 16 HW slots for full-system sole-driver Metal
 static constexpr uint32_t kMaxInflight          = 12u;
 static constexpr uint32_t kMaxClientContexts    = 4u;
 static constexpr uint32_t kMaxClientBos         = 4096u;
@@ -280,10 +280,12 @@ struct FeederSlot {
     A830StatPage               *statPage       = nullptr;
     A830SurfCacheTracker       *surfTracker    = nullptr;
     A830SubmitSlot              stashed{};
+    A830SlotSurfaces            stashedSurfs{};
     InflightPair                inflight[16]{};
 };
 
 static IOLock                                    *gColdLock = nullptr; // Cold-path BO/attach only
+static IOLock                                    *gUbwc5SidecarLock = nullptr; // Protects gUbwc5Sidecar across DPU presenter, feeder, and bind/unbind threads
 static FeederSlot                                 gFeederSlots[kMaxFeederSlots]{};
 static uint32_t                                   gHwSlotRefCount[kMaxHwSlots]{};
 static uint32_t                                   gHwSlotLastHwTs[kMaxHwSlots]{};
@@ -448,15 +450,12 @@ static bool a830_surface_wait_pending(uint32_t sid, uint64_t milliseconds) {
     return true;
 }
 
-static bool isCrossSlotHazard(const A830SubmitSlot &s, uint32_t readerSlot) {
-    if ((s.flags & A830_SUBMIT_HAS_WAIT_SURFACE) == 0u || s.wait_surface_id == 0u) {
+static bool isSingleSurfaceCrossSlotHazard(uint32_t waitSid, uint32_t readerSlot, uint32_t readerK90Slot) {
+    if (waitSid == 0u) {
         return false;
     }
-    const uint32_t waitSid       = static_cast<uint32_t>(s.wait_surface_id);
-    const uint32_t readerK90Slot = gFeederSlots[readerSlot].k90Slot;
-
     a830::dispatch::SurfaceWriteRef w{};
-    if (gSurfaceFences.needsCrossSlotWait(s.wait_surface_id, readerSlot, &w)) {
+    if (gSurfaceFences.needsCrossSlotWait(static_cast<uint64_t>(waitSid), readerSlot, &w)) {
         if (w.slot < kMaxFeederSlots &&
             __atomic_load_n(&gFeederSlots[w.slot].active, __ATOMIC_ACQUIRE) != 0u &&
             gFeederSlots[w.slot].k90Slot != readerK90Slot &&
@@ -467,9 +466,9 @@ static bool isCrossSlotHazard(const A830SubmitSlot &s, uint32_t readerSlot) {
             }
         }
     }
-    // Also check async pending_surf[4] across all other active feeder slots on a different HW slot
-    // so an async writer (e.g. SpringBoard) whose CB is still queued in its SPSC ring is never
-    // overtaken by a higher-priority reader (e.g. backboardd on RB0)!
+    // Check async 16-slot pending_surf table across all other active feeder slots on a different HW slot
+    // so an async writer (e.g. SpringBoard / app on RB1) whose CB is still queued in its SPSC ring is
+    // never overtaken by a higher-priority reader (e.g. backboardd on RB0)!
     for (uint32_t other = 0u; other < kMaxFeederSlots; ++other) {
         if (other == readerSlot) continue;
         FeederSlot &ost = gFeederSlots[other];
@@ -497,6 +496,47 @@ static bool isCrossSlotHazard(const A830SubmitSlot &s, uint32_t readerSlot) {
     return false;
 }
 
+static bool isCrossSlotHazard(const A830SubmitSlot &s,
+                              const A830SlotSurfaces &surfs,
+                              uint32_t readerSlot) {
+    const uint32_t readerK90Slot = gFeederSlots[readerSlot].k90Slot;
+
+    // Overflow fallback: CB sampled >8 distinct client IOSurfaces — serialize against any
+    // other HW slot that currently has an unretired IOSurface write.
+    if ((s.flags & A830_SUBMIT_WAIT_ALL_READS) != 0u) {
+        for (uint32_t other = 0u; other < kMaxFeederSlots; ++other) {
+            if (other == readerSlot) continue;
+            FeederSlot &ost = gFeederSlots[other];
+            if (__atomic_load_n(&ost.active, __ATOMIC_ACQUIRE) == 0u) continue;
+            if (ost.k90Slot == readerK90Slot || !ost.submitRing || !ost.statPage) continue;
+            const uint32_t doneLo =
+                static_cast<uint32_t>(__atomic_load_n(&ost.statPage->done_fence, __ATOMIC_ACQUIRE));
+            if (a830_ring_has_any_pending_surface_after(ost.submitRing, doneLo)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    if ((s.flags & A830_SUBMIT_HAS_WAIT_SURFACE) == 0u && surfs.wait_count == 0u) {
+        return false;
+    }
+
+    if (surfs.wait_count > 0u) {
+        const uint32_t n = (surfs.wait_count <= A830_SLOT_MAX_WAIT_SURFS)
+                               ? surfs.wait_count : A830_SLOT_MAX_WAIT_SURFS;
+        for (uint32_t i = 0u; i < n; ++i) {
+            if (isSingleSurfaceCrossSlotHazard(surfs.wait_sids[i], readerSlot, readerK90Slot)) {
+                return true;
+            }
+        }
+        return false;
+    }
+    return isSingleSurfaceCrossSlotHazard(s.wait_surface_id, readerSlot, readerK90Slot);
+}
+
+static void a830_sidecar_set_active_ubwc5(uint32_t sid, bool active);
+
 static void drainFeederSlot(uint32_t slotIdx, uint32_t &doorbellMask, uint32_t &submitted, uint32_t &deferred) {
     FeederSlot &st = gFeederSlots[slotIdx];
     if (__atomic_load_n(&st.active, __ATOMIC_ACQUIRE) == 0u || !st.submitRing || !st.hwTs || !st.statPage) {
@@ -506,10 +546,12 @@ static void drainFeederSlot(uint32_t slotIdx, uint32_t &doorbellMask, uint32_t &
     const uint32_t eop = __atomic_load_n(&st.hwTs->eop_ts, __ATOMIC_ACQUIRE);
     while (k90InflightCount(gHwSlotLastHwTs[hwSlot], eop) < kMaxInflight) {
         A830SubmitSlot s{};
+        A830SlotSurfaces surfs{};
         if (st.hasStashed) {
-            s = st.stashed;
+            s     = st.stashed;
+            surfs = st.stashedSurfs;
         } else {
-            if (!a830_ring_pop(st.submitRing, &s)) {
+            if (!a830_ring_pop_ex(st.submitRing, &s, &surfs)) {
                 break;
             }
             if (!a830_validate_submit_slot(&s, kK90BoVaStart, kK90BoVaEnd)) {
@@ -518,9 +560,10 @@ static void drainFeederSlot(uint32_t slotIdx, uint32_t &doorbellMask, uint32_t &
             }
         }
 
-        if (isCrossSlotHazard(s, slotIdx)) {
-            st.stashed    = s;
-            st.hasStashed = true;
+        if (isCrossSlotHazard(s, surfs, slotIdx)) {
+            st.stashed      = s;
+            st.stashedSurfs = surfs;
+            st.hasStashed   = true;
             deferred++;
             break;
         }
@@ -540,8 +583,9 @@ static void drainFeederSlot(uint32_t slotIdx, uint32_t &doorbellMask, uint32_t &
         const uint32_t hwTs = a830_k90_slot_publish_nodb(
             hwSlot, iovas, dwords, ibCount, notifyIrq, &dbBit);
         if (hwTs == 0u) {
-            st.stashed    = s;
-            st.hasStashed = true;
+            st.stashed      = s;
+            st.stashedSurfs = surfs;
+            st.hasStashed   = true;
             deferred++;
             break;
         }
@@ -560,9 +604,27 @@ static void drainFeederSlot(uint32_t slotIdx, uint32_t &doorbellMask, uint32_t &
         rec.active      = true;
 
         __atomic_store_n(&st.submitRing->hdr.hw_submitted_ts, hwTs, __ATOMIC_RELEASE);
-        if (s.target_surface_id != 0ULL) {
+        const bool markUbwc5  = (s.flags & A830_SUBMIT_UBWC5_SCANOUT) != 0u;
+        const bool markLinear = (s.flags & A830_SUBMIT_LINEAR_SCANOUT) != 0u;
+        if (surfs.write_count > 0u) {
+            const uint32_t wn = (surfs.write_count <= A830_SLOT_MAX_WRITE_SURFS)
+                                    ? surfs.write_count : A830_SLOT_MAX_WRITE_SURFS;
+            for (uint32_t wi = 0u; wi < wn; ++wi) {
+                const uint32_t wsid = surfs.write_sids[wi];
+                if (wsid == 0u) continue;
+                if (markUbwc5 || markLinear) {
+                    a830_sidecar_set_active_ubwc5(wsid, markUbwc5 && !markLinear);
+                }
+                gSurfaceFences.recordWrite(static_cast<uint64_t>(wsid), slotIdx, hwTs, s.fence_seq);
+                a830_mark_surface_drawn(wsid, hwSlot, hwTs);
+            }
+        } else if (s.target_surface_id != 0ULL) {
+            const uint32_t wsid = static_cast<uint32_t>(s.target_surface_id);
+            if (markUbwc5 || markLinear) {
+                a830_sidecar_set_active_ubwc5(wsid, markUbwc5 && !markLinear);
+            }
             gSurfaceFences.recordWrite(s.target_surface_id, slotIdx, hwTs, s.fence_seq);
-            a830_mark_surface_drawn(static_cast<uint32_t>(s.target_surface_id), hwSlot, hwTs);
+            a830_mark_surface_drawn(wsid, hwSlot, hwTs);
         }
         if (s.fence_seq > st.pendingScheduledFence) {
             st.pendingScheduledFence = s.fence_seq;
@@ -785,6 +847,13 @@ static K90DpuMmio                                 gDpuMmio;
 static a830::scanout::ScanoutUbwc5SidecarTable    gUbwc5Sidecar;
 static bool                                       gServiceStarted = false;
 
+static void a830_sidecar_set_active_ubwc5(uint32_t sid, bool active) {
+    if (sid == 0u || !gUbwc5SidecarLock) return;
+    IOLockLock(gUbwc5SidecarLock);
+    (void)gUbwc5Sidecar.setSurfaceUbwc5Active(sid, active);
+    IOLockUnlock(gUbwc5SidecarLock);
+}
+
 } // namespace
 
 // =========================================================================
@@ -823,7 +892,7 @@ struct A830DeferredBo {
     IOMemoryDescriptor *memory;
     MiniIOSurface      *surface;
     uint32_t            drawnFence;
-    uint32_t            slotMask;
+    uint64_t            slotMask;
     uint32_t            slotGen[kMaxFeederSlots];
     uint32_t            needReadIdx[kMaxFeederSlots];
     uint32_t            needHwTs[kMaxFeederSlots];
@@ -880,7 +949,7 @@ static bool a830SnapshotBusySlots(MiniIOSurface *surf, A830DeferredBo &d) {
         const bool ringBusy   = (static_cast<int32_t>(wIdx - retIdx) > 0);
         const bool hwBusy     = (lastTs != 0u && k90TsBefore(eop, lastTs));
         if (ringBusy || hwBusy) {
-            d.slotMask      |= (1u << s);
+            d.slotMask      |= (1ULL << s);
             d.slotGen[s]     = gen;
             d.needReadIdx[s] = wIdx;
             d.needHwTs[s]    = lastTs;
@@ -892,7 +961,7 @@ static bool a830SnapshotBusySlots(MiniIOSurface *surf, A830DeferredBo &d) {
             d.drawnFence = drawn;
         }
     }
-    return (d.slotMask != 0u || d.drawnFence != 0u);
+    return (d.slotMask != 0ULL || d.drawnFence != 0u);
 }
 
 static bool a830DeferredBoRetired(A830DeferredBo &d) {
@@ -902,13 +971,13 @@ static bool a830DeferredBoRetired(A830DeferredBo &d) {
         }
         d.drawnFence = 0u;
     }
-    uint32_t mask = d.slotMask;
-    while (mask != 0u) {
-        const uint32_t s = static_cast<uint32_t>(__builtin_ctz(mask));
-        mask &= ~(1u << s);
+    uint64_t mask = d.slotMask;
+    while (mask != 0ULL) {
+        const uint32_t s = static_cast<uint32_t>(__builtin_ctzll(mask));
+        mask &= ~(1ULL << s);
         if (__atomic_load_n(&gFeederSlots[s].active, __ATOMIC_ACQUIRE) == 0u ||
             __atomic_load_n(&gFeederSlots[s].generation, __ATOMIC_ACQUIRE) != d.slotGen[s]) {
-            d.slotMask &= ~(1u << s);
+            d.slotMask &= ~(1ULL << s);
             continue;
         }
         const uint32_t retIdx = __atomic_load_n(&gFeederSlots[s].retiredReadIdx, __ATOMIC_ACQUIRE);
@@ -917,7 +986,7 @@ static bool a830DeferredBoRetired(A830DeferredBo &d) {
         const bool ringDone = (static_cast<int32_t>(retIdx - d.needReadIdx[s]) >= 0);
         const bool hwDone   = (d.needHwTs[s] == 0u || !k90TsBefore(eop, d.needHwTs[s]));
         if (ringDone && hwDone) {
-            d.slotMask &= ~(1u << s);
+            d.slotMask &= ~(1ULL << s);
         } else {
             return false;
         }
@@ -1377,6 +1446,7 @@ IOReturn A830DirectUserClient::handleCreateContext(IOExternalMethodArguments *ar
         return kIOReturnBadArgument;
     }
     if (!annibale_gpu_accepting() || !gColdLock) {
+        IOLog("a830: createContext refused pid=%d: gpu_accepting=%d\n", fPid, annibale_gpu_accepting() ? 1 : 0);
         return kIOReturnNotReady;
     }
     const auto *req = static_cast<const A830CreateContextReq *>(args->structureInput);
@@ -1395,6 +1465,7 @@ IOReturn A830DirectUserClient::handleCreateContext(IOExternalMethodArguments *ar
     }
     if (ctxIdx == kMaxClientContexts) {
         IOLockUnlock(gColdLock);
+        IOLog("a830: createContext refused pid=%d: client ctx table full (%u)\n", fPid, kMaxClientContexts);
         return kIOReturnNoResources;
     }
 
@@ -1407,6 +1478,7 @@ IOReturn A830DirectUserClient::handleCreateContext(IOExternalMethodArguments *ar
     }
     if (fsIdx == kMaxFeederSlots) {
         IOLockUnlock(gColdLock);
+        IOLog("a830: createContext refused pid=%d: feeder slots full (%u)\n", fPid, kMaxFeederSlots);
         return kIOReturnNoResources;
     }
 
@@ -1416,6 +1488,8 @@ IOReturn A830DirectUserClient::handleCreateContext(IOExternalMethodArguments *ar
     AnnibaleGPUUnlock();
     if (!acquired) {
         IOLockUnlock(gColdLock);
+        IOLog("a830: createContext refused pid=%d: a830_k90_slot_acquire failed (comp=%d)\n",
+              fPid, isCompositor ? 1 : 0);
         return kIOReturnNotReady;
     }
     if (hw.slot >= kMaxHwSlots || hw.timestamps_phys == 0ULL ||
@@ -1429,10 +1503,12 @@ IOReturn A830DirectUserClient::handleCreateContext(IOExternalMethodArguments *ar
         return kIOReturnIOError;
     }
 
+    static_assert(sizeof(A830SubmitRing) <= 16384u, "A830SubmitRing must fit inside one 16 KiB ARM64 page");
+    const vm_size_t ringAllocBytes = static_cast<vm_size_t>(round_page_64(sizeof(A830SubmitRing)));
     const IOOptionBits sharedOpts =
         static_cast<IOOptionBits>(kIODirectionInOut) | static_cast<IOOptionBits>(kIOMemoryKernelUserShared);
     IOBufferMemoryDescriptor *ringMem =
-        IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, sharedOpts, PAGE_SIZE, PAGE_SIZE);
+        IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, sharedOpts, ringAllocBytes, PAGE_SIZE);
     IOBufferMemoryDescriptor *statMem =
         IOBufferMemoryDescriptor::inTaskWithOptions(kernel_task, sharedOpts, PAGE_SIZE, PAGE_SIZE);
     IODeviceMemory *hwTsMem =
@@ -1452,7 +1528,7 @@ IOReturn A830DirectUserClient::handleCreateContext(IOExternalMethodArguments *ar
 
     auto *ring = static_cast<A830SubmitRing *>(ringMem->getBytesNoCopy());
     auto *stat = static_cast<A830StatPage *>(statMem->getBytesNoCopy());
-    bzero(ring, PAGE_SIZE);
+    bzero(ring, ringAllocBytes);
     bzero(stat, PAGE_SIZE);
     a830_ring_init(ring);
     ring->hdr.hw_submitted_ts = hw.last_hw_ts;
@@ -1870,17 +1946,20 @@ IOReturn A830DirectUserClient::handleImportUserptr(IOExternalMethodArguments *ar
 }
 
 IOReturn A830DirectUserClient::handleBindScanoutUbwc5(IOExternalMethodArguments *args) {
-    if (!args->structureInput || args->structureInputSize != sizeof(A830BindScanoutUbwc5Req)) {
+    if (!args->structureInput || args->structureInputSize != sizeof(A830BindScanoutUbwc5Req) || !gUbwc5SidecarLock) {
         return kIOReturnBadArgument;
     }
     const auto *req = static_cast<const A830BindScanoutUbwc5Req *>(args->structureInput);
     if (req->width == 0u && req->height == 0u) {
+        IOLockLock(gUbwc5SidecarLock);
         gUbwc5Sidecar.unbindBySurface(req->iosurface_id);
+        IOLockUnlock(gUbwc5SidecarLock);
         IOLog("a830: ubwc5 unbind sid=%u\n", req->iosurface_id);
         return kIOReturnSuccess;
     }
     if (a830CurrentScanoutFlags(nowNs()) & A830_STAT_UBWC5_FORCE_LINEAR) {
-        gUbwc5Sidecar.unbindBySurface(req->iosurface_id);
+        // Do NOT tear down an existing sidecar entry while DPU may still display it;
+        // just reject new UBWC5 binds while CPU fallback is active.
         return kIOReturnBusy;
     }
     MiniIOSurface *s = MiniIOSurfaceCopy(req->iosurface_id);
@@ -1897,11 +1976,19 @@ IOReturn A830DirectUserClient::handleBindScanoutUbwc5(IOExternalMethodArguments 
     }
     MiniIOSurfaceDrop(s);
 
-    const auto err = gUbwc5Sidecar.bind(*req, boBytes, a830::scanout::kDpuIovaBase,
-                                        0x000237FFu, 0x80000000u, 0x80000000u);
-    IOLog("a830: ubwc5 bind sid=%u %ux%u fmt=%u pixOff=%u pixStride=%u metaStride=%u boBytes=%llu -> err=%u\n",
-          req->iosurface_id, req->width, req->height, req->format,
-          req->pixel_offset, req->pixel_stride, req->meta_stride,
+    const bool deferActive = (req->format & A830_BIND_UBWC5_DEFER_ACTIVE) != 0u;
+    A830BindScanoutUbwc5Req cleanReq = *req;
+    cleanReq.format &= 0xFFFFu;
+
+    IOLockLock(gUbwc5SidecarLock);
+    const auto err = gUbwc5Sidecar.bind(cleanReq, boBytes, a830::scanout::kDpuIovaBase,
+                                        0x000237FFu, 0x80000000u, 0x80000000u,
+                                        !deferActive);
+    IOLockUnlock(gUbwc5SidecarLock);
+    IOLog("a830: ubwc5 bind sid=%u %ux%u fmt=%u defer=%u pixOff=%u pixStride=%u metaStride=%u boBytes=%llu -> err=%u\n",
+          cleanReq.iosurface_id, cleanReq.width, cleanReq.height, cleanReq.format,
+          deferActive ? 1u : 0u,
+          cleanReq.pixel_offset, cleanReq.pixel_stride, cleanReq.meta_stride,
           static_cast<unsigned long long>(boBytes), static_cast<uint32_t>(err));
     return (err == a830::scanout::ValidateError::Ok) ? kIOReturnSuccess : kIOReturnBadArgument;
 }
@@ -1940,18 +2027,26 @@ extern "C" bool A830DirectServiceStart(void) {
         gColdLock = IOLockAlloc();
         if (!gColdLock) return false;
     }
+    if (!gUbwc5SidecarLock) {
+        gUbwc5SidecarLock = IOLockAlloc();
+        if (!gUbwc5SidecarLock) return false;
+    }
 
-    uint32_t argVal = 0u;
+    // Default-ON for A830Direct sole driver (explicit =0 boot-arg still overrides for diagnostics).
+    uint32_t argVal = 1u;
     gBootCapMask = 0u;
-    if (PE_parse_boot_argn("a830_llcc", &argVal, sizeof(argVal)) && argVal == 1u) {
+    (void)PE_parse_boot_argn("a830_llcc", &argVal, sizeof(argVal));
+    if (argVal != 0u) {
         gBootCapMask |= A830_CAP_LLCC_OUTER_WB;
     }
-    argVal = 0u;
-    if (PE_parse_boot_argn("a830_split_ttbr", &argVal, sizeof(argVal)) && argVal == 1u) {
+    argVal = 1u;
+    (void)PE_parse_boot_argn("a830_split_ttbr", &argVal, sizeof(argVal));
+    if (argVal != 0u) {
         gBootCapMask |= A830_CAP_SPLIT_TTBR1;
     }
-    argVal = 0u;
-    if (PE_parse_boot_argn("a830_ubwc5", &argVal, sizeof(argVal)) && argVal == 1u) {
+    argVal = 1u;
+    (void)PE_parse_boot_argn("a830_ubwc5", &argVal, sizeof(argVal));
+    if (argVal != 0u) {
         gBootCapMask |= A830_CAP_UBWC5_SCANOUT;
     }
     uint32_t pollUs = 0u;
@@ -1980,7 +2075,7 @@ extern "C" bool A830DirectServiceStart(void) {
     }
     gServiceStarted = true;
     AnnibaleGPUSetA830SurfaceWait(a830_surface_wait_pending);
-    IOLog("a830: A830DirectService Phase 8 live (chip=0x%08x, abi=%u, vslots=%u, poll_us=%llu, caps=%#x)\n",
+    IOLog("a830: A830DirectService sole-driver live (chip=0x%08x, abi=%u, vslots=%u, poll_us=%llu, caps=%#x)\n",
           A830_CHIP_ID_A830V2, A830_ABI_VERSION, kMaxFeederSlots,
           static_cast<unsigned long long>(gAdaptivePollNs / 1000ULL), gBootCapMask);
     return true;
@@ -1989,8 +2084,12 @@ extern "C" bool A830DirectServiceStart(void) {
 extern "C" bool a830_dpu_can_flip_ubwc5(uint32_t iosurface_id,
                                         uint32_t width,
                                         uint32_t height) {
-    const auto *entry = gUbwc5Sidecar.lookup(iosurface_id);
-    return entry != nullptr && entry->geom.width == width && entry->geom.height == height;
+    if (!gUbwc5SidecarLock || iosurface_id == 0u) return false;
+    a830::scanout::Ubwc5SidecarEntry copy{};
+    IOLockLock(gUbwc5SidecarLock);
+    const bool ok = gUbwc5Sidecar.lookupCopy(iosurface_id, &copy);
+    IOLockUnlock(gUbwc5SidecarLock);
+    return ok && copy.geom.width == width && copy.geom.height == height;
 }
 
 extern "C" bool a830_dpu_try_flip_ubwc5(uint32_t iosurface_id,
@@ -2001,14 +2100,18 @@ extern "C" bool a830_dpu_try_flip_ubwc5(uint32_t iosurface_id,
                                         uint32_t boot_op0,
                                         uint32_t boot_op1,
                                         uint32_t extra_flush) {
-    const auto *entry = gUbwc5Sidecar.lookup(iosurface_id);
-    if (!entry || entry->geom.width != width || entry->geom.height != height) {
+    if (!gUbwc5SidecarLock || iosurface_id == 0u) return false;
+    a830::scanout::Ubwc5SidecarEntry copy{};
+    IOLockLock(gUbwc5SidecarLock);
+    const bool found = gUbwc5Sidecar.lookupCopy(iosurface_id, &copy);
+    IOLockUnlock(gUbwc5SidecarLock);
+    if (!found || copy.geom.width != width || copy.geom.height != height) {
         return false;
     }
     if (!gDpuMmio.ensureMapped()) {
         return false;
     }
-    auto liveGeom = entry->geom;
+    auto liveGeom = copy.geom;
     liveGeom.dpuIova = dpu_iova;
     const auto plan = a830::scanout::planDualPipeUbwc5Scanout(
         liveGeom,
@@ -2046,8 +2149,9 @@ extern "C" bool a830_dpu_try_flip_ubwc5(uint32_t iosurface_id,
 extern "C" uint32_t a830_ubwc5_scanout_backing_bytes(uint32_t width, uint32_t height, uint32_t format) {
     static int32_t sUbwc5BootArg = -1;
     if (sUbwc5BootArg < 0) {
-        uint32_t argVal = 0u;
-        sUbwc5BootArg = (PE_parse_boot_argn("a830_ubwc5", &argVal, sizeof(argVal)) && argVal == 1u) ? 1 : 0;
+        uint32_t argVal = 1u; // Default ON unless explicitly disabled with a830_ubwc5=0
+        (void)PE_parse_boot_argn("a830_ubwc5", &argVal, sizeof(argVal));
+        sUbwc5BootArg = (argVal != 0u) ? 1 : 0;
     }
     if (sUbwc5BootArg == 0 || width < 64u || height < 64u) {
         return 0u;
@@ -2068,8 +2172,10 @@ extern "C" uint32_t a830_ubwc5_scanout_backing_bytes(uint32_t width, uint32_t he
 }
 
 extern "C" void a830_ubwc5_unbind_surface(uint32_t iosurface_id) {
-    if (iosurface_id != 0u) {
+    if (iosurface_id != 0u && gUbwc5SidecarLock) {
+        IOLockLock(gUbwc5SidecarLock);
         gUbwc5Sidecar.unbindBySurface(iosurface_id);
+        IOLockUnlock(gUbwc5SidecarLock);
     }
 }
 

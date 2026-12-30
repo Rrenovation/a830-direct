@@ -412,6 +412,7 @@ inline DualPipeUbwc5Plan planDualPipeUbwc5Scanout(const Ubwc5ValidatedGeometry &
 // =========================================================================
 struct Ubwc5SidecarEntry {
     bool                   inUse        = false;
+    bool                   activeUbwc5  = true; // Current GPU-written layout (atomically switched on submit)
     uint32_t               iosurfaceId  = 0u;
     uint64_t               boHandle     = 0ULL;
     uint64_t               lastUsedSeq  = 0ULL;
@@ -436,7 +437,8 @@ public:
                        uint32_t dpuIova,
                        uint32_t bootSrcFormat,
                        uint32_t bootOpMode0,
-                       uint32_t bootOpMode1) {
+                       uint32_t bootOpMode1,
+                       bool initiallyActive = true) {
         if (req.iosurface_id == 0u) {
             return ValidateError::InvalidDimensions;
         }
@@ -475,6 +477,7 @@ public:
         }
 
         target->inUse       = true;
+        target->activeUbwc5 = initiallyActive;
         target->iosurfaceId = req.iosurface_id;
         target->boHandle    = req.bo_handle;
         target->lastUsedSeq = ++seq_;
@@ -486,12 +489,38 @@ public:
     const Ubwc5SidecarEntry *lookup(uint32_t iosurfaceId) {
         if (iosurfaceId == 0u) return nullptr;
         for (uint32_t i = 0; i < kCapacity; ++i) {
-            if (entries_[i].inUse && entries_[i].iosurfaceId == iosurfaceId) {
+            if (entries_[i].inUse && entries_[i].activeUbwc5 && entries_[i].iosurfaceId == iosurfaceId) {
                 entries_[i].lastUsedSeq = ++seq_;
                 return &entries_[i];
             }
         }
         return nullptr;
+    }
+
+    // Lock-safe value copy for DPU presenter thread (never exposes raw entry pointers outside lock).
+    bool lookupCopy(uint32_t iosurfaceId, Ubwc5SidecarEntry *out) {
+        if (iosurfaceId == 0u || !out) return false;
+        for (uint32_t i = 0; i < kCapacity; ++i) {
+            if (entries_[i].inUse && entries_[i].activeUbwc5 && entries_[i].iosurfaceId == iosurfaceId) {
+                entries_[i].lastUsedSeq = ++seq_;
+                *out = entries_[i];
+                return true;
+            }
+        }
+        return false;
+    }
+
+    // Atomically toggle whether a bound scanout surface's latest GPU-rendered content is UBWC5 or Linear.
+    bool setSurfaceUbwc5Active(uint32_t iosurfaceId, bool active) {
+        if (iosurfaceId == 0u) return false;
+        for (uint32_t i = 0; i < kCapacity; ++i) {
+            if (entries_[i].inUse && entries_[i].iosurfaceId == iosurfaceId) {
+                entries_[i].activeUbwc5 = active;
+                entries_[i].lastUsedSeq = ++seq_;
+                return true;
+            }
+        }
+        return false;
     }
 
     bool unbindBySurface(uint32_t iosurfaceId) {

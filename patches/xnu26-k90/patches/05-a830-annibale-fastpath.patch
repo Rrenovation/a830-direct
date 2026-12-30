@@ -878,7 +878,7 @@ index 62c3474..0e9b2bd 100644
  static bool gGPUCached;                         /* boot-arg gpu_cached=1 */
  static bool gGPUCoherent;                       /* boot-arg gpu_coherent=1: the GPU snoops the caches (adreno8.c) */
  static bool gGPUSaidSetIova;                    /* MSM_INFO_SET_IOVA has been refused out loud once */
-+static TUNABLE(uint32_t, gA830Fastpath, "a830_fastpath", 0); /* boot-arg a830_fastpath=1: decouple gGPULock hot paths */
++static TUNABLE(uint32_t, gA830Fastpath, "a830_fastpath", 1); /* boot-arg a830_fastpath=1 (default ON): decouple gGPULock hot paths */
  
  /* PID -> IOGPU role table updated by RunningBoard (`type = 1`) and consulted on 3D submit. */
  struct gpu_pid_role {
@@ -1003,7 +1003,21 @@ index 62c3474..0e9b2bd 100644
  	IOReturn submitQueueNew(struct msm_submitqueue * request);
  	IOReturn submitQueueClose(uint32_t id);
  	IOReturn submitQueueQuery(struct msm_submitqueue_query * query, uint64_t * faults);
-@@ -922,6 +987,15 @@ AnnibaleGPUUserClient::start(IOService * provider)
+@@ -905,6 +970,13 @@ AnnibaleGPUUserClient::start(IOService * provider)
+ 	if (fClientType == 1u) {
+ 		return IOUserClient::start(provider);
+ 	}
++	if (__atomic_load_n(&gA830SurfaceWaitFn, __ATOMIC_ACQUIRE) != NULL) {
++		char who[32] = "?";
++		proc_selfname(who, sizeof(who));
++		IOLog("AnnibaleGPU: refusing legacy AnnibaleGPUUserClient from %s[%d] "
++		    "(A830DirectService is sole GPU driver)\n", who, proc_selfpid());
++		return false;
++	}
+ 	if (gGPULock == NULL) return false;
+ 	IOLockLock(gGPULock);
+ 	bool available = !gGPUReported && annibale_gpu_ready();
+@@ -922,6 +994,15 @@ AnnibaleGPUUserClient::start(IOService * provider)
  		fBuffers = NULL;
  		return false;
  	}

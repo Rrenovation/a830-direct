@@ -3484,24 +3484,20 @@ nmv2_status_t nmv2_pm4_plan_gmem_pass(const nmv2_render_pass_desc_t *desc,
         }
     }
 
-    /* A830 hardware bin candidate table (tile_align_w = 96, tile_align_h = 32).
-     * B6-3b (agy ruling D6b): 9 candidates in pixel-area descending order, all
-     * tw % 96 == 0 && th % 32 == 0; 384x256 / 384x128 / 288x256 appended to cut
-     * large-RT tile counts (3200x2136: 12x17=204 -> 9x9=81 tiles, -60.3%). */
-    /* Adreno 830 12 MiB GMEM (0x9CC000 usable): prepend large 96x32-aligned bins so
-     * phone displays (1206x2622):
-     *   - 4 Bpp  (BGRA8 only):              1344x1312 = 6.73 MiB -> 1x2 = 2 tiles
-     *   - 8 Bpp  (BGRA8 + D32/RGBA8):       1248x896  = 8.53 MiB -> 1x3 = 3 tiles
-     *   - 12 Bpp (BGRA8 + RGBA16F memless): 1248x672  = 9.61 MiB -> 1x4 = 4 tiles (3x fewer than 960x512!)
-     * Small/medium render targets keep their exact existing smaller bins. */
-    static const uint32_t k_cand_w[26] = { 1344u, 1248u, 1152u, 1344u, 1152u,  960u,
+    /* Adreno 830 12 MiB GMEM (0x9CC000 usable): first check if the whole RT aligned
+     * to A830's 96x32 (or 192x32 for 1 Bpp) hardware bin granularity fits in a single
+     * 1x1 tile; otherwise pick the largest fitting bin from k_cand_w/k_cand_h so phone
+     * displays (1206x2622) stay 2-4 tiles and narrow tall targets avoid extra splits. */
+    static const uint32_t k_cand_w[31] = { 1344u, 1248u, 1152u, 1344u, 1152u,  960u,
                                            1248u, 1248u, 1344u,
                                             960u,  768u,  768u,  576u,  768u,  576u, 384u, 576u,
-                                            384u,  384u,  288u,  288u,  192u,  192u,  96u,  96u, 96u };
-    static const uint32_t k_cand_h[26] = { 1312u, 1312u, 1312u, 1024u, 1024u, 1024u,
+                                            288u,  384u,  384u,  288u,  192u,  192u, 288u,  192u,
+                                             96u,  192u,   96u,   96u,   96u,   96u };
+    static const uint32_t k_cand_h[31] = { 1312u, 1312u, 1312u, 1024u, 1024u, 1024u,
                                             896u,  672u,  608u,
                                             512u,  512u,  384u,  512u,  256u,  384u, 512u, 256u,
-                                            256u,  128u,  256u,  128u,  128u,   64u,  96u,  64u, 32u };
+                                            512u,  256u,  128u,  256u,  512u,  256u, 128u,  128u,
+                                            256u,   64u,  128u,   96u,   64u,   32u };
 
     /* B6-3b (agy ruling D6a): min single-pixel byte count across all
      * GMEM-resident attachments (tu_pass.h min_cpp semantics). The candidate
@@ -3545,9 +3541,25 @@ nmv2_status_t nmv2_pm4_plan_gmem_pass(const nmv2_render_pass_desc_t *desc,
     uint32_t tmp_doff = 0u, tmp_dcpp = 0u;
     uint32_t tmp_soff = 0u, tmp_scpp = 0u;
 
-    for (uint32_t c = 0u; c < 26u; c++) {
-        uint32_t tw = k_cand_w[c];
-        uint32_t th = k_cand_h[c];
+    /* Index 0 tests an exact 1x1 aligned single-tile bin (e.g. 192x192 3-MRT+DS
+     * = 624 KiB -> 1 tile instead of 192x128 + 192x64 = 2 tiles); indices 1..31
+     * scan k_cand_w/k_cand_h for multi-tile render targets. */
+    uint32_t single_align_w = (min_cpp == 1u) ? 192u : 96u;
+    uint32_t single_w = ((desc->render_width + single_align_w - 1u) / single_align_w) * single_align_w;
+    uint32_t single_h = ((desc->render_height + 31u) / 32u) * 32u;
+    if (single_w == 0u) single_w = single_align_w;
+    if (single_h == 0u) single_h = 32u;
+
+    for (uint32_t c = 0u; c <= 31u; c++) {
+        uint32_t tw, th;
+        if (c == 0u) {
+            if (single_w > 1344u || single_h > 1312u) continue;
+            tw = single_w;
+            th = single_h;
+        } else {
+            tw = k_cand_w[c - 1u];
+            th = k_cand_h[c - 1u];
+        }
         /* B6-3b (agy ruling D6a): 64B pitch alignment filter — with min_cpp == 1
          * this forces tw % 192 == 0 (skips 96 and 288); cpp >= 2 keeps all
          * candidate widths (96/192/288/384 all 64B-aligned). */
@@ -3556,23 +3568,20 @@ nmv2_status_t nmv2_pm4_plan_gmem_pass(const nmv2_render_pass_desc_t *desc,
          * enforce tile_w multiple of lcm(96, 64) = 192 explicitly so every
          * (tile_w * gmem_cpp) stays 64B pitch-aligned. */
         if (min_cpp == 1u && (tw % 192u) != 0u) continue;
-        /* Avoid picking unnecessarily large bins on tiny render targets.
-         * B6-3b: the 96-wide / 32-tall guards apply only when a 96-wide bin is
-         * 64B-aligned ((96 * min_cpp) % 64 == 0); for min_cpp == 1 the guards
-         * would otherwise double-filter 64x32/64x64 R8-type targets (tw > 96
-         * skips 192/384 while tw == 96 is killed by the alignment filter) and
-         * wrongly fall back to sysmem. */
-        if (desc->render_width <= 96u && tw > 96u && ((96u * min_cpp) % 64u) == 0u) continue;
-        if (desc->render_width <= 192u && tw > 192u) continue;
-        if (desc->render_height <= 32u && th > 32u && ((96u * min_cpp) % 64u) == 0u) continue;
-        if (desc->render_height <= 64u && th > 64u) continue;
-        if (desc->render_width <= 384u && tw > 384u) continue;
-        if (desc->render_height <= 256u && th > 256u) continue;
-        const uint64_t rt_pixels = (uint64_t)desc->render_width * (uint64_t)desc->render_height;
-        if ((tw > 960u || th > 512u) && rt_pixels <= 1048576ULL) continue;
-        if (desc->render_width <= 960u && tw > 960u) continue;
-        if (desc->render_height <= 512u && th > 512u) continue;
-        if (desc->render_height <= 1024u && th > 1024u) continue;
+        if (c > 0u) {
+            /* Multi-tile candidate guards: avoid oversized bins on tiny targets. */
+            if (desc->render_width <= 96u && tw > 96u && ((96u * min_cpp) % 64u) == 0u) continue;
+            if (desc->render_width <= 192u && tw > 192u) continue;
+            if (desc->render_height <= 32u && th > 32u && ((96u * min_cpp) % 64u) == 0u) continue;
+            if (desc->render_height <= 64u && th > 64u) continue;
+            if (desc->render_width <= 384u && tw > 384u) continue;
+            if (desc->render_height <= 256u && th > 256u) continue;
+            const uint64_t rt_pixels = (uint64_t)desc->render_width * (uint64_t)desc->render_height;
+            if ((tw > 960u || th > 512u) && rt_pixels <= 1048576ULL) continue;
+            if (desc->render_width <= 960u && tw > 960u) continue;
+            if (desc->render_height <= 512u && th > 512u) continue;
+            if (desc->render_height <= 1024u && th > 1024u) continue;
+        }
 
         uint64_t pixels = (uint64_t)tw * (uint64_t)th;
         uint64_t off = 0u;
@@ -6021,6 +6030,32 @@ static nmv2_status_t emit_pso_linkage_mrt_a830(nmv2_pm4_stream_t *stream,
     return NMV2_OK;
 }
 
+nmv2_status_t nmv2_pm4_emit_fb_fetch_barrier(nmv2_pm4_stream_t *stream,
+                                             bool use_gmem) {
+    if (!stream) return NMV2_ERR_INVALID_ARG;
+    nmv2_status_t st;
+    if (use_gmem) {
+        /* Gen8 A8XX native GMEM subpass/fb_fetch barrier (Mesa 26.3.3
+         * tu_cmd_buffer.cc:441-496, 5898-5906, 6095-6139, 6339): RB writes go
+         * directly to GMEM (no CCU), and DEBUG_LABEL + SUBPASS_SLICE_FENCE (0x36)
+         * + DEBUG_LABEL invalidates only the UCHE GMEM aperture and syncs FS to RB
+         * per-slice without full UCHE invalidation or full-GPU CP_WAIT_FOR_IDLE. */
+        st = emit_event7(stream, NMV2_EV_DEBUG_LABEL);
+        if (st != NMV2_OK) return st;
+        st = emit_event7(stream, NMV2_EV_SUBPASS_SLICE_FENCE);
+        if (st != NMV2_OK) return st;
+        return emit_event7(stream, NMV2_EV_DEBUG_LABEL);
+    }
+    /* SYSMEM fb_fetch barrier: flush CCU color + UCHE clean/inv + WFI. */
+    st = emit_event7(stream, NMV2_EV_CCU_FLUSH_COLOR);
+    if (st != NMV2_OK) return st;
+    st = emit_event7(stream, NMV2_EV_CACHE_CLEAN);
+    if (st != NMV2_OK) return st;
+    st = emit_event7(stream, NMV2_EV_CACHE_INVALIDATE7);
+    if (st != NMV2_OK) return st;
+    return nmv2_pm4_emit_pkt7(stream, NMV2_CP_WAIT_FOR_IDLE, NULL, 0u);
+}
+
 nmv2_status_t nmv2_pm4_emit_pso_immutable_a830(nmv2_pm4_stream_t *stream,
                                                const nmv2_ir3_shader_t *vs,
                                                const nmv2_ir3_shader_t *fs,
@@ -6103,22 +6138,10 @@ nmv2_status_t nmv2_pm4_emit_draw_with_cabi_state(nmv2_pm4_stream_t *stream, cons
 
     nmv2_status_t st;
 
-    /* Stage C-C3 2b (AGX-RULING-StageC-C3-2b Q3): draw-between CCU color barrier.
-     * The caller flags an fb_fetch read-after-write dependency on a dirty RT via
-     * NMV2_BARRIER_FB_FETCH; flush CCU color, wait for idle, invalidate the
-     * bindless descriptor cache so the next fb_read sees freshly-written GMEM. */
+    /* Gen8 A8XX draw-between fb_fetch barrier (GMEM uses SUBPASS_SLICE_FENCE;
+     * SYSMEM uses CCU_FLUSH_COLOR + CACHE_CLEAN + CACHE_INVALIDATE7 + WFI). */
     if (draw->memory_barrier_mask & NMV2_BARRIER_FB_FETCH) {
-        st = emit_event7(stream, NMV2_EV_CCU_FLUSH_COLOR);
-        if (st != NMV2_OK) return st;
-        /* In GMEM mode, color writes live in CCU->GMEM (not UCHE); avoid full
-         * UCHE->DRAM writeback on every fb-fetch draw (only needed in SYSMEM). */
-        if (!cabi || cabi->rp_use_gmem == 0u) {
-            st = emit_event7(stream, NMV2_EV_CACHE_CLEAN);
-            if (st != NMV2_OK) return st;
-        }
-        st = emit_event7(stream, NMV2_EV_CACHE_INVALIDATE7);
-        if (st != NMV2_OK) return st;
-        st = nmv2_pm4_emit_pkt7(stream, NMV2_CP_WAIT_FOR_IDLE, NULL, 0u);
+        st = nmv2_pm4_emit_fb_fetch_barrier(stream, cabi != NULL && cabi->rp_use_gmem != 0u);
         if (st != NMV2_OK) return st;
     }
 

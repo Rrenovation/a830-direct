@@ -166,16 +166,17 @@ index 3d7deed..5ee179e 100644
  
  uint32_t gpu_va;
  uint32_t gpu_log;
-@@ -39,6 +40,14 @@ adreno8_step_service(void)
+@@ -39,6 +40,15 @@ adreno8_step_service(void)
  		adreno8_bo_stop();
  		return false;
  	}
-+	uint32_t a830_direct = 0;
-+	if (PE_parse_boot_argn("a830_direct", &a830_direct, sizeof(a830_direct)) && a830_direct == 1) {
++	uint32_t a830_direct = 1;
++	(void)PE_parse_boot_argn("a830_direct", &a830_direct, sizeof(a830_direct));
++	if (a830_direct != 0) {
 +		if (!A830DirectServiceStart()) {
-+			adreno8_say("adreno8: a830_direct=1 requested, but A830DirectServiceStart() failed (legacy AnnibaleGPU unaffected)\n");
++			adreno8_say("adreno8: a830_direct=1 requested, but A830DirectServiceStart() failed\n");
 +		} else {
-+			adreno8_say("adreno8: a830_direct=1 active: parallel A830DirectService registered\n");
++			adreno8_say("adreno8: a830_direct=1 active: A830DirectService sole GPU service registered\n");
 +		}
 +	}
  	adreno8_memory_set_recover_armed(adreno8_gpu_recover_enabled);

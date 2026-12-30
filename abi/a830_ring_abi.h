@@ -88,7 +88,9 @@ enum A830SubmitFlags {
     A830_SUBMIT_NONE                = 0u,
     A830_SUBMIT_NOTIFY_IRQ          = (1u << 0), /* Request GMU completion interrupt */
     A830_SUBMIT_UBWC5_SCANOUT       = (1u << 1), /* Targets a UBWC 5.0 scanout surface */
-    A830_SUBMIT_HAS_WAIT_SURFACE    = (1u << 2), /* Respect wait_surface_id / wait_fence_seq */
+    A830_SUBMIT_HAS_WAIT_SURFACE    = (1u << 2), /* Respect wait_surface_id / slot_surfs wait_sids[] */
+    A830_SUBMIT_WAIT_ALL_READS      = (1u << 3), /* >8 read IOSurfaces: wait for any other slot's pending surface write */
+    A830_SUBMIT_LINEAR_SCANOUT      = (1u << 4), /* Explicitly marks target scanout surface as LINEAR on this submit */
 };
 
 /* KMD active/sleep state exposed in RO A830StatPage */
@@ -187,6 +189,8 @@ struct A830ImportIOSurfaceReply {
 };
 A830_STATIC_ASSERT(sizeof(struct A830ImportIOSurfaceReply) == 40, "A830ImportIOSurfaceReply wire size");
 
+#define A830_BIND_UBWC5_DEFER_ACTIVE (1u << 16) /* Bind geometry with activeUbwc5=false until UBWC5 submit */
+
 struct A830BindScanoutUbwc5Req {
     uint32_t ctx_handle;
     uint32_t iosurface_id;
@@ -196,7 +200,7 @@ struct A830BindScanoutUbwc5Req {
     uint32_t pixel_offset;      /* Offset to UBWC 5.0 pixel plane (4 KiB aligned) */
     uint32_t pixel_stride;      /* Byte stride of pixel plane */
     uint32_t meta_stride;       /* Byte stride of UBWC 5.0 metadata plane */
-    uint32_t format;            /* 0 = BGRA8, 1 = RGBA10A2 */
+    uint32_t format;            /* [15:0]: 0 = BGRA8, 1 = RGBA10A2; bit 16 = A830_BIND_UBWC5_DEFER_ACTIVE */
 };
 
 struct A830DoorbellReq {
@@ -268,14 +272,39 @@ A830_STATIC_ASSERT(offsetof(struct A830SubmitRingHeader, pending_surf) == 24, "p
 A830_STATIC_ASSERT(offsetof(struct A830SubmitRingHeader, read_idx) == 64, "read_idx on separate cache line");
 
 /*
- * Full shared submit ring page layout (128B header + 64 * 64B slots = 4224B, fits in 8 KiB / 1x16 KiB page).
+ * Per-slot multi-surface hazard & write-fence list (exact 64B cache line).
+ * Allows backboardd on RB0 to serialize against ALL client IOSurfaces sampled in
+ * one compositing CB (up to 8 explicit IDs, or A830_SUBMIT_WAIT_ALL_READS if >8),
+ * and lets multi-RT client CBs publish fences for up to 4 written IOSurfaces.
+ */
+#define A830_SLOT_MAX_WAIT_SURFS    8u
+#define A830_SLOT_MAX_WRITE_SURFS   4u
+#define A830_RING_PENDING_SURFS     16u
+
+struct A830SlotSurfaces {
+    uint32_t wait_count;
+    uint32_t write_count;
+    uint32_t wait_sids[A830_SLOT_MAX_WAIT_SURFS];
+    uint32_t write_sids[A830_SLOT_MAX_WRITE_SURFS];
+    uint32_t _pad[2];
+};
+A830_STATIC_ASSERT(sizeof(struct A830SlotSurfaces) == 64, "A830SlotSurfaces must be 64 bytes");
+
+/*
+ * Full shared submit ring page layout:
+ *   128B header + 64*64B slots (4096B) + 128B extended pending_surf_ext[12] +
+ *   64*64B per-slot surface lists (4096B) = 8448B (fits in 1x16 KiB ARM64 page).
  */
 struct A830SubmitRing {
     struct A830SubmitRingHeader hdr;
     struct A830SubmitSlot       slots[A830_SUBMIT_RING_SLOTS];
+    uint64_t                    pending_surf_ext[A830_RING_PENDING_SURFS - 4u];
+    uint64_t                    _pad_pending_ext[4];
+    struct A830SlotSurfaces     slot_surfs[A830_SUBMIT_RING_SLOTS];
 };
 A830_STATIC_ASSERT(offsetof(struct A830SubmitRing, slots) == 128, "slots aligned to cache line");
-A830_STATIC_ASSERT(sizeof(struct A830SubmitRing) == 4224, "A830SubmitRing total size");
+A830_STATIC_ASSERT(offsetof(struct A830SubmitRing, slot_surfs) == 4352, "slot_surfs aligned to cache line");
+A830_STATIC_ASSERT(sizeof(struct A830SubmitRing) == 8448, "A830SubmitRing total size");
 
 /*
  * Direct read-only view of Adreno 830 HWSCHED hardware timestamp page (`s->timestamps`).
@@ -362,6 +391,13 @@ static inline void a830_ring_init(struct A830SubmitRing *ring) {
     ring->hdr.pending_surf[3]     = 0ULL;
     ring->hdr.read_idx            = 0u;
     ring->hdr.hw_submitted_ts     = 0u;
+    for (uint32_t i = 0u; i < (A830_RING_PENDING_SURFS - 4u); ++i) {
+        ring->pending_surf_ext[i] = 0ULL;
+    }
+    for (uint32_t i = 0u; i < A830_SUBMIT_RING_SLOTS; ++i) {
+        ring->slot_surfs[i].wait_count  = 0u;
+        ring->slot_surfs[i].write_count = 0u;
+    }
 }
 
 /* Pack (iosurface_id, fence_seq_lo) into a single 64-bit atomic word for lock-free async SurfaceFence. */
@@ -369,8 +405,16 @@ static inline uint64_t a830_pack_pending_surface(uint32_t surface_id, uint64_t f
     return (((uint64_t)(uint32_t)fence_seq) << 32) | (uint64_t)surface_id;
 }
 
-/* Publish a target IOSurface write fence in CL0 BEFORE a830_ring_push() so MiniIOSurfaceDrawn()
- * and cross-slot hazard checks observe the pending write immediately with zero -commit wait! */
+static inline uint64_t *a830_ring_pending_slot_ptr(struct A830SubmitRing *ring, uint32_t i) {
+    return (i < 4u) ? &ring->hdr.pending_surf[i] : &ring->pending_surf_ext[i - 4u];
+}
+
+static inline const uint64_t *a830_ring_pending_slot_cptr(const struct A830SubmitRing *ring, uint32_t i) {
+    return (i < 4u) ? &ring->hdr.pending_surf[i] : &ring->pending_surf_ext[i - 4u];
+}
+
+/* Publish a target IOSurface write fence in the 16-slot lock-free table BEFORE a830_ring_push()
+ * so MiniIOSurfaceDrawn() and cross-slot hazard checks observe the pending write immediately! */
 static inline void a830_ring_publish_pending_surface(struct A830SubmitRing *ring,
                                                      uint32_t surface_id,
                                                      uint64_t fence_seq) {
@@ -378,17 +422,18 @@ static inline void a830_ring_publish_pending_surface(struct A830SubmitRing *ring
         return;
     }
     const uint64_t packed = a830_pack_pending_surface(surface_id, fence_seq);
-    /* Reuse existing slot for the same surface_id if present so triple-buffered surfaces never evict each other. */
-    for (uint32_t i = 0u; i < 4u; ++i) {
-        uint64_t cur = __atomic_load_n(&ring->hdr.pending_surf[i], __ATOMIC_RELAXED);
+    /* Reuse existing slot for the same surface_id so active surfaces never evict each other. */
+    for (uint32_t i = 0u; i < A830_RING_PENDING_SURFS; ++i) {
+        uint64_t *p = a830_ring_pending_slot_ptr(ring, i);
+        uint64_t cur = __atomic_load_n(p, __ATOMIC_RELAXED);
         if ((uint32_t)cur == surface_id) {
-            __atomic_store_n(&ring->hdr.pending_surf[i], packed, __ATOMIC_RELEASE);
+            __atomic_store_n(p, packed, __ATOMIC_RELEASE);
             return;
         }
     }
-    uint32_t idx = ring->hdr.pending_surf_cursor & 3u;
+    uint32_t idx = ring->hdr.pending_surf_cursor & (A830_RING_PENDING_SURFS - 1u);
     ring->hdr.pending_surf_cursor = idx + 1u;
-    __atomic_store_n(&ring->hdr.pending_surf[idx], packed, __ATOMIC_RELEASE);
+    __atomic_store_n(a830_ring_pending_slot_ptr(ring, idx), packed, __ATOMIC_RELEASE);
 }
 
 /* Query highest wraparound-safe 32-bit fence_seq_lo pending for surface_id in this ring. */
@@ -400,8 +445,8 @@ static inline bool a830_ring_max_pending_surface_fence(const struct A830SubmitRi
     }
     bool found = false;
     uint32_t best = 0u;
-    for (uint32_t i = 0u; i < 4u; ++i) {
-        uint64_t packed = __atomic_load_n(&ring->hdr.pending_surf[i], __ATOMIC_ACQUIRE);
+    for (uint32_t i = 0u; i < A830_RING_PENDING_SURFS; ++i) {
+        uint64_t packed = __atomic_load_n(a830_ring_pending_slot_cptr(ring, i), __ATOMIC_ACQUIRE);
         if ((uint32_t)packed == surface_id) {
             uint32_t f = (uint32_t)(packed >> 32);
             if (!found || (int32_t)(f - best) > 0) {
@@ -416,30 +461,73 @@ static inline bool a830_ring_max_pending_surface_fence(const struct A830SubmitRi
     return found;
 }
 
-/* Lock-free SPSC push (userspace producer). Returns false if ring is full. */
-static inline bool a830_ring_push(struct A830SubmitRing *ring,
-                                  const struct A830SubmitSlot *slot) {
+/* Query whether ANY surface write is pending past done_fence_lo (for A830_SUBMIT_WAIT_ALL_READS). */
+static inline bool a830_ring_has_any_pending_surface_after(const struct A830SubmitRing *ring,
+                                                           uint32_t done_fence_lo) {
+    if (!ring) {
+        return false;
+    }
+    for (uint32_t i = 0u; i < A830_RING_PENDING_SURFS; ++i) {
+        uint64_t packed = __atomic_load_n(a830_ring_pending_slot_cptr(ring, i), __ATOMIC_ACQUIRE);
+        if ((uint32_t)packed != 0u) {
+            uint32_t f = (uint32_t)(packed >> 32);
+            if ((int32_t)(done_fence_lo - f) < 0) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
+/* Lock-free SPSC push with optional multi-surface hazard/write list (userspace producer). */
+static inline bool a830_ring_push_ex(struct A830SubmitRing *ring,
+                                     const struct A830SubmitSlot *slot,
+                                     const struct A830SlotSurfaces *surfs) {
     uint32_t w = __atomic_load_n(&ring->hdr.write_idx, __ATOMIC_RELAXED);
     uint32_t r = __atomic_load_n(&ring->hdr.read_idx, __ATOMIC_ACQUIRE);
     if ((uint32_t)(w - r) >= ring->hdr.slot_count) {
         return false;
     }
-    ring->slots[w & ring->hdr.slot_mask] = *slot;
+    const uint32_t idx = w & ring->hdr.slot_mask;
+    ring->slots[idx] = *slot;
+    if (surfs) {
+        ring->slot_surfs[idx] = *surfs;
+    } else {
+        ring->slot_surfs[idx].wait_count  = 0u;
+        ring->slot_surfs[idx].write_count = 0u;
+    }
     __atomic_store_n(&ring->hdr.write_idx, w + 1u, __ATOMIC_RELEASE);
+    return true;
+}
+
+/* Lock-free SPSC push (userspace producer). Returns false if ring is full. */
+static inline bool a830_ring_push(struct A830SubmitRing *ring,
+                                  const struct A830SubmitSlot *slot) {
+    return a830_ring_push_ex(ring, slot, NULL);
+}
+
+/* Lock-free SPSC pop with optional multi-surface list (kernel HFI consumer). */
+static inline bool a830_ring_pop_ex(struct A830SubmitRing *ring,
+                                    struct A830SubmitSlot *out,
+                                    struct A830SlotSurfaces *out_surfs) {
+    uint32_t r = __atomic_load_n(&ring->hdr.read_idx, __ATOMIC_RELAXED);
+    uint32_t w = __atomic_load_n(&ring->hdr.write_idx, __ATOMIC_ACQUIRE);
+    if (r == w) {
+        return false;
+    }
+    const uint32_t idx = r & ring->hdr.slot_mask;
+    *out = ring->slots[idx];
+    if (out_surfs) {
+        *out_surfs = ring->slot_surfs[idx];
+    }
+    __atomic_store_n(&ring->hdr.read_idx, r + 1u, __ATOMIC_RELEASE);
     return true;
 }
 
 /* Lock-free SPSC pop (kernel HFI consumer). Returns false if ring is empty. */
 static inline bool a830_ring_pop(struct A830SubmitRing *ring,
                                  struct A830SubmitSlot *out) {
-    uint32_t r = __atomic_load_n(&ring->hdr.read_idx, __ATOMIC_RELAXED);
-    uint32_t w = __atomic_load_n(&ring->hdr.write_idx, __ATOMIC_ACQUIRE);
-    if (r == w) {
-        return false;
-    }
-    *out = ring->slots[r & ring->hdr.slot_mask];
-    __atomic_store_n(&ring->hdr.read_idx, r + 1u, __ATOMIC_RELEASE);
-    return true;
+    return a830_ring_pop_ex(ring, out, NULL);
 }
 
 #ifdef __cplusplus

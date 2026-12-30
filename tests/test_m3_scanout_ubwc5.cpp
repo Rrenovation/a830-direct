@@ -169,7 +169,24 @@ static void test_sidecar_table_and_lru() {
     CHECK(tab.lookup(65u) == nullptr);
     CHECK(tab.activeCount() == 63u);
 
-    printf("  [PASS] test_sidecar_table_and_lru\n");
+    // Test deferred-active bind + lock-safe lookupCopy + atomic UBWC5<->Linear transitions
+    const auto req99 = makeK90Req(99u, 0x2099ULL, 0u);
+    CHECK(tab.bind(req99, lay.totalBytes, 0x83000000u, 0x000236FFu, 0u, 0u, /*initiallyActive=*/false) == ValidateError::Ok);
+    Ubwc5SidecarEntry snap{};
+    CHECK(!tab.lookupCopy(99u, &snap)); // inactive until GPU submits UBWC5 frame
+    CHECK(tab.setSurfaceUbwc5Active(99u, true));
+    CHECK(tab.lookupCopy(99u, &snap));
+    CHECK(snap.iosurfaceId == 99u && snap.activeUbwc5 && snap.k90Plan.valid);
+    // Toggle back to linear without evicting sidecar geometry
+    CHECK(tab.setSurfaceUbwc5Active(99u, false));
+    CHECK(!tab.lookupCopy(99u, &snap));
+    CHECK(tab.lookup(99u) == nullptr);
+    // Re-activate seamlessly on next UBWC5 submit
+    CHECK(tab.setSurfaceUbwc5Active(99u, true));
+    CHECK(tab.lookupCopy(99u, &snap));
+    CHECK(snap.geom.width == kK90LogicalW && snap.geom.height == kK90LogicalH);
+
+    printf("  [PASS] test_sidecar_table_and_lru (+ deferred-active, lookupCopy, UBWC5<->linear toggle)\n");
 }
 
 int main() {

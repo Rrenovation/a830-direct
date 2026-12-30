@@ -10,15 +10,17 @@ index a91b9a1..2450ee4 100644
  bool adreno8_cb0_actlr;                        /* adreno8_cb0_actlr=1 */
  bool adreno8_gmu_ab_asked;                     /* adreno8_gmu_ab=1 */
  bool adreno8_gpu_recover_enabled;              /* gpu_recover=1 */
-@@ -457,6 +458,11 @@ adreno8_init(void)
+@@ -456,6 +457,12 @@ adreno8_init(void)
+ 	if (adreno8_a830_llcc && !adreno8_gpu_coherent) {
  		printf("adreno8: a830_llcc=1 active: GPU WC BOs use MAIR idx3 (0xF4, Outer-WBRWA -> LLCC SCID 9)\n");
  	}
- 	one = 0;
-+	adreno8_a830_split_ttbr = PE_parse_boot_argn("a830_split_ttbr", &one, sizeof(one)) && one == 1;
++	one = 1;
++	(void)PE_parse_boot_argn("a830_split_ttbr", &one, sizeof(one));
++	adreno8_a830_split_ttbr = (one != 0);
 +	if (adreno8_a830_split_ttbr) {
 +		printf("adreno8: a830_split_ttbr=1 active: CB0 Split-TTBR0/TTBR1 TCR=0xB5193519\n");
 +	}
-+	one = 0;
+ 	one = 0;
  	adreno8_cb0_actlr = PE_parse_boot_argn("adreno8_cb0_actlr", &one, sizeof(one)) && one == 1;
  	one = 0;
  	adreno8_gmu_ab_asked = PE_parse_boot_argn("adreno8_gmu_ab", &one, sizeof(one)) && one == 1;
