@@ -24,6 +24,7 @@
 #import <mach/mach_time.h>
 #include <os/lock.h>
 #include <os/log.h>
+#include <malloc/malloc.h>
 #include <sched.h>
 #include <sys/sysctl.h>
 #include <unistd.h>
@@ -36,6 +37,8 @@
 #include "a830_gen8_regs.hpp"
 #include "inline_encoder.hpp"
 #include "epoch_pool.hpp"
+#include "X1EMetalPackCache.hpp"
+#include "X1EAirCompilerPool.hpp"
 #include "a830_iokit_loader.hpp"
 #include "a830_air_to_nir.h"
 #include "a830_pso_pack_cache.hpp"
@@ -1085,9 +1088,9 @@ struct A830PendingEventSignal {
     std::atomic<uint64_t>            _primaryNextFence;
     std::mutex                       _ctxAdoptLock;
     uint64_t                         _registryID;
-    NmAirCompiler                   *_nmAirCompiler; // Full C++20 Gen8 AIR->NIR->ir3 + Format-v3 cache
+    x1e_air_pool::AirCompilerPool<NmAirCompiler> _airCompilerPool;
+    BOOL                             _airCompilerPoolReady;
     std::string                      _airCacheDir;
-    std::mutex                       _ir3Lock;   // Serializes cold shader compilation only
     std::atomic<uint64_t>            _allocatedBytes;
     A830TargetDeviceArch             _targetArch;
     BOOL                             _assertionsEnabled;
@@ -7583,6 +7586,261 @@ static NSArray *a830BuildReflectionBindings(const NmAirReflection &r) {
     return arr;
 }
 
+// =========================================================================
+// 13a. Reused Snapdragon-Hackintosh MetalPackStore + AirCompilerPool + LargeStackWorker
+// =========================================================================
+static constexpr const char *kA830SharedRootPackDir = "/private/var/db/a830-air-cache/pack";
+
+static bool a830AirPoolCreateCb(uint32_t chipId, NmAirCompiler **outCompiler, void * /*ctx*/) {
+    return nm_air_compiler_create(chipId, outCompiler) == NM_AIR_OK && (*outCompiler != nullptr);
+}
+
+static void a830AirPoolDestroyCb(NmAirCompiler *compiler, void * /*ctx*/) {
+    if (compiler) nm_air_compiler_destroy(compiler);
+}
+
+static dispatch_queue_t a830AirCompileQueue(void) {
+    static dispatch_queue_t q = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(
+            DISPATCH_QUEUE_CONCURRENT, QOS_CLASS_USER_INITIATED, 0);
+        q = dispatch_queue_create("com.a830direct.air.compile", attr);
+    });
+    return q;
+}
+
+static x1e_metal_cache::LargeStackWorker sA830SlotStackWorkers[x1e_air_pool::AirCompilerPool<NmAirCompiler>::kMaxWorkers] = {
+    X1E_LARGE_STACK_WORKER_INIT, X1E_LARGE_STACK_WORKER_INIT,
+    X1E_LARGE_STACK_WORKER_INIT, X1E_LARGE_STACK_WORKER_INIT,
+    X1E_LARGE_STACK_WORKER_INIT, X1E_LARGE_STACK_WORKER_INIT,
+    X1E_LARGE_STACK_WORKER_INIT, X1E_LARGE_STACK_WORKER_INIT,
+};
+
+struct A830CompilePackHandles {
+    x1e_metal_cache::CacheTarget     target;
+    x1e_metal_cache::MetalPackStore *writablePack;
+    x1e_metal_cache::MetalPackStore *sysSeedPack;
+    bool                             isRootSharedPack;
+    std::string                      writablePackDir;
+    std::atomic<uint64_t>            packHits;
+    std::atomic<uint64_t>            seedHits;
+    std::atomic<uint64_t>            compileMisses;
+};
+
+static A830CompilePackHandles *a830GetPackHandles(void) {
+    static A830CompilePackHandles *sHandles = nullptr;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        sHandles = new A830CompilePackHandles{};
+        sHandles->writablePack     = nullptr;
+        sHandles->sysSeedPack      = nullptr;
+        sHandles->isRootSharedPack = false;
+        sHandles->packHits.store(0ULL, std::memory_order_relaxed);
+        sHandles->seedHits.store(0ULL, std::memory_order_relaxed);
+        sHandles->compileMisses.store(0ULL, std::memory_order_relaxed);
+
+        x1e_metal_cache::CacheEnvInputs in{};
+        const char *disableEnv = std::getenv("A830_DISABLE_DISK_CACHE");
+        in.disable_disk_cache = (disableEnv && disableEnv[0] == '1');
+        const char *dirEnv = std::getenv("A830_AIR_CACHE_DIR");
+        if (dirEnv && dirEnv[0] != '\0') {
+            in.explicit_cache_dir.assign(dirEnv);
+        }
+        in.euid = ::geteuid();
+        in.uid  = ::getuid();
+        in.pid  = static_cast<unsigned long>(::getpid());
+        char osBuf[128]{};
+        size_t osLen = sizeof(osBuf) - 1u;
+        if (::sysctlbyname("kern.osversion", osBuf, &osLen, nullptr, 0) == 0 && osLen > 0u) {
+            osBuf[osLen] = '\0';
+            in.os_version.assign(osBuf);
+        } else {
+            in.os_version = "ios26";
+        }
+        char darwinCache[PATH_MAX]{};
+        if (::confstr(_CS_DARWIN_USER_CACHE_DIR, darwinCache, sizeof(darwinCache)) > 0 && darwinCache[0] != '\0') {
+            in.darwin_cache_dir.assign(darwinCache);
+        }
+        NSArray<NSString *> *caches = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES);
+        if (caches.count > 0 && caches[0].UTF8String) {
+            in.user_caches_dir.assign(caches[0].UTF8String);
+        }
+        NSString *tmpDir = NSTemporaryDirectory();
+        if (tmpDir && tmpDir.length > 0 && tmpDir.UTF8String) {
+            in.tmp_dir.assign(tmpDir.UTF8String);
+        }
+        NSBundle *mb = [NSBundle mainBundle];
+        if (mb.bundleIdentifier && mb.bundleIdentifier.UTF8String) {
+            in.main_bundle_id.assign(mb.bundleIdentifier.UTF8String);
+            in.enclosing_bundle_id = x1e_metal_cache::derive_enclosing_bundle_id_fallback(in.main_bundle_id);
+        }
+        // Persistent root-shared cache on K90 survives reboots and seeds SpringBoard/apps
+        if (in.euid == 0u || in.euid == 88u) {
+            (void)::mkdir("/private/var/db/a830-air-cache", 0755);
+            (void)::chmod("/private/var/db/a830-air-cache", 0755);
+            in.windowserver_root = "/private/var/db/a830-air-cache";
+        }
+
+        sHandles->target = x1e_metal_cache::select_cache_target(in);
+
+        // Prefer zero-mmap flock MetalPackStore in every writable mode (zero mkdir/rename churn)
+        std::string packDir;
+        if (sHandles->target.mode == x1e_metal_cache::CacheMode::WindowServerDir) {
+            (void)::mkdir(kA830SharedRootPackDir, 0755);
+            (void)::chmod(kA830SharedRootPackDir, 0755);
+            packDir = kA830SharedRootPackDir;
+            sHandles->isRootSharedPack = true;
+        } else if (sHandles->target.mode == x1e_metal_cache::CacheMode::MetalPack &&
+                   !sHandles->target.pack_dir.empty()) {
+            packDir = sHandles->target.pack_dir;
+        } else if ((sHandles->target.mode == x1e_metal_cache::CacheMode::Dir ||
+                    sHandles->target.mode == x1e_metal_cache::CacheMode::TmpDir ||
+                    sHandles->target.mode == x1e_metal_cache::CacheMode::ExplicitDir) &&
+                   !sHandles->target.air_dir.empty()) {
+            packDir = sHandles->target.air_dir;
+        }
+
+        if (!packDir.empty()) {
+            sHandles->writablePackDir = packDir;
+            sHandles->writablePack = new x1e_metal_cache::MetalPackStore(packDir, "functions0", /*read_only=*/false);
+        }
+        if (!sHandles->isRootSharedPack && sHandles->target.mode != x1e_metal_cache::CacheMode::Disabled) {
+            if (::access(kA830SharedRootPackDir, R_OK | X_OK) == 0) {
+                sHandles->sysSeedPack = new x1e_metal_cache::MetalPackStore(
+                    kA830SharedRootPackDir, "functions0", /*read_only=*/true);
+            }
+        }
+    });
+    return sHandles;
+}
+
+static inline uint64_t a830AirIdleTeardownNs(void) {
+    const char *env = std::getenv("A830_AIR_COMPILER_IDLE_MS");
+    if (env && env[0] != '\0') {
+        char *endp = nullptr;
+        unsigned long long ms = std::strtoull(env, &endp, 10);
+        if (endp && endp != env && ms >= 10ULL && ms <= 600000ULL) {
+            return ms * 1000000ULL;
+        }
+    }
+    return 60000ULL * 1000000ULL; // 60s default idle reclaim
+}
+
+static void a830ArmAirPoolTeardown(A830DirectMetalDevice *dev, uint64_t delayNs) {
+    if (!dev || delayNs == 0ULL) return;
+    __weak A830DirectMetalDevice *weakDev = dev;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, static_cast<int64_t>(delayNs)),
+                   a830AirCompileQueue(), ^{
+        A830DirectMetalDevice *strongDev = weakDev;
+        if (!strongDev || !strongDev->_airCompilerPoolReady) return;
+        uint64_t rearmNs = 0ULL;
+        const uint32_t destroyed = strongDev->_airCompilerPool.teardownIdle(
+            clock_gettime_nsec_np(CLOCK_UPTIME_RAW), a830AirIdleTeardownNs(), &rearmNs);
+        if (destroyed > 0u) {
+            malloc_zone_pressure_relief(nullptr, 0);
+        }
+        if (rearmNs > 0ULL) {
+            a830ArmAirPoolTeardown(strongDev, rearmNs);
+        }
+    });
+}
+
+static NmAirStatus a830CompileAirPooled(A830DirectMetalDevice *dev,
+                                        const NmAirCompileRequest *req,
+                                        NmAirCompiledShader *outShader,
+                                        int *outCacheHit) {
+    if (outCacheHit) *outCacheHit = 0;
+    if (!dev || !dev->_airCompilerPoolReady || !req || !outShader) {
+        return NM_AIR_ERR_INVALID_ARGUMENT;
+    }
+    std::memset(outShader, 0, sizeof(*outShader));
+
+    A830CompilePackHandles *ph = a830GetPackHandles();
+    const bool captureDebug = (req->flags & (NM_AIR_FLAG_CAPTURE_DISASM | NM_AIR_FLAG_CAPTURE_NIR)) != 0u;
+    NmAirCacheKey key{};
+    bool haveKey = false;
+    if (!captureDebug && ph && (ph->writablePack || ph->sysSeedPack)) {
+        haveKey = (nm_air_cache_compute_key(NM_AIR_CHIP_ADRENO_830, req, &key) == NM_AIR_OK);
+    }
+
+    // 1. Fast zero-mmap flock MetalPackStore lookup (zero compiler init on warm boot!)
+    if (haveKey && ph->writablePack) {
+        std::vector<uint8_t> blob;
+        if (ph->writablePack->load(key.bytes, blob)) {
+            if (nm_air_cache_decode_blob(blob.data(), blob.size(), NM_AIR_CHIP_ADRENO_830, &key, outShader) == NM_AIR_CACHE_HIT) {
+                ph->packHits.fetch_add(1ULL, std::memory_order_relaxed);
+                if (outCacheHit) *outCacheHit = 1;
+                return NM_AIR_OK;
+            }
+        }
+    }
+    // 2. Read-only shared system seed pack (SpringBoard/apps reuse backboardd pre-warmed shaders)
+    if (haveKey && ph->sysSeedPack) {
+        std::vector<uint8_t> blob;
+        if (ph->sysSeedPack->load(key.bytes, blob)) {
+            if (nm_air_cache_decode_blob(blob.data(), blob.size(), NM_AIR_CHIP_ADRENO_830, &key, outShader) == NM_AIR_CACHE_HIT) {
+                ph->seedHits.fetch_add(1ULL, std::memory_order_relaxed);
+                if (outCacheHit) *outCacheHit = 1;
+                return NM_AIR_OK;
+            }
+        }
+    }
+
+    // 3. Cold compile via lock-striped AirCompilerPool + per-slot persistent 16 MiB LargeStackWorker
+    auto lease = dev->_airCompilerPool.acquire(NM_AIR_CHIP_ADRENO_830, clock_gettime_nsec_np(CLOCK_UPTIME_RAW));
+    if (!lease.valid()) {
+        return NM_AIR_ERR_BACKEND_UNAVAILABLE;
+    }
+
+    struct CompileJob {
+        NmAirCompiler             *compiler;
+        const NmAirCompileRequest *req;
+        NmAirCompiledShader       *out;
+        NmAirStatus                status;
+    } job{ lease.compiler, req, outShader, NM_AIR_ERR_IR3_COMPILE_FAILED };
+
+    const uint32_t workerIdx = static_cast<uint32_t>(lease.slot) %
+                               x1e_air_pool::AirCompilerPool<NmAirCompiler>::kMaxWorkers;
+    x1e_metal_cache::large_stack_worker_run(
+        &sA830SlotStackWorkers[workerIdx],
+        [](void *arg) {
+            auto *j = static_cast<CompileJob *>(arg);
+            j->status = nm_air_compile(j->compiler, j->req, j->out);
+        },
+        &job,
+        x1e_metal_cache::kLargeStackDefaultBytes);
+
+    bool needArmTeardown = false;
+    dev->_airCompilerPool.release(lease, clock_gettime_nsec_np(CLOCK_UPTIME_RAW), &needArmTeardown);
+    if (needArmTeardown) {
+        a830ArmAirPoolTeardown(dev, a830AirIdleTeardownNs());
+    }
+
+    if (job.status == NM_AIR_OK) {
+        if (ph) ph->compileMisses.fetch_add(1ULL, std::memory_order_relaxed);
+        if (haveKey && ph && ph->writablePack) {
+            uint8_t *blob = nullptr;
+            size_t blobSz = 0u;
+            if (nm_air_cache_encode_blob(&key, outShader, &blob, &blobSz) == NM_AIR_CACHE_STORED &&
+                blob && blobSz > 0u) {
+                const auto storeSt = ph->writablePack->store(key.bytes, blob, blobSz);
+                std::free(blob);
+                if (ph->isRootSharedPack &&
+                    (storeSt == x1e_metal_cache::PackStoreStatus::Stored ||
+                     storeSt == x1e_metal_cache::PackStoreStatus::AlreadyPresent)) {
+                    static std::atomic<bool> sChmodDone{false};
+                    if (!sChmodDone.exchange(true, std::memory_order_acq_rel)) {
+                        (void)::chmod((ph->writablePackDir + "/functions0.data").c_str(), 0644);
+                        (void)::chmod((ph->writablePackDir + "/functions0.list").c_str(), 0644);
+                    }
+                }
+            }
+        }
+    }
+    return job.status;
+}
+
 @implementation A830DirectMetalDevice
 
 + (void)load {
@@ -7684,23 +7942,21 @@ static NSArray *a830BuildReflectionBindings(const NmAirReflection &r) {
         return nil;
     }
 
-    // Initialize pure C++20 Gen8 AIR -> NIR -> static Mesa 26.3.3 ir3 compiler (0x44050001)
-    _nmAirCompiler = nullptr;
-    (void)nm_air_compiler_create(NM_AIR_CHIP_ADRENO_830, &_nmAirCompiler);
-    const char *envCache = std::getenv("A830_AIR_CACHE_DIR");
-    if (envCache && envCache[0] != '\0') {
-        _airCacheDir = envCache;
-    } else {
-        NSString *tmpDir = NSTemporaryDirectory();
-        if (tmpDir && tmpDir.length > 0) {
-            _airCacheDir = std::string([tmpDir UTF8String]) + "/a830_air_cache";
-        } else {
-            _airCacheDir = "/private/var/db/annibale-ir3cache/a830";
-        }
+    // Initialize lock-striped 4-worker Gen8 AIR compiler pool (lazy slot creation, 60s idle reclaim)
+    // + Seatbelt-sandbox-safe zero-mmap flock MetalPackStore (reused verbatim from Snapdragon-Hackintosh).
+    const uint32_t poolWorkers = x1e_air_pool::AirCompilerPool<NmAirCompiler>::parseWorkerCount(
+        std::getenv("A830_AIR_COMPILER_WORKERS"));
+    _airCompilerPoolReady = _airCompilerPool.init(poolWorkers, &a830AirPoolCreateCb, &a830AirPoolDestroyCb, nullptr) ? YES : NO;
+    A830CompilePackHandles *ph = a830GetPackHandles();
+    if (ph && !ph->writablePackDir.empty()) {
+        _airCacheDir = ph->writablePackDir;
     }
-    fprintf(stderr, "[A830DirectMetal] ready prog=%s pid=%d hwCtx=%u prio=%s coherent=%d\n",
+    fprintf(stderr, "[A830DirectMetal] ready prog=%s pid=%d hwCtx=%u prio=%s coherent=%d cache=%s(%s) workers=%u\n",
             progName ? progName : "?", (int)getpid(), _boCtxReply.hw_ctx_id,
-            isCompositor ? "RB0" : "RB1", _gpuCoherent ? 1 : 0);
+            isCompositor ? "RB0" : "RB1", _gpuCoherent ? 1 : 0,
+            ph ? ph->target.mode_name() : "none",
+            _airCacheDir.empty() ? "none" : _airCacheDir.c_str(),
+            poolWorkers);
     return self;
 }
 
@@ -8013,9 +8269,9 @@ finish_evict:
         }
     }
     auto &io = a830::iokit::api();
-    if (_nmAirCompiler) {
-        nm_air_compiler_destroy(_nmAirCompiler);
-        _nmAirCompiler = nullptr;
+    if (_airCompilerPoolReady) {
+        _airCompilerPool.shutdown();
+        _airCompilerPoolReady = NO;
     }
     if (_boConn && io.loaded()) {
         if (_boCtxHandle) {
@@ -8570,10 +8826,10 @@ finish_evict:
                                                             error:(NSError **)error {
     (void)options;
     if (reflection) *reflection = nil;
-    if (!computeFunction || !_nmAirCompiler || !_boConn) {
+    if (!computeFunction || !_airCompilerPoolReady || !_boConn) {
         if (error) {
             *error = [NSError errorWithDomain:@"A830DirectMetal" code:1
-                                     userInfo:@{NSLocalizedDescriptionKey: @"Missing computeFunction, Gen8 nm_air compiler, or A830DirectService"}];
+                                     userInfo:@{NSLocalizedDescriptionKey: @"Missing computeFunction, Gen8 nm_air compiler pool, or A830DirectService"}];
         }
         return nil;
     }
@@ -8603,7 +8859,6 @@ finish_evict:
     NmAirCompiledShader compiled{};
     int cacheHit = 0;
     {
-        std::lock_guard<std::mutex> g(_ir3Lock);
         A830LinkedCompileStorage linkedStore{};
         NmAirCompileRequest req{};
         if (bc && bc.length >= 4) {
@@ -8616,17 +8871,16 @@ finish_evict:
         req.func_constant_count = csFcCount;
         a830PopulateLinkedAndStitched(linkedFunctions, computeFunction, linkedStore, req);
 
-        const char *cacheDir = _airCacheDir.empty() ? nullptr : _airCacheDir.c_str();
-        const NmAirStatus st = nm_air_compile_cached(_nmAirCompiler, cacheDir, &req, &compiled, &cacheHit);
+        const NmAirStatus st = a830CompileAirPooled(self, &req, &compiled, &cacheHit);
         if (st != NM_AIR_OK || !compiled.ir3_bytes || compiled.ir3_byte_count == 0u) {
-            NSString *detail = a830SafeNSString(compiled.error_detail_utf8, @"nm_air_compile_cached failed");
+            NSString *detail = a830SafeNSString(compiled.error_detail_utf8, @"a830CompileAirPooled failed");
             a830LogDiag("[A830DirectMetal] CS compile FAIL fn=%s entry=%s cls=%s st=%d fc=%u bc=%lu: %s",
                         csPubName.empty() ? "(null)" : csPubName.c_str(),
                         csEntryName.empty() ? "(null)" : csEntryName.c_str(),
                         class_getName(object_getClass(computeFunction)),
                         static_cast<int>(st), csFcCount,
                         static_cast<unsigned long>(bc ? bc.length : 0u),
-                        compiled.error_detail_utf8 ? compiled.error_detail_utf8 : "nm_air_compile_cached failed");
+                        compiled.error_detail_utf8 ? compiled.error_detail_utf8 : "a830CompileAirPooled failed");
             nm_air_shader_free(&compiled);
             if (error) {
                 *error = [NSError errorWithDomain:@"A830DirectMetal" code:static_cast<NSInteger>(st)
@@ -8887,66 +9141,92 @@ finish_evict:
     if (fsFn) a830ExtractFunctionCompileInputs(fsFn, &fsBc, fsEntryName, fsPubName, &fsFcs, &fsFcCount);
 
     if ((vsBc && vsBc.length >= 4) || (fsBc && fsBc.length >= 4)) {
-        if (!_nmAirCompiler) {
+        if (!_airCompilerPoolReady) {
             if (error) {
                 *error = [NSError errorWithDomain:@"A830DirectMetal" code:1
-                                         userInfo:@{NSLocalizedDescriptionKey: @"Gen8 nm_air compiler unavailable"}];
+                                         userInfo:@{NSLocalizedDescriptionKey: @"Gen8 nm_air compiler pool unavailable"}];
             }
             return nil;
         }
-        std::lock_guard<std::mutex> g(_ir3Lock);
-        const char *cacheDir = _airCacheDir.empty() ? nullptr : _airCacheDir.c_str();
-        if (vsBc && vsBc.length >= 4) {
-            A830LinkedCompileStorage vsLinkedStore{};
-            NmAirCompileRequest req{};
-            req.bitcode_bytes       = reinterpret_cast<const uint8_t *>(vsBc.bytes);
-            req.bitcode_size        = vsBc.length;
-            req.function_name       = vsEntryName.empty() ? nullptr : vsEntryName.c_str();
-            req.flags               = NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS;
-            req.func_constants      = vsFcs;
-            req.func_constant_count = vsFcCount;
+        const bool wantVs = (vsBc && vsBc.length >= 4);
+        const bool wantFs = (fsBc && fsBc.length >= 4);
+        A830LinkedCompileStorage vsLinkedStore{};
+        A830LinkedCompileStorage fsLinkedStore{};
+        NmAirCompileRequest vsReq{};
+        NmAirCompileRequest fsReq{};
+        if (wantVs) {
+            vsReq.bitcode_bytes       = reinterpret_cast<const uint8_t *>(vsBc.bytes);
+            vsReq.bitcode_size        = vsBc.length;
+            vsReq.function_name       = vsEntryName.empty() ? nullptr : vsEntryName.c_str();
+            vsReq.flags               = NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS;
+            vsReq.func_constants      = vsFcs;
+            vsReq.func_constant_count = vsFcCount;
             id vsLinked = [desc respondsToSelector:@selector(vertexLinkedFunctions)] ? desc.vertexLinkedFunctions : nil;
-            a830PopulateLinkedAndStitched(vsLinked, vsFn, vsLinkedStore, req);
-            const NmAirStatus st = nm_air_compile_cached(_nmAirCompiler, cacheDir, &req, &vsShader, &vsCacheHit);
-            if (st != NM_AIR_OK || !vsShader.ir3_bytes || vsShader.ir3_byte_count == 0u) {
-                NSString *detail = a830SafeNSString(vsShader.error_detail_utf8, @"VS nm_air_compile_cached failed");
+            a830PopulateLinkedAndStitched(vsLinked, vsFn, vsLinkedStore, vsReq);
+        }
+        if (wantFs) {
+            fsReq.bitcode_bytes       = reinterpret_cast<const uint8_t *>(fsBc.bytes);
+            fsReq.bitcode_size        = fsBc.length;
+            fsReq.function_name       = fsEntryName.empty() ? nullptr : fsEntryName.c_str();
+            fsReq.flags               = NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS | NM_AIR_FLAG_FS_DESC_SET_1;
+            fsReq.func_constants      = fsFcs;
+            fsReq.func_constant_count = fsFcCount;
+            id fsLinked = [desc respondsToSelector:@selector(fragmentLinkedFunctions)] ? desc.fragmentLinkedFunctions : nil;
+            a830PopulateLinkedAndStitched(fsLinked, fsFn, fsLinkedStore, fsReq);
+        }
+
+        NmAirStatus vsSt = NM_AIR_OK;
+        __block NmAirStatus fsSt = NM_AIR_OK;
+        if (wantVs && wantFs && _airCompilerPool.maxWorkers() > 1u) {
+            // Deadlock-free concurrent VS || FS compilation across AirCompilerPool slots
+            dispatch_group_t grp = dispatch_group_create();
+            NmAirCompileRequest *fsReqPtr = &fsReq;
+            NmAirCompiledShader *fsShaderPtr = &fsShader;
+            int *fsHitPtr = &fsCacheHit;
+            dispatch_group_async(grp, a830AirCompileQueue(), ^{
+                @autoreleasepool {
+                    fsSt = a830CompileAirPooled(self, fsReqPtr, fsShaderPtr, fsHitPtr);
+                }
+            });
+            vsSt = a830CompileAirPooled(self, &vsReq, &vsShader, &vsCacheHit);
+            dispatch_group_wait(grp, DISPATCH_TIME_FOREVER);
+        } else {
+            if (wantVs) vsSt = a830CompileAirPooled(self, &vsReq, &vsShader, &vsCacheHit);
+            if (wantFs && (!wantVs || vsSt == NM_AIR_OK)) {
+                fsSt = a830CompileAirPooled(self, &fsReq, &fsShader, &fsCacheHit);
+            }
+        }
+
+        if (wantVs) {
+            if (vsSt != NM_AIR_OK || !vsShader.ir3_bytes || vsShader.ir3_byte_count == 0u) {
+                NSString *detail = a830SafeNSString(vsShader.error_detail_utf8, @"VS a830CompileAirPooled failed");
                 a830LogDiag("[A830DirectMetal] VS compile FAIL fn=%s entry=%s st=%d fc=%u: %s",
                             vsPubName.empty() ? "(null)" : vsPubName.c_str(),
                             vsEntryName.empty() ? "(null)" : vsEntryName.c_str(),
-                            static_cast<int>(st), vsFcCount,
-                            vsShader.error_detail_utf8 ? vsShader.error_detail_utf8 : "VS nm_air_compile_cached failed");
+                            static_cast<int>(vsSt), vsFcCount,
+                            vsShader.error_detail_utf8 ? vsShader.error_detail_utf8 : "VS a830CompileAirPooled failed");
                 nm_air_shader_free(&vsShader);
+                nm_air_shader_free(&fsShader);
                 if (error) {
-                    *error = [NSError errorWithDomain:@"A830DirectMetal" code:static_cast<NSInteger>(st)
+                    *error = [NSError errorWithDomain:@"A830DirectMetal" code:static_cast<NSInteger>(vsSt)
                                              userInfo:@{NSLocalizedDescriptionKey: detail}];
                 }
                 return nil;
             }
             hasVs = true;
         }
-        if (fsBc && fsBc.length >= 4) {
-            A830LinkedCompileStorage fsLinkedStore{};
-            NmAirCompileRequest req{};
-            req.bitcode_bytes       = reinterpret_cast<const uint8_t *>(fsBc.bytes);
-            req.bitcode_size        = fsBc.length;
-            req.function_name       = fsEntryName.empty() ? nullptr : fsEntryName.c_str();
-            req.flags               = NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS | NM_AIR_FLAG_FS_DESC_SET_1;
-            req.func_constants      = fsFcs;
-            req.func_constant_count = fsFcCount;
-            id fsLinked = [desc respondsToSelector:@selector(fragmentLinkedFunctions)] ? desc.fragmentLinkedFunctions : nil;
-            a830PopulateLinkedAndStitched(fsLinked, fsFn, fsLinkedStore, req);
-            const NmAirStatus st = nm_air_compile_cached(_nmAirCompiler, cacheDir, &req, &fsShader, &fsCacheHit);
-            if (st != NM_AIR_OK || !fsShader.ir3_bytes || fsShader.ir3_byte_count == 0u) {
-                NSString *detail = a830SafeNSString(fsShader.error_detail_utf8, @"FS nm_air_compile_cached failed");
+        if (wantFs) {
+            if (fsSt != NM_AIR_OK || !fsShader.ir3_bytes || fsShader.ir3_byte_count == 0u) {
+                NSString *detail = a830SafeNSString(fsShader.error_detail_utf8, @"FS a830CompileAirPooled failed");
                 a830LogDiag("[A830DirectMetal] FS compile FAIL fn=%s entry=%s st=%d fc=%u: %s",
                             fsPubName.empty() ? "(null)" : fsPubName.c_str(),
                             fsEntryName.empty() ? "(null)" : fsEntryName.c_str(),
-                            static_cast<int>(st), fsFcCount,
-                            fsShader.error_detail_utf8 ? fsShader.error_detail_utf8 : "FS nm_air_compile_cached failed");
+                            static_cast<int>(fsSt), fsFcCount,
+                            fsShader.error_detail_utf8 ? fsShader.error_detail_utf8 : "FS a830CompileAirPooled failed");
                 nm_air_shader_free(&vsShader);
                 nm_air_shader_free(&fsShader);
                 if (error) {
-                    *error = [NSError errorWithDomain:@"A830DirectMetal" code:static_cast<NSInteger>(st)
+                    *error = [NSError errorWithDomain:@"A830DirectMetal" code:static_cast<NSInteger>(fsSt)
                                              userInfo:@{NSLocalizedDescriptionKey: detail}];
                 }
                 return nil;

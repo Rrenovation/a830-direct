@@ -66,6 +66,21 @@ NmAirCacheStatus nm_air_cache_store(const char *cache_dir,
                                     const NmAirCacheKey *key,
                                     const NmAirCompiledShader *shader);
 
+/* Serialize a compiled IR3 shader + reflection into a self-authenticating .nmir3 blob.
+ * On NM_AIR_CACHE_STORED, caller owns *out_bytes and frees it with free(). */
+NmAirCacheStatus nm_air_cache_encode_blob(const NmAirCacheKey *key,
+                                          const NmAirCompiledShader *shader,
+                                          uint8_t **out_bytes,
+                                          size_t *out_size);
+
+/* Validate and decode a self-authenticating .nmir3 blob in memory (for flat-pack stores).
+ * On NM_AIR_CACHE_HIT, caller owns out_shader and frees it with nm_air_shader_free(). */
+NmAirCacheStatus nm_air_cache_decode_blob(const uint8_t *blob,
+                                          size_t blob_size,
+                                          uint32_t chip_id,
+                                          const NmAirCacheKey *key,
+                                          NmAirCompiledShader *out_shader);
+
 /* Convenience helper: check cache_dir first (unless NM_AIR_FLAG_CAPTURE_DISASM or
  * NM_AIR_FLAG_CAPTURE_NIR is set), compile via nm_air_compile() on miss, and atomically store
  * on NM_AIR_OK. Never caches Contract 7 errors. */

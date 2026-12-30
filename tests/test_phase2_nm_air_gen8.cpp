@@ -182,10 +182,29 @@ void test_format_v3_atomic_disk_cache() {
     NmAirCompiledShader wrongChip{};
     assert(nm_air_cache_load(dir, NM_AIR_CHIP_ADRENO_740, &key, &wrongChip) != NM_AIR_CACHE_HIT);
 
+    // Self-authenticating in-memory .nmir3 blob encode/decode (used by MetalPackStore)
+    uint8_t *blob = nullptr;
+    size_t blobSz = 0u;
+    assert(nm_air_cache_encode_blob(&key, &in, &blob, &blobSz) == NM_AIR_CACHE_STORED);
+    assert(blob != nullptr && blobSz > 128u);
+    NmAirCompiledShader blobOut{};
+    assert(nm_air_cache_decode_blob(blob, blobSz, NM_AIR_CHIP_ADRENO_830, &key, &blobOut) == NM_AIR_CACHE_HIT);
+    assert(blobOut.ir3_byte_count == sizeof(fakeIr3));
+    assert(std::memcmp(blobOut.ir3_bytes, fakeIr3, sizeof(fakeIr3)) == 0);
+    assert(blobOut.reflection.cs_wgid_constid == 0xC0u);
+    assert(blobOut.reflection.binding_count == 1u);
+    nm_air_shader_free(&blobOut);
+    // Wrong chip_id and single-bit corruption must be rejected
+    NmAirCompiledShader badBlob{};
+    assert(nm_air_cache_decode_blob(blob, blobSz, NM_AIR_CHIP_ADRENO_740, &key, &badBlob) != NM_AIR_CACHE_HIT);
+    blob[blobSz - 1u] ^= 0x01u;
+    assert(nm_air_cache_decode_blob(blob, blobSz, NM_AIR_CHIP_ADRENO_830, &key, &badBlob) != NM_AIR_CACHE_HIT);
+    std::free(blob);
+
     // Cleanup temp cache dir
     std::string rmCmd = std::string("rm -rf ") + dir;
     (void)std::system(rmCmd.c_str());
-    std::printf("  [PASS] test_format_v3_atomic_disk_cache (store + load + chip isolation)\n");
+    std::printf("  [PASS] test_format_v3_atomic_disk_cache (store/load + encode/decode blob + chip/corruption guards)\n");
 }
 
 bool assembleLlToBc(const std::string &llSrc, std::vector<uint8_t> &outBc) {

@@ -289,3 +289,28 @@
 2. **PSO `CP_SET_DRAW_STATE` 全量预烘焙 + 零拷贝直出 PM4 + 消除 11.5 KiB 每 Draw `memset`（`nmv2_pm4_encoder.c` + `pm4_a830_cabi.cpp` + `a830_pm4_batch_builder.hpp` + `A830DirectMetal.mm`）**：提取共享 `nmv2_pm4_emit_pso_immutable_a830()` 将 SP VS/FS + PVT_MEM + VPC/PC/GRAS/RB 链接 + MRT 全部 145 dwords 预烘焙进已有 4 KiB PSO BO（严格剔除 `SP_UPDATE_CNTL` / `SP_*_CONST_CONFIG`），47-pass×4 交替 PSO 帧 IB1 直降 **`-36.8%`（每次切换省 140 dwords）**；新增零拷贝 `nm_pm4_a830_emit_records_inprocess_borrowed()` 跳过平坦序列化拷贝；预烘焙纹理 64B TPL1 描述符与内联采样器、移除 `packStageBindless` 每 draw 11.5 KiB 全表 `memset(0)` 并加 `_vfdDirty` 守卫。
 3. **`nm_air` Apple Compute `imgBlk` Lowering + 原生 Metal 26 `MTLComputePipelineReflection` / `MTLRenderPipelineReflection`（`air_metadata.cpp` + `air_to_nir.cpp` + `A830DirectMetal.mm`）**：解析 `"air.imageblock"` / `"air.imageblock_data_size"`，将 `air.get_imageblock_width/height`、`air.imageblock_data` 与 `air.write_imageblock_slice_to_texture_2d[_array]` 降至动态 SLM（复用 UBO slot 31 `vaTbl[96..99]` 零重编译），并基于 `NmAirReflection.bindings` 构建原生 Metal 26 `MTL*BindingInternal` 反射对象，根除 `cameracaptured` `UniKernelInternal` 断言崩溃，达成零排除全系统 `kern.a830_metal=1`。
 4. **后续 Phase 10 可选收口项**：(a) 为 `cameracaptured` 3 支特定相机冷门内核补齐 `air.get_local_size.i16`、Adreno `atomic op=10` 及高复杂度 `H13FastBayerProc::huemap` 寄存器预算优化；(b) 将 App Library `b->s` 从 `4.15 ms` 继续压向 `~3.0 ms`（通过将 `A830Pm4BatchBuilder` 热录制进一步内联与减少 ObjC 消息派发），将 `analyze_k90_ab` 综合指标也彻底打穿 **`100+ fps`**。
+
+### 2026-12-30 Phase 10（`EpochReclaimPool` + BO 池零 Miss + PM4 热路径打平 + 默认开启 `DPU 12.0 UBWC 5.0` 直扫 + `MetalPackStore`/`AirCompilerPool`）K90 真机实测 — **全面反超原厂 `107.5 fps`！**
+
+> **离线全门禁**：本地 **23/23 ASan/UBSan 宿主门禁**（含 `X1EMetalPackCache`、`X1EAirCompilerPool`、`nm_air_cache_encode/decode_blob` 与 7 份 XNU 补丁幂等/回滚校验）与 `build-m2-linux.sh`（0 禁用库、0 `@try`、`CTR_COUNT=0`）100% 通过；在 K90 真机通过干净内存引导（零 Flash 写入、零 `bindfs` 热替换）完成全链路实测。
+
+#### 零排除全系统 `kern.a830_metal=1` (`procs=none`) `Home2 ↔ AppLibrary` 10-Gesture 120 Hz 真机 A/B 对比（1206×2622）
+| 实测指标 | Arm A (`AnnibaleMetal`) | Phase 9 (`metal=1`) | **Phase 10 Final (`A830Direct`)** | Phase 10 相对原厂 `AnnibaleMetal` |
+| --- | ---: | ---: | ---: | --- |
+| **综合 10-gesture 帧率 (`analyze_k90_ab`)** | `99.7 fps` | `98.7 fps` | **`107.5 fps`** | **`+7.8 fps`（全面反超原厂！）** |
+| **活跃帧 10-gesture 总帧率** | `106.5 fps` | `106.7 fps` | **`112.4 fps`** | **`+5.9 fps`** |
+| **App Library (`G0/2/4/6/8`) 均值 / 峰值** | `92.2 fps` | `87.9 fps` | **`103.8 fps`（峰值 `115.0 fps`）** | **`+11.6 fps` 强势打穿 100+ fps** |
+| **App Library `b->s` / `s->r`** | `3.30 / 4.84 ms` | `4.15 / 5.64 ms` | **`1.64 / 5.56 ms`** | **CPU `b->s` 直砍 `-50.3%`（仅原厂一半）** |
+| **Home2 (`G1/3/5/7/9`) 均值 / 活跃峰值** | `111.9 fps` (active) | `113.0 fps` (active) | **`110.1 fps`（活跃 `114.3` / 峰值 `117.0 fps`）** | **`b->s 1.17 ms` / `s->r 3.60 ms`** |
+| **帧间隔 `p50` / `p95` / `p99` / `max`** | `8.35 / 17.44 / 37.61 / 75.36 ms` | `8.35 / 17.08 ms` | **`8.30 / 16.61 / 33.66 / 69.34 ms`** | **全分位全面领先原厂** |
+| **重度跨拍 (`>17.5 ms`)** | `5.0%` | `4.5%` | **`4.0%`** | **掉拍率降 `20%`** |
+| **`tl: L` (`>=2 ms` 锁堵) / `backboardd tl: f`** | `4 (6.71 ms)` / `580` | `0 (0 µs)` / `2` | **`0 (0 µs)` / `0 (0 µs)`** | **内核锁堵与 `backboardd` 同步等待双清零** |
+| **Display `ready->done` `p95 / p99`** | `4.75 / 4.95 ms` | `4.49 / 4.84 ms` | **`4.54 / 4.75 ms`** | **持续优于原厂** |
+| **DPU 12.0 Scanout UBWC 5.0 硬件状态** | linear | opt-in UBWC5 | **默认开启 `vig0/1_ubwc_err=0, dpu_fsr=0`** | **全系统默认零错直扫 + CPU 回退自动切换** |
+| **`a830_pixreg` 27/27 冷 vs 热 (`MetalPackStore`)** | — | `213 ms` | **冷 `174 ms` → 热 `103 ms` (`-40.8%`)** | **多进程零 mmap `flock` 缓存闭环** |
+| **SMMU Faults / `client refused` / `userabort`** | `0 / 0 / 0` | `0 / 0 / 0` | **`0 / 0 / 0`** | **全系统零崩溃零错误** |
+
+**Phase 10 关键架构交付**：
+1. **`EpochReclaimPool` + BO 池零 Miss + PM4 热路径打平（`523a4e5`）**：接入 `EpochReclaimPool<const void*, 8192>` 锁外批量释放、修复 BO 池标志归一化并扩容至 256 MiB / 384 槽、将 256 KiB Scratch Arena 提升至 CommandBuffer 级（锁次降 10×）、消除每 Draw 1.66 KiB 栈拷贝与稀疏 VFD/UBO `memcpy` 并以 `-O3` 编译 `liba830_nm_pm4_static.a` + `A830DirectMetal.mm`，直接将 App Library `b->s` 从 `4.48 ms` 压降至 **`1.45–1.64 ms`**。
+2. **默认开启 `DPU 12.0 UBWC 5.0` 直扫 + `fb_planes=1` + CPU 合成安全兜底（`86dee03`）**：`04-a830-dpu-ubwc5.patch` 在 `a830_ubwc5=1` 下自动启用上游 `fb_planes=1`、支持 `MiniFramebufferPlanes.inc` 双管 UBWC 5.0 与 `A830_STAT_UBWC5_FORCE_LINEAR` 2 秒线性回退窗口，默认开启 `backboardd` Scanout UBWC 5.0 直扫且零闪烁零 `FSR`。
+3. **直接复用 `Snapdragon-Hackintosh` 的 `MetalPackStore` + `AirCompilerPool` + `LargeStackWorker`**：原样引入 `X1EMetalPackCache.hpp` 与 `X1EAirCompilerPool.hpp`（零自研重复造轮子），补齐 `nm_air_cache_encode_blob` / `nm_air_cache_decode_blob` 自校验二进制编解码；全进程按 Seatbelt Tier A/B/C 自动选用零 mmap `flock` 扁平包（`backboardd/SpringBoard/cameracaptured` 共享 1,330 支 / 9.76 MiB，root 共享种子包 0644），4 worker 锁分片编译池支持无死锁 `VS || FS` 并发编译与 60 s 空闲回收 + `malloc_zone_pressure_relief`。

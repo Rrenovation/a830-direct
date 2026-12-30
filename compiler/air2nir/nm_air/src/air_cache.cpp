@@ -756,10 +756,10 @@ NmAirStatus nm_air_cache_compute_key(uint32_t chip_id,
     return NM_AIR_OK;
 }
 
-NmAirCacheStatus nm_air_cache_store(const char *cache_dir,
-                                    const NmAirCacheKey *key,
-                                    const NmAirCompiledShader *shader) {
-    if (!cache_dir || !cache_dir[0] || !valid_hex_key(key) || !shader ||
+static NmAirCacheStatus encode_cache_blob(const NmAirCacheKey *key,
+                                          const NmAirCompiledShader *shader,
+                                          std::vector<uint8_t> &file_buf) {
+    if (!valid_hex_key(key) || !shader ||
         !shader->ir3_bytes || shader->ir3_byte_count == 0) {
         return NM_AIR_CACHE_ERR_INVALID;
     }
@@ -876,7 +876,7 @@ NmAirCacheStatus nm_air_cache_store(const char *cache_dir,
     if (payload.size() > kMaxCacheFileBytes - 128u) {
         return NM_AIR_CACHE_ERR_INVALID;
     }
-    std::vector<uint8_t> file_buf;
+    file_buf.clear();
     file_buf.reserve(128 + payload.size());
     put_u32(file_buf, kCacheMagic);
     put_u32(file_buf, NM_AIR_CACHE_FORMAT_VERSION);
@@ -910,6 +910,36 @@ NmAirCacheStatus nm_air_cache_store(const char *cache_dir,
     // Header must be exactly 128 bytes
     if (file_buf.size() != 128) return NM_AIR_CACHE_ERR_INVALID;
     put_bytes(file_buf, payload.data(), payload.size());
+    return NM_AIR_CACHE_STORED;
+}
+
+NmAirCacheStatus nm_air_cache_encode_blob(const NmAirCacheKey *key,
+                                          const NmAirCompiledShader *shader,
+                                          uint8_t **out_bytes,
+                                          size_t *out_size) {
+    if (!out_bytes || !out_size) return NM_AIR_CACHE_ERR_INVALID;
+    *out_bytes = nullptr;
+    *out_size = 0;
+    std::vector<uint8_t> file_buf;
+    const NmAirCacheStatus st = encode_cache_blob(key, shader, file_buf);
+    if (st != NM_AIR_CACHE_STORED) return st;
+    auto *copy = static_cast<uint8_t *>(std::malloc(file_buf.size()));
+    if (!copy) return NM_AIR_CACHE_ERR_OOM;
+    std::memcpy(copy, file_buf.data(), file_buf.size());
+    *out_bytes = copy;
+    *out_size = file_buf.size();
+    return NM_AIR_CACHE_STORED;
+}
+
+NmAirCacheStatus nm_air_cache_store(const char *cache_dir,
+                                    const NmAirCacheKey *key,
+                                    const NmAirCompiledShader *shader) {
+    if (!cache_dir || !cache_dir[0]) {
+        return NM_AIR_CACHE_ERR_INVALID;
+    }
+    std::vector<uint8_t> file_buf;
+    const NmAirCacheStatus enc_st = encode_cache_blob(key, shader, file_buf);
+    if (enc_st != NM_AIR_CACHE_STORED) return enc_st;
 
     const bool metal_sandbox = is_metal_sandbox_cache_dir(cache_dir);
     if (metal_sandbox && flatpack_cache_enabled()) {
@@ -1386,6 +1416,18 @@ NmAirCacheStatus load_from_flatpack_file(const std::string &fp_path,
 }
 
 } // namespace
+
+NmAirCacheStatus nm_air_cache_decode_blob(const uint8_t *blob,
+                                          size_t blob_size,
+                                          uint32_t chip_id,
+                                          const NmAirCacheKey *key,
+                                          NmAirCompiledShader *out_shader) {
+    if (!blob || blob_size < 128 || !valid_hex_key(key) || !out_shader) {
+        return NM_AIR_CACHE_ERR_INVALID;
+    }
+    std::memset(out_shader, 0, sizeof(*out_shader));
+    return decode_cache_blob(blob, blob_size, chip_id, key, out_shader);
+}
 
 NmAirCacheStatus nm_air_cache_load(const char *cache_dir,
                                    uint32_t chip_id,

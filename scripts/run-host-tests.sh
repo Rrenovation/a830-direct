@@ -232,15 +232,29 @@ clang++ -std=c++20 -Wall -Wextra -Werror -O2 -fsanitize=address,undefined \
   -o "$OUT/test_a830_func_constants"
 "$OUT/test_a830_func_constants"
 
-echo "==> [20/21] C++20 MPSKernelDAG Stitch Script Parser suite (ASan + UBSan)"
+echo "==> [20/23] C++20 MPSKernelDAG Stitch Script Parser suite (ASan + UBSan)"
 clang++ -std=c++20 -Wall -Wextra -Werror -O2 -fsanitize=address,undefined \
   -I"$ROOT/metal/bundle" \
   "$ROOT/tests/test_a830_mps_dag.cpp" \
   -o "$OUT/test_a830_mps_dag"
 "$OUT/test_a830_mps_dag"
 
+echo "==> [21/23] C++17 X1EMetalPackCache Seatbelt Flat-Pack & Concurrency suite (ASan + UBSan)"
+clang++ -std=c++17 -O2 -fsanitize=address,undefined -fno-omit-frame-pointer -pthread \
+  -I"$ROOT/metal/runtime" \
+  "$ROOT/tests/test_x1e_metal_pack_cache.cpp" \
+  -o "$OUT/test_x1e_metal_pack_cache"
+"$OUT/test_x1e_metal_pack_cache"
+
+echo "==> [22/23] C++17 X1EAirCompilerPool Lock-Striped Pool & Teardown suite (ASan + UBSan)"
+clang++ -std=c++17 -O2 -fsanitize=address,undefined -fno-omit-frame-pointer -pthread \
+  -I"$ROOT/metal/runtime" \
+  "$ROOT/tests/test_x1e_air_compiler_pool.cpp" \
+  -o "$OUT/test_x1e_air_compiler_pool"
+"$OUT/test_x1e_air_compiler_pool"
+
 if [[ -d "/root/K90/refs/hackios-xnu-kernel-redmi-k90-annibale/xnu" ]]; then
-  echo "==> [21/21] K90 XNU 6-Patch Dry-Run, Apply, Idempotency & Revert check"
+  echo "==> [23/23] K90 XNU 7-Patch Dry-Run, Apply, Idempotency & Revert check"
   TMP_XNU="$(mktemp -d)"
   trap 'rm -rf "$TMP_XNU"' EXIT
   cp -R /root/K90/refs/hackios-xnu-kernel-redmi-k90-annibale/xnu "$TMP_XNU/xnu"
