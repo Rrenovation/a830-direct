@@ -556,6 +556,11 @@ typedef struct nmv2_surface_desc {
     uint32_t array_layers;
     uint32_t tiled;               /* 0=linear (M1), 1=tiled/UBWC (M3+) */
     uint32_t flags;
+    /* Phase 7 SM8750 UBWC 5.0 additive tail fields (zero-init = uncompressed): */
+    uint32_t ubwc;                  /* 1 = SM8750 UBWC 5.0 (TILE6_3 + lossless flag plane) */
+    uint32_t ubwc_flag_pitch;       /* Flag buffer row pitch in bytes (64B aligned) */
+    uint32_t ubwc_flag_array_pitch; /* Flag buffer plane size in bytes (4KiB aligned) */
+    uint64_t ubwc_pixel_offset;     /* Byte offset from BO+offset (flag base) to pixel plane */
 } nmv2_surface_desc_t;
 
 typedef struct nmv2_color_attachment_desc {
@@ -843,8 +848,9 @@ typedef struct nmv2_blit_desc {
 #define NMV2_BARRIER_STATE_UCHE_FLUSHED     (1u << 1)
 #define NMV2_BARRIER_STATE_CCU_INVALIDATED  (1u << 2)
 #define NMV2_BARRIER_STATE_UCHE_INVALIDATED (1u << 3)
-#define NMV2_BARRIER_STATE_WFI_DONE         (1u << 4)
-#define NMV2_BARRIER_STATE_CCU_GMEM_REGION  (1u << 5)
+#define NMV2_BARRIER_STATE_WFI_DONE              (1u << 4)
+#define NMV2_BARRIER_STATE_CCU_GMEM_REGION       (1u << 5)
+#define NMV2_BARRIER_STATE_SYSMEM_CARVEOUT_READY (1u << 6)
 
 typedef struct nmv2_pm4_stream {
     uint32_t *words;

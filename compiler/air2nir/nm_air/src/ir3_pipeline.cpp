@@ -2,18 +2,22 @@
 #include "air_to_nir_internal.hpp"
 #include "air_to_nir/mtlb_parser.hpp"
 
+#include <algorithm>
 #include <atomic>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <queue>
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
 
 #ifdef NM_AIR_HAS_MESA
 extern "C" {
+#include "compiler/nir/nir_control_flow.h"
 #include "util/half_float.h"
+#include "util/hash_table.h"
 /* Weak fallbacks for optional out-of-tree Mesa ir3 tuning hooks so NativeMetal
  * compiles and links cleanly against stock pinned Mesa as well as patched trees.
  * Return type of ir3_nir_cap_icache_loop_unroll matches Mesa ir3_nir.h (`bool`). */
@@ -259,6 +263,8 @@ static bool extract_const_ssbo_slot(const nir_src &src, uint32_t &out_slot) {
     }
     return false;
 }
+
+#include "ir3_v59_opt.inc"
 
 // A read-only buffer load may be reordered when nothing in the shader writes buffer or image memory,
 // OR (when NM_AIR_RO_SSBO_ISAM != 0, default on) when a shader has no device-scope memory barrier,
@@ -656,7 +662,11 @@ bool run_frontend_nir_passes(nir_shader *nir,
     nir_opt_peephole_select_options peephole_opts{};
     peephole_opts.limit = 16;
     peephole_opts.indirect_load_ok = true;
-    peephole_opts.expensive_alu_ok = true;
+    static const bool s_peephole_exp_alu = []() {
+        const char *e = std::getenv("NM_AIR_PEEPHOLE_EXPENSIVE_ALU");
+        return !e || !e[0] || e[0] != '0';
+    }();
+    peephole_opts.expensive_alu_ok = s_peephole_exp_alu;
 
     // Force unrolling of loops with indirect accesses to function-local arrays so nested tile
     // loops promote to SSA rather than lowering to relative GPR loads (`mov r_full, r<a0.x + K>`),
@@ -671,8 +681,10 @@ bool run_frontend_nir_passes(nir_shader *nir,
         }
     }
 
+    nir_opt_idiv_const(nir, 32);
     for (int iter = 0; iter < 8; ++iter) {
         bool progress = false;
+        progress |= nir_opt_idiv_const(nir, 32);
         progress |= nir_opt_copy_prop(nir);
         progress |= nir_opt_constant_folding(nir);
         progress |= nir_opt_algebraic(nir);
@@ -743,8 +755,52 @@ bool run_frontend_nir_passes(nir_shader *nir,
         }
     }
 
+    if (opt_loop_strength_reduction(nir)) {
+        opt_loop_strength_reduction(nir);
+    }
+    if (opt_flatten_ro_ine_guard_in_loops(nir)) {
+        for (int iter = 0; iter < 2; ++iter) {
+            bool p = false;
+            p |= nir_opt_copy_prop(nir);
+            p |= nir_opt_constant_folding(nir);
+            p |= nir_opt_algebraic(nir);
+            p |= nir_opt_dce(nir);
+            p |= nir_opt_cse(nir);
+            p |= nir_opt_dead_cf(nir);
+            p |= nir_opt_remove_phis(nir);
+            if (!p) break;
+        }
+    }
+    if (opt_partial_unroll_4x(nir)) {
+        opt_loop_strength_reduction(nir);
+        for (int iter = 0; iter < 3; ++iter) {
+            bool p = false;
+            p |= nir_opt_copy_prop(nir);
+            p |= nir_opt_constant_folding(nir);
+            p |= nir_opt_algebraic(nir);
+            p |= nir_opt_peephole_select(nir, &peephole_opts);
+            p |= nir_opt_dce(nir);
+            p |= nir_opt_cse(nir);
+            p |= nir_opt_dead_cf(nir);
+            p |= nir_opt_remove_phis(nir);
+            if (!p) break;
+        }
+    }
+
+    promote_readonly_ssbo_can_reorder(nir);
     mark_readonly_global_loads(nir);
     peel_global_const_offset(nir);
+    rewrite_disjoint_ior_to_iadd(nir);
+    if (opt_lower_addr_imul_to_24bit(nir)) {
+        nir_opt_algebraic(nir);
+        nir_opt_cse(nir);
+        nir_opt_copy_prop(nir);
+        nir_opt_dce(nir);
+    } else if (nir_opt_cse(nir)) {
+        nir_opt_copy_prop(nir);
+        nir_opt_dce(nir);
+    }
+    opt_sink_loop_sfu_into_if(nir);
 
     if (lower_fs_deriv_to_shfl_xor(nir, chip_id)) {
         if (out_used_shfl_deriv) *out_used_shfl_deriv = true;
@@ -1851,6 +1907,8 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
         }
         lower_gen8_nir_errata(nir);
     }
+    narrow_readonly_buffer_bindings(nir, res.meta);
+    promote_const_offset_ro_ssbo_to_ubo(nir, res.meta);
     lower_ssbo_sub16_and_unaligned(nir);
     mark_nonuniform_bindless_accesses(nir);
     {

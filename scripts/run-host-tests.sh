@@ -191,7 +191,7 @@ clang++ -std=c++20 -Wall -Wextra -Werror -O2 -fsanitize=address,undefined \
   -o "$OUT/test_m2_air_bitcode_and_gen8"
 "$OUT/test_m2_air_bitcode_and_gen8"
 
-echo "==> [17/18] C++20 A830 Linear Mipmap fdl_pitch Hardware Contract suite (ASan + UBSan)"
+echo "==> [17/19] C++20 A830 Linear Mipmap fdl_pitch Hardware Contract suite (ASan + UBSan)"
 clang++ -std=c++20 -Wall -Wextra -Werror -O2 -fsanitize=address,undefined \
   -I"$ROOT/metal/pm4/nm_pm4/include" \
   -I"$ROOT/metal/pm4/nm_pm4/schema/include" \
@@ -201,8 +201,31 @@ clang++ -std=c++20 -Wall -Wextra -Werror -O2 -fsanitize=address,undefined \
   -o "$OUT/test_a830_mip_layout"
 "$OUT/test_a830_mip_layout"
 
+echo "==> [18/19] C++20 Phase 7 SM8750 UBWC 5.0 + 47-Pass SYSMEM Turbo Compositor suite (ASan + UBSan)"
+clang -std=c11 -O2 -fsanitize=address,undefined -DNDEBUG -Wall -Wextra -Wno-unused-parameter \
+  -I"$ROOT/metal/pm4/nm_pm4/vendor_nmv2/include" \
+  -I"$ROOT/metal/pm4/nm_pm4/stage_c/include" \
+  -c "$ROOT/metal/pm4/nm_pm4/vendor_nmv2/src/nmv2_pm4_encoder.c" -o "$OUT/nmv2_pm4_encoder_asan.o"
+clang -std=c11 -O2 -fsanitize=address,undefined -DNDEBUG -Wall -Wextra -Wno-unused-parameter \
+  -I"$ROOT/metal/pm4/nm_pm4/vendor_nmv2/include" \
+  -I"$ROOT/metal/pm4/nm_pm4/stage_c/include" \
+  -c "$ROOT/metal/pm4/nm_pm4/vendor_nmv2/src/nmv2_owned_tex_pool.c" -o "$OUT/nmv2_owned_tex_pool_asan.o"
+clang++ -std=c++20 -O2 -fsanitize=address,undefined -DNM_V2_HOST_TEST=1 -Wall -Wextra -Wno-unused-parameter -Werror \
+  -I"$ROOT/metal/pm4" -I"$ROOT/compiler/air2nir/nm_air/include" \
+  -I"$ROOT/metal/pm4/nm_pm4/schema/include" -I"$ROOT/metal/pm4/nm_pm4/include" \
+  -I"$ROOT/metal/pm4/nm_pm4/include/pm4_a830_compat" \
+  -I"$ROOT/metal/pm4/nm_pm4/vendor_nmv2/include" -I"$ROOT/metal/pm4/nm_pm4/stage_c/include" \
+  "$OUT/nmv2_pm4_encoder_asan.o" "$OUT/nmv2_owned_tex_pool_asan.o" \
+  "$ROOT/metal/pm4/nm_pm4/src/descriptors_a830.cpp" \
+  "$ROOT/metal/pm4/nm_pm4/src/gmem_a830.cpp" \
+  "$ROOT/metal/pm4/nm_pm4/src/pm4_a830_cabi.cpp" \
+  "$ROOT/tests/test_a830_v59_ubwc5_and_compositor.cpp" \
+  -lm -lpthread \
+  -o "$OUT/test_a830_v59_ubwc5_and_compositor"
+"$OUT/test_a830_v59_ubwc5_and_compositor"
+
 if [[ -d "/root/K90/refs/hackios-xnu-kernel-redmi-k90-annibale/xnu" ]]; then
-  echo "==> [18/18] K90 XNU 6-Patch Dry-Run, Apply, Idempotency & Revert check"
+  echo "==> [19/19] K90 XNU 6-Patch Dry-Run, Apply, Idempotency & Revert check"
   TMP_XNU="$(mktemp -d)"
   trap 'rm -rf "$TMP_XNU"' EXIT
   cp -R /root/K90/refs/hackios-xnu-kernel-redmi-k90-annibale/xnu "$TMP_XNU/xnu"

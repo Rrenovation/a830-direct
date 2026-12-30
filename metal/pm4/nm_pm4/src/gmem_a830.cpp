@@ -121,7 +121,8 @@ int nm_a830_gmem_color_store_uses_cp_blit(const NmRenderPassAttachmentDesc *att,
                                           uint32_t render_h) {
     if (!att || (sample_count ? sample_count : 1u) != 1u || att->va == 0ULL) return 0;
     if (att->store_action != NM_STORE_ACTION_STORE) return 0;
-    if (att->layout != NM_LAYOUT_LINEAR && att->layout != NM_LAYOUT_TILED_6_3) return 0;
+    if (att->layout != NM_LAYOUT_LINEAR && att->layout != NM_LAYOUT_TILED_6_3 &&
+        att->layout != NM_LAYOUT_UBWC_4) return 0;
     const uint32_t cpp = gmem_cpp_for_format(att->pixel_format);
     if (cpp == 0u) return 0;
     const uint32_t aligned_w = align_up_u32(render_w, NM_A830_GMEM_RESOLVE_ALIGN_W);
@@ -185,16 +186,8 @@ NmEmitStatus nm_a830_plan_gmem_tiles_mrt_for_chip_ex(uint32_t chip_id,
     if (samples != 1u && samples != 2u && samples != 4u) {
         return NM_EMIT_ERR_INVALID_ARGUMENT;
     }
-    for (uint32_t i = 0u; i < rp->color_count; ++i) {
-        if (rp->colors[i].pixel_format != NM_FMT_NONE &&
-            rp->colors[i].layout == NM_LAYOUT_UBWC_4) {
-            return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
-        }
-        if ((resolve_mask & (1u << i)) != 0u && resolve_colors &&
-            resolve_colors[i].layout == NM_LAYOUT_UBWC_4) {
-            return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
-        }
-    }
+    /* Phase 7: SM8750 UBWC 5.0 is supported on 1x color and resolve targets;
+     * depth/stencil remain uncompressed TILE6_3. */
     if (rp->has_depth_stencil && rp->depth_stencil.layout == NM_LAYOUT_UBWC_4) {
         return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
     }

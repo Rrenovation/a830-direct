@@ -37,6 +37,11 @@ static inline uint32_t ctz_u32(uint32_t v) {
     return v ? static_cast<uint32_t>(__builtin_ctz(v)) : 0u;
 }
 
+static inline uint32_t log2_ceil_u32(uint32_t v) {
+    if (v <= 1u) return 0u;
+    return 32u - static_cast<uint32_t>(__builtin_clz(v - 1u));
+}
+
 static inline uint32_t ufixed_from_float(float val, uint32_t int_bits, uint32_t frac_bits) {
     if (!std::isfinite(val) || val <= 0.0f) return 0u;
     const float max_val = static_cast<float>((1u << int_bits) - 1u);
@@ -480,15 +485,92 @@ NmEmitStatus nm_a830_compute_linear_mip_layout_ex(uint32_t width0, uint32_t heig
     return NM_EMIT_OK;
 }
 
-/* UBWC 4.0 explicitly disabled (`ubwc = false`) for Stages A-B on Adreno 830. */
+/* SM8750 / Adreno 830v2 Gen8 UBWC 5.0 layout (Mesa 26.3.3 fdl/fd6_layout.c).
+ * Single-sample, single-mip, single-layer 2D color surfaces (cpp in {4, 8, 16}, w >= 16, h >= 16):
+ *   - Flag buffer at offset 0 (4 KiB aligned size)
+ *   - Macrotiled TILE6_3 pixel plane immediately following at pixel_offset = flag_total_bytes
+ *   - Pixel pitch aligned to 1 << (ctz(cpp) + 6): 256B (cpp=4), 512B (cpp=8), 1024B (cpp=16)
+ */
 NmEmitStatus nm_a830_compute_ubwc4_layout(uint32_t width, uint32_t height,
                                           uint16_t pixel_format, uint32_t sample_count,
                                           uint32_t mip_levels, uint32_t layers,
                                           NmA830Ubwc4Layout *out_layout) {
-    (void)width; (void)height; (void)pixel_format;
-    (void)sample_count; (void)mip_levels; (void)layers;
     if (out_layout) std::memset(out_layout, 0, sizeof(*out_layout));
-    return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+    if (!out_layout || width < NM_A740_UBWC_MIN_WIDTH || height < NM_A740_UBWC_MIN_WIDTH ||
+        width > 16384u || height > 16384u) {
+        return NM_EMIT_ERR_INVALID_ARGUMENT;
+    }
+    const uint32_t samples = sample_count ? sample_count : 1u;
+    const uint32_t mips = mip_levels ? mip_levels : 1u;
+    const uint32_t nlayers = layers ? layers : 1u;
+    if (samples != 1u || mips != 1u || nlayers != 1u) {
+        return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+    }
+
+    A830FmtMapping fm{};
+    if (!map_pixel_format_a830(pixel_format, NM_LAYOUT_UBWC_4, &fm) ||
+        fm.is_bc || fm.is_ycbcr_2plane || fm.is_depth || fm.is_r8g8) {
+        return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+    }
+    uint32_t bw = 0u, bh = 0u;
+    if (fm.cpp == 4u) {
+        bw = 16u; bh = 4u;
+    } else if (fm.cpp == 8u) {
+        bw = 8u; bh = 4u;
+    } else if (fm.cpp == 16u) {
+        bw = 4u; bh = 4u;
+    } else {
+        return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+    }
+
+    const uint32_t pitchalign_rel = ctz_u32(fm.cpp); /* 2->256B, 3->512B, 4->1024B */
+    const uint32_t pitch_align_bytes = 1u << (pitchalign_rel + 6u);
+    const uint64_t pixel_pitch_64 = align_up_u64(static_cast<uint64_t>(width) * fm.cpp, pitch_align_bytes);
+    if (pixel_pitch_64 > 0x3FFFC0ULL) {
+        return NM_EMIT_ERR_BOUNDS_OVERFLOW;
+    }
+    const uint32_t pixel_pitch = static_cast<uint32_t>(pixel_pitch_64);
+    const uint32_t pixel_h_aligned = align_up_u32(height, 16u);
+    const uint64_t pixel_layer_64 = align_up_u64(
+        static_cast<uint64_t>(pixel_pitch) * pixel_h_aligned,
+        NM_A740_UBWC_BASE_ALIGN);
+    if (pixel_layer_64 > UINT32_MAX) {
+        return NM_EMIT_ERR_BOUNDS_OVERFLOW;
+    }
+
+    const uint32_t blocks_w = ceil_div_u32(width, bw);
+    const uint32_t blocks_h = ceil_div_u32(height, bh);
+    const uint32_t flag_pitch = align_up_u32(blocks_w, NM_A740_UBWC_FLAG_PITCH_ALIGN);
+    const uint32_t flag_h_aligned = align_up_u32(blocks_h, NM_A740_UBWC_FLAG_HEIGHT_ALIGN);
+    if ((flag_pitch >> 6u) > 0xFFu) {
+        return NM_EMIT_ERR_BOUNDS_OVERFLOW;
+    }
+    const uint64_t flag_layer_64 = align_up_u64(
+        static_cast<uint64_t>(flag_pitch) * flag_h_aligned,
+        NM_A740_UBWC_FLAG_PLANE_ALIGN);
+    if (flag_layer_64 > UINT32_MAX || ((flag_layer_64 >> 7u) > 0x3FFFFULL)) {
+        return NM_EMIT_ERR_BOUNDS_OVERFLOW;
+    }
+
+    const uint32_t flag_layer = static_cast<uint32_t>(flag_layer_64);
+    const uint32_t pixel_layer = static_cast<uint32_t>(pixel_layer_64);
+    out_layout->block_width = bw;
+    out_layout->block_height = bh;
+    out_layout->cpp = fm.cpp;
+    out_layout->pitchalign_rel = pitchalign_rel;
+    out_layout->pixel_pitch = pixel_pitch;
+    out_layout->pixel_height_aligned = pixel_h_aligned;
+    out_layout->pixel_layer_size = pixel_layer;
+    out_layout->pixel_offset = flag_layer_64;
+    out_layout->flag_pitch = flag_pitch;
+    out_layout->flag_height_aligned = flag_h_aligned;
+    out_layout->flag_layer_size = flag_layer;
+    out_layout->flag_total_bytes = flag_layer_64;
+    out_layout->flag_logw = log2_ceil_u32(blocks_w);
+    out_layout->flag_logh = log2_ceil_u32(blocks_h);
+    out_layout->flag_pitch_reg_val = nmv2_a6xx_flag_buffer_pitch(flag_pitch, flag_layer);
+    out_layout->total_bo_bytes = flag_layer_64 + pixel_layer_64;
+    return NM_EMIT_OK;
 }
 
 NmEmitStatus nm_a830_validate_ubwc4_surface(uint64_t bo_va, uint64_t size_bytes,
@@ -497,11 +579,31 @@ NmEmitStatus nm_a830_validate_ubwc4_surface(uint64_t bo_va, uint64_t size_bytes,
                                             uint16_t pixel_format, uint32_t sample_count,
                                             uint32_t mip_levels, uint32_t layers,
                                             NmA830Ubwc4Layout *out_layout) {
-    (void)bo_va; (void)size_bytes; (void)check_size;
-    (void)width; (void)height; (void)stride_bytes;
-    (void)pixel_format; (void)sample_count; (void)mip_levels; (void)layers;
-    if (out_layout) std::memset(out_layout, 0, sizeof(*out_layout));
-    return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
+    if (bo_va == 0ULL || (bo_va & (NM_A740_UBWC_BASE_ALIGN - 1u)) != 0ULL) {
+        return NM_EMIT_ERR_INVALID_ALIGNMENT;
+    }
+    NmA830Ubwc4Layout tmp{};
+    NmA830Ubwc4Layout *dst = out_layout ? out_layout : &tmp;
+    NmEmitStatus st = nm_a830_compute_ubwc4_layout(
+        width, height, pixel_format, sample_count, mip_levels, layers, dst);
+    if (st != NM_EMIT_OK) return st;
+    const uint32_t pitch_align_bytes = 1u << (dst->pitchalign_rel + 6u);
+    if (stride_bytes != 0u) {
+        if (stride_bytes < dst->pixel_pitch || (stride_bytes % pitch_align_bytes) != 0u) {
+            return NM_EMIT_ERR_INVALID_ALIGNMENT;
+        }
+        const uint64_t eff_pix_layer = align_up_u64(
+            static_cast<uint64_t>(dst->pixel_height_aligned) * stride_bytes,
+            NM_A740_UBWC_BASE_ALIGN);
+        if (eff_pix_layer > UINT32_MAX) return NM_EMIT_ERR_BOUNDS_OVERFLOW;
+        dst->pixel_pitch = stride_bytes;
+        dst->pixel_layer_size = static_cast<uint32_t>(eff_pix_layer);
+        dst->total_bo_bytes = dst->pixel_offset + eff_pix_layer;
+    }
+    if (check_size != 0u && size_bytes < dst->total_bo_bytes) {
+        return NM_EMIT_ERR_BOUNDS_OVERFLOW;
+    }
+    return NM_EMIT_OK;
 }
 
 NmEmitStatus nm_a830_compute_tiled63_layout(uint32_t width, uint32_t height,
@@ -645,11 +747,9 @@ NmEmitStatus nm_a830_pack_texture_descriptor_ex(const NmA830TextureDescParams *p
     if (!params || !out_dwords || params->gpu_va == 0ULL) {
         return NM_EMIT_ERR_INVALID_ARGUMENT;
     }
-    /* Enforce Gen8 Stages A-B: UBWC 4.0 explicitly disabled. */
-    if (params->layout == NM_LAYOUT_UBWC_4) {
-        return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
-    }
-    if (params->layout != NM_LAYOUT_LINEAR && params->layout != NM_LAYOUT_TILED_6_3) {
+    if (params->layout != NM_LAYOUT_LINEAR &&
+        params->layout != NM_LAYOUT_TILED_6_3 &&
+        params->layout != NM_LAYOUT_UBWC_4) {
         return NM_EMIT_ERR_INVALID_ARGUMENT;
     }
     A830FmtMapping fm{};
@@ -727,8 +827,12 @@ NmEmitStatus nm_a830_pack_texture_descriptor_ex(const NmA830TextureDescParams *p
     uint32_t pitchalign = 0u; /* log2(align_bytes) - 6: 0 => 64B linear alignment */
     uint32_t min_slice_sz = 0u;
     uint32_t array_pitch = params->array_pitch_bytes;
+    const bool is_ubwc = (params->layout == NM_LAYOUT_UBWC_4);
+    NmA830Ubwc4Layout ubwc{};
+    uint64_t pixel_va = params->gpu_va;
+    uint64_t flag_va = 0ULL;
     const enum nmv2_a6xx_tile_mode tile_mode =
-        (params->layout == NM_LAYOUT_TILED_6_3) ? NMV2_TILE6_3 : NMV2_TILE6_LINEAR;
+        (params->layout == NM_LAYOUT_TILED_6_3 || is_ubwc) ? NMV2_TILE6_3 : NMV2_TILE6_LINEAR;
 
     bool is_cube = false;
     const enum nmv2_a6xx_tex_type hw_type = map_tex_type_a830(params->tex_type, &is_cube);
@@ -749,7 +853,19 @@ NmEmitStatus nm_a830_pack_texture_descriptor_ex(const NmA830TextureDescParams *p
         }
     }
 
-    if (params->layout == NM_LAYOUT_TILED_6_3) {
+    if (is_ubwc) {
+        NmEmitStatus st = nm_a830_validate_ubwc4_surface(
+            params->gpu_va, 0ULL, 0u, params->width, params->height, params->stride_bytes,
+            params->pixel_format, params->sample_count, params->mip_levels,
+            params->depth_or_layers, &ubwc);
+        if (st != NM_EMIT_OK) return st;
+        flag_va = params->gpu_va;
+        pixel_va = params->gpu_va + ubwc.pixel_offset;
+        pitch = ubwc.pixel_pitch;
+        pitchalign = ubwc.pitchalign_rel;
+        if (array_pitch == 0u) array_pitch = ubwc.pixel_layer_size;
+        min_slice_sz = 0u;
+    } else if (params->layout == NM_LAYOUT_TILED_6_3) {
         NmA830Tiled63Layout t63{};
         NmEmitStatus st = nm_a830_validate_tiled63_surface(
             params->gpu_va, 0ULL, 0u, params->width, params->height, params->stride_bytes,
@@ -787,27 +903,26 @@ NmEmitStatus nm_a830_pack_texture_descriptor_ex(const NmA830TextureDescParams *p
     }
 
     /* Mesa fd6_format_table.c:392-397 (fd6_pipe2swap): CCU/A2D always uses WZYX when tiled,
-     * so TPL1 MUST also use WZYX on TILE6_3 to prevent R<->B swap on BGRA8 textures.
+     * so TPL1 MUST also use WZYX on TILE6_3/UBWC to prevent R<->B swap on BGRA8 textures.
      */
     const enum nmv2_a3xx_color_swap eff_swap =
         (tile_mode != NMV2_TILE6_LINEAR) ? NMV2_SWAP_WZYX : fm.swap;
-    /* Mesa fd6_layout.c:163-173 & freedreno_layout.h:266-273: compute_tiled63_layout never
-     * falls back to linear for narrow textures or mip tails, so TILE_ALL must be 1 for every
-     * TILE6_3 surface (both color and depth) to prevent TPL1 sampling narrow levels as LINEAR. */
+    /* Mesa fd6_layout.c:163-173 & freedreno_layout.h:266-273: compute_tiled63_layout / UBWC5
+     * never fall back to linear for narrow textures or mip tails, so TILE_ALL must be 1. */
     const uint32_t tile_all = (tile_mode == NMV2_TILE6_3) ? 1u : 0u;
     /* Mesa a8xx_descriptors.xml:96 & fd6_gmem.cc:464: TEX_LINE_OFFSET is in BITS (pitch * 8)! */
     const uint32_t tex_line_offset_bits = pitch * 8u;
 
     std::memset(out_dwords, 0, sizeof(uint32_t) * 16u);
-    out_dwords[0] = nmv2_a8xx_tex_memobj_0(params->gpu_va);
-    out_dwords[1] = nmv2_a8xx_tex_memobj_1(params->gpu_va, hw_type, hw_depth);
+    out_dwords[0] = nmv2_a8xx_tex_memobj_0(pixel_va);
+    out_dwords[1] = nmv2_a8xx_tex_memobj_1(pixel_va, hw_type, hw_depth);
     out_dwords[2] = nmv2_a8xx_tex_memobj_2(
         params->width, params->height, map_samples_a830(params->sample_count));
     out_dwords[3] = nmv2_a8xx_tex_memobj_3(
         static_cast<enum nmv2_a6xx_format>(fm.hw_fmt), eff_swap, sx, sy, sz, sw);
     out_dwords[4] = nmv2_a8xx_tex_memobj_4(
-        tile_mode, 0u /* flag_en = false */, 0u, tile_all, fm.srgb ? 1u : 0u,
-        fm.is_ycbcr_2plane ? params->plane1_gpu_va : 0ULL);
+        tile_mode, is_ubwc ? 1u : 0u, 0u, tile_all, fm.srgb ? 1u : 0u,
+        fm.is_ycbcr_2plane ? params->plane1_gpu_va : flag_va);
 
     if (fm.is_ycbcr_2plane) {
         if (params->plane1_gpu_va == 0ULL || (params->plane1_gpu_va & 63ULL) != 0ULL ||
@@ -825,11 +940,15 @@ NmEmitStatus nm_a830_pack_texture_descriptor_ex(const NmA830TextureDescParams *p
             static_cast<uint32_t>((params->plane1_gpu_va >> 32u) & 0x1FFFFULL) |
             (((params->plane1_stride_bytes >> 6u) & 0x3FFu) << 17u);
     } else {
-        out_dwords[5] = 0u;
+        out_dwords[5] = is_ubwc
+            ? nmv2_a8xx_tex_memobj_5(flag_va, ubwc.flag_pitch, 0u, 0u)
+            : 0u;
         out_dwords[6] = nmv2_a8xx_tex_memobj_6(
             tex_line_offset_bits, pitchalign, params->mip_levels - 1u);
         out_dwords[7] = nmv2_a8xx_tex_memobj_7(array_pitch, 0u, min_slice_sz);
-        out_dwords[8] = 0u;
+        out_dwords[8] = is_ubwc
+            ? nmv2_a8xx_tex_memobj_8(ubwc.flag_layer_size, ubwc.flag_logw, ubwc.flag_logh)
+            : 0u;
         const uint32_t min_lod_bits = ufixed_from_float(min_lod_clamp, 4u, 8u);
         out_dwords[9] = (min_lod_bits & 0xFFFu) << 19u;
     }

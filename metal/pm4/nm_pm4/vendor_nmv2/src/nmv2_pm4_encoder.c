@@ -320,7 +320,12 @@ static nmv2_status_t emit_vpc_gmem_carveout(nmv2_pm4_stream_t *stream, bool gmem
     st = nmv2_pm4_emit_pkt4(stream, NMV2_REG_A8XX_PC_ATTR_BUF_GMEM_SIZE, pc_regs, 3u);
     if (st != NMV2_OK) return st;
 
-    return emit_thread_control(stream, NMV2_CP_SET_THREAD_BR);
+    st = emit_thread_control(stream, NMV2_CP_SET_THREAD_BR);
+    if (st == NMV2_OK) {
+        if (!gmem) b6_state_set(stream, NMV2_BARRIER_STATE_SYSMEM_CARVEOUT_READY);
+        else b6_state_clear(stream, NMV2_BARRIER_STATE_SYSMEM_CARVEOUT_READY);
+    }
+    return st;
 }
 
 static nmv2_status_t emit_ccu_cntl(nmv2_pm4_stream_t *stream, bool gmem) {
@@ -407,6 +412,21 @@ static uint64_t surface_iova(const nmv2_surface_desc_t *surf) {
     return surf->bo->iova + surf->offset;
 }
 
+static uint64_t surface_pixel_iova(const nmv2_surface_desc_t *surf) {
+    uint64_t base = surface_iova(surf);
+    return (base != 0ULL && surf->ubwc != 0u) ? (base + surf->ubwc_pixel_offset) : base;
+}
+
+static uint64_t surface_flag_iova(const nmv2_surface_desc_t *surf) {
+    return (surf && surf->ubwc != 0u) ? surface_iova(surf) : 0ULL;
+}
+
+static uint32_t surface_flag_pitch_reg(const nmv2_surface_desc_t *surf) {
+    return (surf && surf->ubwc != 0u)
+        ? nmv2_a6xx_flag_buffer_pitch(surf->ubwc_flag_pitch, surf->ubwc_flag_array_pitch)
+        : 0u;
+}
+
 static nmv2_status_t validate_surface(const nmv2_surface_desc_t *surf,
                                       nmv2_a830_format_info_t *out_fmt) {
     if (!surf || !surf->bo || surf->bo->iova == 0u ||
@@ -415,6 +435,17 @@ static nmv2_status_t validate_surface(const nmv2_surface_desc_t *surf,
     }
     if ((surf->stride_bytes % NMV2_A830_SURFACE_PITCH_ALIGN) != 0u) {
         return NMV2_ERR_INVALID_ARG;
+    }
+    if (surf->ubwc != 0u) {
+        if ((surface_iova(surf) & 0xFFFULL) != 0ULL ||
+            surf->ubwc_pixel_offset == 0ULL ||
+            (surf->ubwc_pixel_offset & 0xFFFULL) != 0ULL ||
+            surf->ubwc_flag_pitch == 0u ||
+            (surf->ubwc_flag_pitch & 63u) != 0u ||
+            surf->ubwc_flag_array_pitch == 0u ||
+            (surf->ubwc_flag_array_pitch & 0xFFFu) != 0u) {
+            return NMV2_ERR_INVALID_ARG;
+        }
     }
     nmv2_status_t st = nmv2_a830_map_pixel_format(surf->format, out_fmt);
     if (st != NMV2_OK) {
@@ -439,7 +470,8 @@ static nmv2_status_t validate_surface(const nmv2_surface_desc_t *surf,
     const uint64_t rows_y = (block_h > 1u)
         ? (((uint64_t)surf->height + (block_h - 1u)) / (uint64_t)block_h)
         : (uint64_t)surf->height;
-    uint64_t end_off = surf->offset + (uint64_t)surf->stride_bytes * rows_y;
+    const uint64_t pix_off = surf->offset + (surf->ubwc ? surf->ubwc_pixel_offset : 0ULL);
+    uint64_t end_off = pix_off + (uint64_t)surf->stride_bytes * rows_y;
     if (end_off < surf->offset || (surf->bo->size != 0u && end_off > surf->bo->size)) {
         return NMV2_ERR_INVALID_ARG;
     }
@@ -2034,11 +2066,12 @@ nmv2_status_t nmv2_pm4_emit_segment_end_clean(nmv2_pm4_stream_t *stream,
     return nmv2_pm4_emit_pkt7(stream, NMV2_CP_WAIT_FOR_IDLE, NULL, 0u);
 }
 
-static nmv2_status_t emit_clear_2d_raw(nmv2_pm4_stream_t *stream,
-                                       const nmv2_surface_desc_t *surface,
-                                       const nmv2_a830_format_info_t *finfo,
-                                       const nmv2_rect_t *rect,
-                                       const uint32_t clear_dw[4]) {
+static nmv2_status_t emit_clear_2d_raw_ex(nmv2_pm4_stream_t *stream,
+                                          const nmv2_surface_desc_t *surface,
+                                          const nmv2_a830_format_info_t *finfo,
+                                          const nmv2_rect_t *rect,
+                                          const uint32_t clear_dw[4],
+                                          bool in_sysmem_rp) {
     if (!surface || !finfo || !clear_dw) {
         return NMV2_ERR_INVALID_ARG;
     }
@@ -2058,14 +2091,23 @@ static nmv2_status_t emit_clear_2d_raw(nmv2_pm4_stream_t *stream,
         return NMV2_ERR_INVALID_ARG;
     }
 
-    uint64_t dst_va = surface_iova(surface);
+    uint64_t dst_va = surface_pixel_iova(surface);
+    uint64_t dst_flag_va = surface_flag_iova(surface);
+    uint32_t dst_flag_pitch = surface_flag_pitch_reg(surface);
+    const bool dst_ubwc = (surface->ubwc != 0u && !finfo->is_depth);
     /* A830 hardware forbids TILE6_LINEAR on depth/stencil surfaces in sysmem */
-    enum nmv2_a6xx_tile_mode tile = (surface->tiled || finfo->is_depth)
+    enum nmv2_a6xx_tile_mode tile = (surface->tiled || dst_ubwc || finfo->is_depth)
                                         ? NMV2_TILE6_3
                                         : NMV2_TILE6_LINEAR;
 
-    nmv2_status_t st = emit_ccu_cntl(stream, false);
-    if (st != NMV2_OK) return st;
+    uint32_t b6_mode = nmv2_pm4_ws_gmem_mode();
+    nmv2_status_t st = NMV2_OK;
+    if (!(b6_mode >= 8u &&
+          (stream->barrier_state & NMV2_BARRIER_STATE_SYSMEM_CARVEOUT_READY) != 0u &&
+          (stream->barrier_state & NMV2_BARRIER_STATE_CCU_GMEM_REGION) == 0u)) {
+        st = emit_ccu_cntl(stream, false);
+        if (st != NMV2_OK) return st;
+    }
     st = emit_marker(stream, NMV2_RM6_BLIT2DSCALE, false);
     if (st != NMV2_OK) return st;
     st = emit_window_scissor(stream, 0u, 0u, surface->width - 1u, surface->height - 1u);
@@ -2096,12 +2138,13 @@ static nmv2_status_t emit_clear_2d_raw(nmv2_pm4_stream_t *stream,
     st = nmv2_pm4_emit_reg(stream, NMV2_REG_A7XX_SP_A2D_OUTPUT_INFO, sp_a2d);
     if (st != NMV2_OK) return st;
 
-    /* Mesa fd6_pipe2swap: CCU/A2D always uses WZYX on TILE6_3 so TPL1 & RB/A2D agree. */
+    /* Mesa fd6_pipe2swap: CCU/A2D always uses WZYX on TILE6_3/UBWC so TPL1 & RB/A2D agree. */
     enum nmv2_a3xx_color_swap eff_dst_swap =
         (tile != NMV2_TILE6_LINEAR) ? NMV2_SWAP_WZYX : finfo->swap;
     uint32_t dst_info = ((uint32_t)finfo->fmt & 0xFFu) |
                         (((uint32_t)tile & 0x3u) << 8) |
                         (((uint32_t)eff_dst_swap & 0x3u) << 10) |
+                        (dst_ubwc ? (1u << 12) : 0u) |
                         (finfo->is_srgb ? (1u << 13) : 0u);
     uint32_t dst_regs[4] = {
         dst_info,
@@ -2111,8 +2154,12 @@ static nmv2_status_t emit_clear_2d_raw(nmv2_pm4_stream_t *stream,
     };
     st = nmv2_pm4_emit_pkt4(stream, NMV2_REG_A6XX_RB_A2D_DEST_BUFFER_INFO, dst_regs, 4u);
     if (st != NMV2_OK) return st;
-    uint32_t zero_flags[3] = { 0u, 0u, 0u };
-    st = nmv2_pm4_emit_pkt4(stream, NMV2_REG_A6XX_RB_A2D_DEST_FLAG_BUFFER_BASE, zero_flags, 3u);
+    uint32_t dst_flags[3] = {
+        dst_ubwc ? (uint32_t)(dst_flag_va & 0xFFFFFFFFu) : 0u,
+        dst_ubwc ? (uint32_t)(dst_flag_va >> 32) : 0u,
+        dst_ubwc ? dst_flag_pitch : 0u
+    };
+    st = nmv2_pm4_emit_pkt4(stream, NMV2_REG_A6XX_RB_A2D_DEST_FLAG_BUFFER_BASE, dst_flags, 3u);
     if (st != NMV2_OK) return st;
 
     st = nmv2_pm4_emit_pkt4(stream, NMV2_REG_A6XX_RB_A2D_CLEAR_COLOR_DW0, clear_dw, 4u);
@@ -2129,6 +2176,23 @@ static nmv2_status_t emit_clear_2d_raw(nmv2_pm4_stream_t *stream,
     st = nmv2_pm4_emit_pkt7(stream, NMV2_CP_BLIT, &blit_op, 1u);
     if (st != NMV2_OK) return st;
 
+    if (in_sysmem_rp && b6_mode >= 8u) {
+        /* Mesa 26.3.3 tu_clear_blit.cc:5391-5398 (tu_clear_sysmem_attachment):
+         * A2D clears write through Color CCU; hand off cleanly to 3D SYSMEM RB
+         * inside the CCU without touching the 3 MiB UCHE or issuing a whole-GPU WFI. */
+        if (finfo->is_depth || surface->format == NMV2_FMT_STENCIL8) {
+            st = emit_event7(stream, NMV2_EV_CCU_CLEAN_COLOR);
+            if (st != NMV2_OK) return st;
+            st = emit_event7(stream, NMV2_EV_CCU_CLEAN_DEPTH);
+            if (st != NMV2_OK) return st;
+            return emit_event7(stream, NMV2_EV_CCU_INVALIDATE_DEPTH);
+        } else {
+            st = emit_event7(stream, NMV2_EV_CCU_CLEAN_COLOR);
+            if (st != NMV2_OK) return st;
+            return emit_event7(stream, NMV2_EV_CCU_INVALIDATE_COLOR);
+        }
+    }
+
     st = emit_event7(stream, NMV2_EV_CCU_RESOLVE_CLEAN);
     if (st != NMV2_OK) return st;
     st = emit_event7(stream, NMV2_EV_CCU_CLEAN_COLOR);
@@ -2142,6 +2206,14 @@ static nmv2_status_t emit_clear_2d_raw(nmv2_pm4_stream_t *stream,
     st = nmv2_pm4_emit_pkt7(stream, NMV2_CP_WAIT_MEM_WRITES, NULL, 0u);
     if (st != NMV2_OK) return st;
     return nmv2_pm4_emit_pkt7(stream, NMV2_CP_WAIT_FOR_IDLE, NULL, 0u);
+}
+
+static nmv2_status_t emit_clear_2d_raw(nmv2_pm4_stream_t *stream,
+                                       const nmv2_surface_desc_t *surface,
+                                       const nmv2_a830_format_info_t *finfo,
+                                       const nmv2_rect_t *rect,
+                                       const uint32_t clear_dw[4]) {
+    return emit_clear_2d_raw_ex(stream, surface, finfo, rect, clear_dw, false);
 }
 
 static bool nmv2_tiled_is_r8g8_2comp(const nmv2_a830_format_info_t *finfo) {
@@ -2514,13 +2586,22 @@ nmv2_status_t nmv2_pm4_emit_blit_2d_surfaces_ex(nmv2_pm4_stream_t *stream,
         return NMV2_ERR_INVALID_ARG;
     }
 
-    uint64_t src_va = surface_iova(src);
-    uint64_t dst_va = surface_iova(dst);
-    enum nmv2_a6xx_tile_mode stile = src->tiled ? NMV2_TILE6_3 : NMV2_TILE6_LINEAR;
-    enum nmv2_a6xx_tile_mode dtile = dst->tiled ? NMV2_TILE6_3 : NMV2_TILE6_LINEAR;
+    uint64_t src_va = surface_pixel_iova(src);
+    uint64_t dst_va = surface_pixel_iova(dst);
+    uint64_t src_flag_va = surface_flag_iova(src);
+    uint64_t dst_flag_va = surface_flag_iova(dst);
+    uint32_t dst_flag_pitch = surface_flag_pitch_reg(dst);
+    const bool src_ubwc = (src->ubwc != 0u);
+    const bool dst_ubwc = (dst->ubwc != 0u);
+    enum nmv2_a6xx_tile_mode stile = (src->tiled || src_ubwc) ? NMV2_TILE6_3 : NMV2_TILE6_LINEAR;
+    enum nmv2_a6xx_tile_mode dtile = (dst->tiled || dst_ubwc) ? NMV2_TILE6_3 : NMV2_TILE6_LINEAR;
 
-    st = emit_ccu_cntl(stream, false);
-    if (st != NMV2_OK) return st;
+    if (!(nmv2_pm4_ws_gmem_mode() >= 8u &&
+          (stream->barrier_state & NMV2_BARRIER_STATE_SYSMEM_CARVEOUT_READY) != 0u &&
+          (stream->barrier_state & NMV2_BARRIER_STATE_CCU_GMEM_REGION) == 0u)) {
+        st = emit_ccu_cntl(stream, false);
+        if (st != NMV2_OK) return st;
+    }
     st = emit_marker(stream, NMV2_RM6_BLIT2DSCALE, false);
     if (st != NMV2_OK) return st;
     st = emit_window_scissor(stream, 0u, 0u, dst->width - 1u, dst->height - 1u);
@@ -2531,12 +2612,13 @@ nmv2_status_t nmv2_pm4_emit_blit_2d_surfaces_ex(nmv2_pm4_stream_t *stream,
     st = nmv2_pm4_emit_reg(stream, NMV2_REG_A6XX_RB_A2D_PIXEL_CNTL, 0u);
     if (st != NMV2_OK) return st;
 
-    /* Mesa fd6_pipe2swap: CCU/A2D always uses WZYX when tiled so TPL1 & RB/A2D agree. */
+    /* Mesa fd6_pipe2swap: CCU/A2D always uses WZYX when tiled/UBWC so TPL1 & RB/A2D agree. */
     enum nmv2_a3xx_color_swap eff_src_swap =
         (stile != NMV2_TILE6_LINEAR) ? NMV2_SWAP_WZYX : sinfo.swap;
     enum nmv2_a3xx_color_swap eff_dst_swap =
         (dtile != NMV2_TILE6_LINEAR) ? NMV2_SWAP_WZYX : dinfo.swap;
     bool copy_fast = (!linear_filter && !sinfo.is_srgb && !dinfo.is_srgb &&
+                      !src_ubwc && !dst_ubwc &&
                       sr.width == dr.width && sr.height == dr.height &&
                       sinfo.fmt == dinfo.fmt && eff_src_swap == eff_dst_swap);
 
@@ -2566,6 +2648,7 @@ nmv2_status_t nmv2_pm4_emit_blit_2d_surfaces_ex(nmv2_pm4_stream_t *stream,
     uint32_t src_info = ((uint32_t)src_hw_fmt & 0xFFu) |
                         (((uint32_t)stile & 0x3u) << 8) |
                         (((uint32_t)eff_src_swap & 0x3u) << 10) |
+                        (src_ubwc ? (1u << 12) : 0u) |
                         (sinfo.is_srgb ? (1u << 13) : 0u) |
                         (linear_filter ? (1u << 16) : 0u) |
                         (1u << 20) | (1u << 22);
@@ -2578,13 +2661,18 @@ nmv2_status_t nmv2_pm4_emit_blit_2d_surfaces_ex(nmv2_pm4_stream_t *stream,
     };
     st = nmv2_pm4_emit_pkt4(stream, NMV2_REG_A7XX_TPL1_A2D_SRC_TEXTURE_INFO, src_regs, 5u);
     if (st != NMV2_OK) return st;
-    uint32_t zero_flags[3] = { 0u, 0u, 0u };
-    st = nmv2_pm4_emit_pkt4(stream, NMV2_REG_A7XX_TPL1_A2D_SRC_TEXTURE_FLAG_BASE, zero_flags, 3u);
+    uint32_t src_flags[3] = {
+        src_ubwc ? (uint32_t)(src_flag_va & 0xFFFFFFFFu) : 0u,
+        src_ubwc ? (uint32_t)(src_flag_va >> 32) : 0u,
+        src_ubwc ? ((src->ubwc_flag_pitch >> 6) & 0xFFu) : 0u
+    };
+    st = nmv2_pm4_emit_pkt4(stream, NMV2_REG_A7XX_TPL1_A2D_SRC_TEXTURE_FLAG_BASE, src_flags, 3u);
     if (st != NMV2_OK) return st;
 
     uint32_t dst_info = ((uint32_t)dinfo.fmt & 0xFFu) |
                         (((uint32_t)dtile & 0x3u) << 8) |
                         (((uint32_t)eff_dst_swap & 0x3u) << 10) |
+                        (dst_ubwc ? (1u << 12) : 0u) |
                         (dinfo.is_srgb ? (1u << 13) : 0u);
     uint32_t dst_regs[4] = {
         dst_info,
@@ -2594,7 +2682,12 @@ nmv2_status_t nmv2_pm4_emit_blit_2d_surfaces_ex(nmv2_pm4_stream_t *stream,
     };
     st = nmv2_pm4_emit_pkt4(stream, NMV2_REG_A6XX_RB_A2D_DEST_BUFFER_INFO, dst_regs, 4u);
     if (st != NMV2_OK) return st;
-    st = nmv2_pm4_emit_pkt4(stream, NMV2_REG_A6XX_RB_A2D_DEST_FLAG_BUFFER_BASE, zero_flags, 3u);
+    uint32_t dst_flags[3] = {
+        dst_ubwc ? (uint32_t)(dst_flag_va & 0xFFFFFFFFu) : 0u,
+        dst_ubwc ? (uint32_t)(dst_flag_va >> 32) : 0u,
+        dst_ubwc ? dst_flag_pitch : 0u
+    };
+    st = nmv2_pm4_emit_pkt4(stream, NMV2_REG_A6XX_RB_A2D_DEST_FLAG_BUFFER_BASE, dst_flags, 3u);
     if (st != NMV2_OK) return st;
 
     uint32_t src_coords[6] = {
@@ -2931,24 +3024,31 @@ static nmv2_status_t emit_rb_resolve_attachment(nmv2_pm4_stream_t *stream,
     if (st != NMV2_OK) return st;
 
     /* Depth/stencil sysmem backing on A830 must use tiled mode TILE6_3 */
-    enum nmv2_a6xx_tile_mode tile = (is_depth || (sys_surf && sys_surf->tiled))
+    const bool sys_ubwc = (!is_depth && sys_surf != NULL && sys_surf->ubwc != 0u);
+    enum nmv2_a6xx_tile_mode tile = (is_depth || (sys_surf && (sys_surf->tiled || sys_ubwc)))
                                         ? NMV2_TILE6_3
                                         : NMV2_TILE6_LINEAR;
     enum nmv2_a3xx_color_swap res_swap = (tile == NMV2_TILE6_3) ? NMV2_SWAP_WZYX : sys_info->swap;
     enum nmv2_a3xx_msaa_samples sys_samples = sys_surf ? map_msaa_samples_u32(sys_surf->sample_count) : NMV2_MSAA_ONE;
-    uint64_t va = sys_surf ? surface_iova(sys_surf) : 0ULL;
+    uint64_t va = sys_surf ? surface_pixel_iova(sys_surf) : 0ULL;
+    uint64_t flag_va = sys_ubwc ? surface_flag_iova(sys_surf) : 0ULL;
+    uint32_t flag_pitch = sys_ubwc ? surface_flag_pitch_reg(sys_surf) : 0u;
     uint32_t pitch = sys_surf ? ((sys_surf->stride_bytes >> 6) & 0xFFFFu) : 0u;
     uint32_t sys_cpp = sys_info->bpp * ((sys_surf && sys_surf->sample_count) ? sys_surf->sample_count : 1u);
     uint32_t arr_pitch = sys_surf ? nmv2_calc_arr_pitch_div64(sys_surf, tile, sys_cpp) : 0u;
 
-    uint32_t sys_regs[5] = {
-        nmv2_a8xx_rb_resolve_system_buffer_info(tile, 0u, sys_samples, res_swap, sys_info->fmt, 0u),
+    /* 0x88D7..0x88DE: INFO, BASE_LO/HI, PITCH, ARRAY_PITCH, FLAG_BASE_LO/HI, FLAG_PITCH */
+    uint32_t sys_regs[8] = {
+        nmv2_a8xx_rb_resolve_system_buffer_info(tile, sys_ubwc ? 1u : 0u, sys_samples, res_swap, sys_info->fmt, 0u),
         (uint32_t)(va & 0xFFFFFFFFu),
         (uint32_t)(va >> 32),
         pitch,
-        arr_pitch
+        arr_pitch,
+        (uint32_t)(flag_va & 0xFFFFFFFFu),
+        (uint32_t)(flag_va >> 32),
+        flag_pitch
     };
-    st = nmv2_pm4_emit_pkt4(stream, NMV2_REG_A6XX_RB_RESOLVE_SYSTEM_BUFFER_INFO, sys_regs, 5u);
+    st = nmv2_pm4_emit_pkt4(stream, NMV2_REG_A6XX_RB_RESOLVE_SYSTEM_BUFFER_INFO, sys_regs, 8u);
     if (st != NMV2_OK) return st;
 
     if (clear_dw && (op_type == NMV2_BLIT_EVENT_CLEAR || op_type == NMV2_BLIT_EVENT_STORE_AND_CLEAR)) {
@@ -3027,7 +3127,8 @@ static nmv2_status_t emit_gmem_store_cp_blit_a830(nmv2_pm4_stream_t *stream,
     st = nmv2_pm4_emit_reg(stream, NMV2_REG_A6XX_RB_A2D_PIXEL_CNTL, 0u);
     if (st != NMV2_OK) return st;
 
-    enum nmv2_a6xx_tile_mode dtile = dst_surf->tiled ? NMV2_TILE6_3 : NMV2_TILE6_LINEAR;
+    const bool dst_ubwc = (dst_surf->ubwc != 0u);
+    enum nmv2_a6xx_tile_mode dtile = (dst_surf->tiled || dst_ubwc) ? NMV2_TILE6_3 : NMV2_TILE6_LINEAR;
     enum nmv2_a3xx_color_swap eff_dst_swap =
         (dtile != NMV2_TILE6_LINEAR) ? NMV2_SWAP_WZYX : dst_info->swap;
     bool is_int_fmt = (dst_info->a2d_out_type == NMV2_OUTPUT_IFMT_2D_UINT ||
@@ -3080,10 +3181,13 @@ static nmv2_status_t emit_gmem_store_cp_blit_a830(nmv2_pm4_stream_t *stream,
     st = nmv2_pm4_emit_pkt4(stream, NMV2_REG_A7XX_TPL1_A2D_SRC_TEXTURE_FLAG_BASE, zero_flags, 3u);
     if (st != NMV2_OK) return st;
 
-    uint64_t dst_va = surface_iova(dst_surf);
+    uint64_t dst_va = surface_pixel_iova(dst_surf);
+    uint64_t dst_flag_va = surface_flag_iova(dst_surf);
+    uint32_t dst_flag_pitch = surface_flag_pitch_reg(dst_surf);
     uint32_t dst_info_val = ((uint32_t)dst_info->fmt & 0xFFu) |
                             (((uint32_t)dtile & 0x3u) << 8) |
                             (((uint32_t)eff_dst_swap & 0x3u) << 10) |
+                            (dst_ubwc ? (1u << 12) : 0u) |
                             (dst_info->is_srgb ? (1u << 13) : 0u);
     uint32_t dst_regs[4] = {
         dst_info_val,
@@ -3093,7 +3197,12 @@ static nmv2_status_t emit_gmem_store_cp_blit_a830(nmv2_pm4_stream_t *stream,
     };
     st = nmv2_pm4_emit_pkt4(stream, NMV2_REG_A6XX_RB_A2D_DEST_BUFFER_INFO, dst_regs, 4u);
     if (st != NMV2_OK) return st;
-    st = nmv2_pm4_emit_pkt4(stream, NMV2_REG_A6XX_RB_A2D_DEST_FLAG_BUFFER_BASE, zero_flags, 3u);
+    uint32_t dst_flags[3] = {
+        dst_ubwc ? (uint32_t)(dst_flag_va & 0xFFFFFFFFu) : 0u,
+        dst_ubwc ? (uint32_t)(dst_flag_va >> 32) : 0u,
+        dst_ubwc ? dst_flag_pitch : 0u
+    };
+    st = nmv2_pm4_emit_pkt4(stream, NMV2_REG_A6XX_RB_A2D_DEST_FLAG_BUFFER_BASE, dst_flags, 3u);
     if (st != NMV2_OK) return st;
 
     uint32_t coords[6] = {
@@ -3774,6 +3883,16 @@ static nmv2_status_t emit_pass_begin_barrier(nmv2_pm4_stream_t *stream, bool use
                     (s & NMV2_BARRIER_STATE_WFI_DONE) != 0u;
     nmv2_status_t st;
 
+    if (!use_gmem && mode >= 8u &&
+        (s & NMV2_BARRIER_STATE_SYSMEM_CARVEOUT_READY) != 0u &&
+        (s & NMV2_BARRIER_STATE_CCU_GMEM_REGION) == 0u) {
+        /* Phase 7 SYSMEM Turbo: already in SYSMEM CCU & VPC carveout.
+         * SYSMEM RB->RB is hardware-coherent in the 3 MiB CCU (0 packets,
+         * 0 CCU wipes, 0 WFIs). Genuine RB->TPL1 hazards are ordered by
+         * explicit NM_CMD_BARRIER / flush_segment! */
+        return NMV2_OK;
+    }
+
     if (ccu_coherent && region_ok && mode >= 8u) {
         return NMV2_OK; /* fully redundant: zero packets (B4 draw_idx==0 skip) */
     }
@@ -3840,8 +3959,11 @@ static nmv2_status_t emit_sysmem_msaa_resolve_blit_a830(nmv2_pm4_stream_t *strea
         !sinfo || !dinfo || rw == 0u || rh == 0u || samples < 2u) {
         return NMV2_ERR_INVALID_ARG;
     }
-    uint64_t src_va = surface_iova(src);
-    uint64_t dst_va = surface_iova(dst);
+    uint64_t src_va = surface_pixel_iova(src);
+    uint64_t dst_va = surface_pixel_iova(dst);
+    uint64_t dst_flag_va = surface_flag_iova(dst);
+    uint32_t dst_flag_pitch = surface_flag_pitch_reg(dst);
+    const bool dst_ubwc = (dst->ubwc != 0u);
     if ((src_va & 0x3FULL) != 0u || (dst_va & 0x3FULL) != 0u) {
         return NMV2_ERR_INVALID_ARG;
     }
@@ -3850,7 +3972,7 @@ static nmv2_status_t emit_sysmem_msaa_resolve_blit_a830(nmv2_pm4_stream_t *strea
         return NMV2_ERR_INVALID_ARG;
     }
     enum nmv2_a6xx_tile_mode stile = src->tiled ? NMV2_TILE6_3 : NMV2_TILE6_LINEAR;
-    enum nmv2_a6xx_tile_mode dtile = dst->tiled ? NMV2_TILE6_3 : NMV2_TILE6_LINEAR;
+    enum nmv2_a6xx_tile_mode dtile = (dst->tiled || dst_ubwc) ? NMV2_TILE6_3 : NMV2_TILE6_LINEAR;
     /* Mesa fd6_pipe2swap: tiled always WZYX; linear preserves the format swap. */
     enum nmv2_a3xx_color_swap src_swap = (stile != NMV2_TILE6_LINEAR) ? NMV2_SWAP_WZYX : sinfo->swap;
     enum nmv2_a3xx_color_swap dst_swap = (dtile != NMV2_TILE6_LINEAR) ? NMV2_SWAP_WZYX : dinfo->swap;
@@ -3915,6 +4037,7 @@ static nmv2_status_t emit_sysmem_msaa_resolve_blit_a830(nmv2_pm4_stream_t *strea
     uint32_t dst_info_val = ((uint32_t)dinfo->fmt & 0xFFu) |
                             (((uint32_t)dtile & 0x3u) << 8) |
                             (((uint32_t)dst_swap & 0x3u) << 10) |
+                            (dst_ubwc ? (1u << 12) : 0u) |
                             (dinfo->is_srgb ? (1u << 13) : 0u);
     uint32_t dst_regs[4] = {
         dst_info_val,
@@ -3924,7 +4047,12 @@ static nmv2_status_t emit_sysmem_msaa_resolve_blit_a830(nmv2_pm4_stream_t *strea
     };
     st = nmv2_pm4_emit_pkt4(stream, NMV2_REG_A6XX_RB_A2D_DEST_BUFFER_INFO, dst_regs, 4u);
     if (st != NMV2_OK) return st;
-    st = nmv2_pm4_emit_pkt4(stream, NMV2_REG_A6XX_RB_A2D_DEST_FLAG_BUFFER_BASE, zero_flags, 3u);
+    uint32_t dst_flags[3] = {
+        dst_ubwc ? (uint32_t)(dst_flag_va & 0xFFFFFFFFu) : 0u,
+        dst_ubwc ? (uint32_t)(dst_flag_va >> 32) : 0u,
+        dst_ubwc ? dst_flag_pitch : 0u
+    };
+    st = nmv2_pm4_emit_pkt4(stream, NMV2_REG_A6XX_RB_A2D_DEST_FLAG_BUFFER_BASE, dst_flags, 3u);
     if (st != NMV2_OK) return st;
 
     uint32_t coords[6] = {
@@ -4226,6 +4354,12 @@ static nmv2_status_t emit_rp_begin_internal(nmv2_pm4_stream_t *stream,
                 return st;
             }
         }
+        /* Ensure SYSMEM CCU & VPC carveout is established ONCE before the first A2D clear
+         * so mode>=8 skips redundant per-pass begin barriers AND per-clear WFI/UCHE wipes. */
+        if (nmv2_pm4_ws_gmem_mode() >= 8u) {
+            st = emit_pass_begin_barrier(stream, false);
+            if (st != NMV2_OK) return st;
+        }
         /* Perform A2D sysmem clears prior to entering RM6_DIRECT_RENDER (skipped for the
          * attachments the GMEM pre-clear already covered). */
         for (uint32_t i = 0; i < desc->color_count; i++) {
@@ -4235,8 +4369,10 @@ static nmv2_status_t emit_rp_begin_internal(nmv2_pm4_stream_t *stream,
             nmv2_rect_t area = { 0u, 0u, desc->render_width, desc->render_height };
             if (area.width > desc->color[i].surface.width) area.width = desc->color[i].surface.width;
             if (area.height > desc->color[i].surface.height) area.height = desc->color[i].surface.height;
+            uint32_t cclear_dw[4] = { 0u, 0u, 0u, 0u };
+            pack_r2d_clear_color(&rt_info[i], desc->color[i].clear_color, cclear_dw);
             if (smp > 1u) {
-                if (desc->color[i].surface.tiled) return NMV2_ERR_UNSUPPORTED;
+                if (desc->color[i].surface.tiled || desc->color[i].surface.ubwc) return NMV2_ERR_UNSUPPORTED;
                 uint32_t cw = (desc->render_width < desc->color[i].surface.width)
                                   ? desc->render_width : desc->color[i].surface.width;
                 if ((uint64_t)cw * smp > 16384u) return NMV2_ERR_UNSUPPORTED;
@@ -4246,10 +4382,10 @@ static nmv2_status_t emit_rp_begin_internal(nmv2_pm4_stream_t *stream,
                 nmv2_surface_desc_t ms_view = desc->color[i].surface;
                 ms_view.width = cw * smp;
                 nmv2_rect_t wide = { 0u, 0u, cw * smp, area.height };
-                st = nmv2_pm4_emit_clear_2d(stream, &ms_view, &wide, desc->color[i].clear_color);
+                st = emit_clear_2d_raw_ex(stream, &ms_view, &rt_info[i], &wide, cclear_dw, true);
             } else {
-                st = nmv2_pm4_emit_clear_2d(stream, &desc->color[i].surface, &area,
-                                            desc->color[i].clear_color);
+                st = emit_clear_2d_raw_ex(stream, &desc->color[i].surface, &rt_info[i],
+                                          &area, cclear_dw, true);
             }
             if (st != NMV2_OK) return st;
         }
@@ -4260,7 +4396,7 @@ static nmv2_status_t emit_rp_begin_internal(nmv2_pm4_stream_t *stream,
             if (area.width > desc->depth_surface.width) area.width = desc->depth_surface.width;
             if (area.height > desc->depth_surface.height) area.height = desc->depth_surface.height;
             uint32_t dclear[4] = { pack_depth_clear_for_fmt(desc->depth_surface.format, (float)desc->clear_depth), 0u, 0u, 0u };
-            st = emit_clear_2d_raw(stream, &desc->depth_surface, &dinfo, &area, dclear);
+            st = emit_clear_2d_raw_ex(stream, &desc->depth_surface, &dinfo, &area, dclear, true);
             if (st != NMV2_OK) return st;
         }
         if (stencil_has_backing && desc->stencil_load_action == NMV2_LOAD_CLEAR && !gmem_precleared) {
@@ -4270,7 +4406,7 @@ static nmv2_status_t emit_rp_begin_internal(nmv2_pm4_stream_t *stream,
             if (area.width > desc->stencil_surface.width) area.width = desc->stencil_surface.width;
             if (area.height > desc->stencil_surface.height) area.height = desc->stencil_surface.height;
             uint32_t sclear[4] = { desc->clear_stencil & 0xFFu, 0u, 0u, 0u };
-            st = emit_clear_2d_raw(stream, &desc->stencil_surface, &sinfo, &area, sclear);
+            st = emit_clear_2d_raw_ex(stream, &desc->stencil_surface, &sinfo, &area, sclear, true);
             if (st != NMV2_OK) return st;
         }
     }
@@ -4389,14 +4525,17 @@ static nmv2_status_t emit_rp_begin_internal(nmv2_pm4_stream_t *stream,
     uint32_t live_mrt_mask = 0u;
     uint32_t b6_mrt_mode = nmv2_pm4_ws_gmem_mode();
     uint32_t b6_old_zero_mask = stream->mrt_zero_mask;
+    uint32_t color_flag_regs[24];
+    memset(color_flag_regs, 0, sizeof(color_flag_regs));
     for (uint32_t i = 0; i < NMV2_MAX_COLOR_RTS; i++) {
         if (i < desc->color_count && !rp_color_slot_is_empty(desc, i)) {
             live_mrt_mask |= (1u << i);
             const nmv2_surface_desc_t *surf = &desc->color[i].surface;
-            uint64_t va = rt_has_backing[i] ? surface_iova(surf) : 0ULL;
-            enum nmv2_a6xx_tile_mode tile = (rt_has_backing[i] && surf->tiled) ? NMV2_TILE6_3 : NMV2_TILE6_LINEAR;
+            const bool rt_ubwc = (rt_has_backing[i] && surf->ubwc != 0u);
+            uint64_t va = rt_has_backing[i] ? surface_pixel_iova(surf) : 0ULL;
+            enum nmv2_a6xx_tile_mode tile = (rt_has_backing[i] && (surf->tiled || rt_ubwc)) ? NMV2_TILE6_3 : NMV2_TILE6_LINEAR;
             enum nmv2_a3xx_color_swap mrt_swap = (tile == NMV2_TILE6_3) ? NMV2_SWAP_WZYX : rt_info[i].swap;
-            uint32_t buf_info = nmv2_a8xx_rb_mrt_buf_info(rt_info[i].fmt, tile, mrt_swap);
+            uint32_t buf_info = nmv2_a8xx_rb_mrt_buf_info_ubwc(rt_info[i].fmt, tile, mrt_swap, rt_ubwc ? 1u : 0u);
             uint32_t pitch = rt_has_backing[i] ? ((surf->stride_bytes >> 6) & 0xFFFFu) : 0u;
             uint32_t rt_cpp = rt_info[i].bpp * (surf->sample_count ? surf->sample_count : eff_samples);
             uint32_t arr_pitch = rt_has_backing[i] ? nmv2_calc_arr_pitch_div64(surf, tile, rt_cpp) : 0u;
@@ -4410,6 +4549,12 @@ static nmv2_status_t emit_rp_begin_internal(nmv2_pm4_stream_t *stream,
             };
             st = nmv2_pm4_emit_pkt4(stream, NMV2_REG_A6XX_RB_MRT_BUF_INFO(i), mrt_regs, 6u);
             if (st != NMV2_OK) return st;
+            if (rt_ubwc) {
+                uint64_t fva = surface_flag_iova(surf);
+                color_flag_regs[i * 3u + 0u] = (uint32_t)(fva & 0xFFFFFFFFu);
+                color_flag_regs[i * 3u + 1u] = (uint32_t)(fva >> 32);
+                color_flag_regs[i * 3u + 2u] = surface_flag_pitch_reg(surf);
+            }
             st = nmv2_pm4_emit_reg(stream, NMV2_REG_A6XX_SP_PS_MRT_REG(i),
                                    nmv2_a8xx_sp_ps_mrt_reg(rt_info[i].fmt, 0u, 0u));
             if (st != NMV2_OK) return st;
@@ -4525,14 +4670,13 @@ static nmv2_status_t emit_rp_begin_internal(nmv2_pm4_stream_t *stream,
         if (st != NMV2_OK) return st;
     }
 
-    /* Zero UBWC flag buffer base/pitch registers so stale addresses from other contexts never fault */
+    /* Program UBWC 5.0 color flag buffer base/pitch registers (0 for non-UBWC slots so stale
+     * addresses from other contexts never fault). Depth/stencil remain uncompressed TILE6_3. */
     uint32_t depth_flag_zeros[3] = { 0u, 0u, 0u };
     st = nmv2_pm4_emit_pkt4(stream, NMV2_REG_A6XX_RB_DEPTH_FLAG_BUFFER_BASE, depth_flag_zeros, 3u);
     if (st != NMV2_OK) return st;
 
-    uint32_t color_flag_zeros[24];
-    memset(color_flag_zeros, 0, sizeof(color_flag_zeros));
-    st = nmv2_pm4_emit_pkt4(stream, NMV2_REG_A6XX_RB_COLOR_FLAG_BUFFER(0), color_flag_zeros, 24u);
+    st = nmv2_pm4_emit_pkt4(stream, NMV2_REG_A6XX_RB_COLOR_FLAG_BUFFER(0), color_flag_regs, 24u);
     if (st != NMV2_OK) return st;
 
     /* Stage C-C3 2b (AGX-RULING-StageC-C3-2b Q4): fb-fetch bindless set-4 base +
@@ -4938,18 +5082,35 @@ gmem_pass_sysmem_teardown:
         const bool defer_end = ((desc->rp_flags & NMV2_RP_FLAG_DEFER_SYSMEM_END_FLUSH) != 0u);
         st = nmv2_pm4_emit_pkt7(stream, NMV2_CP_SKIP_IB2_ENABLE_GLOBAL, &zero, 1u);
         if (st != NMV2_OK) return st;
-        st = emit_event7(stream, NMV2_EV_CCU_CLEAN_COLOR);
-        if (st != NMV2_OK) return st;
-        if (!defer_end) b6_on_ccu_clean(stream);
-        if (depth_present || stencil_present) {
-            st = emit_event7(stream, NMV2_EV_CCU_CLEAN_DEPTH);
+        bool has_msaa_res = false;
+        const uint32_t eff_s = desc->sample_count ? desc->sample_count : 1u;
+        for (uint32_t i = 0u; i < desc->color_count; i++) {
+            nmv2_store_action_t sa = desc->color[i].store_action;
+            if ((sa == NMV2_STORE_MULTISAMPLE_RESOLVE || sa == NMV2_STORE_STORE_AND_RESOLVE) &&
+                desc->color[i].surface.bo != NULL && desc->color_resolve[i].bo != NULL) {
+                uint32_t smp = desc->color[i].surface.sample_count ? desc->color[i].surface.sample_count : eff_s;
+                if (smp > 1u || eff_s > 1u) { has_msaa_res = true; break; }
+            }
+        }
+        /* Phase 7 SYSMEM Turbo (mode>=8 && defer_end && !has_msaa_res): keep written
+         * SYSMEM RT tiles hot in the 3 MiB CCU across consecutive SYSMEM passes; explicit
+         * RB->TPL1 barriers and segment-end clean flush CCU only when a reader or DPU needs it. */
+        if (!defer_end || b6_mode < 8u || has_msaa_res) {
+            st = emit_event7(stream, NMV2_EV_CCU_CLEAN_COLOR);
             if (st != NMV2_OK) return st;
             if (!defer_end) b6_on_ccu_clean(stream);
+            if (depth_present || stencil_present) {
+                st = emit_event7(stream, NMV2_EV_CCU_CLEAN_DEPTH);
+                if (st != NMV2_OK) return st;
+                if (!defer_end) b6_on_ccu_clean(stream);
+            }
         }
         /* MAPS-B2: write the MSAA sources into their 1x color_resolve[i] targets (the
          * CAMetalLayer IOSurfaces) before the SYSMEM pass ends. */
-        st = emit_sysmem_msaa_resolves_a830(stream, desc);
-        if (st != NMV2_OK) return st;
+        if (has_msaa_res) {
+            st = emit_sysmem_msaa_resolves_a830(stream, desc);
+            if (st != NMV2_OK) return st;
+        }
         if (defer_end) {
             return NMV2_OK;
         }

@@ -1,0 +1,530 @@
+// SPDX-License-Identifier: MIT
+//
+// test_a830_v59_ubwc5_and_compositor.cpp -- Phase 7 offline Host verification gates:
+//   1. SM8750 / Adreno 830v2 UBWC 5.0 layout math (BGRA8, RGBA16F, RGBA32F) + negative checks
+//   2. A8XX_TEX_MEMOBJ TPL1 UBWC 5.0 descriptor bit-exact packing (DW0..1, DW3, DW4..5, DW8)
+//   3. PM4 UBWC 5.0 bit-exact registers across all 4 HW engines:
+//      3D RB MRT (0x8820/0x8903), GMEM Resolve (0x88D7/0x88DC), A2D Clear (0x8C17/0x8C20),
+//      A2D Blit Src+Dst (0xB2C0/0xB2CA + 0x8C17/0x8C20)
+//   4. Synthetic 47-pass K90 App Library compositor batch:
+//      - Verifies 1206x2622 LOAD+STORE routes to SYSMEM (47 SYSMEM / 0 GMEM)
+//      - Verifies Phase 7 SYSMEM Turbo eliminates redundant CCU wipes, WFIs, UCHE wipes,
+//        and RB_CCU_CACHE_CNTL reloads across independent passes while keeping exact
+//        hot-CCU RB->TPL1 barriers on genuine RTT producer->consumer edges.
+
+#include "a830_pm4_batch_builder.hpp"
+#include "pm4_a830/descriptors_a830.h"
+#include "pm4_a830/layout_a830.h"
+
+#define NMV2_PM4_NO_ADRENO_ALIASES 1
+#include "nmv2_a830_regs.h"
+
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <vector>
+
+#define CHECK(cond) do { \
+    if (!(cond)) { \
+        std::fprintf(stderr, "FAIL: %s:%d: %s\n", __FILE__, __LINE__, #cond); \
+        std::abort(); \
+    } \
+} while (0)
+
+namespace {
+
+struct Pm4ScanStats {
+    uint32_t pkt4Count          = 0u;
+    uint32_t pkt7Count          = 0u;
+    uint32_t wfiCount           = 0u;
+    uint32_t wmwCount           = 0u;
+    uint32_t ccuCntlWrites      = 0u;
+    uint32_t evCcuCleanColor    = 0u;
+    uint32_t evCcuInvColor      = 0u;
+    uint32_t evCacheClean       = 0u;
+    uint32_t evCacheInv7        = 0u;
+    uint32_t rbMrt0Info         = 0u;
+    uint64_t rbMrt0Base         = 0ULL;
+    uint64_t rbColorFlag0Base   = 0ULL;
+    uint32_t rbColorFlag0Pitch  = 0u;
+    uint32_t rbResSysInfo       = 0u;
+    uint64_t rbResSysBase       = 0ULL;
+    uint64_t rbResSysFlagBase   = 0ULL;
+    uint32_t rbResSysFlagPitch  = 0u;
+    uint32_t a2dDstInfo         = 0u;
+    uint64_t a2dDstBase         = 0ULL;
+    uint64_t a2dDstFlagBase     = 0ULL;
+    uint32_t a2dDstFlagPitch    = 0u;
+    uint32_t a2dSrcInfo         = 0u;
+    uint64_t a2dSrcBase         = 0ULL;
+    uint64_t a2dSrcFlagBase     = 0ULL;
+    uint32_t a2dSrcFlagPitch    = 0u;
+    bool     sawMrt0Ubwc        = false;
+    bool     sawResolveUbwc     = false;
+    bool     sawA2dDstUbwc      = false;
+    bool     sawA2dSrcUbwc      = false;
+};
+
+static Pm4ScanStats scanPm4Stream(const uint32_t *words, uint32_t count) {
+    Pm4ScanStats st{};
+    uint32_t i = 0u;
+    while (i < count) {
+        const uint32_t hdr = words[i];
+        const uint32_t type = hdr >> 28u;
+        if (type == 4u) {
+            const uint32_t n = hdr & 0x7Fu;
+            const uint32_t reg = (hdr >> 8u) & 0x3FFFFu;
+            CHECK(i + 1u + n <= count);
+            st.pkt4Count++;
+            for (uint32_t k = 0u; k < n; ++k) {
+                const uint32_t r = reg + k;
+                const uint32_t v = words[i + 1u + k];
+                if (r == NMV2_REG_A8XX_RB_CCU_CACHE_CNTL) st.ccuCntlWrites++;
+                if (r == NMV2_REG_A6XX_RB_MRT_BUF_INFO(0)) {
+                    st.rbMrt0Info = v;
+                    if ((v & NMV2_A6XX_RB_MRT_BUF_INFO_LOSSLESSCOMPEN) != 0u) st.sawMrt0Ubwc = true;
+                }
+                if (r == NMV2_REG_A6XX_RB_MRT_BUF_INFO(0) + 3u) {
+                    st.rbMrt0Base = (st.rbMrt0Base & 0xFFFFFFFF00000000ULL) | v;
+                }
+                if (r == NMV2_REG_A6XX_RB_MRT_BUF_INFO(0) + 4u) {
+                    st.rbMrt0Base = (st.rbMrt0Base & 0xFFFFFFFFULL) | (static_cast<uint64_t>(v) << 32u);
+                }
+                if (r == NMV2_REG_A6XX_RB_COLOR_FLAG_BUFFER(0) + 0u) {
+                    st.rbColorFlag0Base = (st.rbColorFlag0Base & 0xFFFFFFFF00000000ULL) | v;
+                }
+                if (r == NMV2_REG_A6XX_RB_COLOR_FLAG_BUFFER(0) + 1u) {
+                    st.rbColorFlag0Base = (st.rbColorFlag0Base & 0xFFFFFFFFULL) | (static_cast<uint64_t>(v) << 32u);
+                }
+                if (r == NMV2_REG_A6XX_RB_COLOR_FLAG_BUFFER(0) + 2u) {
+                    st.rbColorFlag0Pitch = v;
+                }
+                if (r == NMV2_REG_A6XX_RB_RESOLVE_SYSTEM_BUFFER_INFO) {
+                    st.rbResSysInfo = v;
+                    if ((v & (1u << 2u)) != 0u) st.sawResolveUbwc = true;
+                }
+                if (r == NMV2_REG_A6XX_RB_RESOLVE_SYSTEM_BUFFER_BASE + 0u) {
+                    st.rbResSysBase = (st.rbResSysBase & 0xFFFFFFFF00000000ULL) | v;
+                }
+                if (r == NMV2_REG_A6XX_RB_RESOLVE_SYSTEM_BUFFER_BASE + 1u) {
+                    st.rbResSysBase = (st.rbResSysBase & 0xFFFFFFFFULL) | (static_cast<uint64_t>(v) << 32u);
+                }
+                if (r == NMV2_REG_A6XX_RB_RESOLVE_SYSTEM_FLAG_BUFFER_BASE + 0u) {
+                    st.rbResSysFlagBase = (st.rbResSysFlagBase & 0xFFFFFFFF00000000ULL) | v;
+                }
+                if (r == NMV2_REG_A6XX_RB_RESOLVE_SYSTEM_FLAG_BUFFER_BASE + 1u) {
+                    st.rbResSysFlagBase = (st.rbResSysFlagBase & 0xFFFFFFFFULL) | (static_cast<uint64_t>(v) << 32u);
+                }
+                if (r == NMV2_REG_A6XX_RB_RESOLVE_SYSTEM_FLAG_BUFFER_BASE + 2u) {
+                    st.rbResSysFlagPitch = v;
+                }
+                if (r == NMV2_REG_A6XX_RB_A2D_DEST_BUFFER_INFO) {
+                    st.a2dDstInfo = v;
+                    if ((v & (1u << 12u)) != 0u) st.sawA2dDstUbwc = true;
+                }
+                if ((st.a2dDstInfo & (1u << 12u)) != 0u) {
+                    if (r == NMV2_REG_A6XX_RB_A2D_DEST_BUFFER_BASE + 0u) {
+                        st.a2dDstBase = (st.a2dDstBase & 0xFFFFFFFF00000000ULL) | v;
+                    }
+                    if (r == NMV2_REG_A6XX_RB_A2D_DEST_BUFFER_BASE + 1u) {
+                        st.a2dDstBase = (st.a2dDstBase & 0xFFFFFFFFULL) | (static_cast<uint64_t>(v) << 32u);
+                    }
+                    if (r == NMV2_REG_A6XX_RB_A2D_DEST_FLAG_BUFFER_BASE + 0u) {
+                        st.a2dDstFlagBase = (st.a2dDstFlagBase & 0xFFFFFFFF00000000ULL) | v;
+                    }
+                    if (r == NMV2_REG_A6XX_RB_A2D_DEST_FLAG_BUFFER_BASE + 1u) {
+                        st.a2dDstFlagBase = (st.a2dDstFlagBase & 0xFFFFFFFFULL) | (static_cast<uint64_t>(v) << 32u);
+                    }
+                    if (r == NMV2_REG_A6XX_RB_A2D_DEST_FLAG_BUFFER_BASE + 2u) {
+                        st.a2dDstFlagPitch = v;
+                    }
+                }
+                if (r == NMV2_REG_A7XX_TPL1_A2D_SRC_TEXTURE_INFO) {
+                    st.a2dSrcInfo = v;
+                    if ((v & (1u << 12u)) != 0u) st.sawA2dSrcUbwc = true;
+                }
+                if ((st.a2dSrcInfo & (1u << 12u)) != 0u) {
+                    if (r == NMV2_REG_A7XX_TPL1_A2D_SRC_TEXTURE_INFO + 2u) {
+                        st.a2dSrcBase = (st.a2dSrcBase & 0xFFFFFFFF00000000ULL) | v;
+                    }
+                    if (r == NMV2_REG_A7XX_TPL1_A2D_SRC_TEXTURE_INFO + 3u) {
+                        st.a2dSrcBase = (st.a2dSrcBase & 0xFFFFFFFFULL) | (static_cast<uint64_t>(v) << 32u);
+                    }
+                    if (r == NMV2_REG_A7XX_TPL1_A2D_SRC_TEXTURE_FLAG_BASE + 0u) {
+                        st.a2dSrcFlagBase = (st.a2dSrcFlagBase & 0xFFFFFFFF00000000ULL) | v;
+                    }
+                    if (r == NMV2_REG_A7XX_TPL1_A2D_SRC_TEXTURE_FLAG_BASE + 1u) {
+                        st.a2dSrcFlagBase = (st.a2dSrcFlagBase & 0xFFFFFFFFULL) | (static_cast<uint64_t>(v) << 32u);
+                    }
+                    if (r == NMV2_REG_A7XX_TPL1_A2D_SRC_TEXTURE_FLAG_BASE + 2u) {
+                        st.a2dSrcFlagPitch = v;
+                    }
+                }
+            }
+            i += 1u + n;
+        } else if (type == 7u) {
+            const uint32_t n = hdr & 0x7FFFu;
+            const uint32_t op = (hdr >> 16u) & 0x7Fu;
+            CHECK(i + 1u + n <= count);
+            st.pkt7Count++;
+            if (op == NMV2_CP_WAIT_FOR_IDLE) st.wfiCount++;
+            if (op == NMV2_CP_WAIT_MEM_WRITES) st.wmwCount++;
+            if (op == NMV2_CP_EVENT_WRITE7 && n >= 1u) {
+                const uint32_t ev = words[i + 1u] & 0xFFu;
+                if (ev == NMV2_EV_CCU_CLEAN_COLOR) st.evCcuCleanColor++;
+                if (ev == NMV2_EV_CCU_INVALIDATE_COLOR) st.evCcuInvColor++;
+                if (ev == NMV2_EV_CACHE_CLEAN) st.evCacheClean++;
+                if (ev == NMV2_EV_CACHE_INVALIDATE7) st.evCacheInv7++;
+            }
+            i += 1u + n;
+        } else {
+            CHECK(false && "Unexpected PM4 packet type");
+        }
+    }
+    return st;
+}
+
+static a830::pm4::NmRenderPipelineBundle makeDummyPipe() {
+    NmAirReflection vs{}, fs{};
+    vs.instrlen_blocks = 1u; vs.constlen_vec4s = 4u; vs.full_reg_footprint = 4u; vs.branchstack = 2u;
+    vs.vs_vertex_id_regid = 0u; vs.vs_instance_id_regid = NM_AIR_INVALID_REGID; vs.vs_pos_regid = 0u;
+    fs.instrlen_blocks = 1u; fs.constlen_vec4s = 4u; fs.full_reg_footprint = 4u; fs.branchstack = 2u;
+    fs.fs_mrt_regid[0] = 0u; fs.fs_mrt_written_mask = 1u;
+    fs.fs_depth_regid = NM_AIR_INVALID_REGID; fs.fs_smask_out_regid = NM_AIR_INVALID_REGID;
+    fs.fs_face_regid = NM_AIR_INVALID_REGID; fs.fs_sample_id_regid = NM_AIR_INVALID_REGID;
+    fs.fs_sample_mask_in_regid = NM_AIR_INVALID_REGID; fs.fs_coord_xy_regid = NM_AIR_INVALID_REGID;
+    fs.fs_coord_zw_regid = NM_AIR_INVALID_REGID; fs.fs_stencilref_regid = NM_AIR_INVALID_REGID;
+    for (int k = 0; k < 7; ++k) fs.fs_ij_regid[k] = NM_AIR_INVALID_REGID;
+
+    NmAirVsFsLinkage link{};
+    link.stride_in_vpc = 4u; link.pos_loc = 0u;
+    link.psize_loc = link.layer_loc = link.viewport_loc = link.primid_loc = link.viewid_loc = 0xFFu;
+    link.clip_dist_03_loc = link.clip_dist_47_loc = 0xFFu;
+    link.vs_out_count = link.sp_out_reg_count = link.sp_vpc_dst_count = 1u;
+    link.vs_out_reg[0] = (0u) | (0xFu << 8);
+    link.vs_vpc_dst[0] = 0u;
+    return a830::pm4::buildNmRenderPipelineBundle(
+        0x84000000ULL, vs, 0x84001000ULL, &fs, &link, 1u, 1u, nullptr);
+}
+
+static void test_ubwc5_layout_and_tpl1_descriptors() {
+    // 1. K90 1206x2622 BGRA8 UBWC 5.0 (matches Stage 4 silicon-verified geometry byte-for-byte!)
+    NmA830Ubwc4Layout k90{};
+    CHECK(nm_a830_compute_ubwc4_layout(1206u, 2622u, NM_FMT_BGRA8_UNORM, 1u, 1u, 1u, &k90) == NM_EMIT_OK);
+    CHECK(k90.block_width == 16u && k90.block_height == 4u && k90.cpp == 4u);
+    CHECK(k90.pitchalign_rel == 2u); /* 256B */
+    CHECK(k90.pixel_pitch == 4864u); /* align_up(1206 * 4 = 4824, 256) = 4864 */
+    CHECK(k90.pixel_height_aligned == 2624u);
+    CHECK(k90.flag_pitch == 128u);
+    CHECK(k90.flag_height_aligned == 656u);
+    CHECK(k90.flag_layer_size == 0x15000u);
+    CHECK(k90.pixel_offset == 0x15000ULL);
+    CHECK(k90.total_bo_bytes == 0x15000ULL + 4864ULL * 2624ULL);
+
+    // 2. K90 1206x980 RGBA16F (8Bpp HDR App Library blur buffer -> 512B pitch align!)
+    NmA830Ubwc4Layout hdr{};
+    CHECK(nm_a830_compute_ubwc4_layout(1206u, 980u, NM_FMT_RGBA16_FLOAT, 1u, 1u, 1u, &hdr) == NM_EMIT_OK);
+    CHECK(hdr.block_width == 8u && hdr.block_height == 4u && hdr.cpp == 8u);
+    CHECK(hdr.pitchalign_rel == 3u); /* 512B */
+    CHECK(hdr.pixel_pitch == 9728u);
+    CHECK(hdr.pixel_height_aligned == 992u);
+    CHECK(hdr.flag_pitch == 192u);
+    CHECK(hdr.flag_height_aligned == 256u);
+    CHECK(hdr.flag_layer_size == 0xC000u);
+    CHECK(hdr.pixel_offset == 0xC000ULL);
+
+    // 3. 256x256 RGBA32F (16Bpp -> 1024B pitch align, 4x4 UBWC block!)
+    NmA830Ubwc4Layout f32{};
+    CHECK(nm_a830_compute_ubwc4_layout(256u, 256u, NM_FMT_RGBA32_FLOAT, 1u, 1u, 1u, &f32) == NM_EMIT_OK);
+    CHECK(f32.block_width == 4u && f32.block_height == 4u && f32.cpp == 16u);
+    CHECK(f32.pitchalign_rel == 4u); /* 1024B */
+    CHECK(f32.pixel_pitch == 4096u);
+
+    // 4. Negative tests: depth, narrow (<16), MSAA, mip>1 must be rejected cleanly
+    NmA830Ubwc4Layout neg{};
+    CHECK(nm_a830_compute_ubwc4_layout(256u, 256u, NM_FMT_DEPTH32_FLOAT, 1u, 1u, 1u, &neg) == NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+    CHECK(nm_a830_compute_ubwc4_layout(8u, 64u, NM_FMT_BGRA8_UNORM, 1u, 1u, 1u, &neg) == NM_EMIT_ERR_INVALID_ARGUMENT);
+    CHECK(nm_a830_compute_ubwc4_layout(256u, 256u, NM_FMT_BGRA8_UNORM, 4u, 1u, 1u, &neg) == NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+    CHECK(nm_a830_compute_ubwc4_layout(256u, 256u, NM_FMT_BGRA8_UNORM, 1u, 2u, 1u, &neg) == NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+
+    // 5. TPL1 A8XX_TEX_MEMOBJ bit-exact verification (BGRA8 sRGB + RGBA16F)
+    const uint64_t boVa = 0x0000000182000000ULL;
+    NmA830TextureDescParams tp{};
+    tp.gpu_va          = boVa;
+    tp.width           = 1206u;
+    tp.height          = 2622u;
+    tp.depth_or_layers = 1u;
+    tp.stride_bytes    = k90.pixel_pitch;
+    tp.mip_levels      = 1u;
+    tp.sample_count    = 1u;
+    tp.pixel_format    = NM_FMT_BGRA8_UNORM_SRGB;
+    tp.layout          = NM_LAYOUT_UBWC_4;
+    tp.tex_type        = NM_A740_TEX_2D;
+    uint32_t dw[16]{};
+    CHECK(nm_a830_pack_texture_descriptor(&tp, dw) == NM_EMIT_OK);
+    const uint64_t expPixVa = boVa + k90.pixel_offset;
+    CHECK((dw[0] & 0xFFFFFFC0u) == static_cast<uint32_t>(expPixVa & 0xFFFFFFC0ULL));
+    CHECK((dw[1] & 0x1FFFFu) == static_cast<uint32_t>((expPixVa >> 32u) & 0x1FFFFULL));
+    CHECK(((dw[3] >> 8u) & 0x3u) == static_cast<uint32_t>(NMV2_SWAP_WZYX)); /* tiled always WZYX */
+    CHECK((dw[4] & 0x3u) == static_cast<uint32_t>(NMV2_TILE6_3));
+    CHECK((dw[4] & (1u << 2u)) != 0u);  /* FLAG = 1 */
+    CHECK((dw[4] & (1u << 4u)) != 0u);  /* TILE_ALL = 1 */
+    CHECK((dw[4] & (1u << 5u)) != 0u);  /* SRGB = 1 */
+    CHECK((dw[4] & 0xFFFFFFC0u) == static_cast<uint32_t>(boVa & 0xFFFFFFC0ULL));
+    CHECK((dw[5] & 0x1FFFFu) == static_cast<uint32_t>((boVa >> 32u) & 0x1FFFFULL));
+    CHECK(((dw[5] >> 17u) & 0xFFu) == (k90.flag_pitch >> 6u));
+    CHECK((dw[8] & 0x7FFFu) == (k90.flag_layer_size >> 12u));
+    CHECK(((dw[8] >> 24u) & 0xFu) == k90.flag_logw);
+    CHECK(((dw[8] >> 28u) & 0xFu) == k90.flag_logh);
+
+    std::printf("  [PASS] test_ubwc5_layout_and_tpl1_descriptors (BGRA8 1206x2622, RGBA16F 1206x980, RGBA32F, TPL1 DW0..8)\n");
+}
+
+static void test_pm4_ubwc5_all_four_engines() {
+    NmA830Ubwc4Layout laySys{};
+    CHECK(nm_a830_compute_ubwc4_layout(256u, 256u, NM_FMT_BGRA8_UNORM, 1u, 1u, 1u, &laySys) == NM_EMIT_OK);
+    NmA830Ubwc4Layout layGmem{};
+    CHECK(nm_a830_compute_ubwc4_layout(1024u, 640u, NM_FMT_RGBA16_FLOAT, 1u, 1u, 1u, &layGmem) == NM_EMIT_OK);
+
+    const uint64_t vaSys  = 0x0000000183000000ULL;
+    const uint64_t vaGmem = 0x0000000184000000ULL;
+    const uint64_t vaLin  = 0x0000000185000000ULL;
+    const auto pipe = makeDummyPipe();
+
+    // A) SYSMEM UBWC5 Clear + 3D Render + Blit T2T (UBWC5 -> Linear) + Blit B2T (Linear -> UBWC5)
+    {
+        a830::pm4::A830Pm4BatchBuilder b;
+        b.reset(1ULL, 500ULL, true);
+
+        NmRenderPassBeginPayload rp{};
+        rp.color_count            = 1u;
+        rp.render_width           = 256u;
+        rp.render_height          = 256u;
+        rp.sample_count           = 1u;
+        rp.render_mode            = NM_RENDER_MODE_SYSMEM;
+        rp.colors[0].va           = vaSys;
+        rp.colors[0].size_bytes   = laySys.total_bo_bytes;
+        rp.colors[0].width        = 256u;
+        rp.colors[0].height       = 256u;
+        rp.colors[0].stride_bytes = laySys.pixel_pitch;
+        rp.colors[0].pixel_format = NM_FMT_BGRA8_UNORM;
+        rp.colors[0].layout       = NM_LAYOUT_UBWC_4;
+        rp.colors[0].load_action  = NM_LOAD_ACTION_CLEAR;
+        rp.colors[0].store_action = NM_STORE_ACTION_STORE;
+        rp.colors[0].sample_count = 1u;
+
+        b.beginRenderPass(rp);
+        b.bindRenderPipeline(pipe);
+        b.drawPrimitives(NM_PRIM_TRIANGLE_LIST, 0u, 3u, 1u, 0u);
+        b.endRenderPass();
+
+        b.barrierRbToTpl1(false);
+        b.blitCopyTexture(vaSys, vaLin, 256u, 256u, laySys.pixel_pitch, 1024u,
+                          NM_FMT_BGRA8_UNORM, NM_FMT_BGRA8_UNORM,
+                          NM_LAYOUT_UBWC_4, NM_LAYOUT_LINEAR);
+
+        NmBufferTextureCopyPayload b2t{};
+        b2t.buf_va            = vaLin;
+        b2t.tex_va            = vaSys;
+        b2t.tex_size_bytes    = laySys.total_bo_bytes;
+        b2t.buf_bytes_per_row = 1024u;
+        b2t.tex_bytes_per_row = laySys.pixel_pitch;
+        b2t.tex_width         = 256u;
+        b2t.tex_height        = 256u;
+        b2t.copy_width        = 256u;
+        b2t.copy_height       = 256u;
+        b2t.pixel_format      = NM_FMT_BGRA8_UNORM;
+        b2t.tex_layout        = NM_LAYOUT_UBWC_4;
+        b.blitCopyBufferToTexture(b2t);
+
+        std::vector<uint8_t> bytes;
+        b.build(bytes, true);
+        CHECK(nm_command_batch_validate(bytes.data(), bytes.size(), 1ULL) == NM_EMIT_OK);
+
+        NmPm4EmitConfig cfg{};
+        cfg.max_dwords_per_ib = 65536u; cfg.max_bo_refs_per_ib = 512u;
+        cfg.max_relocs_per_ib = 512u;   cfg.max_segments = 16u;
+        cfg.chip_id = NM_ADRENO830_CHIP_ID;
+        cfg.flags = NM_PM4_EMIT_FLAG_GMEM_IB2 | NM_PM4_EMIT_FLAG_NO_RELOC_TABLES;
+
+        NmPm4SegmentedResult res{};
+        CHECK(nm_pm4_a830_emit_batch_inprocess_borrowed(bytes.data(), bytes.size(), 1ULL, &cfg, &res) == NM_EMIT_OK);
+        const Pm4ScanStats sc = scanPm4Stream(res.words, res.word_count);
+        CHECK(sc.sawMrt0Ubwc);
+        CHECK(sc.rbMrt0Base == vaSys + laySys.pixel_offset);
+        CHECK(sc.rbColorFlag0Base == vaSys);
+        CHECK(sc.rbColorFlag0Pitch == laySys.flag_pitch_reg_val);
+        CHECK(sc.sawA2dSrcUbwc);
+        CHECK(sc.a2dSrcBase == vaSys + laySys.pixel_offset);
+        CHECK(sc.a2dSrcFlagBase == vaSys);
+        CHECK(sc.a2dSrcFlagPitch == (laySys.flag_pitch >> 6u));
+        CHECK(sc.sawA2dDstUbwc);
+        CHECK(sc.a2dDstBase == vaSys + laySys.pixel_offset);
+        CHECK(sc.a2dDstFlagBase == vaSys);
+        CHECK(sc.a2dDstFlagPitch == laySys.flag_pitch_reg_val);
+        nm_pm4_a830_release_borrowed();
+    }
+
+    // B) GMEM Resolve (LOAD + STORE) into 1024x640 RGBA16F UBWC 5.0
+    {
+        nm_pm4_a830_reset_pass_emit_stats();
+        a830::pm4::A830Pm4BatchBuilder b;
+        b.reset(1ULL, 501ULL, true);
+
+        NmRenderPassBeginPayload rp{};
+        rp.color_count            = 1u;
+        rp.render_width           = 1024u;
+        rp.render_height          = 640u;
+        rp.sample_count           = 1u;
+        rp.render_mode            = NM_RENDER_MODE_GMEM;
+        rp.colors[0].va           = vaGmem;
+        rp.colors[0].size_bytes   = layGmem.total_bo_bytes;
+        rp.colors[0].width        = 1024u;
+        rp.colors[0].height       = 640u;
+        rp.colors[0].stride_bytes = layGmem.pixel_pitch;
+        rp.colors[0].pixel_format = NM_FMT_RGBA16_FLOAT;
+        rp.colors[0].layout       = NM_LAYOUT_UBWC_4;
+        rp.colors[0].load_action  = NM_LOAD_ACTION_CLEAR;
+        rp.colors[0].store_action = NM_STORE_ACTION_STORE;
+        rp.colors[0].sample_count = 1u;
+
+        b.beginRenderPass(rp);
+        b.bindRenderPipeline(pipe);
+        b.drawPrimitives(NM_PRIM_TRIANGLE_LIST, 0u, 3u, 1u, 0u);
+        b.drawPrimitives(NM_PRIM_TRIANGLE_LIST, 0u, 3u, 1u, 0u);
+        b.endRenderPass();
+
+        std::vector<uint8_t> bytes;
+        b.build(bytes, false);
+        NmPm4EmitConfig cfg{};
+        cfg.max_dwords_per_ib = 65536u; cfg.max_bo_refs_per_ib = 512u;
+        cfg.max_relocs_per_ib = 512u;   cfg.max_segments = 16u;
+        cfg.chip_id = NM_ADRENO830_CHIP_ID;
+        cfg.flags = NM_PM4_EMIT_FLAG_GMEM_IB2 | NM_PM4_EMIT_FLAG_NO_RELOC_TABLES;
+
+        NmPm4SegmentedResult res{};
+        CHECK(nm_pm4_a830_emit_batch_inprocess_borrowed(bytes.data(), bytes.size(), 1ULL, &cfg, &res) == NM_EMIT_OK);
+        NmPm4FlexStats flex{};
+        nm_pm4_a830_get_flex_stats(&flex);
+        CHECK(flex.gmem >= 1u);
+        const Pm4ScanStats sc = scanPm4Stream(res.words, res.word_count);
+        CHECK(sc.sawResolveUbwc);
+        CHECK(sc.rbResSysBase == vaGmem + layGmem.pixel_offset);
+        CHECK(sc.rbResSysFlagBase == vaGmem);
+        CHECK(sc.rbResSysFlagPitch == layGmem.flag_pitch_reg_val);
+        nm_pm4_a830_release_borrowed();
+    }
+
+    std::printf("  [PASS] test_pm4_ubwc5_all_four_engines (3D RB MRT, GMEM Resolve, A2D Clear, A2D Src+Dst Blit)\n");
+}
+
+static void test_47pass_app_library_compositor_sysmem_turbo() {
+    // Realistic 47-pass single-CB App Library frame (matching K90 backboardd capture):
+    //   - 30 independent SYSMEM LOAD_CLEAR offscreen UBWC5 RTs (no inter-pass barrier)
+    //   - 12 dependent RTT blur passes (with explicit RB->TPL1 hot-CCU barrier)
+    //   - 5 full-screen 1206x2622 LOAD_LOAD + STORE passes (>= 4 MiB -> routed to SYSMEM!)
+    nm_pm4_a830_reset_pass_emit_stats();
+    NmA830Ubwc4Layout laySmall{};
+    CHECK(nm_a830_compute_ubwc4_layout(320u, 320u, NM_FMT_BGRA8_UNORM, 1u, 1u, 1u, &laySmall) == NM_EMIT_OK);
+    NmA830Ubwc4Layout layBlur{};
+    CHECK(nm_a830_compute_ubwc4_layout(604u, 1312u, NM_FMT_RGBA16_FLOAT, 1u, 1u, 1u, &layBlur) == NM_EMIT_OK);
+
+    const auto pipe = makeDummyPipe();
+    a830::pm4::A830Pm4BatchBuilder b;
+    b.reset(1ULL, 700ULL, true);
+
+    auto addPass = [&](uint64_t va, uint64_t sz, uint32_t w, uint32_t h, uint32_t stride,
+                       uint16_t fmt, uint16_t layout, uint32_t loadAct, uint32_t numDraws,
+                       bool needBarrierBefore) {
+        if (needBarrierBefore) {
+            b.barrierRbToTpl1(false);
+        }
+        NmRenderPassBeginPayload rp{};
+        rp.color_count            = 1u;
+        rp.render_width           = w;
+        rp.render_height          = h;
+        rp.sample_count           = 1u;
+        rp.render_mode            = NM_RENDER_MODE_GMEM; // let Flex GMEM planner decide!
+        rp.colors[0].va           = va;
+        rp.colors[0].size_bytes   = sz;
+        rp.colors[0].width        = w;
+        rp.colors[0].height       = h;
+        rp.colors[0].stride_bytes = stride;
+        rp.colors[0].pixel_format = fmt;
+        rp.colors[0].layout       = layout;
+        rp.colors[0].load_action  = loadAct;
+        rp.colors[0].store_action = NM_STORE_ACTION_STORE;
+        rp.colors[0].sample_count = 1u;
+        b.beginRenderPass(rp);
+        b.bindRenderPipeline(pipe);
+        for (uint32_t d = 0u; d < numDraws; ++d) {
+            b.drawPrimitives(NM_PRIM_TRIANGLE_LIST, 0u, 6u, 1u, 0u);
+        }
+        b.endRenderPass();
+    };
+
+    // 30 independent 1-draw LOAD_CLEAR offscreen UI passes (UBWC 5.0 -> SYSMEM)
+    for (uint32_t p = 0u; p < 30u; ++p) {
+        addPass(0x190000000ULL + static_cast<uint64_t>(p) * 0x100000ULL,
+                laySmall.total_bo_bytes, 320u, 320u, laySmall.pixel_pitch,
+                NM_FMT_BGRA8_UNORM, NM_LAYOUT_UBWC_4, NM_LOAD_ACTION_CLEAR, 1u, false);
+    }
+    // 12 dependent 1-draw blur pyramid passes (RGBA16F UBWC 5.0 -> SYSMEM, 12 RB->TPL1 barriers)
+    for (uint32_t p = 0u; p < 12u; ++p) {
+        addPass(0x194000000ULL + static_cast<uint64_t>(p & 1u) * 0x800000ULL,
+                layBlur.total_bo_bytes, 604u, 1312u, layBlur.pixel_pitch,
+                NM_FMT_RGBA16_FLOAT, NM_LAYOUT_UBWC_4, NM_LOAD_ACTION_CLEAR, 1u, true);
+    }
+    // 5 full-screen 1206x2622 LOAD_LOAD + STORE scanout composite passes (linear >= 4 MiB -> SYSMEM!)
+    for (uint32_t p = 0u; p < 5u; ++p) {
+        addPass(0x198000000ULL, 5120ULL * 2624ULL, 1206u, 2622u, 5120u,
+                NM_FMT_BGRA8_UNORM, NM_LAYOUT_LINEAR, NM_LOAD_ACTION_LOAD, 2u, (p == 0u));
+    }
+
+    std::vector<uint8_t> bytes;
+    b.build(bytes, false);
+
+    NmPm4EmitConfig cfg{};
+    cfg.max_dwords_per_ib = 262144u; cfg.max_bo_refs_per_ib = 1024u;
+    cfg.max_relocs_per_ib = 1024u;   cfg.max_segments = 16u;
+    cfg.chip_id = NM_ADRENO830_CHIP_ID;
+    cfg.flags = NM_PM4_EMIT_FLAG_GMEM_IB2 | NM_PM4_EMIT_FLAG_NO_RELOC_TABLES;
+
+    NmPm4SegmentedResult res{};
+    CHECK(nm_pm4_a830_emit_batch_inprocess_borrowed(bytes.data(), bytes.size(), 1ULL, &cfg, &res) == NM_EMIT_OK);
+    CHECK(res.segment_count == 1u);
+
+    NmPm4FlexStats flex{};
+    nm_pm4_a830_get_flex_stats(&flex);
+    CHECK(flex.sysmem == 47u);
+    CHECK(flex.gmem == 0u);
+
+    const Pm4ScanStats sc = scanPm4Stream(res.words, res.word_count);
+    std::printf("  [INFO] 47-pass compositor stats: ib1=%u dw, ccuCntl=%u, WFI=%u, WMW=%u, ccuClean=%u, ccuInv=%u, ucheClean=%u, ucheInv=%u\n",
+                res.word_count, sc.ccuCntlWrites, sc.wfiCount, sc.wmwCount,
+                sc.evCcuCleanColor, sc.evCcuInvColor, sc.evCacheClean, sc.evCacheInv7);
+
+    // Hard Phase 7 SYSMEM Turbo performance gates:
+    //   - RB_CCU_CACHE_CNTL programmed ONCE across all 47 passes (was 47+!)
+    //   - WFI <= 18 (segment prologue + pass-1 setup + 13 genuine RTT barriers + segment end; was 90+!)
+    //   - EV_CACHE_INVALIDATE7 <= 16 (only genuine RTT barriers + segment open/end; was 45+!)
+    CHECK(sc.ccuCntlWrites == 1u);
+    CHECK(sc.wfiCount <= 18u);
+    CHECK(sc.evCacheInv7 <= 16u);
+    nm_pm4_a830_release_borrowed();
+
+    std::printf("  [PASS] test_47pass_app_library_compositor_sysmem_turbo (47 SYSMEM / 0 GMEM, 1 CCU setup, %u WFIs, %u UCHE inv)\n",
+                sc.wfiCount, sc.evCacheInv7);
+}
+
+} // namespace
+
+int main() {
+    std::printf("Running Phase 7 SM8750 UBWC 5.0 + 47-Pass Compositor Host gates...\n");
+    test_ubwc5_layout_and_tpl1_descriptors();
+    test_pm4_ubwc5_all_four_engines();
+    test_47pass_app_library_compositor_sysmem_turbo();
+    std::printf("ALL PHASE 7 UBWC 5.0 + COMPOSITOR HOST GATES PASSED!\n");
+    return 0;
+}

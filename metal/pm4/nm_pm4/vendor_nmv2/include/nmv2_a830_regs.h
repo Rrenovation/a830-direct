@@ -637,6 +637,7 @@ enum nmv2_a6xx_ztest_mode {
 #define NMV2_REG_A6XX_RB_RESOLVE_SYSTEM_BUFFER_BASE      0x000088D8u
 #define NMV2_REG_A6XX_RB_RESOLVE_SYSTEM_BUFFER_PITCH     0x000088DAu
 #define NMV2_REG_A6XX_RB_RESOLVE_SYSTEM_BUFFER_ARRAY_PITCH 0x000088DBu
+#define NMV2_REG_A6XX_RB_RESOLVE_SYSTEM_FLAG_BUFFER_BASE 0x000088DCu
 #define NMV2_REG_A6XX_RB_RESOLVE_CLEAR_COLOR_DW0         0x000088DFu
 #define NMV2_REG_A6XX_RB_RESOLVE_CLEAR_COLOR_DW1         0x000088E0u
 #define NMV2_REG_A6XX_RB_RESOLVE_CLEAR_COLOR_DW2         0x000088E1u
@@ -936,12 +937,28 @@ static inline uint32_t nmv2_a8xx_gras_sc_cntl(uint32_t single_prim_mode,
     return ((single_prim_mode & 0x3u) << 3) | ((raster_mode & 0x1u) << 5);
 }
 
+#define NMV2_A6XX_RB_MRT_BUF_INFO_LOSSLESSCOMPEN         (1u << 11)
+
+static inline uint32_t nmv2_a8xx_rb_mrt_buf_info_ubwc(enum nmv2_a6xx_format fmt,
+                                                      enum nmv2_a6xx_tile_mode tile,
+                                                      enum nmv2_a3xx_color_swap swap,
+                                                      uint32_t lossless_comp_en) {
+    return ((uint32_t)fmt & 0xFFu) |
+           (((uint32_t)tile & 0x3u) << 8) |
+           (lossless_comp_en ? NMV2_A6XX_RB_MRT_BUF_INFO_LOSSLESSCOMPEN : 0u) |
+           (((uint32_t)swap & 0x3u) << 13);
+}
+
 static inline uint32_t nmv2_a8xx_rb_mrt_buf_info(enum nmv2_a6xx_format fmt,
                                                  enum nmv2_a6xx_tile_mode tile,
                                                  enum nmv2_a3xx_color_swap swap) {
-    return ((uint32_t)fmt & 0xFFu) |
-           (((uint32_t)tile & 0x3u) << 8) |
-           (((uint32_t)swap & 0x3u) << 13);
+    return nmv2_a8xx_rb_mrt_buf_info_ubwc(fmt, tile, swap, 0u);
+}
+
+static inline uint32_t nmv2_a6xx_flag_buffer_pitch(uint32_t flag_pitch_bytes,
+                                                   uint32_t flag_array_pitch_bytes) {
+    return ((flag_pitch_bytes >> 6) & 0x7FFu) |
+           (((flag_array_pitch_bytes >> 7) & 0x3FFFFu) << 11);
 }
 
 static inline uint32_t nmv2_a8xx_sp_ps_mrt_reg(enum nmv2_a6xx_format fmt,
@@ -1271,6 +1288,14 @@ static inline uint32_t nmv2_a8xx_tex_memobj_7(uint32_t array_slice_offset_bytes,
     return ((array_slice_offset_bytes >> 12) & 0x7FFFFFu) |
            (aso_unit ? (1u << 23) : 0u) |
            (((min_array_slice_offset_bytes >> 12) & 0xFu) << 24);
+}
+
+static inline uint32_t nmv2_a8xx_tex_memobj_8(uint32_t flag_array_pitch_bytes,
+                                              uint32_t flag_logw,
+                                              uint32_t flag_logh) {
+    return ((flag_array_pitch_bytes >> 12) & 0x7FFFu) |
+           ((flag_logw & 0xFu) << 24) |
+           ((flag_logh & 0xFu) << 28);
 }
 
 static inline uint32_t nmv2_a8xx_sp_cs_cntl_0(uint32_t half_footprint,

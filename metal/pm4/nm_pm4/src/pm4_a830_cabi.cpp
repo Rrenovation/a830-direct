@@ -556,6 +556,37 @@ static nmv2_status_t emit_mem_write_u32(nmv2_pm4_stream_t *stream,
     return NMV2_OK;
 }
 
+static bool populate_surface_ubwc_fields(uint16_t nm_fmt,
+                                         uint16_t layout,
+                                         nmv2_surface_desc_t *surf) {
+    if (!surf || layout != NM_LAYOUT_UBWC_4 || !surf->bo || surf->bo->iova == 0ULL) {
+        return true;
+    }
+    NmA830Ubwc4Layout ul{};
+    const NmEmitStatus ust = nm_a830_validate_ubwc4_surface(
+        surf->bo->iova + surf->offset,
+        surf->bo->size,
+        (surf->bo->size != 0ULL) ? 1u : 0u,
+        surf->width,
+        surf->height,
+        surf->stride_bytes,
+        nm_fmt,
+        surf->sample_count ? surf->sample_count : 1u,
+        surf->mip_levels ? surf->mip_levels : 1u,
+        surf->array_layers ? surf->array_layers : 1u,
+        &ul);
+    if (ust != NM_EMIT_OK) {
+        return false;
+    }
+    surf->tiled                 = 1u;
+    surf->ubwc                  = 1u;
+    surf->stride_bytes          = ul.pixel_pitch;
+    surf->ubwc_flag_pitch       = ul.flag_pitch;
+    surf->ubwc_flag_array_pitch = ul.flag_layer_size;
+    surf->ubwc_pixel_offset     = ul.pixel_offset;
+    return true;
+}
+
 static void populate_surface_from_att(const NmRenderPassAttachmentDesc &att,
                                       uint32_t sample_count,
                                       const NmResourceDescriptor *resources,
@@ -574,8 +605,10 @@ static void populate_surface_from_att(const NmRenderPassAttachmentDesc &att,
 
     const NmResourceDescriptor *rd = find_resource_by_va(resources, res_count, att.va);
     const bool scanout = rd ? resource_is_scanout(*rd) : false;
-    /* Scanout IOSurfaces MUST be TILE6_LINEAR; GpuPrivate RTs may use uncompressed TILE6_3. */
-    const uint32_t tiled = scanout ? 0u : ((att.layout == NM_LAYOUT_TILED_6_3) ? 1u : 0u);
+    const bool is_ubwc = (!scanout && att.layout == NM_LAYOUT_UBWC_4);
+    /* Scanout IOSurfaces remain TILE6_LINEAR unless Sidecar UBWC5 is explicitly bound;
+     * GpuPrivate RTs may use TILE6_3 or SM8750 UBWC 5.0 (NM_LAYOUT_UBWC_4). */
+    const uint32_t tiled = scanout ? 0u : ((att.layout == NM_LAYOUT_TILED_6_3 || is_ubwc) ? 1u : 0u);
 
     out_surf->bo = (att.va != 0ULL) ? out_bo : nullptr;
     out_surf->offset = 0ULL;
@@ -588,6 +621,9 @@ static void populate_surface_from_att(const NmRenderPassAttachmentDesc &att,
     out_surf->mip_levels = 1u;
     out_surf->array_layers = 1u;
     out_surf->tiled = tiled;
+    if (is_ubwc && out_surf->bo != nullptr) {
+        (void)populate_surface_ubwc_fields(att.pixel_format, att.layout, out_surf);
+    }
 }
 
 static void fill_shader_from_render_payload(const NmRenderPipelinePayload &pl,
@@ -3304,9 +3340,12 @@ static NmEmitStatus emit_batch_impl(const uint8_t *batch_bytes, size_t batch_len
     const NmFenceDependency *fences = reinterpret_cast<const NmFenceDependency *>(batch_bytes + hdr.fences_offset);
     const uint8_t *payload_base = batch_bytes + hdr.payload_offset;
 
+    /* Phase 7: SM8750 UBWC 5.0 (NM_LAYOUT_UBWC_4) is enabled on A830 color surfaces. */
     for (uint32_t ri = 0u; ri < hdr.resource_count; ++ri) {
-        if (resources[ri].layout == NM_LAYOUT_UBWC_4) {
-            return fail_at(NM_EMIT_ERR_UNSUPPORTED_FEATURE, __FILE__, __LINE__, ri, 0u, "NM_LAYOUT_UBWC_4 rejected on A830");
+        if (resources[ri].layout != NM_LAYOUT_LINEAR &&
+            resources[ri].layout != NM_LAYOUT_TILED_6_3 &&
+            resources[ri].layout != NM_LAYOUT_UBWC_4) {
+            return fail_at(NM_EMIT_ERR_UNSUPPORTED_FEATURE, __FILE__, __LINE__, ri, 0u, "unsupported surface layout");
         }
     }
 
@@ -3778,10 +3817,11 @@ static NmEmitStatus emit_batch_impl(const uint8_t *batch_bytes, size_t batch_len
                 nmv2_bo_t dbo{};
                 nmv2_bo_t sbo{};
                 for (uint32_t i = 0u; i < rp.color_count; ++i) {
-                    if (rp_pl.colors[i].layout == NM_LAYOUT_UBWC_4) {
-                        return fail_at(NM_EMIT_ERR_UNSUPPORTED_FEATURE, __FILE__, __LINE__, ci, cmd.opcode, "color UBWC unsupported");
-                    }
                     populate_surface_from_att(rp_pl.colors[i], rp.sample_count, resources, hdr.resource_count, &cbo[i], &rp.color[i].surface);
+                    if (rp_pl.colors[i].layout == NM_LAYOUT_UBWC_4 &&
+                        rp.color[i].surface.bo != nullptr && rp.color[i].surface.ubwc == 0u) {
+                        return fail_at(NM_EMIT_ERR_UNSUPPORTED_FEATURE, __FILE__, __LINE__, ci, cmd.opcode, "invalid color UBWC");
+                    }
                     if ((rp_pl.colors[i].flags & NM_ATT_FLAG_MEMORYLESS) != 0u ||
                         (rp.color[i].surface.bo == nullptr && rp_pl.colors[i].pixel_format != NM_FMT_NONE)) {
                         rp.color_surface_flags[i] |= NMV2_SURFACE_FLAG_MEMORYLESS;
@@ -3802,11 +3842,11 @@ static NmEmitStatus emit_batch_impl(const uint8_t *batch_bytes, size_t batch_len
                         NmRenderPassAttachmentDesc rdesc{};
                         std::memcpy(&rdesc, payload_base + cmd.payload_offset + resolve_off, sizeof(rdesc));
                         resolve_off += sizeof(NmRenderPassAttachmentDesc);
-                        if (rdesc.layout == NM_LAYOUT_UBWC_4) {
-                            return fail_at(NM_EMIT_ERR_UNSUPPORTED_FEATURE, __FILE__, __LINE__, ci, cmd.opcode, "resolve UBWC unsupported");
-                        }
                         if (rdesc.pixel_format != NM_FMT_NONE && rdesc.va != 0ULL) {
                             populate_surface_from_att(rdesc, 1u, resources, hdr.resource_count, &rbo[i], &rp.color_resolve[i]);
+                            if (rdesc.layout == NM_LAYOUT_UBWC_4 && rp.color_resolve[i].ubwc == 0u) {
+                                return fail_at(NM_EMIT_ERR_UNSUPPORTED_FEATURE, __FILE__, __LINE__, ci, cmd.opcode, "invalid resolve UBWC");
+                            }
                             rp.rp_flags |= NMV2_RP_FLAG_HAS_RESOLVE;
                         }
                     }
@@ -4136,11 +4176,13 @@ static NmEmitStatus emit_batch_impl(const uint8_t *batch_bytes, size_t batch_len
                         }();
                         const uint64_t render_pixels =
                             static_cast<uint64_t>(rp.render_width) * static_cast<uint64_t>(rp.render_height);
-                        // Adreno 830 has 12 MiB GMEM (K90 1206x2622 = 3.16 MP fits in only 2 bins!).
-                        // Reserve SYSMEM fb-fetch bypass strictly for >= 4 MP (> 16 MiB) multi-bin targets.
+                        // Large (>= 2 MP, e.g. K90 1206x2622 = 3.16 MP) multi-tile Linear
+                        // framebuffer-fetch passes avoid full-screen 12.6 MiB Load + 12.6 MiB
+                        // Store GMEM replay across 7-10 interleaved QuartzCore compositor passes
+                        // by executing directly in SYSMEM with CCU/UCHE feedback drain.
                         const bool fbf_route_sysmem =
                             has_fb_fetch && sLargeLinearFbfSysmem && all_color_linear &&
-                            (render_pixels >= 4000000ULL);
+                            (render_pixels >= 2000000ULL);
                         const bool keep_gmem_for_fbf = has_fb_fetch && !fbf_route_sysmem;
                         if (sFlexLegacyLlcc) {
                             constexpr uint64_t kLlccHotBytes = 5ULL * 512ULL * 1024ULL; /* 2.5 MiB */
@@ -4189,17 +4231,18 @@ static NmEmitStatus emit_batch_impl(const uint8_t *batch_bytes, size_t batch_len
                             const bool keep_gmem = keep_gmem_for_fbf ||
                                 (large_linear
                                      ? (pass_draws >= 16u || (any_clear && pass_uses_blend && pass_draws >= 8u))
-                                     : (pass_draws >= 2u || (any_clear && pass_uses_blend && pass_draws >= 1u)));
+                                     : (pass_draws >= 2u));
                             if (!keep_gmem) {
                                 rp.use_gmem = 0u;
                                 gFlexStats.by_small_rt.fetch_add(1ULL, std::memory_order_relaxed);
                             }
                         } else {
-                            /* Load+Store passes: on Adreno 830's 12 MiB GMEM, <= 16 MiB targets
-                             * fit in 1-2 bins so >= 4 blended / >= 8 draws win in GMEM; keep the
-                             * 24-draw gate only for > 16 MiB (20-bin) Linear targets. */
+                            /* Load+Store passes on >= 4 MiB Linear targets (e.g. K90 1206x2622
+                             * 12.6 MiB scanout re-opened 7-10x/frame for 1-14 small draws) lose
+                             * heavily in GMEM due to full-screen 25.2 MiB DRAM Load+Store; execute
+                             * directly in SYSMEM unless >= 24 draws amortize full-screen copy. */
                             const bool large_linear = sLinearMultiTileSysmem && all_color_linear &&
-                                                      (target_bytes > (16ULL << 20));
+                                                      (target_bytes >= (4ULL << 20));
                             const bool keep_gmem = keep_gmem_for_fbf ||
                                 (large_linear
                                      ? (pass_draws >= 24u)
@@ -4841,9 +4884,6 @@ static NmEmitStatus emit_batch_impl(const uint8_t *batch_bytes, size_t batch_len
                 }
                 ctx.cur_seg_flags |= NM_IB_SEG_CONTAINS_BLIT;
                 const uint16_t layout = static_cast<uint16_t>((cmd.inline_args[2] >> 48u) & 0xFFFFu);
-                if (layout == NM_LAYOUT_UBWC_4) {
-                    return fail_at(NM_EMIT_ERR_UNSUPPORTED_FEATURE, __FILE__, __LINE__, ci, cmd.opcode, "clear tex UBWC");
-                }
                 nmv2_pixel_format_t pf = NMV2_FMT_RGBA8_UNORM;
                 const uint16_t nm_fmt = static_cast<uint16_t>((cmd.inline_args[2] >> 32u) & 0xFFFFu);
                 if (!map_nm_to_nmv2_pixel_format(nm_fmt, &pf)) {
@@ -4866,7 +4906,10 @@ static NmEmitStatus emit_batch_impl(const uint8_t *batch_bytes, size_t batch_len
                 surf.stride_bytes = static_cast<uint32_t>(cmd.inline_args[2] & 0xFFFFFFFFu);
                 surf.format = pf;
                 surf.sample_count = 1u;
-                surf.tiled = (layout == NM_LAYOUT_TILED_6_3) ? 1u : 0u;
+                surf.tiled = (layout == NM_LAYOUT_TILED_6_3 || layout == NM_LAYOUT_UBWC_4) ? 1u : 0u;
+                if (layout == NM_LAYOUT_UBWC_4 && !populate_surface_ubwc_fields(nm_fmt, layout, &surf)) {
+                    return fail_at(NM_EMIT_ERR_UNSUPPORTED_FEATURE, __FILE__, __LINE__, ci, cmd.opcode, "clear tex UBWC invalid");
+                }
                 nmv2_rect_t rect{0u, 0u, surf.width, surf.height};
                 uint32_t cw[4] = {
                     static_cast<uint32_t>(cmd.inline_args[3] & 0xFFFFFFFFu),
@@ -4891,11 +4934,10 @@ static NmEmitStatus emit_batch_impl(const uint8_t *batch_bytes, size_t batch_len
                     if (dfst != NM_EMIT_OK) return fail_at(dfst, __FILE__, __LINE__, ci, cmd.opcode, "defer sysmem flush");
                 }
                 ctx.cur_seg_flags |= NM_IB_SEG_CONTAINS_BLIT;
+                const uint16_t src_nm_fmt = static_cast<uint16_t>(cmd.inline_args[4] & 0xFFFFu);
+                const uint16_t dst_nm_fmt = static_cast<uint16_t>((cmd.inline_args[4] >> 16u) & 0xFFFFu);
                 const uint16_t src_layout = static_cast<uint16_t>((cmd.inline_args[4] >> 32u) & 0xFFFFu);
                 const uint16_t dst_layout = static_cast<uint16_t>((cmd.inline_args[4] >> 48u) & 0xFFFFu);
-                if (src_layout == NM_LAYOUT_UBWC_4 || dst_layout == NM_LAYOUT_UBWC_4) {
-                    return fail_at(NM_EMIT_ERR_UNSUPPORTED_FEATURE, __FILE__, __LINE__, ci, cmd.opcode, "copy tex UBWC");
-                }
                 auto alias_a2d_depth_fmt = [](nmv2_pixel_format_t fmt) -> nmv2_pixel_format_t {
                     if (fmt == NMV2_FMT_DEPTH16_UNORM) return NMV2_FMT_R16_UINT;
                     if (fmt == NMV2_FMT_DEPTH32_FLOAT) return NMV2_FMT_R32_UINT;
@@ -4903,8 +4945,8 @@ static NmEmitStatus emit_batch_impl(const uint8_t *batch_bytes, size_t batch_len
                     return fmt;
                 };
                 nmv2_pixel_format_t spf{}, dpf{};
-                if (!map_nm_to_nmv2_pixel_format(static_cast<uint16_t>(cmd.inline_args[4] & 0xFFFFu), &spf) ||
-                    !map_nm_to_nmv2_pixel_format(static_cast<uint16_t>((cmd.inline_args[4] >> 16u) & 0xFFFFu), &dpf)) {
+                if (!map_nm_to_nmv2_pixel_format(src_nm_fmt, &spf) ||
+                    !map_nm_to_nmv2_pixel_format(dst_nm_fmt, &dpf)) {
                     return fail_at(NM_EMIT_ERR_UNSUPPORTED_FEATURE, __FILE__, __LINE__, ci, cmd.opcode, "copy tex fmt");
                 }
                 spf = alias_a2d_depth_fmt(spf);
@@ -4923,9 +4965,9 @@ static NmEmitStatus emit_batch_impl(const uint8_t *batch_bytes, size_t batch_len
                 const uint32_t h = static_cast<uint32_t>(cmd.inline_args[2] >> 32u);
                 nmv2_surface_desc_t ss{}, ds{};
                 ss.bo = &sbo; ss.width = w; ss.height = h; ss.stride_bytes = static_cast<uint32_t>(cmd.inline_args[3] & 0xFFFFFFFFu); ss.format = spf; ss.sample_count = 1u;
-                ss.tiled = (src_layout == NM_LAYOUT_TILED_6_3) ? 1u : 0u;
+                ss.tiled = (src_layout == NM_LAYOUT_TILED_6_3 || src_layout == NM_LAYOUT_UBWC_4) ? 1u : 0u;
                 ds.bo = &dbo; ds.width = w; ds.height = h; ds.stride_bytes = static_cast<uint32_t>(cmd.inline_args[3] >> 32u); ds.format = dpf; ds.sample_count = 1u;
-                ds.tiled = (dst_layout == NM_LAYOUT_TILED_6_3) ? 1u : 0u;
+                ds.tiled = (dst_layout == NM_LAYOUT_TILED_6_3 || dst_layout == NM_LAYOUT_UBWC_4) ? 1u : 0u;
                 nmv2_rect_t sr{0u, 0u, w, h};
                 nmv2_rect_t dr{0u, 0u, w, h};
                 if (cmd.payload_bytes >= 32u && payload_base != nullptr) {
@@ -4933,6 +4975,12 @@ static NmEmitStatus emit_batch_impl(const uint8_t *batch_bytes, size_t batch_len
                     std::memcpy(re, payload_base + cmd.payload_offset, sizeof(re));
                     sr.x = re[0]; sr.y = re[1]; ss.width = re[2]; ss.height = re[3];
                     dr.x = re[4]; dr.y = re[5]; ds.width = re[6]; ds.height = re[7];
+                }
+                if (src_layout == NM_LAYOUT_UBWC_4 && !populate_surface_ubwc_fields(src_nm_fmt, src_layout, &ss)) {
+                    return fail_at(NM_EMIT_ERR_UNSUPPORTED_FEATURE, __FILE__, __LINE__, ci, cmd.opcode, "copy tex src UBWC invalid");
+                }
+                if (dst_layout == NM_LAYOUT_UBWC_4 && !populate_surface_ubwc_fields(dst_nm_fmt, dst_layout, &ds)) {
+                    return fail_at(NM_EMIT_ERR_UNSUPPORTED_FEATURE, __FILE__, __LINE__, ci, cmd.opcode, "copy tex dst UBWC invalid");
                 }
                 const nmv2_status_t st = nmv2_pm4_emit_blit_2d_surfaces(&ctx.stream, &ss, &sr, &ds, &dr, false);
                 if (st != NMV2_OK) return fail_at(map_nmv2_status(st), __FILE__, __LINE__, ci, cmd.opcode, "copy_tex");
@@ -4955,9 +5003,6 @@ static NmEmitStatus emit_batch_impl(const uint8_t *batch_bytes, size_t batch_len
                 }
                 NmBufferTextureCopyPayload cp{};
                 std::memcpy(&cp, payload_base + cmd.payload_offset, sizeof(cp));
-                if (cp.tex_layout == NM_LAYOUT_UBWC_4) {
-                    return fail_at(NM_EMIT_ERR_UNSUPPORTED_FEATURE, __FILE__, __LINE__, ci, cmd.opcode, "b2t UBWC");
-                }
                 nmv2_pixel_format_t pf{};
                 uint32_t b2t_bw = 1u, b2t_bh = 1u, b2t_block_bytes = 0u;
                 if (!map_nm_to_nmv2_pixel_format(cp.pixel_format, &pf)) {
@@ -4994,13 +5039,14 @@ static NmEmitStatus emit_batch_impl(const uint8_t *batch_bytes, size_t batch_len
                     (((cp.buf_va | static_cast<uint64_t>(cp.buf_bytes_per_row)) & (cpp64 - 1ULL)) == 0ULL);
                 if (!a2d_aligned &&
                     (cp.tex_layout == NM_LAYOUT_TILED_6_3 ||
+                     cp.tex_layout == NM_LAYOUT_UBWC_4 ||
                      (cp.tex_layout == NM_LAYOUT_LINEAR && tex_64b_aligned && buf_pixel_aligned))) {
                     if (!tex_64b_aligned) {
                         return fail_at(NM_EMIT_ERR_INVALID_ALIGNMENT, __FILE__, __LINE__, ci, cmd.opcode, "b2t t63 tex align");
                     }
                     const NmEmitStatus ust = flush_uche_before_a2d(ctx);
                     if (ust != NM_EMIT_OK) return fail_at(ust, __FILE__, __LINE__, ci, cmd.opcode, "b2t row uche sync");
-                    const uint32_t is_tiled = (cp.tex_layout == NM_LAYOUT_TILED_6_3) ? 1u : 0u;
+                    const uint32_t is_tiled = (cp.tex_layout == NM_LAYOUT_TILED_6_3 || cp.tex_layout == NM_LAYOUT_UBWC_4) ? 1u : 0u;
                     for (uint32_t row = 0u; row < tx_copy_h; ++row) {
                         const uint64_t row_va = cp.buf_va + static_cast<uint64_t>(row) * static_cast<uint64_t>(cp.buf_bytes_per_row);
                         if ((row_va & (cpp64 - 1ULL)) != 0ULL) {
@@ -5015,10 +5061,13 @@ static NmEmitStatus emit_batch_impl(const uint8_t *batch_bytes, size_t batch_len
                             (((static_cast<uint64_t>(src_x + tx_copy_w) * cpp64) + 63ULL) & ~63ULL));
                         nmv2_bo_t rbbo{}, rtbo{};
                         rbbo.handle = 1ULL; rbbo.iova = aligned_va;
-                        rtbo.handle = 2ULL; rtbo.iova = cp.tex_va;
+                        rtbo.handle = 2ULL; rtbo.iova = cp.tex_va; rtbo.size = cp.tex_size_bytes;
                         nmv2_surface_desc_t rbs{}, rts{};
                         rbs.bo = &rbbo; rbs.width = src_x + tx_copy_w; rbs.height = 1u; rbs.stride_bytes = buf_pitch; rbs.format = pf; rbs.sample_count = 1u;
                         rts.bo = &rtbo; rts.width = tx_tex_w; rts.height = tx_tex_h; rts.stride_bytes = cp.tex_bytes_per_row; rts.format = pf; rts.sample_count = 1u; rts.tiled = is_tiled;
+                        if (cp.tex_layout == NM_LAYOUT_UBWC_4 && !populate_surface_ubwc_fields(cp.pixel_format, cp.tex_layout, &rts)) {
+                            return fail_at(NM_EMIT_ERR_UNSUPPORTED_FEATURE, __FILE__, __LINE__, ci, cmd.opcode, "b2t row UBWC invalid");
+                        }
                         nmv2_rect_t rbr{src_x, 0u, tx_copy_w, 1u};
                         nmv2_rect_t rtr{tx_origin_x, tx_origin_y + row, tx_copy_w, 1u};
                         /* G-P0-3: Hoist post-blit WFI/cache sync out of the per-row loop to the final row! */
@@ -5061,10 +5110,13 @@ static NmEmitStatus emit_batch_impl(const uint8_t *batch_bytes, size_t batch_len
                 }
                 nmv2_bo_t bbo{}, tbo{};
                 bbo.handle = 1ULL; bbo.iova = cp.buf_va;
-                tbo.handle = 2ULL; tbo.iova = cp.tex_va;
+                tbo.handle = 2ULL; tbo.iova = cp.tex_va; tbo.size = cp.tex_size_bytes;
                 nmv2_surface_desc_t bs{}, ts{};
                 bs.bo = &bbo; bs.width = tx_copy_w; bs.height = tx_copy_h; bs.stride_bytes = cp.buf_bytes_per_row; bs.format = pf; bs.sample_count = 1u;
-                ts.bo = &tbo; ts.width = tx_tex_w; ts.height = tx_tex_h; ts.stride_bytes = cp.tex_bytes_per_row; ts.format = pf; ts.sample_count = 1u; ts.tiled = (cp.tex_layout == NM_LAYOUT_TILED_6_3) ? 1u : 0u;
+                ts.bo = &tbo; ts.width = tx_tex_w; ts.height = tx_tex_h; ts.stride_bytes = cp.tex_bytes_per_row; ts.format = pf; ts.sample_count = 1u; ts.tiled = (cp.tex_layout == NM_LAYOUT_TILED_6_3 || cp.tex_layout == NM_LAYOUT_UBWC_4) ? 1u : 0u;
+                if (cp.tex_layout == NM_LAYOUT_UBWC_4 && !populate_surface_ubwc_fields(cp.pixel_format, cp.tex_layout, &ts)) {
+                    return fail_at(NM_EMIT_ERR_UNSUPPORTED_FEATURE, __FILE__, __LINE__, ci, cmd.opcode, "b2t UBWC invalid");
+                }
                 nmv2_rect_t br{0u, 0u, tx_copy_w, tx_copy_h};
                 nmv2_rect_t tr{tx_origin_x, tx_origin_y, tx_copy_w, tx_copy_h};
                 const nmv2_status_t st = (cmd.opcode == NM_CMD_BLIT_COPY_BUFFER_TO_TEXTURE)

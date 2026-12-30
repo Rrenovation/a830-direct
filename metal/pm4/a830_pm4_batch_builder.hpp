@@ -445,6 +445,54 @@ public:
     }
 
     bool empty() const { return commands_.empty(); }
+    size_t commandCount() const { return commands_.size(); }
+
+    void blitClearTexture(uint64_t dstVa, uint32_t width, uint32_t height,
+                          uint32_t strideBytes, uint16_t nmFormat, uint16_t layout,
+                          const float rgba[4]) {
+        uint32_t cw[4] = { 0u, 0u, 0u, 0u };
+        if (rgba) std::memcpy(cw, rgba, sizeof(cw));
+        NmCommandRecord rec{};
+        rec.opcode         = NM_CMD_BLIT_CLEAR_TEXTURE;
+        rec.flags          = NM_CMD_FLAG_SAFE_SPLIT_POINT;
+        rec.inline_args[0] = dstVa;
+        rec.inline_args[1] = static_cast<uint64_t>(width) | (static_cast<uint64_t>(height) << 32u);
+        rec.inline_args[2] = static_cast<uint64_t>(strideBytes) |
+                             (static_cast<uint64_t>(nmFormat) << 32u) |
+                             (static_cast<uint64_t>(layout) << 48u);
+        rec.inline_args[3] = static_cast<uint64_t>(cw[0]) | (static_cast<uint64_t>(cw[1]) << 32u);
+        rec.inline_args[4] = static_cast<uint64_t>(cw[2]) | (static_cast<uint64_t>(cw[3]) << 32u);
+        commands_.push_back(rec);
+    }
+
+    void barrierRbToTpl1(bool includeDepth = false) {
+        NmCommandRecord rec{};
+        rec.opcode         = NM_CMD_BARRIER;
+        rec.flags          = NM_CMD_FLAG_SAFE_SPLIT_POINT |
+                             NM_CMD_FLAG_REQUIRES_CACHE_FLUSH |
+                             NM_CMD_FLAG_REQUIRES_CACHE_INVALIDATE;
+        rec.pass_id        = 0u;
+        rec.inline_args[0] = static_cast<uint64_t>(NM_STAGE_COLOR_OUTPUT) |
+                             (includeDepth ? static_cast<uint64_t>(NM_STAGE_DEPTH_STENCIL) : 0ULL);
+        rec.inline_args[1] = static_cast<uint64_t>(NM_STAGE_FRAGMENT | NM_STAGE_VERTEX | NM_STAGE_COMPUTE);
+        rec.inline_args[2] = 1u; /* texture hint */
+        commands_.push_back(rec);
+    }
+
+    void insertPrePassRbToTpl1Barrier(size_t beforeIndex, bool includeDepth = false) {
+        if (beforeIndex > commands_.size()) return;
+        NmCommandRecord rec{};
+        rec.opcode         = NM_CMD_BARRIER;
+        rec.flags          = NM_CMD_FLAG_SAFE_SPLIT_POINT |
+                             NM_CMD_FLAG_REQUIRES_CACHE_FLUSH |
+                             NM_CMD_FLAG_REQUIRES_CACHE_INVALIDATE;
+        rec.pass_id        = 0u;
+        rec.inline_args[0] = static_cast<uint64_t>(NM_STAGE_COLOR_OUTPUT) |
+                             (includeDepth ? static_cast<uint64_t>(NM_STAGE_DEPTH_STENCIL) : 0ULL);
+        rec.inline_args[1] = static_cast<uint64_t>(NM_STAGE_FRAGMENT | NM_STAGE_VERTEX | NM_STAGE_COMPUTE);
+        rec.inline_args[2] = 1u; /* texture hint */
+        commands_.insert(commands_.begin() + static_cast<std::ptrdiff_t>(beforeIndex), rec);
+    }
 
     void beginRenderPass(const NmRenderPassBeginPayload &rp, uint64_t beginFlags = 0ULL) {
         beginRenderPass(rp, nullptr, 0u, nullptr, beginFlags);

@@ -91,7 +91,8 @@ build_nm_air_archive() {
       if [ "$NM_AIR_DIR/src/$u" -nt "$archive" ]; then need_rebuild=1; break; fi
     done
     if [ "$NM_AIR_DIR/gen8/src/air_to_nir_gen8_errata.cpp" -nt "$archive" ] || \
-       [ "$NM_AIR_DIR/src/X1EAirDigest.hpp" -nt "$archive" ]; then
+       [ "$NM_AIR_DIR/src/X1EAirDigest.hpp" -nt "$archive" ] || \
+       [ "$NM_AIR_DIR/src/ir3_v59_opt.inc" -nt "$archive" ]; then
       need_rebuild=1
     fi
   fi
@@ -154,8 +155,11 @@ build_nm_pm4_archive() {
     need_rebuild=1
   else
     for src in \
+      "$NM_PM4_DIR/vendor_nmv2/include/nmv2_contract.h" \
+      "$NM_PM4_DIR/vendor_nmv2/include/nmv2_a830_regs.h" \
       "$NM_PM4_DIR/vendor_nmv2/src/nmv2_pm4_encoder.c" \
       "$NM_PM4_DIR/vendor_nmv2/src/nmv2_owned_tex_pool.c" \
+      "$NM_PM4_DIR/include/pm4_a830/layout_a830.h" \
       "$NM_PM4_DIR/src/descriptors_a830.cpp" \
       "$NM_PM4_DIR/src/gmem_a830.cpp" \
       "$NM_PM4_DIR/src/pm4_a830_cabi.cpp"; do
@@ -233,6 +237,11 @@ if [ "$SKIP_HOST" = 0 ]; then
     -Imetal/pm4 -I"$NM_AIR_DIR/include" \
     -I"$NM_PM4_DIR/schema/include" -I"$NM_PM4_DIR/include" -I"$NM_PM4_DIR/include/pm4_a830_compat" \
     -c tests/test_phase3_pm4_a830.cpp -o "$OUT_DIR/test_phase3_pm4_a830_host.o"
+  clang++ -std=c++20 -O2 -Wall -Wextra -Werror \
+    -Imetal/pm4 -I"$NM_AIR_DIR/include" \
+    -I"$NM_PM4_DIR/schema/include" -I"$NM_PM4_DIR/include" -I"$NM_PM4_DIR/include/pm4_a830_compat" \
+    -I"$NM_PM4_DIR/vendor_nmv2/include" \
+    -c tests/test_a830_v59_ubwc5_and_compositor.cpp -o "$OUT_DIR/test_a830_v59_ubwc5_and_compositor_host.o"
 
   clang++ -O2 -fuse-ld=lld \
     "$OUT_DIR/a830_ir3_mesa_bridge_host.o" \
@@ -258,11 +267,17 @@ if [ "$SKIP_HOST" = 0 ]; then
     "$REPO_ROOT/build/nm-pm4-host/liba830_nm_pm4_static.a" \
     -lm -lpthread \
     -o "$OUT_DIR/test-phase3-pm4-a830-host"
+  clang++ -O2 -fuse-ld=lld \
+    "$OUT_DIR/test_a830_v59_ubwc5_and_compositor_host.o" \
+    "$REPO_ROOT/build/nm-pm4-host/liba830_nm_pm4_static.a" \
+    -lm -lpthread \
+    -o "$OUT_DIR/test-a830-v59-ubwc5-compositor-host"
   rm -f "$OUT_DIR"/*_host.o
 
   "$OUT_DIR/a830-ir3-smoke-host" | tee "$OUT_DIR/a830-smoke-disasm.txt"
   "$OUT_DIR/test-phase2-nm-air-gen8-host"
   "$OUT_DIR/test-phase3-pm4-a830-host"
+  "$OUT_DIR/test-a830-v59-ubwc5-compositor-host"
 else
   echo "==> [2/5] Skipping Host Linux build (--skip-host)"
 fi
@@ -362,6 +377,16 @@ cp metal/bundle/Info.plist "$OUT_DIR/A830DirectMetal.bundle/Info.plist"
   -framework Foundation -framework CoreFoundation -framework CoreGraphics -framework QuartzCore -framework Metal -framework IOSurface \
   -o "$OUT_DIR/a830-quartzcore-120hz-probe-arm64e"
 
+# 6) Phase 7 Deterministic 23-Test Pixel + UBWC5 + 47-Pass Compositor Regression Gate (arm64e)
+"$IOS_CXX" "${IOS_BASE_FLAGS[@]}" \
+  -x objective-c++ -fobjc-arc -std=c++20 -O2 -Wall -Wextra -Werror \
+  -c bench/a830_pixel_regression_ios.mm -o "$OUT_DIR/a830_pixel_regression_ios.o"
+"$IOS_CXX" "${IOS_LINK_FLAGS[@]}" \
+  -fobjc-arc \
+  "$OUT_DIR/a830_pixel_regression_ios.o" \
+  -framework Foundation -framework CoreFoundation -framework Metal -framework IOSurface \
+  -o "$OUT_DIR/a830-pixel-regression-arm64e"
+
 rm -f "$OUT_DIR"/*.o
 
 echo "==> [4/5] Applying 4 KiB ad-hoc Mach-O code signatures & GPU-002 hard gates..."
@@ -375,7 +400,8 @@ for BIN in \
   "$OUT_DIR/a830-compute-probe-arm64e" \
   "$OUT_DIR/A830DirectMetal.bundle/A830DirectMetal" \
   "$OUT_DIR/a830-metal-bundle-probe-arm64e" \
-  "$OUT_DIR/a830-quartzcore-120hz-probe-arm64e"; do
+  "$OUT_DIR/a830-quartzcore-120hz-probe-arm64e" \
+  "$OUT_DIR/a830-pixel-regression-arm64e"; do
   if [ "$BIN" = "$OUT_DIR/A830DirectMetal.bundle/A830DirectMetal" ]; then
     python3 "$SIGN" --cdhash --identifier "com.a830direct.metal" \
       --info-plist "$OUT_DIR/A830DirectMetal.bundle/Info.plist" "$BIN"

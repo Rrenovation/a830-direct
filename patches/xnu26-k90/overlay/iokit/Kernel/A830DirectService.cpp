@@ -36,6 +36,11 @@
 #include "a830/a830_xnu_io_adapter.hpp"
 
 extern "C" {
+kern_return_t kernel_thread_start_priority(thread_continue_t continuation,
+                                           void *parameter,
+                                           integer_t priority,
+                                           thread_t *new_thread);
+void thread_set_thread_name(thread_t th, const char *name);
 bool A830DirectServiceStart(void);
 bool a830_dpu_try_flip_ubwc5(uint32_t iosurface_id,
                              uint32_t dpu_iova,
@@ -394,7 +399,8 @@ static bool isCrossSlotHazard(const A830SubmitSlot &s, uint32_t readerSlot) {
         MiniIOSurfaceDrop(surf);
         if (drawn != 0u) {
             const uint32_t writerSlot = adreno8_gpu8_preempt ? ((drawn >> 27) & 0x1fu) : 0u;
-            if (writerSlot != readerSlot && !annibale_gpu_done_fast(drawn)) {
+            const uint32_t readerK90Slot = gFeederSlots[readerSlot].k90Slot;
+            if (writerSlot != readerK90Slot && !annibale_gpu_done_fast(drawn)) {
                 return true;
             }
         }
@@ -507,7 +513,7 @@ static void a830_feeder_thread(void *, wait_result_t) {
 
         bool holdDrainForDcvs = false;
         if (anyActive) {
-            if (curNs - lastFreqReadNs >= 20000000ULL) { // refresh freq cache at 50 Hz (zero MMIO on hot path)
+            if (lastFreqReadNs == 0ULL || (curNs - lastFreqReadNs) >= 20000000ULL) { // refresh freq cache at 50 Hz (zero MMIO on hot path)
                 uint32_t changes = 0u;
                 annibale_gpu_speed(&freqCache, &changes);
                 lastFreqReadNs = curNs;
@@ -522,12 +528,18 @@ static void a830_feeder_thread(void *, wait_result_t) {
                     (void)retireFeederSlot(gFeederSlots[i], curNs, aoCache, freqCache, refreshAo);
                 }
             }
-            // Drive K90 Adreno 830 DCVS promptly on touch-boost and periodic governor windows.
-            // GMU HFI 30 frequency votes require contexts to be drained; under sustained 120 Hz
-            // pipelining where anyFeederInflight() stays continuously true, briefly hold new ring
-            // pushes (<= 4 ms cap) so the in-flight batch drains (~0.2-1 ms), then vote immediately.
+            // Drive K90 Adreno 830 DCVS without stalling 120 Hz frames:
+            //  - Below 600 MHz (idle/342 MHz cold touch-boost): allow a brief drain (<= 6 ms,
+            //    cooldown 30 ms) so HFI 30 immediately ramps to 832-1100 MHz.
+            //  - At 600..1099 MHz: allow a brief drain (<= 4 ms) at most once per 100 ms
+            //    (SPEED_TICK_NS) so sustained heavy App Library frames ramp cleanly to 1100 MHz.
+            //  - At >= 1100 MHz: NEVER hold/stall new submissions; tick opportunistically only
+            //    when `!anyFeederInflight()` between frames!
             const bool recentActivity = (curNs >= lastActivityNs && (curNs - lastActivityNs) < 250000000ULL);
-            const bool dcvsReady = recentActivity && (curNs - lastSpeedTickNs >= 2000000ULL) &&
+            const bool urgentUpscale  = (freqCache < 600u);
+            const uint64_t tickIntervalNs = urgentUpscale ? 30000000ULL : 100000000ULL;
+            const bool dcvsReady = recentActivity &&
+                                   (lastSpeedTickNs == 0ULL || (curNs - lastSpeedTickNs) >= tickIntervalNs) &&
                                    annibale_gpu_speed_needs_work();
             if (dcvsReady) {
                 if (!anyFeederInflight()) {
@@ -539,14 +551,14 @@ static void a830_feeder_thread(void *, wait_result_t) {
                     uint32_t changes = 0u;
                     annibale_gpu_speed(&freqCache, &changes);
                     lastFreqReadNs = curNs;
-                } else {
+                } else if (freqCache < 1100u) {
+                    const uint64_t drainCapNs = urgentUpscale ? 6000000ULL : 4000000ULL;
                     if (dcvsDrainStartNs == 0ULL) {
                         dcvsDrainStartNs = curNs;
                     }
-                    if ((curNs - dcvsDrainStartNs) < 4000000ULL) {
+                    if ((curNs - dcvsDrainStartNs) < drainCapNs) {
                         holdDrainForDcvs = true;
                     } else {
-                        // Safety cap: never starve GPU > 4 ms if a long shader is running
                         dcvsDrainStartNs = 0ULL;
                         lastSpeedTickNs = curNs;
                     }
@@ -1797,6 +1809,7 @@ extern "C" bool A830DirectServiceStart(void) {
             IOLog("a830: failed to spawn lock-free SPSC feeder thread\n");
             return false;
         }
+        thread_set_thread_name(feederThread, "a830-feeder");
         thread_deallocate(feederThread);
         gFeederStarted = 1u;
     }
