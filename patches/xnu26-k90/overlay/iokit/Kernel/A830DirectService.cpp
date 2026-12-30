@@ -42,13 +42,17 @@ kern_return_t kernel_thread_start_priority(thread_continue_t continuation,
                                            thread_t *new_thread);
 void thread_set_thread_name(thread_t th, const char *name);
 bool A830DirectServiceStart(void);
+bool a830_dpu_can_flip_ubwc5(uint32_t iosurface_id,
+                             uint32_t width,
+                             uint32_t height);
 bool a830_dpu_try_flip_ubwc5(uint32_t iosurface_id,
                              uint32_t dpu_iova,
                              uint32_t width,
                              uint32_t height,
                              uint32_t boot_src_format,
                              uint32_t boot_op0,
-                             uint32_t boot_op1);
+                             uint32_t boot_op1,
+                             uint32_t extra_flush);
 void a830_dpu_log_ubwc5_latch(uint32_t iosurface_id,
                               bool taken,
                               uint32_t frames_before,
@@ -1969,13 +1973,21 @@ extern "C" bool A830DirectServiceStart(void) {
     return true;
 }
 
+extern "C" bool a830_dpu_can_flip_ubwc5(uint32_t iosurface_id,
+                                        uint32_t width,
+                                        uint32_t height) {
+    const auto *entry = gUbwc5Sidecar.lookup(iosurface_id);
+    return entry != nullptr && entry->geom.width == width && entry->geom.height == height;
+}
+
 extern "C" bool a830_dpu_try_flip_ubwc5(uint32_t iosurface_id,
                                         uint32_t dpu_iova,
                                         uint32_t width,
                                         uint32_t height,
                                         uint32_t boot_src_format,
                                         uint32_t boot_op0,
-                                        uint32_t boot_op1) {
+                                        uint32_t boot_op1,
+                                        uint32_t extra_flush) {
     const auto *entry = gUbwc5Sidecar.lookup(iosurface_id);
     if (!entry || entry->geom.width != width || entry->geom.height != height) {
         return false;
@@ -1997,7 +2009,7 @@ extern "C" bool a830_dpu_try_flip_ubwc5(uint32_t iosurface_id,
         return false;
     }
     a830::hw::Sm8750DpuUbwc5Hw<K90DpuMmio> dpuHw(gDpuMmio);
-    const bool ok = dpuHw.programDualPipeFlip(plan);
+    const bool ok = dpuHw.programDualPipeFlip(plan, extra_flush);
     static uint32_t sFlipLogs = 0u;
     if (ok && sFlipLogs < 8u) {
         ++sFlipLogs;
@@ -2057,6 +2069,7 @@ extern "C" void a830_dpu_restore_linear_after_ubwc5(void) {
         a830::scanout::kMdpOffset + a830::scanout::kVig1Base,
     };
     for (uint32_t i = 0u; i < 2u; ++i) {
+        gDpuMmio.write32(a830::hw::MmioRegion::Mdss, bases[i] + a830::scanout::sspp::kSrc2Addr, 0u);
         gDpuMmio.write32(a830::hw::MmioRegion::Mdss, bases[i] + a830::scanout::sspp::kYStride1, 0u);
         gDpuMmio.write32(a830::hw::MmioRegion::Mdss, bases[i] + a830::scanout::sspp::kUbwcStaticCtrl, 0u);
         gDpuMmio.write32(a830::hw::MmioRegion::Mdss, bases[i] + a830::scanout::sspp::kFetchConfig,

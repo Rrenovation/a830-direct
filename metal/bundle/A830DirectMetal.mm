@@ -1877,6 +1877,16 @@ static bool a830FormatBlock(MTLPixelFormat format, uint32_t *outW, uint32_t *out
                 }
                 // Phase 9.1: Zero-copy SM8750 DPU 12.0 UBWC 5.0 primary scanout for backboardd
                 // 1206x2622 BGRA8 swapchain IOSurfaces (kernel-padded to >= 12,849,152 B).
+                // Keep opt-in (`A830_ENABLE_SCANOUT_UBWC5=1`) while MiniIOMobileFramebuffer
+                // runs with `fb_planes=0`, because 2-layer app transitions (`direct=0` copy
+                // path) and USB screenshots read swapchain surfaces linearly via CPU `s->pixels()`.
+                // All 4-engine offscreen private RT UBWC 5.0 remains enabled by default.
+                static const bool sEnableScanoutUbwc5 = []() {
+                    const char *e = std::getenv("A830_ENABLE_SCANOUT_UBWC5");
+                    if (e && e[0] != '\0' && e[0] != '0') return true;
+                    const char *f = std::getenv("A830_FORCE_SCANOUT_UBWC5");
+                    return f && f[0] != '\0' && f[0] != '0';
+                }();
                 static const bool sDisableScanoutUbwc5 = []() {
                     const char *e = std::getenv("A830_DISABLE_SCANOUT_UBWC5");
                     return e && e[0] != '\0' && e[0] != '0';
@@ -1885,7 +1895,7 @@ static bool a830FormatBlock(MTLPixelFormat format, uint32_t *outW, uint32_t *out
                     const char *e = std::getenv("A830_FORCE_SCANOUT_UBWC5");
                     return e && e[0] != '\0' && e[0] != '0';
                 }();
-                if (!sDisableScanoutUbwc5 && !sDisableUbwc5 && !sDisableTiled63 &&
+                if (sEnableScanoutUbwc5 && !sDisableScanoutUbwc5 && !sDisableUbwc5 && !sDisableTiled63 &&
                     dev && dev->_ubwc5ScanoutCapable &&
                     (dev->_isCompositor || sForceScanoutUbwc5) &&
                     plane == 0u && planeCount <= 1u && planeOff == 0ULL &&

@@ -436,7 +436,8 @@ public:
 
     // Program both VIG0 (left) and VIG1 (right) for UBWC 5.0 dual-pipe scanout
     // and latch atomically with a single CTL_FLUSH write.
-    bool programDualPipeFlip(const scanout::DualPipeUbwc5Plan &plan) {
+    bool programDualPipeFlip(const scanout::DualPipeUbwc5Plan &plan,
+                             uint32_t extraFlush = 0u) {
         if (!plan.valid) return false;
         // Enforce UBWC 5.0 dual-pipe base-address invariant before touching hardware!
         if (plan.pipe[0].regSrc0Addr != plan.pipe[1].regSrc0Addr ||
@@ -495,7 +496,7 @@ public:
         mmio_.barrier();
         mmio_.write32(MmioRegion::Mdss,
                       scanout::kMdpOffset + ctlOffset_ + dpu_reg::kCtlFlush,
-                      plan.combinedFlush | dpu_reg::kCtlFlushCtlBit);
+                      plan.combinedFlush | dpu_reg::kCtlFlushCtlBit | extraFlush);
         return true;
     }
 

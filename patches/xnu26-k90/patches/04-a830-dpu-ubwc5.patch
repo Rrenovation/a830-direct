@@ -1,86 +1,137 @@
 diff --git a/xnu/files/iokit/Kernel/MiniFramebufferDirect.inc b/xnu/files/iokit/Kernel/MiniFramebufferDirect.inc
-index b6f83eb..1d5d0d8 100644
+index b6f83eb..c5aafc2 100644
 --- a/xnu/files/iokit/Kernel/MiniFramebufferDirect.inc
 +++ b/xnu/files/iokit/Kernel/MiniFramebufferDirect.inc
-@@ -38,6 +38,15 @@
+@@ -38,6 +38,16 @@
  #define FBD_MIRROR_ROWS         64u
  #ifndef FB_DIRECT_HOST_TEST
  static TUNABLE(uint32_t, gFbPlanes, "fb_planes", 0);
 +static TUNABLE(uint32_t, gA830Ubwc5, "a830_ubwc5", 0);
 +static bool gA830Ubwc5Active = false;
 +static uint32_t gA830Ubwc5FlipCount = 0;
++extern "C" bool a830_dpu_can_flip_ubwc5(uint32_t iosurface_id, uint32_t width, uint32_t height);
 +extern "C" bool a830_dpu_try_flip_ubwc5(uint32_t iosurface_id, uint32_t dpu_iova,
 +    uint32_t width, uint32_t height, uint32_t boot_src_format,
-+    uint32_t boot_op0, uint32_t boot_op1);
++    uint32_t boot_op0, uint32_t boot_op1, uint32_t extra_flush);
 +extern "C" void a830_dpu_log_ubwc5_latch(uint32_t iosurface_id, bool taken,
 +    uint32_t frames_before, uint32_t frames_after, uint32_t dpu_fsr, uint64_t fault_iova);
 +extern "C" void a830_dpu_restore_linear_after_ubwc5(void);
  #endif
  #define FBD_SEL_DMA(n)          (0x00u | (n))
  #define FBD_CTL_DMA_FETCH_BIT(n) (1u << (n))
-@@ -757,6 +766,48 @@ static bool
+@@ -753,10 +763,88 @@ fbd_submit(MiniIOSurface * s, uint32_t base, uint32_t swap_id)
+ 
+ #include "MiniFramebufferPlanes.inc"
+ 
++#ifndef FB_DIRECT_HOST_TEST
++static void
++fbd_leave_ubwc5(void)
++{
++	if (!gA830Ubwc5Active) {
++		return;
++	}
++	a830_dpu_restore_linear_after_ubwc5();
++	dpu_pipe_restore(0, &dpuScale.boot[0]);
++	dpu_pipe_restore(1, &dpuScale.boot[1]);
++	dpuScale.active = false;
++	dpuScale.src_w = dpuScale.src_h = dpuScale.stride = dpuScale.fmt = 0;
++	gA830Ubwc5Active = false;
++}
++
++static bool
++fbd_ubwc5_reprogram(void)
++{
++	if (!gA830Ubwc5Active || fbd.current == NULL || fbd.liveBase == 0) {
++		return false;
++	}
++	uint32_t extra_flush = fb_pcc_flip_prepare() | fbd_hud_take_pending_flush();
++	if (!a830_dpu_try_flip_ubwc5(fbd.current->sid, (uint32_t) fbd.liveBase,
++	    fbd.current->info.width, fbd.current->info.height,
++	    dpuScale.boot[0].src_format, dpuScale.boot[0].op_mode, dpuScale.boot[1].op_mode,
++	    extra_flush)) {
++		return false;
++	}
++	if (flip.needStart) {
++		flip_wr(FLIP_CTL(flip.ctl) + FLIP_CTL_START, 1);
++	}
++	return true;
++}
++#endif
++
+ static bool
  fbd_flip(MiniIOSurface * s, int32_t sw, int32_t sh, uint32_t swap_id, uint64_t now)
  {
  	uint32_t base = fbd_source(s, now);
 +#ifndef FB_DIRECT_HOST_TEST
 +	if (gA830Ubwc5 != 0 && base != 0 && dpuScale.capable &&
-+	    a830_dpu_try_flip_ubwc5(s->sid, base, (uint32_t) sw, (uint32_t) sh,
-+	        dpuScale.boot[0].src_format, dpuScale.boot[0].op_mode, dpuScale.boot[1].op_mode)) {
++	    a830_dpu_can_flip_ubwc5(s->sid, (uint32_t) sw, (uint32_t) sh)) {
 +		fbd_planes_disable();
-+		dpuScale.active = false;
-+		gA830Ubwc5Active = true;
-+		fbd.liveBase = base;
-+		gA830Ubwc5FlipCount++;
-+		const uint32_t flipNo = gA830Ubwc5FlipCount;
-+		const bool wantLog = (flipNo == 1u || flipNo == 120u || flipNo == 600u);
-+		uint32_t frames_before = (wantLog && flip.intf >= 1 && flip.intf <= 2) ?
-+		    flip_rd(FLIP_INTF(flip.intf) + FLIP_INTF_FRAME_COUNT) : 0;
-+		if (flip.needStart) {
-+			flip_wr(FLIP_CTL(flip.ctl) + FLIP_CTL_START, 1);
-+		}
-+		flip.pending = true;
-+		flip.pending_swap = swap_id;
-+		flip.due = 0;
-+		flip.stale0 = 0;
-+		flip.stale1 = (int32_t) flip.rows;
-+		if (fbd.current != s) {
-+			fbd.previous = fbd.current;
-+		}
-+		fbd.current = s;
-+		fbd.shown++;
-+		fbd.frames++;
-+		if (wantLog) {
-+			bool taken = (flipNo == 1u) ? flip_taken(25000, true) : true;
-+			uint32_t frames_after = (flip.intf >= 1 && flip.intf <= 2) ?
++		uint32_t extra_flush = fb_pcc_flip_prepare() | fbd_hud_take_pending_flush();
++		if (a830_dpu_try_flip_ubwc5(s->sid, base, (uint32_t) sw, (uint32_t) sh,
++		    dpuScale.boot[0].src_format, dpuScale.boot[0].op_mode, dpuScale.boot[1].op_mode,
++		    extra_flush)) {
++			dpuScale.active = false;
++			gA830Ubwc5Active = true;
++			fbd.liveBase = base;
++			gA830Ubwc5FlipCount++;
++			const uint32_t flipNo = gA830Ubwc5FlipCount;
++			const bool wantLog = (flipNo == 1u || flipNo == 120u || flipNo == 600u);
++			uint32_t frames_before = (wantLog && flip.intf >= 1 && flip.intf <= 2) ?
 +			    flip_rd(FLIP_INTF(flip.intf) + FLIP_INTF_FRAME_COUNT) : 0;
-+			uint64_t fault_at = 0;
-+			uint32_t dpu_fsr = fbs_fault(&fault_at);
-+			a830_dpu_log_ubwc5_latch(s->sid, taken, frames_before, frames_after, dpu_fsr, fault_at);
++			if (flip.needStart) {
++				flip_wr(FLIP_CTL(flip.ctl) + FLIP_CTL_START, 1);
++			}
++			flip.pending = true;
++			flip.pending_swap = swap_id;
++			flip.due = 0;
++			flip.stale0 = 0;
++			flip.stale1 = (int32_t) flip.rows;
++			if (fbd.current != s) {
++				fbd.previous = fbd.current;
++			}
++			fbd.current = s;
++			fbd.shown++;
++			fbd.frames++;
++			if (wantLog) {
++				bool taken = (flipNo == 1u) ? flip_taken(25000, true) : true;
++				uint32_t frames_after = (flip.intf >= 1 && flip.intf <= 2) ?
++				    flip_rd(FLIP_INTF(flip.intf) + FLIP_INTF_FRAME_COUNT) : 0;
++				uint64_t fault_at = 0;
++				uint32_t dpu_fsr = fbs_fault(&fault_at);
++				a830_dpu_log_ubwc5_latch(s->sid, taken, frames_before, frames_after, dpu_fsr, fault_at);
++			}
++			return true;
 +		}
-+		return true;
 +	}
-+	if (gA830Ubwc5Active) {
-+		a830_dpu_restore_linear_after_ubwc5();
-+		gA830Ubwc5Active = false;
-+	}
++	fbd_leave_ubwc5();
 +#endif
  	if (!base || !flip_config_scale((uint32_t) sw, (uint32_t) sh, s->info.bytesPerRow, s->info.pixelFormat)) {
  		return false;
  	}
-@@ -773,6 +824,12 @@ fbd_leave(void)
+@@ -773,6 +861,9 @@ fbd_leave(void)
  		return;
  	}
  	fbd_planes_disable();
 +#ifndef FB_DIRECT_HOST_TEST
-+	if (gA830Ubwc5Active) {
-+		a830_dpu_restore_linear_after_ubwc5();
-+		gA830Ubwc5Active = false;
-+	}
++	fbd_leave_ubwc5();
 +#endif
  	fbd.liveBase = 0;
  	fbd.previous = fbd.current;
  	fbd.current = NULL;
-@@ -931,6 +988,9 @@ fbd_quiesce(bool poweroff)
+@@ -886,7 +977,11 @@ fbd_mirror(const unsigned * waiting)
+ 	uint32_t rows = dpuScale.src_h, stride = dpuScale.stride;
+ 
+ 	fbd.staleSince = mach_absolute_time();          /* first: the presenter comes back at once for a time gone by */
+-	if (fbd.liveBase == 0 || s == NULL || !dpuScale.active || (uint64_t) rows * stride > flip.slot_bytes) {
++	if (fbd.liveBase == 0 || s == NULL || !dpuScale.active ||
++#ifndef FB_DIRECT_HOST_TEST
++	    gA830Ubwc5Active ||
++#endif
++	    (uint64_t) rows * stride > flip.slot_bytes) {
+ 		return;
+ 	}
+ 	for (uint32_t y = 0; y < rows; y += FBD_MIRROR_ROWS) {
+@@ -931,6 +1026,9 @@ fbd_quiesce(bool poweroff)
  	}
  	if (!poweroff && s != NULL && boot_base != NULL && boot_stride >= fbd.panelW * 4u &&
  	    (uint64_t) fbd.panelH * boot_stride <= flip.bytes && s->kbase != NULL &&
@@ -90,21 +141,44 @@ index b6f83eb..1d5d0d8 100644
  	    dpuScale.src_w != 0 && dpuScale.src_h != 0 && dpuScale.stride != 0) {
  		const uint8_t * pixels = s->pixels();
  		bool l10r = dpuScale.fmt == FLIP_FOURCC_L10R;
-@@ -957,6 +1017,12 @@ fbd_quiesce(bool poweroff)
+@@ -957,6 +1055,9 @@ fbd_quiesce(bool poweroff)
  	}
  	fbd_planes_disable();
  	fbd.liveBase = 0;
 +#ifndef FB_DIRECT_HOST_TEST
-+	if (gA830Ubwc5Active) {
-+		a830_dpu_restore_linear_after_ubwc5();
-+		gA830Ubwc5Active = false;
-+	}
++	fbd_leave_ubwc5();
 +#endif
  	flip_restore_boot_scale();
  	flip_program(0);
  	if (!flip_taken(40000, false)) {
+diff --git a/xnu/files/iokit/Kernel/MiniFramebufferFlip.inc b/xnu/files/iokit/Kernel/MiniFramebufferFlip.inc
+index 9d270fa..dd20f92 100644
+--- a/xnu/files/iokit/Kernel/MiniFramebufferFlip.inc
++++ b/xnu/files/iokit/Kernel/MiniFramebufferFlip.inc
+@@ -339,6 +339,9 @@ flip_latch(uint32_t *swap, uint64_t *at, uint32_t *frame)
+  */
+ static uint64_t fbd_scanout_base(uint64_t splash);
+ static bool fbd_active(void);
++#ifndef FB_DIRECT_HOST_TEST
++static bool fbd_ubwc5_reprogram(void);
++#endif
+ static uint32_t fbd_hud_take_pending_flush(void);
+ static uint32_t fb_pcc_flip_prepare(void);
+ static bool fb_pcc_quiesce_hw(bool wait_latch);
+@@ -346,6 +349,11 @@ static bool fb_pcc_quiesce_hw(bool wait_latch);
+ static void
+ flip_program(int which)
+ {
++#ifndef FB_DIRECT_HOST_TEST
++	if (fbd_ubwc5_reprogram()) {
++		return;
++	}
++#endif
+ 	uint64_t base = fbd_scanout_base(flip.pa[which]);
+ 
+ 	__builtin_arm_dsb(0xf);         /* (the frame's writes out of the write buffers before the display reads them) */
 diff --git a/xnu/files/iokit/Kernel/MiniIOSurface.cpp b/xnu/files/iokit/Kernel/MiniIOSurface.cpp
-index 706ba12..0666921 100644
+index 706ba12..17de227 100644
 --- a/xnu/files/iokit/Kernel/MiniIOSurface.cpp
 +++ b/xnu/files/iokit/Kernel/MiniIOSurface.cpp
 @@ -28,6 +28,9 @@
@@ -117,15 +191,16 @@ index 706ba12..0666921 100644
  #include "MiniIOSurface.h"
  
  static_assert(sizeof(struct minisurf_plane) == 0x80, "plane layout");
-@@ -140,6 +143,7 @@ MiniIOSurface::free(void)
- 		traceLine("MiniIOSurface: surface %u (%ux%u) goes: of every 64 bytes %u of %u begin with a pixel that is not 0, one in "
+@@ -141,6 +144,8 @@ MiniIOSurface::free(void)
  		    "the middle %#010x\n", sid, info.width, info.height, nonzero, info.allocSize / 64, middle);
  	}
-+	if (sid != 0u) a830_ubwc5_unbind_surface(sid);
  
++	if (sid != 0u) a830_ubwc5_unbind_surface(sid);
++
  	OSSafeReleaseNULL(values);
  	OSSafeReleaseNULL(clientMap);
-@@ -534,10 +538,18 @@ surfaceCreate(OSDictionary * props, IOReturn * error, MiniIOSurface * parent = N
+ 	if (client != NULL) {
+@@ -534,10 +539,18 @@ surfaceCreate(OSDictionary * props, IOReturn * error, MiniIOSurface * parent = N
  	}
  
  	/* IOSurfaceGetAllocSize reports the buffer size; its owned backing remains page-aligned. */
