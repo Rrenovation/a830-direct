@@ -1,0 +1,72 @@
+diff --git a/xnu/files/iokit/Kernel/MiniIOSurface.cpp b/xnu/files/iokit/Kernel/MiniIOSurface.cpp
+index d42e600..e064ad8 100644
+--- a/xnu/files/iokit/Kernel/MiniIOSurface.cpp
++++ b/xnu/files/iokit/Kernel/MiniIOSurface.cpp
+@@ -400,18 +400,41 @@ surfaceCreate(OSDictionary * props, IOReturn * error, MiniIOSurface * parent = N
+ 					return NULL;
+ 				}
+ 				p->bytesPerRow = (uint32_t) row;
+-			}
+-			p->size = dictNumber(pd, "IOSurfacePlaneSize", 0);
+-			if (p->size == 0) {
+-				uint64_t size = (uint64_t) p->bytesPerRow * (((uint64_t) p->height + peh - 1) / peh);
++			} else if (parent == NULL && wrapped == NULL && (p->bytesPerRow & (MINISURF_ROW_ALIGN - 1)) != 0) {
++				uint64_t row = alignUp((uint64_t) p->bytesPerRow, MINISURF_ROW_ALIGN);
+ 
+-				if (size > MINISURF_MAX_ALLOC) {
++				if (row > MINISURF_MAX_ALLOC) {
+ 					s->release();
+ 					return NULL;
+ 				}
+-				p->size = (uint32_t) size;
++				p->bytesPerRow = (uint32_t) row;
++			}
++			p->size = dictNumber(pd, "IOSurfacePlaneSize", 0);
++			{
++				uint64_t minSize = (uint64_t) p->bytesPerRow * (((uint64_t) p->height + peh - 1) / peh);
++
++				if (p->size == 0 || (parent == NULL && wrapped == NULL && p->size < minSize)) {
++					if (minSize > MINISURF_MAX_ALLOC) {
++						s->release();
++						return NULL;
++					}
++					p->size = (uint32_t) minSize;
++				}
++			}
++			{
++				uint64_t defOff = (parent == NULL && wrapped == NULL) ? alignUp(needed, MINISURF_ROW_ALIGN) : needed;
++
++				p->offset = dictNumber(pd, "IOSurfacePlaneOffset", dictNumber(pd, "IOSurfacePlaneBase", (uint32_t) defOff));
++				if (parent == NULL && wrapped == NULL && (p->offset & (MINISURF_ROW_ALIGN - 1)) != 0) {
++					uint64_t off64 = alignUp((uint64_t) p->offset, MINISURF_ROW_ALIGN);
++
++					if (off64 > MINISURF_MAX_ALLOC) {
++						s->release();
++						return NULL;
++					}
++					p->offset = (uint32_t) off64;
++				}
+ 			}
+-			p->offset = dictNumber(pd, "IOSurfacePlaneOffset", dictNumber(pd, "IOSurfacePlaneBase", (uint32_t) needed));
+ 			p->extendedPixels[0] = dictNumber(pd, "IOSurfacePlaneExtendedPixelsOnLeft", 0);
+ 			p->extendedPixels[1] = dictNumber(pd, "IOSurfacePlaneExtendedPixelsOnRight", 0);
+ 			p->extendedPixels[2] = dictNumber(pd, "IOSurfacePlaneExtendedPixelsOnTop", 0);
+@@ -466,6 +489,18 @@ surfaceCreate(OSDictionary * props, IOReturn * error, MiniIOSurface * parent = N
+ 		} else {
+ 			uint64_t row = alignUp(((uint64_t) width + ew - 1) / ew * bpe, MINISURF_ROW_ALIGN);
+ 
++			if (row > MINISURF_MAX_ALLOC) {
++				s->release();
++				return NULL;
++			}
++			bpr = (uint32_t) row;
++		}
++	} else if (parent == NULL && wrapped == NULL) {
++		if (planeCount) {
++			bpr = s->planes[0].bytesPerRow;
++		} else if ((bpr & (MINISURF_ROW_ALIGN - 1)) != 0) {
++			uint64_t row = alignUp((uint64_t) bpr, MINISURF_ROW_ALIGN);
++
+ 			if (row > MINISURF_MAX_ALLOC) {
+ 				s->release();
+ 				return NULL;

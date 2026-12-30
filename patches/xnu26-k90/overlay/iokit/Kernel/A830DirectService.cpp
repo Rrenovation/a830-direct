@@ -2012,7 +2012,6 @@ IOReturn A830DirectUserClient::handleBindScanoutUbwc5(IOExternalMethodArguments 
         IOLockLock(gUbwc5SidecarLock);
         gUbwc5Sidecar.unbindBySurface(req->iosurface_id);
         IOLockUnlock(gUbwc5SidecarLock);
-        IOLog("a830: ubwc5 unbind sid=%u\n", req->iosurface_id);
         return kIOReturnSuccess;
     }
     if (a830CurrentScanoutFlags(nowNs()) & A830_STAT_UBWC5_FORCE_LINEAR) {
@@ -2142,11 +2141,9 @@ extern "C" bool A830DirectServiceStart(void) {
 extern "C" bool a830_dpu_can_flip_ubwc5(uint32_t iosurface_id,
                                         uint32_t width,
                                         uint32_t height) {
-    if (!gUbwc5SidecarLock || iosurface_id == 0u) return false;
+    if (iosurface_id == 0u) return false;
     a830::scanout::Ubwc5SidecarEntry copy{};
-    IOLockLock(gUbwc5SidecarLock);
-    const bool ok = gUbwc5Sidecar.lookupCopy(iosurface_id, &copy);
-    IOLockUnlock(gUbwc5SidecarLock);
+    const bool ok = gUbwc5Sidecar.lookupCopyLockFree(iosurface_id, &copy);
     return ok && copy.geom.width == width && copy.geom.height == height;
 }
 
@@ -2158,11 +2155,9 @@ extern "C" bool a830_dpu_try_flip_ubwc5(uint32_t iosurface_id,
                                         uint32_t boot_op0,
                                         uint32_t boot_op1,
                                         uint32_t extra_flush) {
-    if (!gUbwc5SidecarLock || iosurface_id == 0u) return false;
+    if (iosurface_id == 0u) return false;
     a830::scanout::Ubwc5SidecarEntry copy{};
-    IOLockLock(gUbwc5SidecarLock);
-    const bool found = gUbwc5Sidecar.lookupCopy(iosurface_id, &copy);
-    IOLockUnlock(gUbwc5SidecarLock);
+    const bool found = gUbwc5Sidecar.lookupCopyLockFree(iosurface_id, &copy);
     if (!found || copy.geom.width != width || copy.geom.height != height) {
         return false;
     }

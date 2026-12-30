@@ -47,6 +47,7 @@ PATCHES=(
   "$PACK/patches/04-a830-dpu-ubwc5.patch"
   "$PACK/patches/05-a830-annibale-fastpath.patch"
   "$PACK/patches/06-a830-metal-plugin-switch.patch"
+  "$PACK/patches/07-a830-iosurface-align64.patch"
 )
 
 KERNEL_HEADERS=(

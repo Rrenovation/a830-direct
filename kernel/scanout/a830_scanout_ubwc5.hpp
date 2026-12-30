@@ -434,10 +434,12 @@ public:
     static constexpr uint32_t kCapacity = 64u;
 
     void reset() {
+        beginWrite_();
         for (uint32_t i = 0; i < kCapacity; ++i) {
             entries_[i] = Ubwc5SidecarEntry{};
         }
         seq_ = 0ULL;
+        endWrite_();
     }
 
     // Bind (or update) a validated UBWC 5.0 scanout surface and precompute its K90 dual-pipe plan.
@@ -485,6 +487,7 @@ public:
             target = freeSlot ? freeSlot : lru;
         }
 
+        beginWrite_();
         target->inUse       = true;
         target->activeUbwc5 = initiallyActive;
         target->iosurfaceId = req.iosurface_id;
@@ -492,6 +495,7 @@ public:
         target->lastUsedSeq = ++seq_;
         target->geom        = geom;
         target->k90Plan     = plan;
+        endWrite_();
         return ValidateError::Ok;
     }
 
@@ -506,7 +510,7 @@ public:
         return nullptr;
     }
 
-    // Lock-safe value copy for DPU presenter thread (never exposes raw entry pointers outside lock).
+    // Lock-safe value copy for DPU presenter thread (caller holds writer lock).
     bool lookupCopy(uint32_t iosurfaceId, Ubwc5SidecarEntry *out) {
         if (iosurfaceId == 0u || !out) return false;
         for (uint32_t i = 0; i < kCapacity; ++i) {
@@ -519,13 +523,42 @@ public:
         return false;
     }
 
+    // Lock-free seqlock reader for the 120 Hz DPU flip hot path (zero mutexes, zero writes).
+    // Writers must still serialize via their own lock so beginWrite_/endWrite_ are single-writer.
+    bool lookupCopyLockFree(uint32_t iosurfaceId, Ubwc5SidecarEntry *out) const {
+        if (iosurfaceId == 0u || !out) return false;
+        for (;;) {
+            const uint32_t s1 = __atomic_load_n(&seqlock_, __ATOMIC_ACQUIRE);
+            if ((s1 & 1u) != 0u) {
+                continue;
+            }
+            bool found = false;
+            Ubwc5SidecarEntry tmp{};
+            for (uint32_t i = 0; i < kCapacity; ++i) {
+                if (entries_[i].inUse && entries_[i].activeUbwc5 && entries_[i].iosurfaceId == iosurfaceId) {
+                    tmp = entries_[i];
+                    found = true;
+                    break;
+                }
+            }
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
+            const uint32_t s2 = __atomic_load_n(&seqlock_, __ATOMIC_RELAXED);
+            if (s1 == s2) {
+                if (found) *out = tmp;
+                return found;
+            }
+        }
+    }
+
     // Atomically toggle whether a bound scanout surface's latest GPU-rendered content is UBWC5 or Linear.
     bool setSurfaceUbwc5Active(uint32_t iosurfaceId, bool active) {
         if (iosurfaceId == 0u) return false;
         for (uint32_t i = 0; i < kCapacity; ++i) {
             if (entries_[i].inUse && entries_[i].iosurfaceId == iosurfaceId) {
+                beginWrite_();
                 entries_[i].activeUbwc5 = active;
                 entries_[i].lastUsedSeq = ++seq_;
+                endWrite_();
                 return true;
             }
         }
@@ -535,7 +568,9 @@ public:
     bool unbindBySurface(uint32_t iosurfaceId) {
         for (uint32_t i = 0; i < kCapacity; ++i) {
             if (entries_[i].inUse && entries_[i].iosurfaceId == iosurfaceId) {
+                beginWrite_();
                 entries_[i] = Ubwc5SidecarEntry{};
+                endWrite_();
                 return true;
             }
         }
@@ -544,12 +579,14 @@ public:
 
     uint32_t unbindByBo(uint64_t boHandle) {
         uint32_t removed = 0u;
+        beginWrite_();
         for (uint32_t i = 0; i < kCapacity; ++i) {
             if (entries_[i].inUse && entries_[i].boHandle == boHandle) {
                 entries_[i] = Ubwc5SidecarEntry{};
                 removed++;
             }
         }
+        endWrite_();
         return removed;
     }
 
@@ -562,8 +599,20 @@ public:
     }
 
 private:
+    void beginWrite_() {
+        const uint32_t s = __atomic_load_n(&seqlock_, __ATOMIC_RELAXED);
+        __atomic_store_n(&seqlock_, s + 1u, __ATOMIC_RELAXED);
+        __atomic_thread_fence(__ATOMIC_RELEASE);
+    }
+
+    void endWrite_() {
+        const uint32_t s = __atomic_load_n(&seqlock_, __ATOMIC_RELAXED);
+        __atomic_store_n(&seqlock_, s + 1u, __ATOMIC_RELEASE);
+    }
+
     Ubwc5SidecarEntry entries_[kCapacity]{};
-    uint64_t          seq_ = 0ULL;
+    uint64_t          seq_     = 0ULL;
+    uint32_t          seqlock_ = 0u;
 };
 
 } // namespace a830::scanout

@@ -360,6 +360,10 @@
    - 编译器锁死 Gen8 A830v2，删 Gen7 分支、`ir3_safe`/`ir3_gfx_safe` 冗余实例（每 worker 实例 `4 → 2`）、每 FP16 shader 冗余 NIR 克隆 + `relgpr` 扫描、`spill_retry_nir` 死分支、Mesa 不存在的 weak 空桩与非 FS `min_lod` 猜测；删 `nm_pm4_a740_*` 20 个零调用别名；Render/Compute 描述符打包失败改为 Fail-Fast；Sole-A830 内核无条件发布 `A830DirectMetal`。
    - `a830ImportUserptrBo` 放开任意指针页内偏移零拷贝映射，彻底删除整套 `_callerBytes` CPU 双拷贝镜像层与 20 处热路径 `noteMirroredRead/Write`（零 `FAIL-FAST`）；`_dirtyRtIovas` 改零堆分配内联数组 `uint64_t[16]`；删除 `pm4_a830_cabi.cpp` 死代码与每 512 pass 的热路径 `fprintf`。
 4. **根治空载降频/RSCC 休眠跨线程竞态（Run 1 500ms 卡死闭环）**：Sole-A830 下禁用 `annibale_cpufreq` 异步 `AnnibaleGPUIdleSpeed` 线程，由 `a830_feeder_thread` 单线程独占空载降频/bus rest/RSCC sleep，并在首笔提交前无条件 `annibale_gpu_speed_tick_now()` 恢复带宽与频率（活跃路径零锁）。
+5. **架构级清理 Batch 2（`2a + 2b`）与原生 USB 补齐**：
+   - 本地 Linux XNU 补齐 `__DATA_CONST` `SG_READ_ONLY (0x10)` 并通过 `usb_inject.py`（`mod_init=22, personalities=6, residual_stock_vas=0`）与真机 D0 冒烟验证；生产 96 MiB 镜像已刷入持久 `boot_b` 自主冷启零错通过。
+   - **Batch 2a**：生产 iOS 构建消除 `pm4_a830_cabi.cpp` 全部 17 处热路径 stats 原子加；Render `memoryBarrierWithScope`/`WithResources` 精准映射到 `barrierScoped`（不再丢参数全刷 `0xFu`）；`ScanoutUbwc5SidecarTable` 引入 seqlock 无锁 `lookupCopyLockFree`，120 Hz DPU 翻页零互斥锁；`05-a830-annibale-fastpath.patch` 净删 **1,233 行** Sole-A830 零消费者的旧 `AnnibaleGPUUserClient::submitFast`/`fClientLock`/`gA830Fastpath` 死代码（保留 `MiniIOSurfaceDrawn` 无锁 `gpuWaitFast`）。
+   - **Batch 2b（H3 源头对齐）**：新增 `07-a830-iosurface-align64.patch` 在内核 `MiniIOSurface` 对自有表面（`parent == NULL && wrapped == NULL`）源头将 `bytesPerRow`/`planeBytesPerRow`/`planeOffset` 向上 64B 对齐，K90 实测将单平面 CPU shadow（`shadow-iosurf` / `surf-base`）从 `30+` 次直接压至 **`0`**；Home2 再创新高 **`116.7 fps`（单轮峰值 `119.1 fps`）**、`>9.5ms 12.1%`，10 手势活跃帧 **`112.6 fps`**（综合 `111.7 fps`），8 份 XNU 补丁零 fuzz + 23/23 宿主门禁全绿。
 
 ---
 

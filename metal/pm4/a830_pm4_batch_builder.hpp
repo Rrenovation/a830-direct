@@ -850,6 +850,18 @@ public:
         commands_.push_back(rec);
     }
 
+    void barrierScoped(uint64_t srcStages, uint64_t dstStages, uint32_t resHints) {
+        NmCommandRecord rec{};
+        rec.opcode         = NM_CMD_BARRIER;
+        rec.flags          = (inPass_ ? NM_CMD_FLAG_IN_UNSPLITTABLE_PASS : NM_CMD_FLAG_SAFE_SPLIT_POINT) |
+                             NM_CMD_FLAG_REQUIRES_CACHE_FLUSH | NM_CMD_FLAG_REQUIRES_CACHE_INVALIDATE;
+        rec.pass_id        = passId_;
+        rec.inline_args[0] = srcStages;
+        rec.inline_args[1] = dstStages;
+        rec.inline_args[2] = resHints;
+        commands_.push_back(rec);
+    }
+
     // Serialize into flat NmCommandBatch bytes (ready for nm_pm4_a830_emit_batch_inprocess_borrowed).
     void build(std::vector<uint8_t> &outBytes, bool computeCrc = false) const {
         const uint32_t hdrBytes = static_cast<uint32_t>(sizeof(NmCommandBatchHeader));

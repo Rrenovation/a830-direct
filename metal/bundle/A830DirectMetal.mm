@@ -1937,6 +1937,13 @@ static bool a830FormatBlock(MTLPixelFormat format, uint32_t *outW, uint32_t *out
             const BOOL needsShadow = !isCombinedYuv &&
                                      (((_bytesPerRow & 63u) != 0u) || ((planeOff & 63ULL) != 0ULL));
             if (needsShadow) {
+                static std::atomic<uint32_t> sShadowDiag{0u};
+                if (sShadowDiag.fetch_add(1u, std::memory_order_relaxed) < 8u) {
+                    fprintf(stderr, "[A830DirectMetal] shadow-iosurf sid=%u %lux%lu mtlFmt=%lu bpr=%lu plane=%lu planeOff=%llu planes=%zu\n",
+                            IOSurfaceGetID(surface), (unsigned long)_width, (unsigned long)_height,
+                            (unsigned long)_pixelFormat, (unsigned long)_bytesPerRow,
+                            (unsigned long)plane, (unsigned long long)planeOff, planeCount);
+                }
                 _shadowIosurface   = YES;
                 _rawIosurfaceBpr   = _bytesPerRow;
                 _lastIosurfaceSeed = 0xFFFFFFFFu;
@@ -5676,13 +5683,65 @@ static thread_local const void *sA830DeliveringCb = nullptr;
 - (void)useHeap:(id<MTLHeap>)heap stages:(MTLRenderStages)stages { (void)heap; (void)stages; }
 - (void)useHeaps:(const id<MTLHeap> *)heaps count:(NSUInteger)cnt { (void)heaps; (void)cnt; }
 - (void)useHeaps:(const id<MTLHeap> *)heaps count:(NSUInteger)cnt stages:(MTLRenderStages)stages { (void)heaps; (void)cnt; (void)stages; }
+static inline void a830MapRenderBarrier(MTLBarrierScope scope,
+                                        MTLRenderStages after,
+                                        MTLRenderStages before,
+                                        uint64_t &outSrc,
+                                        uint64_t &outDst,
+                                        uint32_t &outHints) {
+    // MTLBarrierScopeRenderTargets (1 << 2) is marked unavailable in iPhoneOS SDK headers
+    // even though Metal bitmask bit 2 represents render targets.
+    constexpr NSUInteger kBarrierScopeRenderTargets = (1UL << 2);
+    const NSUInteger rawScope = static_cast<NSUInteger>(scope);
+    uint32_t hints = 0u;
+    if (rawScope & static_cast<NSUInteger>(MTLBarrierScopeTextures)) hints |= 1u;
+    if (rawScope & kBarrierScopeRenderTargets)                       hints |= 2u;
+    if (rawScope & static_cast<NSUInteger>(MTLBarrierScopeBuffers))  hints |= 4u;
+    if (hints == 0u) hints = 7u;
+
+    uint64_t src = 0ULL;
+    if (after & MTLRenderStageVertex)   src |= NM_STAGE_VERTEX;
+    if (after & MTLRenderStageFragment) src |= NM_STAGE_FRAGMENT;
+    if (hints & 2u)                     src |= NM_STAGE_COLOR_OUTPUT | NM_STAGE_DEPTH_STENCIL;
+    if (src == 0ULL)                    src = NM_STAGE_VERTEX | NM_STAGE_FRAGMENT | NM_STAGE_COLOR_OUTPUT;
+
+    uint64_t dst = 0ULL;
+    if (before & MTLRenderStageVertex)   dst |= NM_STAGE_VERTEX;
+    if (before & MTLRenderStageFragment) dst |= NM_STAGE_FRAGMENT;
+    if (hints & 2u)                      dst |= NM_STAGE_COLOR_OUTPUT | NM_STAGE_DEPTH_STENCIL;
+    if (dst == 0ULL)                     dst = NM_STAGE_VERTEX | NM_STAGE_FRAGMENT;
+
+    outSrc = src;
+    outDst = dst;
+    outHints = hints;
+}
+
 - (void)memoryBarrierWithScope:(MTLBarrierScope)scope afterStages:(MTLRenderStages)after beforeStages:(MTLRenderStages)before {
-    (void)scope; (void)after; (void)before;
-    if (!_ended) _cmdBuf->_batch.barrier(0xFu);
+    if (_ended) return;
+    uint64_t src = 0ULL, dst = 0ULL;
+    uint32_t hints = 0u;
+    a830MapRenderBarrier(scope, after, before, src, dst, hints);
+    _cmdBuf->_batch.barrierScoped(src, dst, hints);
 }
 - (void)memoryBarrierWithResources:(const id<MTLResource> *)res count:(NSUInteger)cnt afterStages:(MTLRenderStages)after beforeStages:(MTLRenderStages)before {
-    (void)res; (void)cnt; (void)after; (void)before;
-    if (!_ended) _cmdBuf->_batch.barrier(0xFu);
+    if (_ended) return;
+    constexpr NSUInteger kBarrierScopeRenderTargets = (1UL << 2);
+    NSUInteger scope = 0u;
+    for (NSUInteger i = 0; i < cnt; ++i) {
+        id<MTLResource> r = res ? res[i] : nil;
+        if (!r) continue;
+        if ([r isKindOfClass:[A830DirectMetalTexture class]]) {
+            A830DirectMetalTexture *t = reinterpret_cast<A830DirectMetalTexture *>(r);
+            scope |= static_cast<NSUInteger>(MTLBarrierScopeTextures);
+            if (t->_usage & MTLTextureUsageRenderTarget) scope |= kBarrierScopeRenderTargets;
+        } else {
+            scope |= static_cast<NSUInteger>(MTLBarrierScopeBuffers);
+        }
+    }
+    uint64_t src = 0ULL, dst = 0ULL;
+    uint32_t hints = 0u;
+    a830MapRenderBarrier(static_cast<MTLBarrierScope>(scope), after, before, src, dst, hints);
+    _cmdBuf->_batch.barrierScoped(src, dst, hints);
 }
 - (void)updateFence:(id<MTLFence>)fence afterStages:(MTLRenderStages)stages { (void)fence; (void)stages; }
 - (void)waitForFence:(id<MTLFence>)fence beforeStages:(MTLRenderStages)stages { (void)fence; (void)stages; }

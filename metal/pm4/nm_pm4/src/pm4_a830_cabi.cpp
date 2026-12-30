@@ -49,16 +49,27 @@ bool nmv2_barrier_wfi_kept_from_env(const char *keep, const char *drop) {
     return true;                                  /* fix15a default: emit WFI (fix13 parity) */
 }
 
-int g_barrierWfiKept = -1;   /* -1 = unresolved */
+#ifdef NM_V2_HOST_TEST
+std::atomic<int> g_barrierWfiKept{-1}; /* -1 = unresolved (host tests mutate env) */
 
 bool barrier_wfi_kept(void) {
-    if (g_barrierWfiKept < 0) {
-        g_barrierWfiKept = nmv2_barrier_wfi_kept_from_env(std::getenv("NM_V2_A830_BARRIER_KEEP_WFI"),
-                                                         std::getenv("NM_V2_A830_BARRIER_DROP_WFI"))
+    int v = g_barrierWfiKept.load(std::memory_order_acquire);
+    if (v < 0) {
+        v = nmv2_barrier_wfi_kept_from_env(std::getenv("NM_V2_A830_BARRIER_KEEP_WFI"),
+                                           std::getenv("NM_V2_A830_BARRIER_DROP_WFI"))
             ? 1 : 0;
+        g_barrierWfiKept.store(v, std::memory_order_release);
     }
-    return g_barrierWfiKept == 1;
+    return v == 1;
 }
+#else
+bool barrier_wfi_kept(void) {
+    static const bool s_kept = nmv2_barrier_wfi_kept_from_env(
+        std::getenv("NM_V2_A830_BARRIER_KEEP_WFI"),
+        std::getenv("NM_V2_A830_BARRIER_DROP_WFI"));
+    return s_kept;
+}
+#endif
 
 struct FailSiteState {
     const char *file = nullptr;
@@ -118,6 +129,7 @@ thread_local std::vector<uint32_t> t_borrowed_ib2_words;
 thread_local std::vector<NmPm4Ib2Patch> t_borrowed_ib2_patches;
 thread_local bool t_borrowed_active = false;
 
+#ifdef NM_V2_HOST_TEST
 std::atomic<uint64_t> g_gmem_emitted{0};
 std::atomic<uint64_t> g_sysmem_emitted{0};
 std::atomic<uint64_t> g_msaa_gmem_emitted{0};
@@ -138,6 +150,10 @@ struct NmV2FlexStats {
     std::atomic<uint64_t> by_plan_gmem{0};
 };
 NmV2FlexStats gFlexStats;
+#define A830_PM4_STAT_INC(atom) ((atom).fetch_add(1ULL, std::memory_order_relaxed))
+#else
+#define A830_PM4_STAT_INC(atom) ((void)0)
+#endif
 
 static inline NmEmitStatus fail_at(NmEmitStatus st, const char *file, int line,
                                    uint32_t ci, uint32_t op, const char *msg) {
@@ -2954,7 +2970,11 @@ static NmEmitStatus replay_pass_commands(EmitContext &ctx,
                 break;
             }
             case NM_CMD_BARRIER: {
+                const uint32_t res_hints = static_cast<uint32_t>(c.inline_args[2] & 0xFFFFFFFFu);
+                const bool clean_color = (res_hints == 0u) || ((res_hints & 2u) != 0u) ||
+                                         ((c.inline_args[0] & NM_STAGE_COLOR_OUTPUT) != 0ULL);
                 const bool clean_depth = (c.inline_args[0] & NM_STAGE_DEPTH_STENCIL) != 0ULL;
+                const bool clean_uche  = (res_hints == 0u) || ((res_hints & (1u | 4u | 8u)) != 0u);
                 if (!nm_rp.use_gmem && !ctx.recording_gmem_ib2 && !(tile_clip && tile_clip->active)) {
                     const NmEmitStatus rst = split_sysmem_midpass(12u, ci);
                     if (rst != NM_EMIT_OK) {
@@ -2964,7 +2984,7 @@ static NmEmitStatus replay_pass_commands(EmitContext &ctx,
                     return fail_at(NM_EMIT_ERR_OUT_OF_CAPACITY, __FILE__, __LINE__, ci, c.opcode, "inpass barrier cap");
                 }
                 const nmv2_status_t bst = nmv2_pm4_emit_rb_to_tpl1_barrier(
-                    &ctx.stream, true, clean_depth, true, true);
+                    &ctx.stream, clean_color, clean_depth, clean_uche, true);
                 if (bst != NMV2_OK) return fail_at(map_nmv2_status(bst), __FILE__, __LINE__, ci, c.opcode, "inpass barrier");
                 break;
             }
@@ -4214,12 +4234,12 @@ static NmEmitStatus emit_records_core(const NmCommandBatchHeader &hdr,
                         }
                         if (!gmem_linear_safe) {
                             rp.use_gmem = 0u;
-                            gFlexStats.by_16x4.fetch_add(1ULL, std::memory_order_relaxed);
+                            A830_PM4_STAT_INC(gFlexStats.by_16x4);
                         }
                     }
                 }
                 if (rp_pl.render_mode != NM_RENDER_MODE_GMEM) {
-                    gFlexStats.by_plan_sysmem.fetch_add(1ULL, std::memory_order_relaxed);
+                    A830_PM4_STAT_INC(gFlexStats.by_plan_sysmem);
                     if (has_fb_fetch && !pass_has_memoryless && max_samples <= 1u) {
                         /* Explicit SYSMEM pass with framebuffer fetch uses CCU/UCHE feedback
                          * drain in SYSMEM instead of re-entering GMEM inside plan_gmem_pass. */
@@ -4229,7 +4249,7 @@ static NmEmitStatus emit_records_core(const NmCommandBatchHeader &hdr,
                 if (rp.use_gmem != 0u && !pass_has_memoryless) {
                     if (pass_draws == 0u && !has_msaa_resolve) {
                         rp.use_gmem = 0u;
-                        gFlexStats.by_zero_draw.fetch_add(1ULL, std::memory_order_relaxed);
+                        A830_PM4_STAT_INC(gFlexStats.by_zero_draw);
                     } else if (!(max_samples > 1u || has_depth_stencil)) {
                         uint64_t target_bytes = 0ULL;
                         bool any_load = false;
@@ -4258,9 +4278,9 @@ static NmEmitStatus emit_records_core(const NmCommandBatchHeader &hdr,
                             rp.use_gmem = 0u;
                             rp.rp_flags &= ~NMV2_RP_FLAG_USES_FB_FETCH;
                             if (any_load) {
-                                gFlexStats.by_load_low_draw.fetch_add(1ULL, std::memory_order_relaxed);
+                                A830_PM4_STAT_INC(gFlexStats.by_load_low_draw);
                             } else {
-                                gFlexStats.by_small_rt.fetch_add(1ULL, std::memory_order_relaxed);
+                                A830_PM4_STAT_INC(gFlexStats.by_small_rt);
                             }
                         } else if (!any_load) {
                             // On Adreno 830 (12 MiB GMEM), 1206x2622 BGRA8 (12.6 MiB) is only 2 bins;
@@ -4272,7 +4292,7 @@ static NmEmitStatus emit_records_core(const NmCommandBatchHeader &hdr,
                                      : (pass_draws >= 2u));
                             if (!keep_gmem) {
                                 rp.use_gmem = 0u;
-                                gFlexStats.by_small_rt.fetch_add(1ULL, std::memory_order_relaxed);
+                                A830_PM4_STAT_INC(gFlexStats.by_small_rt);
                             }
                         } else {
                             /* Load+Store passes on >= 4 MiB Linear targets (e.g. K90 1206x2622
@@ -4287,7 +4307,7 @@ static NmEmitStatus emit_records_core(const NmCommandBatchHeader &hdr,
                                         (pass_draws >= 16u)));
                             if (!keep_gmem) {
                                 rp.use_gmem = 0u;
-                                gFlexStats.by_load_low_draw.fetch_add(1ULL, std::memory_order_relaxed);
+                                A830_PM4_STAT_INC(gFlexStats.by_load_low_draw);
                             }
                         }
                     }
@@ -4313,7 +4333,7 @@ static NmEmitStatus emit_records_core(const NmCommandBatchHeader &hdr,
                             use_gmem_pass_keep = false;
                         } else {
                             rp.use_gmem = 0u;
-                            gFlexStats.by_ib_cap.fetch_add(1ULL, std::memory_order_relaxed);
+                            A830_PM4_STAT_INC(gFlexStats.by_ib_cap);
                         }
                     }
                 }
@@ -4324,7 +4344,7 @@ static NmEmitStatus emit_records_core(const NmCommandBatchHeader &hdr,
                     return fail_at(map_nmv2_status(pst), __FILE__, __LINE__, ci, cmd.opcode, "plan_gmem_pass");
                 }
                 if (gmem_requested_before_plan && !gplan.use_gmem) {
-                    gFlexStats.by_plan_gmem.fetch_add(1ULL, std::memory_order_relaxed);
+                    A830_PM4_STAT_INC(gFlexStats.by_plan_gmem);
                 }
                 rp.use_gmem = gplan.use_gmem ? 1u : 0u;
                 static constexpr uint32_t kFlexMaxBins = 32u;
@@ -4339,16 +4359,16 @@ static NmEmitStatus emit_records_core(const NmCommandBatchHeader &hdr,
                         gplan.use_gmem = 0u;
                         rp.use_gmem = 0u;
                         if (bins_over) {
-                            gFlexStats.by_max_bins.fetch_add(1ULL, std::memory_order_relaxed);
+                            A830_PM4_STAT_INC(gFlexStats.by_max_bins);
                         } else {
-                            gFlexStats.by_replay_cap.fetch_add(1ULL, std::memory_order_relaxed);
+                            A830_PM4_STAT_INC(gFlexStats.by_replay_cap);
                         }
                     }
                 }
                 if (gplan.use_gmem) {
-                    gFlexStats.gmem.fetch_add(1ULL, std::memory_order_relaxed);
+                    A830_PM4_STAT_INC(gFlexStats.gmem);
                 } else {
-                    gFlexStats.sysmem.fetch_add(1ULL, std::memory_order_relaxed);
+                    A830_PM4_STAT_INC(gFlexStats.sysmem);
                 }
                 const bool defer_this_sysmem_end = (gplan.use_gmem == 0u);
                 if (defer_this_sysmem_end) {
@@ -4522,9 +4542,9 @@ static NmEmitStatus emit_records_core(const NmCommandBatchHeader &hdr,
                 const GfxStateShadow pass_entry_gfx = ctx.gfx;
                 ctx.cur_seg_flags |= NM_IB_SEG_CONTAINS_RENDER_PASS;
                 if (gplan.use_gmem) {
-                    g_gmem_emitted.fetch_add(1ULL, std::memory_order_relaxed);
-                    if (rp.sample_count > 1u) g_msaa_gmem_emitted.fetch_add(1ULL, std::memory_order_relaxed);
-                    if (pass_uses_fb_fetch) g_fb_gmem_kept.fetch_add(1ULL, std::memory_order_relaxed);
+                    A830_PM4_STAT_INC(g_gmem_emitted);
+                    if (rp.sample_count > 1u) A830_PM4_STAT_INC(g_msaa_gmem_emitted);
+                    if (pass_uses_fb_fetch) A830_PM4_STAT_INC(g_fb_gmem_kept);
                     if (gplan.active_bin_x1 <= gplan.active_bin_x0 ||
                         gplan.active_bin_y1 <= gplan.active_bin_y0) {
                         if (!ensure_stream_scratch_capacity(ctx, 512u)) {
@@ -4747,7 +4767,7 @@ static NmEmitStatus emit_records_core(const NmCommandBatchHeader &hdr,
                         }
                     }
                 } else {
-                    g_sysmem_emitted.fetch_add(1ULL, std::memory_order_relaxed);
+                    A830_PM4_STAT_INC(g_sysmem_emitted);
                     const uint32_t max_rem = (ctx.max_dwords_per_ib > ctx.stream.word_count)
                         ? (ctx.max_dwords_per_ib - ctx.stream.word_count)
                         : 0u;
@@ -5896,20 +5916,25 @@ NmEmitStatus nm_pm4_a830_compile_pso_draw_state_binning(
 void nm_pm4_a830_get_fb_guard_stats(NmPm4FbGuardStats *out_stats) {
     if (!out_stats) return;
     std::memset(out_stats, 0, sizeof(*out_stats));
+#ifdef NM_V2_HOST_TEST
     out_stats->gmem_kept = g_fb_gmem_kept.load(std::memory_order_relaxed);
     out_stats->sysmem_demoted = g_fb_sysmem_demoted.load(std::memory_order_relaxed);
+#endif
 }
 
 void nm_pm4_a830_get_pass_emit_stats(NmPm4PassEmitStats *out_stats) {
     if (!out_stats) return;
     std::memset(out_stats, 0, sizeof(*out_stats));
+#ifdef NM_V2_HOST_TEST
     out_stats->gmem_emitted = g_gmem_emitted.load(std::memory_order_relaxed);
     out_stats->sysmem_emitted = g_sysmem_emitted.load(std::memory_order_relaxed);
+#endif
 }
 
 void nm_pm4_a830_get_flex_stats(NmPm4FlexStats *out_stats) {
     if (!out_stats) return;
     std::memset(out_stats, 0, sizeof(*out_stats));
+#ifdef NM_V2_HOST_TEST
     out_stats->gmem = gFlexStats.gmem.load(std::memory_order_relaxed);
     out_stats->sysmem = gFlexStats.sysmem.load(std::memory_order_relaxed);
     out_stats->by_zero_draw = gFlexStats.by_zero_draw.load(std::memory_order_relaxed);
@@ -5922,13 +5947,19 @@ void nm_pm4_a830_get_flex_stats(NmPm4FlexStats *out_stats) {
     out_stats->by_plan_sysmem = gFlexStats.by_plan_sysmem.load(std::memory_order_relaxed);
     out_stats->by_ib_cap = gFlexStats.by_ib_cap.load(std::memory_order_relaxed);
     out_stats->by_plan_gmem = gFlexStats.by_plan_gmem.load(std::memory_order_relaxed);
+#endif
 }
 
 uint64_t nm_pm4_a830_get_msaa_gmem_emitted(void) {
+#ifdef NM_V2_HOST_TEST
     return g_msaa_gmem_emitted.load(std::memory_order_relaxed);
+#else
+    return 0ULL;
+#endif
 }
 
 void nm_pm4_a830_reset_pass_emit_stats(void) {
+#ifdef NM_V2_HOST_TEST
     g_gmem_emitted.store(0ULL, std::memory_order_relaxed);
     g_sysmem_emitted.store(0ULL, std::memory_order_relaxed);
     g_msaa_gmem_emitted.store(0ULL, std::memory_order_relaxed);
@@ -5946,6 +5977,7 @@ void nm_pm4_a830_reset_pass_emit_stats(void) {
     gFlexStats.by_plan_sysmem.store(0ULL, std::memory_order_relaxed);
     gFlexStats.by_ib_cap.store(0ULL, std::memory_order_relaxed);
     gFlexStats.by_plan_gmem.store(0ULL, std::memory_order_relaxed);
+#endif
 }
 
 void nm_pm4_a830_profile_arm(uint64_t ts_bo_va, uint32_t max_slots) {

@@ -215,7 +215,7 @@ if [ "$SKIP_HOST" = 0 ]; then
     "$REPO_ROOT/build/mesa-ir3-host/mesa_ir3_cflags.txt" \
     "$REPO_ROOT/build/nm-air-host"
   build_nm_pm4_archive host clang clang++ llvm-ar \
-    "$REPO_ROOT/build/nm-pm4-host"
+    "$REPO_ROOT/build/nm-pm4-host" -DNM_V2_HOST_TEST
 
   HOST_CFLAGS="$(tr '\n' ' ' < "$REPO_ROOT/build/mesa-ir3-host/mesa_ir3_cflags.txt")"
   clang -std=gnu11 -O2 -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare -Wno-missing-field-initializers -Werror \
