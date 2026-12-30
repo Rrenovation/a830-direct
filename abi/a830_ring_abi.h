@@ -99,6 +99,12 @@ enum A830KmdState {
     A830_KMD_FAULTED                = 3u, /* Context isolated or GPU dead */
 };
 
+/* Dynamic display/scanout status bits exposed in RO A830StatPage::scanout_flags */
+enum A830StatScanoutFlags {
+    A830_STAT_SCANOUT_NONE          = 0u,
+    A830_STAT_UBWC5_FORCE_LINEAR    = (1u << 0), /* DPU CPU fallback active: render swapchain linearly */
+};
+
 /* =========================================================================
  * 2. Fixed-Size Control Plane Wire Records (Little-Endian ARM64)
  * ========================================================================= */
@@ -299,7 +305,8 @@ struct A830StatPage {
     uint32_t fault_count;       /* Per-context fault counter */
     uint64_t last_sop_sub_us;   /* Latest measured submit->SOP latency in us */
     uint64_t scheduled_fence;   /* Highest 64-bit fence published to HWSCHED + surf->drawn stamped */
-    uint64_t _pad[1];
+    uint32_t scanout_flags;     /* enum A830StatScanoutFlags (zero-syscall DPU fallback hint) */
+    uint32_t _pad0;
 };
 A830_STATIC_ASSERT(sizeof(struct A830StatPage) == 64, "A830StatPage must be 64 bytes");
 

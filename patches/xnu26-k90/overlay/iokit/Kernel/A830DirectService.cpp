@@ -294,6 +294,12 @@ static uint32_t                                   gDoorbellPending = 0u;
 static uint32_t                                   gFeederStarted = 0u;
 static uint64_t                                   gAdaptivePollNs = 5000000ULL; // 5 ms active zero-syscall window (tuned on K90 silicon: 100% 0-syscall, P99 < 50 us)
 static uint32_t                                   gBootCapMask = 0u;
+static uint64_t                                   gUbwc5CpuFallbackUntilNs = 0ULL;
+
+static inline uint32_t a830CurrentScanoutFlags(uint64_t curNs) {
+    const uint64_t untilNs = __atomic_load_n(&gUbwc5CpuFallbackUntilNs, __ATOMIC_ACQUIRE);
+    return (untilNs != 0ULL && curNs < untilNs) ? A830_STAT_UBWC5_FORCE_LINEAR : A830_STAT_SCANOUT_NONE;
+}
 
 static void wakeFeederThread() {
     __atomic_store_n(&gDoorbellPending, 1u, __ATOMIC_RELEASE);
@@ -327,9 +333,11 @@ static bool anyFeederInflight() {
 }
 
 static void broadcastFeederState(uint32_t state) {
+    const uint32_t sflags = a830CurrentScanoutFlags(nowNs());
     for (uint32_t i = 0; i < kMaxFeederSlots; ++i) {
         if (__atomic_load_n(&gFeederSlots[i].active, __ATOMIC_ACQUIRE) == 0u) continue;
         if (gFeederSlots[i].statPage) {
+            __atomic_store_n(&gFeederSlots[i].statPage->scanout_flags, sflags, __ATOMIC_RELEASE);
             __atomic_store_n(&gFeederSlots[i].statPage->kmd_state, state, __ATOMIC_RELEASE);
         }
     }
@@ -381,6 +389,7 @@ static bool retireFeederSlot(FeederSlot &st, uint64_t curNs, uint64_t aoTs, uint
         __atomic_store_n(&st.statPage->gpu_ao_ts, aoTs, __ATOMIC_RELAXED);
     }
     __atomic_store_n(&st.statPage->gpu_freq_mhz, freqMhz, __ATOMIC_RELAXED);
+    __atomic_store_n(&st.statPage->scanout_flags, a830CurrentScanoutFlags(curNs), __ATOMIC_RELEASE);
     return retired;
 }
 
@@ -1870,6 +1879,10 @@ IOReturn A830DirectUserClient::handleBindScanoutUbwc5(IOExternalMethodArguments 
         IOLog("a830: ubwc5 unbind sid=%u\n", req->iosurface_id);
         return kIOReturnSuccess;
     }
+    if (a830CurrentScanoutFlags(nowNs()) & A830_STAT_UBWC5_FORCE_LINEAR) {
+        gUbwc5Sidecar.unbindBySurface(req->iosurface_id);
+        return kIOReturnBusy;
+    }
     MiniIOSurface *s = MiniIOSurfaceCopy(req->iosurface_id);
     if (!s) {
         IOLog("a830: ubwc5 bind sid=%u failed: surface not found\n", req->iosurface_id);
@@ -2057,6 +2070,28 @@ extern "C" uint32_t a830_ubwc5_scanout_backing_bytes(uint32_t width, uint32_t he
 extern "C" void a830_ubwc5_unbind_surface(uint32_t iosurface_id) {
     if (iosurface_id != 0u) {
         gUbwc5Sidecar.unbindBySurface(iosurface_id);
+    }
+}
+
+extern "C" void a830_ubwc5_note_cpu_fallback(uint64_t duration_ns) {
+    const uint64_t cur = nowNs();
+    const uint64_t until = cur + (duration_ns ? duration_ns : 2000000000ULL);
+    const uint64_t prev = __atomic_load_n(&gUbwc5CpuFallbackUntilNs, __ATOMIC_ACQUIRE);
+    if (until > prev) {
+        __atomic_store_n(&gUbwc5CpuFallbackUntilNs, until, __ATOMIC_RELEASE);
+    }
+    for (uint32_t i = 0; i < kMaxFeederSlots; ++i) {
+        if (__atomic_load_n(&gFeederSlots[i].active, __ATOMIC_ACQUIRE) == 0u) continue;
+        if (gFeederSlots[i].statPage) {
+            __atomic_store_n(&gFeederSlots[i].statPage->scanout_flags,
+                             A830_STAT_UBWC5_FORCE_LINEAR, __ATOMIC_RELEASE);
+        }
+    }
+    static uint32_t sFallbackLogs = 0u;
+    if (sFallbackLogs < 16u) {
+        ++sFallbackLogs;
+        IOLog("a830: ubwc5 cpu-fallback #%u -> signaling linear scanout for %llu ms\n",
+              sFallbackLogs, static_cast<unsigned long long>((until - cur) / 1000000ULL));
     }
 }
 

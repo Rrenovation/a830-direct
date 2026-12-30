@@ -549,6 +549,7 @@ static inline uint8_t mtlSwizzleToNm(MTLTextureSwizzle s) {
     uint32_t                      _plane1BytesPerRow;
     BOOL                          _isUbwc5;
     BOOL                          _isScanoutUbwc5;
+    NSUInteger                    _linearBytesPerRow;
     BOOL                          _ubwcNeedsClear;
     BOOL                          _isTiled63;
     BOOL                          _isMemoryless;
@@ -593,6 +594,8 @@ static inline uint8_t mtlSwizzleToNm(MTLTextureSwizzle s) {
 - (void)a830SyncShadowFromIOSurface;
 - (void)a830SyncShadowToIOSurface;
 - (BOOL)a830BindUbwc5Scanout;
+- (void)a830UnbindUbwc5Scanout;
+- (void)a830SyncScanoutUbwc5WithStat:(const A830StatPage *)stat;
 - (uint16_t)a830EffectiveLayout;
 - (A830DirectMetalTexture *)a830RootTexture;
 - (void)a830BakeTextureDescriptor;
@@ -1970,18 +1973,13 @@ static bool a830FormatBlock(MTLPixelFormat format, uint32_t *outW, uint32_t *out
                     _bo.iova      += planeOff;
                     _bo.sizeBytes -= planeOff;
                 }
-                // Phase 9.1: Zero-copy SM8750 DPU 12.0 UBWC 5.0 primary scanout for backboardd
-                // 1206x2622 BGRA8 swapchain IOSurfaces (kernel-padded to >= 12,849,152 B).
-                // Keep opt-in (`A830_ENABLE_SCANOUT_UBWC5=1`) while MiniIOMobileFramebuffer
-                // runs with `fb_planes=0`, because 2-layer app transitions (`direct=0` copy
-                // path) and USB screenshots read swapchain surfaces linearly via CPU `s->pixels()`.
-                // All 4-engine offscreen private RT UBWC 5.0 remains enabled by default.
-                static const bool sEnableScanoutUbwc5 = []() {
-                    const char *e = std::getenv("A830_ENABLE_SCANOUT_UBWC5");
-                    if (e && e[0] != '\0' && e[0] != '0') return true;
-                    const char *f = std::getenv("A830_FORCE_SCANOUT_UBWC5");
-                    return f && f[0] != '\0' && f[0] != '0';
-                }();
+                // Step 1C / Phase 10: Default-ON zero-copy SM8750 DPU 12.0 UBWC 5.0 primary
+                // scanout for backboardd 1206x2622 BGRA8 swapchain IOSurfaces (kernel-padded
+                // to >= 12,849,152 B). MiniFramebufferPlanes.inc (`fb_planes=1`) natively
+                // scans out UBWC 5.0 UI on VIG0/1 over VIG2/3 underlay, and any rare CPU
+                // fallback (YUV video / dim / 3-layer) dynamically signals A830_STAT_UBWC5_FORCE_LINEAR
+                // in RO A830StatPage so a830SyncScanoutUbwc5WithStat switches seamlessly to linear.
+                // Escape hatch: A830_DISABLE_SCANOUT_UBWC5=1.
                 static const bool sDisableScanoutUbwc5 = []() {
                     const char *e = std::getenv("A830_DISABLE_SCANOUT_UBWC5");
                     return e && e[0] != '\0' && e[0] != '0';
@@ -1990,7 +1988,8 @@ static bool a830FormatBlock(MTLPixelFormat format, uint32_t *outW, uint32_t *out
                     const char *e = std::getenv("A830_FORCE_SCANOUT_UBWC5");
                     return e && e[0] != '\0' && e[0] != '0';
                 }();
-                if (sEnableScanoutUbwc5 && !sDisableScanoutUbwc5 && !sDisableUbwc5 && !sDisableTiled63 &&
+                _linearBytesPerRow = _bytesPerRow;
+                if (!sDisableScanoutUbwc5 && !sDisableUbwc5 && !sDisableTiled63 &&
                     dev && dev->_ubwc5ScanoutCapable &&
                     (dev->_isCompositor || sForceScanoutUbwc5) &&
                     plane == 0u && planeCount <= 1u && planeOff == 0ULL &&
@@ -2008,12 +2007,13 @@ static bool a830FormatBlock(MTLPixelFormat format, uint32_t *outW, uint32_t *out
                         _bo.sizeBytes >= scanLay.total_bo_bytes) {
                         const NSUInteger origBpr = _bytesPerRow;
                         const uint32_t sid = IOSurfaceGetID(surface);
-                        const BOOL alreadyBound = [dev a830IsIOSurfaceUbwc5Bound:sid];
-                        _isUbwc5        = YES;
+                        A830DirectMetalCommandQueue *pq = dev->_primaryQueue;
+                        const BOOL forceLinearNow = (pq && pq->_stat &&
+                            (__atomic_load_n(&pq->_stat->scanout_flags, __ATOMIC_ACQUIRE) &
+                             A830_STAT_UBWC5_FORCE_LINEAR) != 0u);
+                        const BOOL alreadyBound = !forceLinearNow && [dev a830IsIOSurfaceUbwc5Bound:sid];
                         _isScanoutUbwc5 = YES;
-                        _isTiled63      = YES;
                         _nmUbwcLayout   = scanLay;
-                        _bytesPerRow    = scanLay.pixel_pitch;
                         _tiled63Layout.cpp                  = scanLay.cpp;
                         _tiled63Layout.pitchalign_rel       = scanLay.pitchalign_rel;
                         _tiled63Layout.pitch_align_bytes    = 1u << (scanLay.pitchalign_rel + 6u);
@@ -2030,18 +2030,28 @@ static bool a830FormatBlock(MTLPixelFormat format, uint32_t *outW, uint32_t *out
                         _ubwcLayout.pixelSize               = scanLay.pixel_layer_size;
                         _ubwcLayout.totalBytes              = static_cast<uint32_t>(scanLay.total_bo_bytes);
                         _ubwcLayout.valid                   = true;
-                        if (alreadyBound) {
+                        if (forceLinearNow) {
+                            _isUbwc5     = NO;
+                            _isTiled63   = NO;
+                            _bytesPerRow = origBpr;
+                        } else if (alreadyBound) {
+                            _isUbwc5        = YES;
+                            _isTiled63      = YES;
+                            _bytesPerRow    = scanLay.pixel_pitch;
                             _ubwcNeedsClear = NO;
-                        } else if ([self a830BindUbwc5Scanout]) {
-                            _ubwcNeedsClear = YES;
-                            [dev a830MarkIOSurfaceUbwc5Bound:sid bound:YES];
                         } else {
-                            // Graceful fallback to linear scanout if kernel rejects bind
-                            _isUbwc5        = NO;
-                            _isScanoutUbwc5 = NO;
-                            _isTiled63      = NO;
-                            _ubwcLayout.valid = false;
-                            _bytesPerRow    = origBpr;
+                            _isUbwc5 = YES;
+                            if ([self a830BindUbwc5Scanout]) {
+                                _isTiled63      = YES;
+                                _bytesPerRow    = scanLay.pixel_pitch;
+                                _ubwcNeedsClear = YES;
+                                [dev a830MarkIOSurfaceUbwc5Bound:sid bound:YES];
+                            } else {
+                                // Graceful fallback to linear scanout if kernel rejects bind
+                                _isUbwc5     = NO;
+                                _isTiled63   = NO;
+                                _bytesPerRow = origBpr;
+                            }
                         }
                     }
                 }
@@ -2601,6 +2611,48 @@ static bool a830FormatBlock(MTLPixelFormat format, uint32_t *outW, uint32_t *out
     kern_return_t kr = io.callStruct(_conn, A830_METHOD_BIND_SCANOUT_UBWC5,
                                      &req, sizeof(req), nullptr, nullptr);
     return (kr == KERN_SUCCESS);
+}
+
+- (void)a830UnbindUbwc5Scanout {
+    if (!_conn || !_ctxHandle || !_iosurface) return;
+    A830BindScanoutUbwc5Req req{};
+    req.ctx_handle   = _ctxHandle;
+    req.iosurface_id = IOSurfaceGetID(_iosurface);
+    req.bo_handle    = _bo.handle;
+    req.width        = 0u;
+    req.height       = 0u;
+    auto &io = a830::iokit::api();
+    if (!io.loaded()) return;
+    (void)io.callStruct(_conn, A830_METHOD_BIND_SCANOUT_UBWC5,
+                        &req, sizeof(req), nullptr, nullptr);
+}
+
+- (void)a830SyncScanoutUbwc5WithStat:(const A830StatPage *)stat {
+    if (!_isScanoutUbwc5 || !stat || !_iosurface || !_ubwcLayout.valid) return;
+    const BOOL wantLinear = (__atomic_load_n(&stat->scanout_flags, __ATOMIC_ACQUIRE) &
+                             A830_STAT_UBWC5_FORCE_LINEAR) != 0u;
+    if (wantLinear == !_isUbwc5) return;
+    A830DirectMetalDevice *dev = _device;
+    const uint32_t sid = IOSurfaceGetID(_iosurface);
+    if (wantLinear) {
+        [self a830UnbindUbwc5Scanout];
+        if (dev) [dev a830MarkIOSurfaceUbwc5Bound:sid bound:NO];
+        _isUbwc5     = NO;
+        _isTiled63   = NO;
+        _bytesPerRow = _linearBytesPerRow;
+        [self a830BakeTextureDescriptor];
+    } else {
+        _isUbwc5 = YES;
+        if ([self a830BindUbwc5Scanout]) {
+            _isTiled63      = YES;
+            _bytesPerRow    = _nmUbwcLayout.pixel_pitch;
+            _ubwcNeedsClear = YES;
+            if (dev) [dev a830MarkIOSurfaceUbwc5Bound:sid bound:YES];
+            [self a830BakeTextureDescriptor];
+        } else {
+            _isUbwc5 = NO;
+        }
+    }
 }
 
 - (id<MTLDevice>)device              { return reinterpret_cast<id<MTLDevice>>(_device); }
@@ -5008,6 +5060,9 @@ static thread_local const void *sA830DeliveringCb = nullptr;
         MTLRenderPassColorAttachmentDescriptor *ca = desc.colorAttachments[i];
         if (!ca || !ca.texture) continue;
         A830DirectMetalTexture *t = reinterpret_cast<A830DirectMetalTexture *>(ca.texture);
+        if (t->_isScanoutUbwc5 && _cmdBuf->_queue && _cmdBuf->_queue->_stat) {
+            [t a830SyncScanoutUbwc5WithStat:_cmdBuf->_queue->_stat];
+        }
         if (t->_shadowIosurface) {
             if (ca.loadAction == MTLLoadActionLoad) [t a830SyncShadowFromIOSurface];
             if (ca.storeAction != MTLStoreActionDontCare) [_cmdBuf noteShadowWriteTexture:t];
