@@ -13,3 +13,13 @@
 4. **宿主优先、先测后合**：所有内核数据结构、页表、调度器与 PM4 编码器必须保持**零 IOKit 依赖**以便在 Linux 宿主编译；每次改动后必须执行 `./scripts/run-host-tests.sh` 且在 `-Wall -Wextra -Werror -fsanitize=address,undefined` 下零警告全通过。
 5. **只读参考隔离**：`/root/K90/refs/` 仅作只读硬件规格与代码对照，严禁直接修改参考仓；`/root/K90/work/` 属于独立刷机/Root 会话，禁止触碰。
 6. **复用成熟典范、手工实现组件必须先询问**：在准备从零手工实现任何新组件、解析器、编译器 lowering pass 或运行时中间层之前，**必须先检查**上游及本地成熟参考项目（如 `/root/K90/refs/Snapdragon-Hackintosh`、`/root/K90/refs/hackios-xnu-kernel-redmi-k90-annibale`、Mesa `freedreno`/`ir3`/`turnip` 或系统框架）是否已有验证过的现成实现并优先复用；**任何需要手工新造组件的情况，必须先向用户说明并征得确认后才能动工**。
+
+## 常驻协作助手分工（强制委托，解放主会话上下文）
+
+主开发会话应专注架构设计与核心代码改动，以下三类耗时/高上下文消耗任务**必须优先通过 Kettu `send_message` / `get_session` 委托给对应常驻助手**：
+
+| 助手名称 | Session ID | 负责范围 |
+|---|---|---|
+| **日志分析协助助手** | `0606b123-9f66-4194-92fd-b5817ff284b7` | 真机串口/`fastboot oem log` 原始日志解析、差异对比、统计提取与故障时间线梳理 |
+| **快速定位上下文** | `ece0c6e5-6d2d-4b95-a093-dd4bc6c01fc6` | 跨仓库代码检索、参考项目（`Snapdragon-Hackintosh` / `k90-xnu` / Mesa / Linux）对照与精确文件/行号定位 |
+| **测试辅助助手** | `5a71c1fc-657d-4e10-bd40-b8d84fc5678a` | K90 真机冷重启、RAM 引导、手势压测/120Hz `touch_lat=1` 基准测试、产物打包验证与宿主测试执行 |
