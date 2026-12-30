@@ -425,13 +425,14 @@ NmEmitStatus nm_a830_compute_linear_mip_layout_ex(uint32_t width0, uint32_t heig
     if (!map_pixel_format_a830(pixel_format, NM_LAYOUT_LINEAR, &fm) || fm.is_ycbcr_2plane) {
         return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
     }
+    const uint32_t nbx0 = fm.is_bc ? ceil_div_u32(width0, fm.bw) : width0;
+    const uint64_t min_row0 = align_up_u64(static_cast<uint64_t>(nbx0) * fm.cpp, 64ULL);
     if (pitch0_override != 0u) {
-        const uint32_t nbx0 = fm.is_bc ? ceil_div_u32(width0, fm.bw) : width0;
-        const uint64_t min_row = align_up_u64(static_cast<uint64_t>(nbx0) * fm.cpp, 64ULL);
-        if ((pitch0_override & 63u) != 0u || static_cast<uint64_t>(pitch0_override) < min_row) {
+        if ((pitch0_override & 63u) != 0u || static_cast<uint64_t>(pitch0_override) < min_row0) {
             return NM_EMIT_ERR_INVALID_ALIGNMENT;
         }
     }
+    const uint64_t pitch0 = (pitch0_override != 0u) ? static_cast<uint64_t>(pitch0_override) : min_row0;
 
     std::memset(out_layout, 0, sizeof(*out_layout));
     out_layout->width0 = width0;
@@ -441,16 +442,21 @@ NmEmitStatus nm_a830_compute_linear_mip_layout_ex(uint32_t width0, uint32_t heig
     out_layout->cpp = fm.cpp;
     out_layout->pitchalign_shift = 6u;
 
+    /* Adreno Gen6-Gen8 TPL1 hardware computes linear mip level pitch strictly from
+     * level-0 TEX_LINE_OFFSET (`pitch0`), matching Mesa fdl_pitch():
+     *   pitch(lvl) = align(u_minify(pitch0, lvl), 1 << pitchalign_shift)
+     * Recomputing lvl>=1 from align(w * cpp, 64) under-sizes the mip chain whenever
+     * pitch0 > w0 * cpp (e.g. 256B-aligned row pitch) or pitch0/2^lvl is not 64B-aligned,
+     * causing TPL1 SMMU out-of-bounds faults on higher mip levels.
+     */
     uint64_t cur_off = 0ULL;
     uint32_t w = width0;
     uint32_t h = height0;
     for (uint32_t lvl = 0u; lvl < mip_levels; ++lvl) {
-        const uint32_t nbx = fm.is_bc ? ceil_div_u32(w, fm.bw) : w;
         const uint32_t nby = fm.is_bc ? ceil_div_u32(h, fm.bh) : h;
-        uint64_t pitch = align_up_u64(static_cast<uint64_t>(nbx) * fm.cpp, 64ULL);
-        if (lvl == 0u && pitch0_override != 0u) {
-            pitch = pitch0_override;
-        }
+        const uint64_t shifted = (lvl < 64u) ? (pitch0 >> lvl) : 0ULL;
+        const uint64_t minified_pitch = (shifted > 0ULL) ? shifted : 1ULL;
+        const uint64_t pitch = align_up_u64(minified_pitch, 64ULL);
         const uint64_t lvl_bytes = pitch * static_cast<uint64_t>(nby);
         if (pitch > UINT32_MAX || cur_off > UINT32_MAX || lvl_bytes > UINT32_MAX) {
             return NM_EMIT_ERR_BOUNDS_OVERFLOW;

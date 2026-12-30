@@ -77,13 +77,88 @@ inline uint16_t mtlPixelFormatToNm(uint32_t mtlFmt) {
     case 123: return NM_FMT_RGBA32_UINT;
     case 124: return NM_FMT_RGBA32_SINT;
     case 125: return NM_FMT_RGBA32_FLOAT;
+    case 130: return NM_FMT_BC1_RGBA;
+    case 131: return NM_FMT_BC1_RGBA_SRGB;
+    case 132: return NM_FMT_BC2_RGBA;
+    case 133: return NM_FMT_BC2_RGBA_SRGB;
+    case 134: return NM_FMT_BC3_RGBA;
+    case 135: return NM_FMT_BC3_RGBA_SRGB;
+    case 140: return NM_FMT_BC4_R_UNORM;
+    case 141: return NM_FMT_BC4_R_SNORM;
+    case 142: return NM_FMT_BC5_RG_UNORM;
+    case 143: return NM_FMT_BC5_RG_SNORM;
+    case 150: return NM_FMT_BC6H_RGB_FLOAT;
+    case 151: return NM_FMT_BC6H_RGB_UFLOAT;
+    case 152: return NM_FMT_BC7_RGBA_UNORM;
+    case 153: return NM_FMT_BC7_RGBA_UNORM_SRGB;
+    case 170: return NM_FMT_EAC_R11_UNORM;
+    case 172: return NM_FMT_EAC_R11_SNORM;
+    case 174: return NM_FMT_EAC_RG11_UNORM;
+    case 176: return NM_FMT_EAC_RG11_SNORM;
+    case 178: return NM_FMT_EAC_RGBA8;
+    case 179: return NM_FMT_EAC_RGBA8_SRGB;
+    case 180: return NM_FMT_ETC2_RGB8;
+    case 181: return NM_FMT_ETC2_RGB8_SRGB;
+    case 182: return NM_FMT_ETC2_RGB8A1;
+    case 183: return NM_FMT_ETC2_RGB8A1_SRGB;
+    case 186: return NM_FMT_ASTC_4X4_SRGB;
+    case 187: return NM_FMT_ASTC_5X4_SRGB;
+    case 188: return NM_FMT_ASTC_5X5_SRGB;
+    case 189: return NM_FMT_ASTC_6X5_SRGB;
+    case 190: return NM_FMT_ASTC_6X6_SRGB;
+    case 192: return NM_FMT_ASTC_8X5_SRGB;
+    case 193: return NM_FMT_ASTC_8X6_SRGB;
+    case 194: return NM_FMT_ASTC_8X8_SRGB;
+    case 195: return NM_FMT_ASTC_10X5_SRGB;
+    case 196: return NM_FMT_ASTC_10X6_SRGB;
+    case 197: return NM_FMT_ASTC_10X8_SRGB;
+    case 198: return NM_FMT_ASTC_10X10_SRGB;
+    case 199: return NM_FMT_ASTC_12X10_SRGB;
+    case 200: return NM_FMT_ASTC_12X12_SRGB;
+    case 204: return NM_FMT_ASTC_4X4_LDR;
+    case 205: return NM_FMT_ASTC_5X4_LDR;
+    case 206: return NM_FMT_ASTC_5X5_LDR;
+    case 207: return NM_FMT_ASTC_6X5_LDR;
+    case 208: return NM_FMT_ASTC_6X6_LDR;
+    case 210: return NM_FMT_ASTC_8X5_LDR;
+    case 211: return NM_FMT_ASTC_8X6_LDR;
+    case 212: return NM_FMT_ASTC_8X8_LDR;
+    case 213: return NM_FMT_ASTC_10X5_LDR;
+    case 214: return NM_FMT_ASTC_10X6_LDR;
+    case 215: return NM_FMT_ASTC_10X8_LDR;
+    case 216: return NM_FMT_ASTC_10X10_LDR;
+    case 217: return NM_FMT_ASTC_12X10_LDR;
+    case 218: return NM_FMT_ASTC_12X12_LDR;
+    case 222: return NM_FMT_ASTC_4X4_HDR;
+    case 223: return NM_FMT_ASTC_5X4_HDR;
+    case 224: return NM_FMT_ASTC_5X5_HDR;
+    case 225: return NM_FMT_ASTC_6X5_HDR;
+    case 226: return NM_FMT_ASTC_6X6_HDR;
+    case 228: return NM_FMT_ASTC_8X5_HDR;
+    case 229: return NM_FMT_ASTC_8X6_HDR;
+    case 230: return NM_FMT_ASTC_8X8_HDR;
+    case 231: return NM_FMT_ASTC_10X5_HDR;
+    case 232: return NM_FMT_ASTC_10X6_HDR;
+    case 233: return NM_FMT_ASTC_10X8_HDR;
+    case 234: return NM_FMT_ASTC_10X10_HDR;
+    case 235: return NM_FMT_ASTC_12X10_HDR;
+    case 236: return NM_FMT_ASTC_12X12_HDR;
+    case 240: return NM_FMT_GBGR422;
+    case 241: return NM_FMT_BGRG422;
     case 250: return NM_FMT_DEPTH16_UNORM;
     case 252: return NM_FMT_DEPTH32_FLOAT;
     case 253: return NM_FMT_STENCIL8;
+    case 255: return NM_FMT_DEPTH32_FLOAT_STENCIL8; // Depth24Unorm_Stencil8 -> D32S8
     case 260: return NM_FMT_DEPTH32_FLOAT_STENCIL8;
+    case 261: return NM_FMT_STENCIL8; // X32_Stencil8
+    case 262: return NM_FMT_STENCIL8; // X24_Stencil8
     case 500: return NM_FMT_YCBCR_420V;
     case 501: return NM_FMT_YCBCR_420F;
     case 502: return NM_FMT_YCBCR_P010;
+    case 552: return NM_FMT_RGBA16_FLOAT; // BGRA10_XR (64-bit)
+    case 553: return NM_FMT_RGBA16_FLOAT; // BGRA10_XR_sRGB (64-bit)
+    case 554: return NM_FMT_BGR10A2_UNORM; // BGR10_XR (32-bit)
+    case 555: return NM_FMT_BGR10A2_UNORM; // BGR10_XR_sRGB (32-bit)
     default:  return NM_FMT_BGRA8_UNORM;
     }
 }
@@ -110,6 +185,17 @@ inline uint32_t mtlBlendOpToNm(uint32_t op) {
 
 inline uint32_t mtlCompareFuncToNm(uint32_t fn) {
     return (fn <= NM_COMPARE_ALWAYS) ? fn : NM_COMPARE_ALWAYS;
+}
+
+// Apple Metal MTLColorWriteMask bits are reversed relative to Adreno RB_MRT_CONTROL.COMPONENT_ENABLE:
+//   Metal : Alpha=1 (bit0), Blue=2 (bit1), Green=4 (bit2), Red=8 (bit3)
+//   Adreno: Red=1   (bit0), Green=2 (bit1), Blue=4 (bit2), Alpha=8 (bit3)
+inline uint8_t mtlColorWriteMaskToNm(uint32_t mtlMask) {
+    return static_cast<uint8_t>(
+        ((mtlMask & 0x8u) ? 0x1u : 0u) |
+        ((mtlMask & 0x4u) ? 0x2u : 0u) |
+        ((mtlMask & 0x2u) ? 0x4u : 0u) |
+        ((mtlMask & 0x1u) ? 0x8u : 0u));
 }
 
 inline uint32_t packNmStencilWord(uint32_t cmp, uint32_t sfail, uint32_t zpass, uint32_t zfail) {
@@ -327,6 +413,19 @@ inline NmRenderPipelineBundle buildNmRenderPipelineBundle(
     ext2.vs_driver_param_offset_vec4 = vs.vs_driver_param_offset_vec4;
     ext2.vs_driver_param_dwords      = vs.vs_driver_param_dwords;
     if (vs.flags & NM_AIR_REFL_WRITES_PSIZE) ext2.ext2_flags |= NM_EXT2_FLAG_HAS_PSIZE;
+    // Wire Mesa ir3 constant-zero MRT aliased_components -> SP_PS_OUTPUT_CONST_MASK (ext2.reserved0).
+    // Matches tu_shader.cc:2837-2871 and pm4_a830_cabi.cpp:2191-2210; without this, shaders writing
+    // constant 0.0 to MRT channels either skip the MRT or emit uninitialized register values.
+    if (fs && fs->outputs && fs->output_count > 0u) {
+        uint32_t outConstMask = 0u;
+        for (uint32_t oi = 0u; oi < fs->output_count; ++oi) {
+            const auto &o = fs->outputs[oi];
+            if (o.aliased_components != 0u && o.slot >= 4u /* FRAG_RESULT_DATA0 */ && o.location < 8u) {
+                outConstMask |= ((o.aliased_components & 0xFu) << (o.location * 4u));
+            }
+        }
+        ext2.reserved0 = outConstMask;
+    }
     return out;
 }
 
@@ -340,6 +439,7 @@ public:
         passId_    = 0u;
         inPass_    = false;
         rpPayloadOff_ = UINT32_MAX;
+        sepStencilPayloadOff_ = UINT32_MAX;
         commands_.clear();
         payload_.clear();
     }
@@ -347,6 +447,14 @@ public:
     bool empty() const { return commands_.empty(); }
 
     void beginRenderPass(const NmRenderPassBeginPayload &rp, uint64_t beginFlags = 0ULL) {
+        beginRenderPass(rp, nullptr, 0u, nullptr, beginFlags);
+    }
+
+    void beginRenderPass(const NmRenderPassBeginPayload &rp,
+                         const NmRenderPassAttachmentDesc *resolves,
+                         uint32_t resolveCount,
+                         const NmRenderPassAttachmentDesc *sepStencil = nullptr,
+                         uint64_t beginFlags = 0ULL) {
         ++passId_;
         inPass_ = true;
         NmCommandRecord rec{};
@@ -354,7 +462,17 @@ public:
         rec.flags          = NM_CMD_FLAG_IN_UNSPLITTABLE_PASS;
         rec.pass_id        = passId_;
         rec.payload_offset = appendPayload(&rp, sizeof(rp));
-        rec.payload_bytes  = sizeof(rp);
+        uint32_t totalPl   = static_cast<uint32_t>(sizeof(rp));
+        if (resolves && resolveCount > 0u) {
+            appendPayload(resolves, sizeof(NmRenderPassAttachmentDesc) * resolveCount);
+            totalPl += static_cast<uint32_t>(sizeof(NmRenderPassAttachmentDesc) * resolveCount);
+        }
+        sepStencilPayloadOff_ = UINT32_MAX;
+        if (sepStencil && (rp.depth_stencil.flags & NM_ATT_FLAG_HAS_SEPARATE_STENCIL) != 0u) {
+            sepStencilPayloadOff_ = appendPayload(sepStencil, sizeof(NmRenderPassAttachmentDesc));
+            totalPl += static_cast<uint32_t>(sizeof(NmRenderPassAttachmentDesc));
+        }
+        rec.payload_bytes  = totalPl;
         rec.inline_args[2] = beginFlags;
         rpPayloadOff_      = rec.payload_offset;
         commands_.push_back(rec);
@@ -363,6 +481,12 @@ public:
     void updateRenderPassBegin(const NmRenderPassBeginPayload &rp) {
         if (rpPayloadOff_ != UINT32_MAX && rpPayloadOff_ + sizeof(rp) <= payload_.size()) {
             std::memcpy(payload_.data() + rpPayloadOff_, &rp, sizeof(rp));
+        }
+    }
+
+    void updateRenderPassSepStencil(const NmRenderPassAttachmentDesc &ss) {
+        if (sepStencilPayloadOff_ != UINT32_MAX && sepStencilPayloadOff_ + sizeof(ss) <= payload_.size()) {
+            std::memcpy(payload_.data() + sepStencilPayloadOff_, &ss, sizeof(ss));
         }
     }
 
@@ -675,7 +799,8 @@ private:
     uint32_t                     batchFlags_   = NM_BATCH_FLAG_ALLOW_GMEM_BINNING;
     uint32_t                     passId_       = 0u;
     bool                         inPass_       = false;
-    uint32_t                     rpPayloadOff_ = UINT32_MAX;
+    uint32_t                     rpPayloadOff_         = UINT32_MAX;
+    uint32_t                     sepStencilPayloadOff_ = UINT32_MAX;
     std::vector<NmCommandRecord> commands_;
     std::vector<uint8_t>         payload_;
 };

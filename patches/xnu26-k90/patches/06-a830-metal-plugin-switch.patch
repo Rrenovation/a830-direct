@@ -1,0 +1,508 @@
+diff --git a/xnu/files/bsd/dev/annibale/annibale_apfs_check.c b/xnu/files/bsd/dev/annibale/annibale_apfs_check.c
+index a21cfe0..aa18860 100644
+--- a/xnu/files/bsd/dev/annibale/annibale_apfs_check.c
++++ b/xnu/files/bsd/dev/annibale/annibale_apfs_check.c
+@@ -515,6 +515,74 @@ apfs_check_runner(void *arg, wait_result_t wr)
+  * small image, whose init mounts the volume, puts in place what the system needs on it
+  * and then asks for this (userland/src/init.c, boot-arg root_apfs=).  Process 1 only, once.
+  */
++extern int apfs_create_synthetic_dir(const char *in_path);
++
++static char a830_metal_bound_src[256];
++
++static int
++a830_bind_metal_bundle(const char *mount_at, const char *src_path)
++{
++	vfs_context_t ctx = vfs_context_kernel();
++	vnode_t vp = NULLVP;
++	int error;
++
++	if (mount_at == NULL || src_path == NULL || src_path[0] != '/') {
++		return EINVAL;
++	}
++	error = vnode_lookup(src_path, 0, &vp, ctx);
++	if (error != 0) {
++		return error;
++	}
++	vnode_put(vp);
++
++	error = apfs_create_synthetic_dir(mount_at);
++	if (error != 0 && error != EEXIST) {
++		printf("a830: synthetic %s failed: %d\n", mount_at, error);
++		return error;
++	}
++	error = kernel_mount("bindfs", NULLVP, NULLVP, mount_at,
++	    (void *)(uintptr_t)src_path, 0, MNT_RDONLY, KERNEL_MOUNT_NOAUTH, ctx);
++	printf("a830: bindfs %s -> %s: %d\n", src_path, mount_at, error);
++	if (error == 0) {
++		strlcpy(a830_metal_bound_src, src_path, sizeof(a830_metal_bound_src));
++	}
++	return error;
++}
++
++static int
++a830_sysctl_bind_metal SYSCTL_HANDLER_ARGS
++{
++#pragma unused(oidp, arg1, arg2)
++	char src[256];
++	uint32_t direct = 0, metal_mode = 0;
++	int error;
++
++	if (req->newptr == USER_ADDR_NULL) {
++		return SYSCTL_OUT(req, a830_metal_bound_src, strlen(a830_metal_bound_src) + 1);
++	}
++	if ((error = suser(kauth_cred_get(), NULL)) != 0) {
++		return error;
++	}
++	(void)PE_parse_boot_argn("a830_direct", &direct, sizeof(direct));
++	(void)PE_parse_boot_argn("a830_metal", &metal_mode, sizeof(metal_mode));
++	if (direct == 0 && metal_mode == 0) {
++		return ENOTSUP;
++	}
++	if (req->newlen == 0 || req->newlen >= sizeof(src)) {
++		return EINVAL;
++	}
++	error = SYSCTL_IN(req, src, req->newlen);
++	if (error != 0) {
++		return error;
++	}
++	src[req->newlen] = '\0';
++	return a830_bind_metal_bundle("/System/Library/Extensions/A830DirectMetal.bundle", src);
++}
++
++SYSCTL_PROC(_kern, OID_AUTO, a830_bind_metal, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED,
++    NULL, 0, a830_sysctl_bind_metal, "A",
++    "write SRC_PATH: bindfs SRC_PATH onto /System/Library/Extensions/A830DirectMetal.bundle");
++
+ static int annibale_root_switched;
+ 
+ static int
+@@ -546,6 +614,16 @@ annibale_sysctl_switch_root SYSCTL_HANDLER_ARGS
+ 		return EINVAL;
+ 	}
+ 	*outgoing++ = '\0';
++	/*
++	 * If the RAM-booted root.apfs carries /lib/A830DirectMetal.bundle, bind it into
++	 * <incoming>/System/Library/Extensions/A830DirectMetal.bundle before pivoting root
++	 * so launchd, backboardd and SpringBoard see it from PID 1 (AnnibaleMetal stays intact).
++	 */
++	{
++		char mnt[320];
++		snprintf(mnt, sizeof(mnt), "%s/System/Library/Extensions/A830DirectMetal.bundle", buf);
++		(void)a830_bind_metal_bundle(mnt, "/lib/A830DirectMetal.bundle");
++	}
+ 	error = vfs_switch_root(buf, outgoing, 0);
+ 	printf("annibale: %s is the root now, the one before it on /%s: %d\n", buf, outgoing, error);
+ 	if (error == 0) {
+diff --git a/xnu/files/bsd/miscfs/apfs/apfs_vfsops.c b/xnu/files/bsd/miscfs/apfs/apfs_vfsops.c
+index c82a1eb..9e2dbe0 100644
+--- a/xnu/files/bsd/miscfs/apfs/apfs_vfsops.c
++++ b/xnu/files/bsd/miscfs/apfs/apfs_vfsops.c
+@@ -687,11 +687,12 @@ apfs_synth_find(struct apfs_mount *am, uint64_t parent, const char *name, size_t
+  * PATH=TARGET: at PATH, another name for the directory TARGET of the same volume.  Root
+  * only; nothing ever takes one away again but unmounting.
+  */
++int apfs_create_synthetic_dir(const char *in_path);
++
+ static int
+-apfs_sysctl_synthetic SYSCTL_HANDLER_ARGS
++apfs_synthetic_make(char *path, vfs_context_t ctx)
+ {
+-#pragma unused(oidp, arg1, arg2)
+-	char path[MAXPATHLEN], name[APFS_SYNTH_NAMELEN], *target;
++	char name[APFS_SYNTH_NAMELEN], *target;
+ 	vnode_t dvp = NULLVP, vp = NULLVP, tvp = NULLVP;
+ 	struct apfs_mount *am;
+ 	struct apfs_node *dn;
+@@ -700,24 +701,10 @@ apfs_sysctl_synthetic SYSCTL_HANDLER_ARGS
+ 	size_t len;
+ 	int error;
+ 
+-	if (req->newptr == USER_ADDR_NULL) {
+-		return SYSCTL_OUT(req, "", 1);          /* reading it says nothing */
+-	}
+-	if ((error = suser(kauth_cred_get(), NULL)) != 0) {
+-		return error;
+-	}
+-	if (req->newlen == 0 || req->newlen >= sizeof(path)) {
+-		return EINVAL;
+-	}
+-	error = SYSCTL_IN(req, path, req->newlen);
+-	if (error) {
+-		return error;
+-	}
+-	path[req->newlen] = '\0';
+ 	target = strchr(path, '=');
+ 	if (target != NULL) {
+ 		*target++ = '\0';
+-		error = vnode_lookup(target, 0, &tvp, vfs_context_current());
++		error = vnode_lookup(target, 0, &tvp, ctx);
+ 		if (error) {
+ 			return error;
+ 		}
+@@ -746,13 +733,13 @@ apfs_sysctl_synthetic SYSCTL_HANDLER_ARGS
+ 		error = EINVAL;
+ 		goto out;
+ 	}
+-	if (vnode_lookup(path, 0, &vp, vfs_context_current()) == 0) {
++	if (vnode_lookup(path, 0, &vp, ctx) == 0) {
+ 		vnode_put(vp);
+ 		error = EEXIST;
+ 		goto out;
+ 	}
+ 	path[slash - path == 0 ? 1 : slash - path] = '\0';     /* the parent ("/" for "/name") */
+-	error = vnode_lookup(path, 0, &dvp, vfs_context_current());
++	error = vnode_lookup(path, 0, &dvp, ctx);
+ 	if (error) {
+ 		goto out;
+ 	}
+@@ -823,6 +810,41 @@ out:
+ 	return error;
+ }
+ 
++int
++apfs_create_synthetic_dir(const char *in_path)
++{
++	char path[MAXPATHLEN];
++
++	if (in_path == NULL || in_path[0] == '\0' || strlcpy(path, in_path, sizeof(path)) >= sizeof(path)) {
++		return EINVAL;
++	}
++	return apfs_synthetic_make(path, vfs_context_kernel());
++}
++
++static int
++apfs_sysctl_synthetic SYSCTL_HANDLER_ARGS
++{
++#pragma unused(oidp, arg1, arg2)
++	char path[MAXPATHLEN];
++	int error;
++
++	if (req->newptr == USER_ADDR_NULL) {
++		return SYSCTL_OUT(req, "", 1);          /* reading it says nothing */
++	}
++	if ((error = suser(kauth_cred_get(), NULL)) != 0) {
++		return error;
++	}
++	if (req->newlen == 0 || req->newlen >= sizeof(path)) {
++		return EINVAL;
++	}
++	error = SYSCTL_IN(req, path, req->newlen);
++	if (error) {
++		return error;
++	}
++	path[req->newlen] = '\0';
++	return apfs_synthetic_make(path, vfs_context_current());
++}
++
+ SYSCTL_PROC(_kern, OID_AUTO, apfs_synthetic, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED,
+     NULL, 0, apfs_sysctl_synthetic, "A",
+     "write PATH: an empty synthetic directory on an APFS volume (a mount point)");
+diff --git a/xnu/files/iokit/Kernel/MiniFramebufferUserClient.inc b/xnu/files/iokit/Kernel/MiniFramebufferUserClient.inc
+index c519121..8de8b69 100644
+--- a/xnu/files/iokit/Kernel/MiniFramebufferUserClient.inc
++++ b/xnu/files/iokit/Kernel/MiniFramebufferUserClient.inc
+@@ -491,6 +491,150 @@ publishDisplayNode(void)
+ #define kAcceleratorGLESMetalBundleNameKey "IOGLESMetalBundleName"
+ 
+ static bool gAcceleratorTakesProperties;        /* boot-arg metal=1 */
++/*
++ * Boot-arg & live sysctl switch for A830DirectMetal.bundle:
++ *   a830_metal=0 (default): stock AnnibaleMetal for every process.
++ *   a830_metal=1:           A830DirectMetal for every process (excluding !list if set).
++ *   a830_metal=2:           canary allowlist — only processes named in a830_metal_procs
++ *                           (comma-separated, e.g. "metal_test,SpringBoard,backboardd")
++ *                           receive A830DirectMetal; all others keep AnnibaleMetal.
++ */
++static uint32_t gA830MetalMode = 0;
++static char     gA830MetalProcs[256] = "";
++static IOLock  *gA830MetalLock = NULL;
++
++static bool
++a830_metal_list_contains(const char * list, const char * procname)
++{
++	if (list == NULL || list[0] == '\0' || procname == NULL || procname[0] == '\0') {
++		return false;
++	}
++	const char * p = list;
++	size_t plen = strlen(procname);
++	while (*p != '\0') {
++		while (*p == ',' || *p == ' ' || *p == ':') {
++			p++;
++		}
++		if (*p == '\0') {
++			break;
++		}
++		const char * start = p;
++		while (*p != '\0' && *p != ',' && *p != ' ' && *p != ':') {
++			p++;
++		}
++		size_t toklen = (size_t) (p - start);
++		if ((toklen == 1 && start[0] == '*') ||
++		    (toklen == plen && strncmp(start, procname, plen) == 0)) {
++			return true;
++		}
++	}
++	return false;
++}
++
++static bool
++a830_metal_for_current_proc(char * out_who, size_t out_size)
++{
++	uint32_t mode = __atomic_load_n(&gA830MetalMode, __ATOMIC_ACQUIRE);
++
++	if (out_who != NULL && out_size > 0) {
++		proc_selfname(out_who, (int) out_size);
++	}
++	if (mode == 0) {
++		return false;
++	}
++	char who[32] = "?";
++	if (out_who != NULL && out_size > 0) {
++		strlcpy(who, out_who, sizeof(who));
++	} else {
++		proc_selfname(who, sizeof(who));
++	}
++	char list_copy[256];
++	if (gA830MetalLock != NULL) {
++		IOLockLock(gA830MetalLock);
++		strlcpy(list_copy, gA830MetalProcs, sizeof(list_copy));
++		IOLockUnlock(gA830MetalLock);
++	} else {
++		list_copy[0] = '\0';
++	}
++	if (mode == 1) {
++		if (list_copy[0] == '!' && a830_metal_list_contains(list_copy + 1, who)) {
++			return false;
++		}
++		return true;
++	}
++	if (mode == 2) {
++		return a830_metal_list_contains(list_copy, who);
++	}
++	return false;
++}
++
++#ifdef SYSCTL_PROC
++static int
++a830_sysctl_metal_mode SYSCTL_HANDLER_ARGS
++{
++	int value = (int) __atomic_load_n(&gA830MetalMode, __ATOMIC_ACQUIRE);
++	int changed = 0;
++	int error = sysctl_io_number(req, value, sizeof(value), &value, &changed);
++
++	if (error != 0 || !changed) {
++		return error;
++	}
++	if (!gAcceleratorTakesProperties) {
++		return ENOTSUP;
++	}
++	if (value < 0 || value > 2) {
++		return EINVAL;
++	}
++	__atomic_store_n(&gA830MetalMode, (uint32_t) value, __ATOMIC_RELEASE);
++	IOLog("IOAcceleratorES: kern.a830_metal=%d (procs=\"%s\")\n", value, gA830MetalProcs);
++	return 0;
++}
++
++SYSCTL_PROC(_kern, OID_AUTO, a830_metal, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
++    NULL, 0, a830_sysctl_metal_mode, "I",
++    "A830DirectMetal plugin switch (0=AnnibaleMetal, 1=all, 2=a830_metal_procs canary)");
++
++static int
++a830_sysctl_metal_procs SYSCTL_HANDLER_ARGS
++{
++	char copy[256];
++	int error;
++
++	if (req->newptr == USER_ADDR_NULL) {
++		if (gA830MetalLock != NULL) {
++			IOLockLock(gA830MetalLock);
++			strlcpy(copy, gA830MetalProcs, sizeof(copy));
++			IOLockUnlock(gA830MetalLock);
++		} else {
++			copy[0] = '\0';
++		}
++		return SYSCTL_OUT(req, copy, strlen(copy) + 1);
++	}
++	if (!gAcceleratorTakesProperties) {
++		return ENOTSUP;
++	}
++	if (req->newlen >= sizeof(copy)) {
++		return EINVAL;
++	}
++	error = SYSCTL_IN(req, copy, req->newlen);
++	if (error != 0) {
++		return error;
++	}
++	copy[req->newlen] = '\0';
++	if (gA830MetalLock != NULL) {
++		IOLockLock(gA830MetalLock);
++		strlcpy(gA830MetalProcs, copy, sizeof(gA830MetalProcs));
++		IOLockUnlock(gA830MetalLock);
++	}
++	IOLog("IOAcceleratorES: kern.a830_metal_procs=\"%s\" (mode=%u)\n",
++	    copy, __atomic_load_n(&gA830MetalMode, __ATOMIC_ACQUIRE));
++	return 0;
++}
++
++SYSCTL_PROC(_kern, OID_AUTO, a830_metal_procs, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED,
++    NULL, 0, a830_sysctl_metal_procs, "A",
++    "Comma-separated canary process names for kern.a830_metal=2 (or !exclude for mode 1)");
++#endif /* SYSCTL_PROC */
+ 
+ class IOAcceleratorES : public IOService
+ {
+@@ -498,10 +642,56 @@ class IOAcceleratorES : public IOService
+ 
+ public:
+ 	virtual IOReturn setProperties(OSObject * properties) APPLE_KEXT_OVERRIDE;
++	virtual OSPtr<OSObject> copyProperty(const char * aKey) const APPLE_KEXT_OVERRIDE;
++	virtual OSPtr<OSObject> copyProperty(const OSSymbol * aKey) const APPLE_KEXT_OVERRIDE;
++	virtual OSPtr<OSObject> copyProperty(const OSString * aKey) const APPLE_KEXT_OVERRIDE;
+ };
+ 
+ OSDefineMetaClassAndStructors(IOAcceleratorES, IOService);
+ 
++static OSPtr<OSObject>
++a830_override_metal_plugin_prop(const char * aKey)
++{
++	if (!gAcceleratorTakesProperties || aKey == NULL) {
++		return nullptr;
++	}
++	const bool isName  = (strcmp(aKey, kAcceleratorPluginNameKey) == 0);
++	const bool isClass = (!isName && strcmp(aKey, kAcceleratorPluginClassNameKey) == 0);
++	if (!isName && !isClass) {
++		return nullptr;
++	}
++	char who[32] = "?";
++	if (!a830_metal_for_current_proc(who, sizeof(who))) {
++		return nullptr;
++	}
++	const char * val = isName ? "A830DirectMetal" : "A830DirectMetalDevice";
++	if (isName) {
++		IOLog("IOAcceleratorES: %s[%d] -> %s\n", who, proc_selfpid(), val);
++	}
++	return OSString::withCString(val);
++}
++
++OSPtr<OSObject>
++IOAcceleratorES::copyProperty(const char * aKey) const
++{
++	OSPtr<OSObject> ov = a830_override_metal_plugin_prop(aKey);
++	return ov ? ov : IOService::copyProperty(aKey);
++}
++
++OSPtr<OSObject>
++IOAcceleratorES::copyProperty(const OSSymbol * aKey) const
++{
++	OSPtr<OSObject> ov = (aKey != NULL) ? a830_override_metal_plugin_prop(aKey->getCStringNoCopy()) : nullptr;
++	return ov ? ov : IOService::copyProperty(aKey);
++}
++
++OSPtr<OSObject>
++IOAcceleratorES::copyProperty(const OSString * aKey) const
++{
++	OSPtr<OSObject> ov = (aKey != NULL) ? a830_override_metal_plugin_prop(aKey->getCStringNoCopy()) : nullptr;
++	return ov ? ov : IOService::copyProperty(aKey);
++}
++
+ /*
+  * Switch Metal's own device discovery on, from user space: IORegistryEntrySetCFProperties() with
+  * MetalPluginName and MetalPluginClassName. Metal reads the first (getMetalPluginClassForService,
+@@ -599,21 +789,37 @@ static void
+ publishAccelerator(IOService * provider)
+ {
+ 	IOAcceleratorES * accelerator = OSTypeAlloc(IOAcceleratorES);
+-	uint32_t metal = 0, metal_native = 1;
++	uint32_t metal = 0, metal_native = 1, a830_metal = 0;
+ 
+ 	gAcceleratorTakesProperties = PE_parse_boot_argn("metal", &metal, sizeof(metal)) && metal != 0;
+ 	PE_parse_boot_argn("metal_native", &metal_native, sizeof(metal_native));
++	if (gA830MetalLock == NULL) {
++		gA830MetalLock = IOLockAlloc();
++	}
++	if (PE_parse_boot_argn("a830_metal", &a830_metal, sizeof(a830_metal)) && a830_metal <= 2) {
++		__atomic_store_n(&gA830MetalMode, a830_metal, __ATOMIC_RELEASE);
++	}
++	{
++		char procs[256];
++		if (PE_parse_boot_arg_str("a830_metal_procs", procs, sizeof(procs))) {
++			IOLockLock(gA830MetalLock);
++			strlcpy(gA830MetalProcs, procs, sizeof(gA830MetalProcs));
++			IOLockUnlock(gA830MetalLock);
++		}
++	}
+ 	if (accelerator != NULL && accelerator->init() && accelerator->attach(provider)) {
+ 		accelerator->setName("sgx");
+ 		if (gAcceleratorTakesProperties && metal_native != 0) {
+-			accelerator->setProperty(kAcceleratorPluginNameKey, "AnnibaleMetal");
+-			accelerator->setProperty(kAcceleratorPluginClassNameKey, "AnnibaleMetalDevice");
++			accelerator->setProperty(kAcceleratorPluginNameKey,
++			    a830_metal == 1 ? "A830DirectMetal" : "AnnibaleMetal");
++			accelerator->setProperty(kAcceleratorPluginClassNameKey,
++			    a830_metal == 1 ? "A830DirectMetalDevice" : "AnnibaleMetalDevice");
+ 			accelerator->setProperty(kAcceleratorGLESMetalBundleNameKey, "AppleMetalGLRenderer");
+ 		}
+ 		accelerator->registerService();
+ 		if (gAcceleratorTakesProperties) {
+-			IOLog("IOAcceleratorES: metal=%u metal_native=%u: service published\n",
+-			    metal, metal_native);
++			IOLog("IOAcceleratorES: metal=%u metal_native=%u a830_metal=%u procs=\"%s\": service published\n",
++			    metal, metal_native, a830_metal, gA830MetalProcs);
+ 		}
+ 	}
+ 	OSSafeReleaseNULL(accelerator);
+diff --git a/xnu26/patches/15-bsd%miscfs%bindfs%bind_vfsops.c.patch b/xnu26/patches/15-bsd%miscfs%bindfs%bind_vfsops.c.patch
+index 979bb17..74ef6ed 100644
+--- a/xnu26/patches/15-bsd%miscfs%bindfs%bind_vfsops.c.patch
++++ b/xnu26/patches/15-bsd%miscfs%bindfs%bind_vfsops.c.patch
+@@ -1,19 +1,38 @@
+ diff --git a/bsd/miscfs/bindfs/bind_vfsops.c b/bsd/miscfs/bindfs/bind_vfsops.c
+-index 4d50604b2995..316f49c57614 100644
++index 4d50604b2995..b8a1c3f9e012 100644
+ --- a/bsd/miscfs/bindfs/bind_vfsops.c
+ +++ b/bsd/miscfs/bindfs/bind_vfsops.c
+-@@ -136,8 +136,12 @@ bindfs_mount(struct mount * mp, __unused vnode_t devvp, user_addr_t user_data, v
++@@ -136,16 +136,27 @@ bindfs_mount(struct mount * mp, __unused vnode_t devvp, user_addr_t user_data, v
+  		return ENOTSUP;
+  	}
+  
+ -	/* check entitlement */
+ -	if (!IOCurrentTaskHasEntitlement(BINDFS_ENTITLEMENT)) {
+-+	/*
+-+	 * check entitlement -- annibale: or process 1, the port's own init, unsigned, which binds
+-+	 * its choice of launchd jobs and the like onto the read-only iOS root volume before it
+-+	 * hands over to launchd (userland/src/init.c, root_apfs=)
+-+	 */
+-+	if (!IOCurrentTaskHasEntitlement(BINDFS_ENTITLEMENT) && proc_getpid(current_proc()) != 1) {
+- 		return EPERM;
++-		return EPERM;
++-	}
++-
++ 	/*
++ 	 * Get argument
++ 	 */
++-	error = copyinstr(user_data, data, MAXPATHLEN - 1, &count);
++-	if (error) {
+++	if (vfs_iskernelmount(mp)) {
+++		/* A830Direct kernel_mount("bindfs", ...) hands a kernel string pointer directly. */
+++		size_t n = strlcpy(data, CAST_DOWN(char *, user_data), MAXPATHLEN);
+++		error = (n < MAXPATHLEN) ? 0 : ENAMETOOLONG;
+++		count = n + 1;
+++	} else {
+++		/*
+++		 * check entitlement -- annibale: or process 1, the port's own init, unsigned, which binds
+++		 * its choice of launchd jobs and the like onto the read-only iOS root volume before it
+++		 * hands over to launchd (userland/src/init.c, root_apfs=)
+++		 */
+++		if (!IOCurrentTaskHasEntitlement(BINDFS_ENTITLEMENT) && proc_getpid(current_proc()) != 1) {
+++			return EPERM;
+++		}
+++		error = copyinstr(user_data, data, MAXPATHLEN - 1, &count);
+++	}
+++	if (error) {
++ 		BINDFSERROR("error copying data from user %d\n", error);
++ 		goto error;
+  	}
+- 

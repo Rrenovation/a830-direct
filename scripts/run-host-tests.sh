@@ -182,7 +182,7 @@ clang++ -std=gnu++17 -fno-exceptions -fno-rtti -Wall -Wextra -Werror -O2 \
   -o "$OUT/test_xnu_kernel_cpp17_compat"
 "$OUT/test_xnu_kernel_cpp17_compat"
 
-echo "==> [16/17] C++20 M2 Full Zero-libLLVM AIR Bitcode + Gen8 A830v2 PM4 suite (ASan + UBSan)"
+echo "==> [16/18] C++20 M2 Full Zero-libLLVM AIR Bitcode + Gen8 A830v2 PM4 suite (ASan + UBSan)"
 clang++ -std=c++20 -Wall -Wextra -Werror -O2 -fsanitize=address,undefined \
   -I"$ROOT/metal/pm4" \
   -I"$ROOT/compiler/pso-baker" \
@@ -191,8 +191,18 @@ clang++ -std=c++20 -Wall -Wextra -Werror -O2 -fsanitize=address,undefined \
   -o "$OUT/test_m2_air_bitcode_and_gen8"
 "$OUT/test_m2_air_bitcode_and_gen8"
 
+echo "==> [17/18] C++20 A830 Linear Mipmap fdl_pitch Hardware Contract suite (ASan + UBSan)"
+clang++ -std=c++20 -Wall -Wextra -Werror -O2 -fsanitize=address,undefined \
+  -I"$ROOT/metal/pm4/nm_pm4/include" \
+  -I"$ROOT/metal/pm4/nm_pm4/schema/include" \
+  -I"$ROOT/metal/pm4/nm_pm4/vendor_nmv2/include" \
+  "$ROOT/metal/pm4/nm_pm4/src/descriptors_a830.cpp" \
+  "$ROOT/tests/test_a830_mip_layout.cpp" \
+  -o "$OUT/test_a830_mip_layout"
+"$OUT/test_a830_mip_layout"
+
 if [[ -d "/root/K90/refs/hackios-xnu-kernel-redmi-k90-annibale/xnu" ]]; then
-  echo "==> [17/17] K90 XNU 6-Patch Dry-Run, Apply, Idempotency & Revert check"
+  echo "==> [18/18] K90 XNU 6-Patch Dry-Run, Apply, Idempotency & Revert check"
   TMP_XNU="$(mktemp -d)"
   trap 'rm -rf "$TMP_XNU"' EXIT
   cp -R /root/K90/refs/hackios-xnu-kernel-redmi-k90-annibale/xnu "$TMP_XNU/xnu"

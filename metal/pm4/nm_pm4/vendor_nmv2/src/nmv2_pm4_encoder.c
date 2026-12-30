@@ -1310,6 +1310,38 @@ nmv2_status_t nmv2_a830_map_pixel_format(uint32_t pixel_format, nmv2_a830_format
         out_info->bpp = 2u;
         return NMV2_OK;
 
+    case NMV2_FMT_B5G6R5_UNORM:
+        out_info->fmt = NMV2_FMT6_5_6_5_UNORM;
+        out_info->swap = NMV2_SWAP_WXYZ;
+        out_info->r2d_ifmt = NMV2_R2D_UNORM8;
+        out_info->a2d_out_type = NMV2_OUTPUT_IFMT_2D_FLOAT;
+        out_info->bpp = 2u;
+        return NMV2_OK;
+
+    case NMV2_FMT_A1BGR5_UNORM:
+        out_info->fmt = NMV2_FMT6_1_5_5_5_UNORM;
+        out_info->swap = NMV2_SWAP_WXYZ;
+        out_info->r2d_ifmt = NMV2_R2D_UNORM8;
+        out_info->a2d_out_type = NMV2_OUTPUT_IFMT_2D_FLOAT;
+        out_info->bpp = 2u;
+        return NMV2_OK;
+
+    case NMV2_FMT_ABGR4_UNORM:
+        out_info->fmt = NMV2_FMT6_4_4_4_4_UNORM;
+        out_info->swap = NMV2_SWAP_XYZW;
+        out_info->r2d_ifmt = NMV2_R2D_UNORM8;
+        out_info->a2d_out_type = NMV2_OUTPUT_IFMT_2D_FLOAT;
+        out_info->bpp = 2u;
+        return NMV2_OK;
+
+    case NMV2_FMT_BGR5A1_UNORM:
+        out_info->fmt = NMV2_FMT6_5_5_5_1_UNORM;
+        out_info->swap = NMV2_SWAP_WXYZ;
+        out_info->r2d_ifmt = NMV2_R2D_UNORM8;
+        out_info->a2d_out_type = NMV2_OUTPUT_IFMT_2D_FLOAT;
+        out_info->bpp = 2u;
+        return NMV2_OK;
+
     case NMV2_FMT_RG8_SNORM:
         out_info->fmt = NMV2_FMT6_8_8_SNORM;
         out_info->swap = NMV2_SWAP_WZYX;

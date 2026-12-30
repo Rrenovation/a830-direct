@@ -184,6 +184,10 @@ static bool map_nm_to_nmv2_pixel_format(uint16_t nm_fmt, nmv2_pixel_format_t *ou
         case NM_FMT_RG8_SNORM:              *out = NMV2_FMT_RG8_SNORM; return true;
         case NM_FMT_RG8_UINT:               *out = NMV2_FMT_RG8_UINT; return true;
         case NM_FMT_RG8_SINT:               *out = NMV2_FMT_RG8_SINT; return true;
+        case NM_FMT_B5G6R5_UNORM:           *out = NMV2_FMT_B5G6R5_UNORM; return true;
+        case NM_FMT_A1BGR5_UNORM:           *out = NMV2_FMT_A1BGR5_UNORM; return true;
+        case NM_FMT_ABGR4_UNORM:            *out = NMV2_FMT_ABGR4_UNORM; return true;
+        case NM_FMT_BGR5A1_UNORM:           *out = NMV2_FMT_BGR5A1_UNORM; return true;
         case NM_FMT_R32_UINT:               *out = NMV2_FMT_R32_UINT; return true;
         case NM_FMT_R32_SINT:               *out = NMV2_FMT_R32_SINT; return true;
         case NM_FMT_R32_FLOAT:              *out = NMV2_FMT_R32_FLOAT; return true;

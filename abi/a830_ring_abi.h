@@ -52,6 +52,7 @@ enum A830ControlMethod {
     A830_METHOD_IMPORT_IOSURFACE    = 6,
     A830_METHOD_BIND_SCANOUT_UBWC5  = 7,
     A830_METHOD_RING_DOORBELL       = 8, /* Only called if stat->kmd_state == SLEEPING */
+    A830_METHOD_IMPORT_USERPTR      = 9, /* Zero-copy caller page pin (requires gpu_coherent=1) */
 };
 
 /* Capability feature bits */
@@ -62,6 +63,7 @@ enum A830CapFlags {
     A830_CAP_UBWC5_SCANOUT          = (1u << 3), /* DPU UBWC 5.0 zero-copy scanout */
     A830_CAP_HWSCHED_PREEMPT        = (1u << 4), /* RB0 (compositor) preempts RB1 (apps) */
     A830_CAP_HW_TIMESTAMPS_MAP      = (1u << 5), /* Direct RO map of HWSCHED s->timestamps */
+    A830_CAP_GPU_COHERENT           = (1u << 6), /* SMMU I/O coherency (gpu_coherent=1): 0-copy userptr + 0 cache flush */
 };
 
 /* Context creation flags */
@@ -196,6 +198,23 @@ struct A830DoorbellReq {
     uint32_t target_write_idx;
 };
 
+struct A830ImportUserptrReq {
+    uint32_t ctx_handle;
+    uint32_t flags;             /* enum A830BoFlags (optional A830_BO_READ_ONLY) */
+    uint64_t user_va;           /* 4 KiB page-aligned user virtual address */
+    uint64_t bytes;             /* 4 KiB page-aligned byte length */
+};
+A830_STATIC_ASSERT(sizeof(struct A830ImportUserptrReq) == 24, "A830ImportUserptrReq wire size");
+
+struct A830ImportUserptrReply {
+    uint64_t bo_handle;
+    uint64_t gpu_iova;          /* Mapped GPU IOVA (4 KiB page-aligned) */
+    uint64_t actual_bytes;      /* Wired & mapped byte length */
+    uint32_t mapping_flags;     /* A830_BO_READ_ONLY if wired read-only */
+    uint32_t _pad;
+};
+A830_STATIC_ASSERT(sizeof(struct A830ImportUserptrReply) == 32, "A830ImportUserptrReply wire size");
+
 /* =========================================================================
  * 3. Hot-Path Zero-Syscall Shared Memory Layouts (Exact 64B Cache Lines)
  * ========================================================================= */
@@ -276,7 +295,8 @@ struct A830StatPage {
     uint32_t recovery_epoch;    /* Incremented on every GX/GMU reset */
     uint32_t fault_count;       /* Per-context fault counter */
     uint64_t last_sop_sub_us;   /* Latest measured submit->SOP latency in us */
-    uint64_t _pad[2];
+    uint64_t scheduled_fence;   /* Highest 64-bit fence published to HWSCHED + surf->drawn stamped */
+    uint64_t _pad[1];
 };
 A830_STATIC_ASSERT(sizeof(struct A830StatPage) == 64, "A830StatPage must be 64 bytes");
 

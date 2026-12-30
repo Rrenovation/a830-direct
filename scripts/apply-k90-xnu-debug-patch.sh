@@ -46,6 +46,7 @@ PATCHES=(
   "$PACK/patches/03-a830-split-ttbr.patch"
   "$PACK/patches/04-a830-dpu-ubwc5.patch"
   "$PACK/patches/05-a830-annibale-fastpath.patch"
+  "$PACK/patches/06-a830-metal-plugin-switch.patch"
 )
 
 KERNEL_HEADERS=(

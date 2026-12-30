@@ -234,7 +234,9 @@ inline constexpr uint32_t packSpCsCntl0(const ComputePipelineHwDesc &d) {
 }
 
 inline constexpr uint32_t packSpCsCntl1(uint32_t sharedBytes, uint32_t constlenVec4s) {
-    const uint32_t sharedKb = (sharedBytes > 1024u) ? ((sharedBytes - 1u) / 1024u) : 1u;
+    // Mesa fd6/fd6_program semantics: ceil(sharedBytes / 1024) 1 KiB blocks, 0 when unused.
+    const uint32_t rawKb    = sharedBytes ? ((sharedBytes + 1023u) >> 10) : 0u;
+    const uint32_t sharedKb = (rawKb > 31u) ? 31u : rawKb;
     const uint32_t constMode =
         (constlenVec4s > 256u) ? 3u :
         (constlenVec4s > 192u) ? 2u :
@@ -322,28 +324,29 @@ inline bool emitA830ComputePipeline(pm4::Pm4Writer &w, const ComputePipelineHwDe
     w.emitReg(reg::kSpCsInstrSize, d.instrlenBlocks);
 
     // 3. Private memory (spill/scratch)
-    w.emitReg(reg::kSpCsPvtMemParam, d.pvtMemPerFiber & 0xFFu);
-    w.emitReg64(reg::kSpCsPvtMemBaseLo, d.pvtMemIova);
+    const bool hasPvt = (d.pvtMemIova != 0ULL && d.pvtMemPerSp != 0u);
+    w.emitReg(reg::kSpCsPvtMemParam, hasPvt ? ((d.pvtMemPerFiber >> 9) & 0xFFu) : 0u);
+    w.emitReg64(reg::kSpCsPvtMemBaseLo, hasPvt ? d.pvtMemIova : 0ULL);
     w.emitReg(reg::kSpCsPvtMemSize,
-              (d.pvtMemPerSp & 0x3FFFFu) | (d.pvtMemPerWave ? (1u << 31) : 0u));
-    w.emitReg(reg::kSpCsPvtMemStackOffset, d.pvtMemPerSp & 0x7FFFFu);
+              hasPvt ? (((d.pvtMemPerSp >> 12) & 0x3FFFFu) | (d.pvtMemPerWave ? (1u << 31) : 0u)) : 0u);
+    w.emitReg(reg::kSpCsPvtMemStackOffset, hasPvt ? ((d.pvtMemPerSp >> 11) & 0x7FFFFu) : 0u);
     w.emitReg(reg::kSpCsVgsCntl, 0u);
 
     // 4. Workgroup / local invocation sysval register mapping (A8XX WIE + WGE)
+    // Note: WORKITEMRASTORDER_LINEAR = 0, WORKITEMRASTORDER_TILED = 1 (bit 15).
     const uint32_t wie0 = (d.wgIdRegId & 0xFFu) |
                           ((d.wgSizeConstId & 0xFFu) << 8) |
                           ((d.wgOffsetConstId & 0xFFu) << 16) |
                           ((d.localIdRegId & 0xFFu) << 24);
     const uint32_t wie1 = (d.linearLocalIdRegId & 0xFFu) |
-                          (1u << 8) | // THREAD128 on A830
-                          (d.forceLinearDisp ? (1u << 15) : 0u);
+                          (1u << 8); // THREAD128 on A830, LINEAR workitem rasterization order (0)
     w.emitReg(reg::kSpPsWaveCntl, 0u);
     w.emitReg(reg::kSpCsWieCntl0, wie0);
     w.emitReg(reg::kSpCsWieCntl1, wie1);
     w.emitReg(reg::kSpCsHysteresis, 0u);
 
     // Also mirror linear local id / threadsize in WGE_CNTL (0xa9db)
-    const uint32_t wge = (d.linearLocalIdRegId & 0xFFu) | (1u << 9);
+    const uint32_t wge = (d.linearLocalIdRegId & 0xFFu) | (1u << 9) | (4u << 20) | (4u << 26);
     w.emitReg(reg::kSpCsWgeCntl, wge);
 
     return !w.overflowed();
@@ -383,12 +386,14 @@ inline bool emitA830ComputePushConstants(pm4::Pm4Writer &w,
     return !w.overflowed();
 }
 
-// Emit real Adreno 830v2 A8XX compute grid dispatch (NDRANGE_0..7 + KERNEL_GROUP_X/Y/Z + CP_EXEC_CS).
-inline bool emitA830ComputeDispatch(pm4::Pm4Writer &w,
-                                    uint32_t groupsX, uint32_t groupsY, uint32_t groupsZ,
-                                    uint32_t localX,  uint32_t localY,  uint32_t localZ) {
+// Emit real Adreno 830v2 A8XX compute grid dispatch (supports both uniform and non-uniform last group).
+inline bool emitA830ComputeDispatchNonUniform(pm4::Pm4Writer &w,
+                                              uint32_t groupsX, uint32_t groupsY, uint32_t groupsZ,
+                                              uint32_t localX,  uint32_t localY,  uint32_t localZ,
+                                              uint32_t lastX,   uint32_t lastY,   uint32_t lastZ) {
     if (groupsX == 0u || groupsY == 0u || groupsZ == 0u ||
         localX == 0u  || localY == 0u  || localZ == 0u ||
+        lastX == 0u   || lastY == 0u   || lastZ == 0u ||
         localX > 1024u || localY > 1024u || localZ > 1024u) {
         return false;
     }
@@ -399,15 +404,18 @@ inline bool emitA830ComputeDispatch(pm4::Pm4Writer &w,
                          (((localX - 1u) & 0x3FFu) << 2) |
                          (((localY - 1u) & 0x3FFu) << 12) |
                          (((localZ - 1u) & 0x3FFu) << 22);
-    const uint32_t nd7 = (((localX - 1u) & 0x3FFu) << 2) |
-                         (((localY - 1u) & 0x3FFu) << 12) |
-                         (((localZ - 1u) & 0x3FFu) << 22);
+    const uint32_t nd7 = (((lastX - 1u) & 0x3FFu) << 2) |
+                         (((lastY - 1u) & 0x3FFu) << 12) |
+                         (((lastZ - 1u) & 0x3FFu) << 22);
 
+    const uint32_t gsx = (groupsX - 1u) * localX + lastX;
+    const uint32_t gsy = (groupsY - 1u) * localY + lastY;
+    const uint32_t gsz = (groupsZ - 1u) * localZ + lastZ;
     const uint32_t ndRegs[7] = {
         nd0,
-        localX * groupsX, 0u,
-        localY * groupsY, 0u,
-        localZ * groupsZ, 0u,
+        gsx, 0u,
+        gsy, 0u,
+        gsz, 0u,
     };
     w.emitRegs(reg::kSpCsNdrange0, ndRegs, 7u);
     w.emitReg(reg::kSpCsNdrange7, nd7);
@@ -417,6 +425,14 @@ inline bool emitA830ComputeDispatch(pm4::Pm4Writer &w,
 
     w.emitDispatchCompute(groupsX, groupsY, groupsZ);
     return !w.overflowed();
+}
+
+inline bool emitA830ComputeDispatch(pm4::Pm4Writer &w,
+                                    uint32_t groupsX, uint32_t groupsY, uint32_t groupsZ,
+                                    uint32_t localX,  uint32_t localY,  uint32_t localZ) {
+    return emitA830ComputeDispatchNonUniform(w, groupsX, groupsY, groupsZ,
+                                             localX, localY, localZ,
+                                             localX, localY, localZ);
 }
 
 // Clean & flush UCHE cache after compute writes so CPU / DPU sees updated DRAM bytes.
