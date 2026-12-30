@@ -173,9 +173,9 @@ build_nm_pm4_archive() {
   fi
 
   echo "    Compiling pure C/C++20 Gen8 pm4-a830 (${mode}, ZERO Rust)..."
-  local c_flags=("${extra_flags[@]}" -std=c11 -O2 -fPIC -DNDEBUG -Wall -Wextra -Wno-unused-parameter
+  local c_flags=("${extra_flags[@]}" -std=c11 -O3 -fPIC -DNDEBUG -Wall -Wextra -Wno-unused-parameter
     -I"$NM_PM4_DIR/vendor_nmv2/include" -I"$NM_PM4_DIR/stage_c/include")
-  local cxx_flags=("${extra_flags[@]}" -std=c++20 -O2 -fPIC -DNDEBUG -Wall -Wextra -Wno-unused-parameter
+  local cxx_flags=("${extra_flags[@]}" -std=c++20 -O3 -fPIC -DNDEBUG -Wall -Wextra -Wno-unused-parameter
     -I"$NM_PM4_DIR/schema/include" -I"$NM_PM4_DIR/include" -I"$NM_PM4_DIR/include/pm4_a830_compat"
     -I"$NM_PM4_DIR/vendor_nmv2/include" -I"$NM_PM4_DIR/stage_c/include")
 
@@ -332,7 +332,7 @@ build_nm_pm4_archive ios "$IOS_CC" "$IOS_CXX" llvm-ar \
 mkdir -p "$OUT_DIR/A830DirectMetal.bundle"
 cp metal/bundle/Info.plist "$OUT_DIR/A830DirectMetal.bundle/Info.plist"
 "$IOS_CXX" "${IOS_BASE_FLAGS[@]}" \
-  -x objective-c++ -fobjc-arc -std=c++20 -O2 -fPIC -Wall -Wextra -Wno-unused-parameter -Werror \
+  -x objective-c++ -fobjc-arc -std=c++20 -O3 -fPIC -Wall -Wextra -Wno-unused-parameter -Werror \
   -Iabi -Imetal/pm4 -Imetal/runtime -Icompiler/pso-baker -Icompiler/mesa-ir3 -Icompiler/air2nir \
   -I"$NM_AIR_DIR/include" -I"$NM_AIR_DIR/gen8/include" \
   -I"$NM_PM4_DIR/schema/include" -I"$NM_PM4_DIR/include" -I"$NM_PM4_DIR/include/pm4_a830_compat" \

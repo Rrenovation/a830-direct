@@ -100,13 +100,19 @@ static bool a830_prune_memoryless_enabled() {
 }
 
 static bool a830_pvtmem_2x_enabled() {
-    const char *e = std::getenv("NM_A830_PVTMEM_2X");
-    return !(e && e[0] == '0');
+    static const bool s_on = []() {
+        const char *e = std::getenv("NM_A830_PVTMEM_2X");
+        return !(e && e[0] == '0');
+    }();
+    return s_on;
 }
 
 static bool a830_indirect_multi_enabled() {
-    const char *e = std::getenv("NM_A830_INDIRECT_MULTI");
-    return !(e && e[0] == '0');
+    static const bool s_on = []() {
+        const char *e = std::getenv("NM_A830_INDIRECT_MULTI");
+        return !(e && e[0] == '0');
+    }();
+    return s_on;
 }
 
 /* Cap thread_local retained buffers at 2 MiB (524,288 u32s) after rare oversized submits. */
@@ -1601,7 +1607,7 @@ static uint32_t estimate_draw_ib_dwords(EmitContext &ctx, const nmv2_draw_desc_t
 static nmv2_status_t emit_configured_draw_a830(EmitContext &ctx,
                                                nmv2_draw_desc_t &draw,
                                                const PassFbFetchInfo *fb_info,
-                                               const CabiPipelineState *pipe_st,
+                                               CabiPipelineState *pipe_st,
                                                const CabiVfdState *vfd_st,
                                                uint32_t pass_idx,
                                                uint32_t &draw_idx,
@@ -1612,9 +1618,11 @@ static nmv2_status_t emit_configured_draw_a830(EmitContext &ctx,
     }
     /* 1. Sync dirty GFX bindless bases BEFORE SP_UPDATE_CNTL (zero SP_UPDATE_CNTL here!) */
     bool wrote_bl = false;
-    for (uint32_t sl = 0u; sl < 8u; ++sl) {
-        if ((ctx.gfx.bl_dirty_mask & static_cast<uint8_t>(1u << sl)) != 0u &&
-            ctx.gfx.bl_va[sl] != 0ULL) {
+    uint8_t dmask = ctx.gfx.bl_dirty_mask;
+    while (dmask != 0u) {
+        const uint32_t sl = static_cast<uint32_t>(__builtin_ctz(dmask));
+        dmask &= static_cast<uint8_t>(dmask - 1u);
+        if (ctx.gfx.bl_va[sl] != 0ULL) {
             if ((ctx.gfx.bl_va[sl] & 0x3FULL) != 0ULL) return NMV2_ERR_INVALID_ARG;
             const uint64_t encoded = pm4_a830_pack_bindless_base_desc(
                 ctx.gfx.bl_va[sl], PM4_A830_BINDLESS_DESC_64B);
@@ -1631,7 +1639,8 @@ static nmv2_status_t emit_configured_draw_a830(EmitContext &ctx,
     }
     ctx.gfx.bl_dirty_mask = 0u;
 
-    /* 2. Build CABI delayed state payload on stack-first spans (0 heap allocs per draw!) */
+    /* 2. Build CABI delayed state payload in-place on pipe_st->tmpl (eliminates 1.66 KiB
+     *    stack struct copy + unconditional 16-slot VFD/UBO memcpy per draw!). */
     nmv2_pm4_cabi_const_span_t vs_spans_fixed[32];
     nmv2_pm4_cabi_const_span_t fs_spans_fixed[32];
     const uint32_t vs_span_cnt = build_const_spans_fixed(
@@ -1639,16 +1648,19 @@ static nmv2_status_t emit_configured_draw_a830(EmitContext &ctx,
     const uint32_t fs_span_cnt = build_const_spans_fixed(
         ctx.gfx.fs_const, fs_spans_fixed, 32u, ctx.fs_spans_overflow);
 
-    nmv2_pm4_cabi_draw_state_t cabi{};
-    if (pipe_st && pipe_st->valid) {
-        cabi = pipe_st->tmpl;
-    }
+    nmv2_pm4_cabi_draw_state_t fallback_cabi{};
+    nmv2_pm4_cabi_draw_state_t &cabi = (pipe_st && pipe_st->valid) ? pipe_st->tmpl : fallback_cabi;
+    const uint8_t saved_neg1_to_1 = cabi.depth_clip_neg1_to_1;
+    const uint8_t saved_vp_xform  = cabi.vp_xform_disable;
+    const uint8_t saved_znear     = cabi.znear_clip_disable;
+    const uint8_t saved_zfar      = cabi.zfar_clip_disable;
+
     cabi.skip_pso_immutable = skip_pso_immutable;
     cabi.skip_sp_config = skip_sp_config;
     /* MAPS-B5: dynamic clip state (viewport flags / SET_DEPTH_BIAS) over the PSO template. */
     if (ctx.dyn_neg1_to_1_valid) {
         cabi.depth_clip_neg1_to_1 =
-            static_cast<uint8_t>(cabi.depth_clip_neg1_to_1 | ctx.dyn_neg1_to_1);
+            static_cast<uint8_t>(saved_neg1_to_1 | ctx.dyn_neg1_to_1);
     }
     if (ctx.dyn_clip_valid) {
         cabi.vp_xform_disable = static_cast<uint8_t>(ctx.dyn_vp_xform_disable);
@@ -1666,20 +1678,40 @@ static nmv2_status_t emit_configured_draw_a830(EmitContext &ctx,
     cabi.fs_const_span_count = fs_span_cnt;
     cabi.fs_const_max_vec4 = ctx.gfx.fs_const.max_vec4;
     cabi.vs_ubo_mask = ctx.gfx.vs_ubo_mask;
-    std::memcpy(cabi.vs_ubo_desc, ctx.gfx.vs_ubo_desc, sizeof(cabi.vs_ubo_desc));
+    if (ctx.gfx.vs_ubo_mask != 0u) {
+        uint16_t um = ctx.gfx.vs_ubo_mask;
+        while (um != 0u) {
+            const uint32_t u = static_cast<uint32_t>(__builtin_ctz(um));
+            um &= static_cast<uint16_t>(um - 1u);
+            cabi.vs_ubo_desc[u][0] = ctx.gfx.vs_ubo_desc[u][0];
+            cabi.vs_ubo_desc[u][1] = ctx.gfx.vs_ubo_desc[u][1];
+        }
+    }
     cabi.fs_ubo_mask = ctx.gfx.fs_ubo_mask;
-    std::memcpy(cabi.fs_ubo_desc, ctx.gfx.fs_ubo_desc, sizeof(cabi.fs_ubo_desc));
+    if (ctx.gfx.fs_ubo_mask != 0u) {
+        uint16_t um = ctx.gfx.fs_ubo_mask;
+        while (um != 0u) {
+            const uint32_t u = static_cast<uint32_t>(__builtin_ctz(um));
+            um &= static_cast<uint16_t>(um - 1u);
+            cabi.fs_ubo_desc[u][0] = ctx.gfx.fs_ubo_desc[u][0];
+            cabi.fs_ubo_desc[u][1] = ctx.gfx.fs_ubo_desc[u][1];
+        }
+    }
 
     if (vfd_st && vfd_st->attr_count > 0u) {
+        const uint32_t bc = std::min<uint32_t>(vfd_st->binding_count, 16u);
+        const uint32_t ac = std::min<uint32_t>(vfd_st->attr_count, 16u);
         cabi.has_cabi_vfd = 1u;
-        cabi.vfd_binding_count = vfd_st->binding_count;
-        cabi.vfd_attr_count = vfd_st->attr_count;
-        std::memcpy(cabi.vfd_vb_va, vfd_st->vb_va, sizeof(cabi.vfd_vb_va));
-        std::memcpy(cabi.vfd_vb_size, vfd_st->vb_size, sizeof(cabi.vfd_vb_size));
-        std::memcpy(cabi.vfd_vb_stride, vfd_st->vb_stride, sizeof(cabi.vfd_vb_stride));
-        std::memcpy(cabi.vfd_fetch_instr, vfd_st->fetch_instr, sizeof(cabi.vfd_fetch_instr));
-        std::memcpy(cabi.vfd_fetch_step_rate, vfd_st->fetch_step_rate, sizeof(cabi.vfd_fetch_step_rate));
-        std::memcpy(cabi.vfd_dest_cntl, vfd_st->dest_cntl, sizeof(cabi.vfd_dest_cntl));
+        cabi.vfd_binding_count = bc;
+        cabi.vfd_attr_count = ac;
+        if (bc > 0u) {
+            std::memcpy(cabi.vfd_vb_va, vfd_st->vb_va, bc * sizeof(uint64_t));
+            std::memcpy(cabi.vfd_vb_size, vfd_st->vb_size, bc * sizeof(uint32_t));
+            std::memcpy(cabi.vfd_vb_stride, vfd_st->vb_stride, bc * sizeof(uint32_t));
+        }
+        std::memcpy(cabi.vfd_fetch_instr, vfd_st->fetch_instr, ac * sizeof(uint32_t));
+        std::memcpy(cabi.vfd_fetch_step_rate, vfd_st->fetch_step_rate, ac * sizeof(uint32_t));
+        std::memcpy(cabi.vfd_dest_cntl, vfd_st->dest_cntl, ac * sizeof(uint32_t));
     } else {
         cabi.has_cabi_vfd = 0u;
         cabi.vfd_binding_count = 0u;
@@ -1715,6 +1747,10 @@ static nmv2_status_t emit_configured_draw_a830(EmitContext &ctx,
 
     cabi.ib1_draw_breadcrumb = 0xD4A00000u | ((pass_idx & 0xFFu) << 12u) | (draw_idx & 0xFFFu);
     const nmv2_status_t st = nmv2_pm4_emit_draw_with_cabi_state(&ctx.stream, &draw, &cabi);
+    cabi.depth_clip_neg1_to_1 = saved_neg1_to_1;
+    cabi.vp_xform_disable     = saved_vp_xform;
+    cabi.znear_clip_disable   = saved_znear;
+    cabi.zfar_clip_disable    = saved_zfar;
     draw.memory_barrier_mask = saved_barrier;
     /* fix14 §2 A4: a 3D draw re-programs SP_PS_WAVE_CNTL and the bindless SP_CS_{SAMPLER,TEXMEMOBJ}
      * bases, so the hoisted compute constants are no longer guaranteed to be current. */

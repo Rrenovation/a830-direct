@@ -96,6 +96,7 @@ void nmv2_pm4_test_reset_env_caches(void) {
 bool nmv2_pm4_test_post_blit_wfi_enabled(void) { return post_blit_wfi_enabled(); }
 #endif
 
+#if !(defined(__APPLE__) && !defined(NM_V2_HOST_TEST))
 static uint64_t nmv2_b6_monotonic_ns(void) {
     struct timespec ts;
 #if defined(CLOCK_MONOTONIC)
@@ -106,13 +107,20 @@ static uint64_t nmv2_b6_monotonic_ns(void) {
     return 0;
 #endif
 }
+#endif
 
 static uint32_t nmv2_b6_mode_from_env(void) {
+    static int s_cached = -2;
+    int v = __atomic_load_n(&s_cached, __ATOMIC_RELAXED);
+    if (v != -2) return (v >= 0) ? (uint32_t)v : 0xFFu;
     const char *env = getenv("NMV2_WS_GMEM_MODE");
     if (env != NULL && env[0] >= '0' && env[0] <= '9' && env[1] == '\0') {
-        return (uint32_t)(env[0] - '0');
+        v = (int)(env[0] - '0');
+    } else {
+        v = -1;
     }
-    return 0xFFu; /* no override */
+    __atomic_store_n(&s_cached, v, __ATOMIC_RELAXED);
+    return (v >= 0) ? (uint32_t)v : 0xFFu;
 }
 
 static uint32_t nmv2_b6_mode_from_file(void) {
@@ -128,10 +136,18 @@ uint32_t nmv2_pm4_ws_gmem_mode(void) {
     /* agy Non-Blocking (2026-12-16): atomic RELAXED access to the file-mode
      * cache — concurrent PM4 encoding on multiple threads must not race it
      * (the plain statics were a C11 data race; benign on 64-bit but UB). */
-    static uint64_t last_ns = 0;
-    static uint32_t cached = NMV2_WS_GMEM_MODE_DEFAULT;
     uint32_t env_mode = nmv2_b6_mode_from_env();
     if (env_mode != 0xFFu) return env_mode; /* env override: always live */
+#if defined(__APPLE__) && !defined(NM_V2_HOST_TEST)
+    static uint32_t s_ios_mode = 0xFFFFFFFFu;
+    uint32_t m = __atomic_load_n(&s_ios_mode, __ATOMIC_RELAXED);
+    if (m != 0xFFFFFFFFu) return m;
+    m = nmv2_b6_mode_from_file();
+    __atomic_store_n(&s_ios_mode, m, __ATOMIC_RELAXED);
+    return m;
+#else
+    static uint64_t last_ns = 0;
+    static uint32_t cached = NMV2_WS_GMEM_MODE_DEFAULT;
     uint64_t now = nmv2_b6_monotonic_ns();
     uint64_t last = __atomic_load_n(&last_ns, __ATOMIC_RELAXED);
     if (last != 0 && now != 0 && (now - last) < NMV2_WS_GMEM_MODE_CACHE_NS) {
@@ -141,6 +157,7 @@ uint32_t nmv2_pm4_ws_gmem_mode(void) {
     __atomic_store_n(&cached, mode, __ATOMIC_RELAXED);
     __atomic_store_n(&last_ns, now, __ATOMIC_RELAXED);
     return mode;
+#endif
 }
 
 static inline void b6_state_set(nmv2_pm4_stream_t *s, uint32_t bits) {
@@ -4689,7 +4706,14 @@ static nmv2_status_t emit_rp_begin_internal(nmv2_pm4_stream_t *stream,
         stream->lrz_dir            = 0u;
         stream->lrz_write_disabled = 0u;
         stream->lrz_depth_fmt      = 0u;
-        const bool lrz_disabled_env = (getenv("A830_DISABLE_LRZ") != NULL && getenv("A830_DISABLE_LRZ")[0] == '1');
+        static int s_lrz_dis_cached = -1;
+        int lrz_dis_val = __atomic_load_n(&s_lrz_dis_cached, __ATOMIC_RELAXED);
+        if (lrz_dis_val < 0) {
+            const char *e = getenv("A830_DISABLE_LRZ");
+            lrz_dis_val = (e != NULL && e[0] == '1') ? 1 : 0;
+            __atomic_store_n(&s_lrz_dis_cached, lrz_dis_val, __ATOMIC_RELAXED);
+        }
+        const bool lrz_disabled_env = (lrz_dis_val != 0);
         const bool lrz_clear_ok = (desc->clear_depth == 0.0 || desc->clear_depth == 1.0);
         nmv2_a830_lrz_layout_t lrz_lay;
         if (!lrz_disabled_env && depth_present && !stencil_present &&

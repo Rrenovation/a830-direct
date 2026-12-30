@@ -51,6 +51,7 @@
 #include <cstdint>
 #include <cstdlib>
 #include <cstring>
+#include <memory>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -790,9 +791,25 @@ static inline const uint32_t *a830NullTextureDesc() {
 // =========================================================================
 // 8. A830DirectMetalCommandQueue (Dedicated SPSC Ring + 1 MiB IbRingArena)
 // =========================================================================
-struct A830PendingRetained {
-    uint64_t fence;
-    NSArray *resources;
+static inline bool a830DebugQcEnabled() {
+    static const bool sOn = (std::getenv("A830_DEBUG_QC") != nullptr);
+    return sOn;
+}
+
+static inline uint32_t a830RenderModeEnvOverride() {
+    static const uint32_t sMode = []() -> uint32_t {
+        const char *e = std::getenv("A830_RENDER_MODE");
+        if (!e) return 0u;
+        if (std::strcmp(e, "sysmem") == 0) return 1u;
+        if (std::strcmp(e, "gmem") == 0) return 2u;
+        return 0u;
+    }();
+    return sMode;
+}
+
+struct A830EpochOverflowEntry {
+    uint64_t    fence;
+    const void *cfRef;
 };
 
 @interface A830DirectMetalCommandQueue : _MTLCommandQueue {
@@ -822,19 +839,28 @@ struct A830PendingRetained {
     std::atomic<uint64_t>         _totalCommits;
     std::mutex                    _arenaLock;  // Per-queue only (NEVER global!)
     std::mutex                    _retireLock;
-    std::deque<A830PendingRetained> _pendingRetained;
+    std::unique_ptr<a830::runtime::EpochReclaimPool<const void *, 8192u>> _epochPool;
+    std::deque<A830EpochOverflowEntry> _epochOverflow;
+    uint64_t                      _epochLastFence;
+    std::mutex                    _batchPoolLock;
+    std::vector<a830::pm4::A830Pm4BatchBuilder> _batchPool;
+    std::vector<std::vector<const void *>>      _retVecPool;
     dispatch_queue_t              _fenceWaitQueue; // Private driver serial queue for GPU EOP waits (NEVER caller's queue!)
     dispatch_queue_t              _handlerQueue;   // Caller's setCompletionQueue: (or private serial); NEVER blocks on GPU!
     NSUInteger                    _gpuPriority;
     NSUInteger                    _backgroundGpuPriority;
     BOOL                          _ownsContext;
+    BOOL                          _heavyCompositor;
     A830DirectMetalCommandQueue  *_sharedTarget; // Shares process primary HW slot
 }
 - (instancetype)initWithA830Device:(A830DirectMetalDevice *)dev
                         descriptor:(MTLCommandQueueDescriptor *)desc;
 - (uint64_t)lastSubmittedFence;
 - (void)retainResources:(NSArray *)resources untilFence:(uint64_t)fence;
-- (void)reapRetiredResources;
+- (void)deferRetainedPtrs:(std::vector<const void *> &)ptrs untilFence:(uint64_t)fence;
+- (uint32_t)reapRetiredResources;
+- (void)borrowBatch:(a830::pm4::A830Pm4BatchBuilder &)outBatch retVec:(std::vector<const void *> &)outRet;
+- (void)returnBatch:(a830::pm4::A830Pm4BatchBuilder &)batch retVec:(std::vector<const void *> &)ret;
 - (void)finishCommandBufferSlices:(A830DirectMetalCommandBuffer *)cb fence:(uint64_t)fence;
 - (a830::runtime::IbSlice)allocIbSlice:(uint32_t)dwords forCmdBuf:(A830DirectMetalCommandBuffer *)cb;
 - (a830::runtime::IbSlice)allocIbSlice:(uint32_t)dwords;
@@ -900,9 +926,13 @@ struct A830PendingEventSignal {
     BOOL                           _retainedReferences;
     std::vector<uint64_t>          _dirtyRtIovas;
     bool                           _dirtyRtHasDepth;
-    NSMutableArray                *_retainedResources;
-    const void                    *_recentRetained[8];
-    uint32_t                       _recentRetainedNext;
+    // Per-CB zero-ObjC resource retention filter + deferred EpochReclaimPool vector
+    std::vector<const void *>      _retainedPtrs;
+    const void                    *_retFilter[64];
+    // Per-CB lock-free bump scratch sub-allocator (shared across all 47+ render passes -> ~2 locks/CB!)
+    uint64_t                       _localScratchIova;
+    uint8_t                       *_localScratchCpu;
+    uint32_t                       _localScratchRem;
     std::atomic<bool>              _owesSlot;
     std::atomic<bool>              _schedDispatched;
     std::atomic<bool>              _schedFinished;
@@ -1019,10 +1049,7 @@ struct A830PendingEventSignal {
     A830DirectMetalTexture            *_fsTextures[32];
     A830DirectMetalSampler            *_vsSamplers[16];
     A830DirectMetalSampler            *_fsSamplers[16];
-    // Per-encoder lock-free scratch sub-allocator & misaligned-UBO staging cache
-    uint64_t                           _localScratchIova;
-    uint8_t                           *_localScratchCpu;
-    uint32_t                           _localScratchRem;
+    // Misaligned-UBO staging cache (scratch bump allocator lives on _cmdBuf across all passes)
     struct {
         uint64_t origVa;
         uint64_t size;
@@ -1153,12 +1180,23 @@ struct A830ProfCounters {
     std::atomic<uint64_t> ibsSubmitted{0};
     std::atomic<uint64_t> pendWaitCalls{0};
     std::atomic<uint64_t> pendWaitNs{0};
+    std::atomic<uint64_t> retainCalls{0};
+    std::atomic<uint64_t> retainNs{0};
+    std::atomic<uint64_t> reapNs{0};
+    std::atomic<uint64_t> rpCount{0};
+    std::atomic<uint64_t> rpInitNs{0};
+    std::atomic<uint64_t> rpEndNs{0};
+    std::atomic<uint64_t> setBytesCalls{0};
+    std::atomic<uint64_t> setBytesNs{0};
+    std::atomic<uint64_t> scratchLockCalls{0};
+    std::atomic<uint64_t> drawPrepNs{0};
 };
 static A830ProfCounters gA830Prof{};
 static inline bool a830ProfEnabled() {
     static const bool sOn = []() {
         const char *e = std::getenv("A830_PROFILE");
-        return e && e[0] != '\0' && e[0] != '0';
+        if (e && e[0] != '\0' && e[0] != '0') return true;
+        return ::access("/private/var/tmp/a830_profile.on", F_OK) == 0;
     }();
     return sOn;
 }
@@ -1196,29 +1234,46 @@ static void a830ProfDumpAndReset(const char *tag) {
     const uint64_t ibs = gA830Prof.ibsSubmitted.exchange(0, std::memory_order_relaxed);
     const uint64_t pwc = gA830Prof.pendWaitCalls.exchange(0, std::memory_order_relaxed);
     const uint64_t pwn = gA830Prof.pendWaitNs.exchange(0, std::memory_order_relaxed);
+    const uint64_t retc = gA830Prof.retainCalls.exchange(0, std::memory_order_relaxed);
+    const uint64_t retn = gA830Prof.retainNs.exchange(0, std::memory_order_relaxed);
+    const uint64_t reapn = gA830Prof.reapNs.exchange(0, std::memory_order_relaxed);
+    const uint64_t rpc = gA830Prof.rpCount.exchange(0, std::memory_order_relaxed);
+    const uint64_t rpi = gA830Prof.rpInitNs.exchange(0, std::memory_order_relaxed);
+    const uint64_t rpe = gA830Prof.rpEndNs.exchange(0, std::memory_order_relaxed);
+    const uint64_t sbc = gA830Prof.setBytesCalls.exchange(0, std::memory_order_relaxed);
+    const uint64_t sbn = gA830Prof.setBytesNs.exchange(0, std::memory_order_relaxed);
+    const uint64_t slk = gA830Prof.scratchLockCalls.exchange(0, std::memory_order_relaxed);
+    const uint64_t dpn = gA830Prof.drawPrepNs.exchange(0, std::memory_order_relaxed);
     NmPm4FlexStats fl{};
     nm_pm4_a830_get_flex_stats(&fl);
     const double div = cbs ? static_cast<double>(cbs) : 1.0;
-    char profBuf[640];
-    std::snprintf(profBuf, sizeof(profBuf),
-            "[A830Prof %s] cbs=%llu batches=%llu ibs=%.2f/cb draws=%.1f/cb ib1=%.0f ib2=%.0f | "
-            "build=%.0fus pm4=%.0fus copy=%.0fus bl=%.0fus commit=%.0fus | "
-            "dirComp=%.0fus(%llu) dirSched=%.0fus(%llu) pendW=%.0fus(%llu) sliceW=%.0fus(%llu) | "
-            "bo(hit=%llu,alloc=%llu,%.0fus/cb) cbH(s=%llu,c=%llu) rt(t63=%llu,lin=%llu) flex(g=%llu,s=%llu)",
-            tag, (unsigned long long)cbs, (unsigned long long)p, ibs / div, d / div, dw1 / div, dw2 / div,
-            (bb / 1000.0) / div, (pe / 1000.0) / div, (ic / 1000.0) / div, (bl / 1000.0) / div,
-            (cm / 1000.0) / div,
-            (dwcn / 1000.0) / div, (unsigned long long)dwc,
-            (dwsn / 1000.0) / div, (unsigned long long)dws,
-            (pwn / 1000.0) / div, (unsigned long long)pwc,
+    const char *prog = getprogname() ? getprogname() : "?";
+    char profBuf1[240], profBuf2[240];
+    std::snprintf(profBuf1, sizeof(profBuf1),
+            "[A830Prof1 %s %s] cbs=%llu rp=%.1f draws=%.1f ib1=%.0f ib2=%.0f | "
+            "rpI=%.0f rpE=%.0f dPrep=%.0f bl=%.0f setB=%.0f(%.0f) ret=%.0f(%.0f)",
+            tag, prog, (unsigned long long)cbs, rpc / div, d / div, dw1 / div, dw2 / div,
+            (rpi / 1000.0) / div, (rpe / 1000.0) / div, (dpn / 1000.0) / div, (bl / 1000.0) / div,
+            (sbn / 1000.0) / div, sbc / div,
+            (retn / 1000.0) / div, retc / div);
+    std::snprintf(profBuf2, sizeof(profBuf2),
+            "[A830Prof2 %s %s] reap=%.0f pm4=%.0f copy=%.0f cm=%.0f scLk=%.1f "
+            "bo=%.0f(h=%llu,a=%llu) sw=%.0f(%llu) flex(g=%llu,s=%llu)",
+            tag, prog,
+            (reapn / 1000.0) / div, (pe / 1000.0) / div, (ic / 1000.0) / div, (cm / 1000.0) / div,
+            slk / div, (ban / 1000.0) / div, (unsigned long long)bph, (unsigned long long)bac,
             (swn / 1000.0) / div, (unsigned long long)swc,
-            (unsigned long long)bph, (unsigned long long)bac, (ban / 1000.0) / div,
-            (unsigned long long)hsc, (unsigned long long)hcc,
-            (unsigned long long)t63, (unsigned long long)lrt,
             (unsigned long long)fl.gmem, (unsigned long long)fl.sysmem);
-    (void)wf; (void)wfc;
-    os_log_error(OS_LOG_DEFAULT, "%{public}s", profBuf);
-    fprintf(stderr, "%s\n", profBuf);
+    (void)p; (void)bb; (void)ibs; (void)wf; (void)wfc; (void)dwc; (void)dwcn;
+    (void)dws; (void)dwsn; (void)t63; (void)lrt; (void)hsc; (void)hcc; (void)pwc; (void)pwn;
+    os_log_error(OS_LOG_DEFAULT, "%{public}s | %{public}s", profBuf1, profBuf2);
+    fprintf(stderr, "%s\n%s\n", profBuf1, profBuf2);
+    // Mirror explicitly enabled A830Prof summary lines to kern.annibale.say (only 2 lines per 64 CBs).
+    char sayLine[240]{};
+    size_t n = a830::sanitizeDiagText(profBuf1, sayLine, sizeof(sayLine));
+    if (n > 0u) (void)sysctlbyname("kern.annibale.say", nullptr, nullptr, sayLine, n);
+    n = a830::sanitizeDiagText(profBuf2, sayLine, sizeof(sayLine));
+    if (n > 0u) (void)sysctlbyname("kern.annibale.say", nullptr, nullptr, sayLine, n);
 }
 
 static void a830EmitPm4BatchToCommandBuffer(const a830::pm4::A830Pm4BatchBuilder &batch,
@@ -2937,6 +2992,9 @@ static bool a830FormatBlock(MTLPixelFormat format, uint32_t *outW, uint32_t *out
     const char *qProg = getprogname();
     const bool heavyCompositor = (qProg != nullptr) &&
         (std::strcmp(qProg, "backboardd") == 0 || std::strcmp(qProg, "SpringBoard") == 0);
+    _heavyCompositor = heavyCompositor ? YES : NO;
+    _epochPool = std::make_unique<a830::runtime::EpochReclaimPool<const void *, 8192u>>();
+    _epochLastFence = 0ULL;
     const uint64_t ibArenaBytes  = heavyCompositor ? (16ULL * 1024ULL * 1024ULL) : (4ULL * 1024ULL * 1024ULL);
     const uint64_t scratchBytes  = heavyCompositor ? (32ULL * 1024ULL * 1024ULL) : (8ULL * 1024ULL * 1024ULL);
     if (!a830AllocBo(_conn, _ctxHandle, ibArenaBytes, A830_BO_CPU_MAP | A830_BO_IB1, _ibArenaBo) ||
@@ -2973,8 +3031,18 @@ static bool a830FormatBlock(MTLPixelFormat format, uint32_t *outW, uint32_t *out
         [self waitForFenceSeq:lastF scheduledOnly:NO];
     }
     {
-        std::lock_guard<std::mutex> rg(_retireLock);
-        _pendingRetained.clear();
+        std::vector<const void *> drain;
+        {
+            std::lock_guard<std::mutex> rg(_retireLock);
+            if (_epochPool) {
+                _epochPool->drainAll([&](const void *p) { if (p) drain.push_back(p); });
+            }
+            while (!_epochOverflow.empty()) {
+                if (_epochOverflow.front().cfRef) drain.push_back(_epochOverflow.front().cfRef);
+                _epochOverflow.pop_front();
+            }
+        }
+        for (const void *p : drain) CFRelease(p);
     }
     auto &io = a830::iokit::api();
     if (_conn && _ctxHandle && io.loaded()) {
@@ -3036,26 +3104,93 @@ static bool a830FormatBlock(MTLPixelFormat format, uint32_t *outW, uint32_t *out
         return;
     }
     if (!resources || resources.count == 0 || fence == 0ULL) return;
-    std::lock_guard<std::mutex> rg(_retireLock);
-    _pendingRetained.push_back(A830PendingRetained{ fence, resources });
+    std::vector<const void *> ptrs;
+    ptrs.reserve(resources.count);
+    for (id obj in resources) {
+        if (obj) ptrs.push_back(CFRetain((__bridge CFTypeRef)obj));
+    }
+    [self deferRetainedPtrs:ptrs untilFence:fence];
 }
 
-- (void)reapRetiredResources {
+- (void)deferRetainedPtrs:(std::vector<const void *> &)ptrs untilFence:(uint64_t)fence {
     if (_sharedTarget) {
-        [_sharedTarget reapRetiredResources];
+        [_sharedTarget deferRetainedPtrs:ptrs untilFence:fence];
         return;
     }
-    if (!_stat) return;
+    if (ptrs.empty() || fence == 0ULL) {
+        for (const void *p : ptrs) { if (p) CFRelease(p); }
+        ptrs.clear();
+        return;
+    }
+    std::lock_guard<std::mutex> rg(_retireLock);
+    const uint64_t effFence = (fence > _epochLastFence) ? fence : _epochLastFence;
+    _epochLastFence = effFence;
+    for (const void *p : ptrs) {
+        if (!p) continue;
+        if (_epochPool && _epochOverflow.empty() && _epochPool->defer(effFence, p)) {
+            continue;
+        }
+        _epochOverflow.push_back(A830EpochOverflowEntry{ effFence, p });
+    }
+    ptrs.clear();
+}
+
+- (uint32_t)reapRetiredResources {
+    if (_sharedTarget) {
+        return [_sharedTarget reapRetiredResources];
+    }
+    if (!_stat) return 0u;
     const uint64_t done = __atomic_load_n(&_stat->done_fence, __ATOMIC_ACQUIRE);
-    std::vector<NSArray *> toRelease;
+    std::vector<const void *> toRelease;
     {
         std::lock_guard<std::mutex> rg(_retireLock);
-        while (!_pendingRetained.empty() && _pendingRetained.front().fence <= done) {
-            toRelease.push_back(_pendingRetained.front().resources);
-            _pendingRetained.pop_front();
+        if (_epochPool && _epochPool->pending() > 0u) {
+            _epochPool->reclaim(done, [&](const void *p) {
+                if (p) toRelease.push_back(p);
+            });
+        }
+        while (!_epochOverflow.empty() && _epochOverflow.front().fence <= done) {
+            if (_epochOverflow.front().cfRef) toRelease.push_back(_epochOverflow.front().cfRef);
+            _epochOverflow.pop_front();
         }
     }
-    // ARC releases `toRelease` outside `_retireLock`.
+    // Release outside `_retireLock` so BO pool returns never nest `_boPoolLock` under `_retireLock`.
+    for (const void *p : toRelease) {
+        CFRelease(p);
+    }
+    return static_cast<uint32_t>(toRelease.size());
+}
+
+- (void)borrowBatch:(a830::pm4::A830Pm4BatchBuilder &)outBatch retVec:(std::vector<const void *> &)outRet {
+    if (_sharedTarget) {
+        [_sharedTarget borrowBatch:outBatch retVec:outRet];
+        return;
+    }
+    std::lock_guard<std::mutex> g(_batchPoolLock);
+    if (!_batchPool.empty()) {
+        outBatch = std::move(_batchPool.back());
+        _batchPool.pop_back();
+    }
+    if (!_retVecPool.empty()) {
+        outRet = std::move(_retVecPool.back());
+        _retVecPool.pop_back();
+    }
+}
+
+- (void)returnBatch:(a830::pm4::A830Pm4BatchBuilder &)batch retVec:(std::vector<const void *> &)ret {
+    if (_sharedTarget) {
+        [_sharedTarget returnBatch:batch retVec:ret];
+        return;
+    }
+    batch.reset(1ULL, 1ULL, true);
+    ret.clear();
+    std::lock_guard<std::mutex> g(_batchPoolLock);
+    if (_batchPool.size() < 8u && batch.payloadBytes() == 0u) {
+        _batchPool.push_back(std::move(batch));
+    }
+    if (_retVecPool.size() < 8u && ret.capacity() <= 4096u) {
+        _retVecPool.push_back(std::move(ret));
+    }
 }
 
 - (uint32_t)a830GpuFreqMhz {
@@ -3202,6 +3337,7 @@ static bool a830FormatBlock(MTLPixelFormat format, uint32_t *outW, uint32_t *out
         return ov->_bo.iova;
     };
     if (aligned > sliceBytes) return spillScratch();
+    if (a830ProfEnabled()) gA830Prof.scratchLockCalls.fetch_add(1ULL, std::memory_order_relaxed);
 
     for (;;) {
         uint64_t waitFence = 0ULL;
@@ -3398,13 +3534,18 @@ static bool a830FormatBlock(MTLPixelFormat format, uint32_t *outW, uint32_t *out
            synchronousDebugMode:NO];
     if (!self) return nil;
     _queue              = queue;
+    [queue borrowBatch:_batch retVec:_retainedPtrs];
     _batch.reset(1ULL, 1ULL, true);
+    _retainedPtrs.clear();
     _cbLock             = OS_UNFAIR_LOCK_INIT;
     _status             = MTLCommandBufferStatusNotEnqueued;
     _writeIOSurfaceID   = 0u;
     _readIOSurfaceID    = 0u;
     _scratchSliceMask   = 0u;
     _ibSliceMask        = 0u;
+    _localScratchIova   = 0ULL;
+    _localScratchCpu    = nullptr;
+    _localScratchRem    = 0u;
     _shadowWriteTextures = nil;
     _mirrorReadBuffers   = nil;
     _mirrorWriteBuffers  = nil;
@@ -3414,17 +3555,12 @@ static bool a830FormatBlock(MTLPixelFormat format, uint32_t *outW, uint32_t *out
     _schedFinished.store(false, std::memory_order_relaxed);
     _compDispatched.store(false, std::memory_order_relaxed);
     _compFinished.store(false, std::memory_order_relaxed);
-    _presentDrawables   = [NSMutableArray array];
-    _scheduledHandlers  = [NSMutableArray array];
-    _completedHandlers  = [NSMutableArray array];
-    // Always track BO-owning resources until GPU retires `lastFence`, even for
-    // `commandBufferWithUnretainedReferences` (backboardd/SpringBoard), so synchronous
-    // SMMU PTE teardown in `-dealloc` can never fault an in-flight GPU command buffer.
-    _retainedResources  = [NSMutableArray array];
+    _presentDrawables   = nil;
+    _scheduledHandlers  = nil;
+    _completedHandlers  = nil;
     _dirtyRtIovas.clear();
     _dirtyRtHasDepth    = false;
-    std::memset(_recentRetained, 0, sizeof(_recentRetained));
-    _recentRetainedNext = 0u;
+    std::memset(_retFilter, 0, sizeof(_retFilter));
     return self;
 }
 
@@ -3436,6 +3572,15 @@ static bool a830FormatBlock(MTLPixelFormat format, uint32_t *outW, uint32_t *out
 }
 
 - (void)dealloc {
+    if (!_retainedPtrs.empty()) {
+        for (const void *p : _retainedPtrs) {
+            if (p) CFRelease(p);
+        }
+        _retainedPtrs.clear();
+    }
+    if (_queue) {
+        [_queue returnBatch:_batch retVec:_retainedPtrs];
+    }
     if (_scratchSliceMask || _ibSliceMask) {
         [_queue finishCommandBufferSlices:self fence:0ULL];
     }
@@ -3489,15 +3634,58 @@ static inline A830DirectMetalBuffer *a830ExtractMirroredBuffer(id res) {
     if (![_mirrorWriteBuffers containsObject:mb]) [_mirrorWriteBuffers addObject:mb];
 }
 
-- (void)retainResourceIfNeeded:(id)res {
-    if (!res) return;
+static inline void a830RetainResourceFast(A830DirectMetalCommandBuffer *cb, id res) {
+    if (!res || !cb) return;
+    const uint64_t rt0 = a830ProfEnabled() ? nowNs() : 0ULL;
     const void *p = (__bridge const void *)res;
-    for (uint32_t i = 0u; i < 8u; ++i) {
-        if (_recentRetained[i] == p) return;
+    const uintptr_t h = (reinterpret_cast<uintptr_t>(p) >> 4) ^ (reinterpret_cast<uintptr_t>(p) >> 13);
+    const uint32_t s0 = static_cast<uint32_t>(h & 63u);
+    const uint32_t s1 = (s0 + 1u) & 63u;
+    if (cb->_retFilter[s0] == p || cb->_retFilter[s1] == p) {
+        if (rt0) {
+            gA830Prof.retainCalls.fetch_add(1ULL, std::memory_order_relaxed);
+            gA830Prof.retainNs.fetch_add(nowNs() - rt0, std::memory_order_relaxed);
+        }
+        return;
     }
-    _recentRetained[_recentRetainedNext & 7u] = p;
-    _recentRetainedNext++;
-    [_retainedResources addObject:res];
+    if (cb->_retFilter[s0] == nullptr) cb->_retFilter[s0] = p;
+    else cb->_retFilter[s1] = p;
+    cb->_retainedPtrs.push_back(CFRetain((__bridge CFTypeRef)res));
+    if (rt0) {
+        gA830Prof.retainCalls.fetch_add(1ULL, std::memory_order_relaxed);
+        gA830Prof.retainNs.fetch_add(nowNs() - rt0, std::memory_order_relaxed);
+    }
+}
+
+static inline uint64_t a830AllocCmdBufScratch(A830DirectMetalCommandBuffer *cb,
+                                              uint32_t bytes,
+                                              void **outCpu) {
+    const uint32_t aligned = (bytes + 63u) & ~63u;
+    if (aligned <= cb->_localScratchRem) {
+        const uint64_t va = cb->_localScratchIova;
+        if (outCpu) *outCpu = cb->_localScratchCpu;
+        cb->_localScratchIova += aligned;
+        cb->_localScratchCpu  += aligned;
+        cb->_localScratchRem  -= aligned;
+        return va;
+    }
+    const uint32_t minChunk = (cb->_queue && cb->_queue->_heavyCompositor) ? 262144u : 65536u;
+    const uint32_t chunkSz = (aligned > minChunk) ? aligned : minChunk;
+    void *chunkCpu = nullptr;
+    const uint64_t chunkVa = [cb->_queue allocScratchSlab:chunkSz outCpuPtr:&chunkCpu zeroInit:NO forCmdBuf:cb];
+    if (!chunkVa || !chunkCpu) {
+        if (outCpu) *outCpu = nullptr;
+        return 0ULL;
+    }
+    if (outCpu) *outCpu = chunkCpu;
+    cb->_localScratchIova = chunkVa + aligned;
+    cb->_localScratchCpu  = reinterpret_cast<uint8_t *>(chunkCpu) + aligned;
+    cb->_localScratchRem  = chunkSz - aligned;
+    return chunkVa;
+}
+
+- (void)retainResourceIfNeeded:(id)res {
+    a830RetainResourceFast(self, res);
 }
 
 - (void)markDirtyRtIova:(uint64_t)iova isDepth:(BOOL)isDepth {
@@ -3570,7 +3758,8 @@ static inline A830DirectMetalBuffer *a830ExtractMirroredBuffer(id res) {
 }
 
 - (id<MTLRenderCommandEncoder>)renderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)desc {
-    if (std::getenv("A830_DEBUG_QC") != nullptr) {
+    const uint64_t rp0 = a830ProfEnabled() ? nowNs() : 0ULL;
+    if (a830DebugQcEnabled()) {
         MTLRenderPassColorAttachmentDescriptor *c0 = desc.colorAttachments[0];
         fprintf(stderr, "[A830Dbg] newRenderEnc c0=%p(%lux%lu fmt=%lu load=%lu store=%lu) d=%p s=%p\n",
                 (__bridge void *)c0.texture,
@@ -3581,7 +3770,12 @@ static inline A830DirectMetalBuffer *a830ExtractMirroredBuffer(id res) {
                 (__bridge void *)desc.depthAttachment.texture,
                 (__bridge void *)desc.stencilAttachment.texture);
     }
-    return reinterpret_cast<id<MTLRenderCommandEncoder>>([[A830DirectMetalRenderEncoder alloc] initWithA830CommandBuffer:self descriptor:desc]);
+    id<MTLRenderCommandEncoder> enc = reinterpret_cast<id<MTLRenderCommandEncoder>>([[A830DirectMetalRenderEncoder alloc] initWithA830CommandBuffer:self descriptor:desc]);
+    if (rp0) {
+        gA830Prof.rpCount.fetch_add(1ULL, std::memory_order_relaxed);
+        gA830Prof.rpInitNs.fetch_add(nowNs() - rp0, std::memory_order_relaxed);
+    }
+    return enc;
 }
 
 - (id<MTLParallelRenderCommandEncoder>)parallelRenderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)desc { (void)desc; return nil; }
@@ -3589,7 +3783,9 @@ static inline A830DirectMetalBuffer *a830ExtractMirroredBuffer(id res) {
 - (id)accelerationStructureCommandEncoder { return nil; }
 
 - (void)presentDrawable:(id<MTLDrawable>)drawable {
-    if (drawable) [_presentDrawables addObject:drawable];
+    if (!drawable) return;
+    if (!_presentDrawables) _presentDrawables = [NSMutableArray array];
+    [_presentDrawables addObject:drawable];
 }
 - (void)presentDrawable:(id<MTLDrawable>)drawable atTime:(CFTimeInterval)presentationTime {
     (void)presentationTime;
@@ -3626,6 +3822,7 @@ static thread_local const void *sA830DeliveringCb = nullptr;
     if (_status >= MTLCommandBufferStatusScheduled) {
         alreadyScheduled = true;
     } else {
+        if (!_scheduledHandlers) _scheduledHandlers = [NSMutableArray array];
         [_scheduledHandlers addObject:copied];
     }
     os_unfair_lock_unlock(&_cbLock);
@@ -3648,6 +3845,7 @@ static thread_local const void *sA830DeliveringCb = nullptr;
     if (_status >= MTLCommandBufferStatusCompleted) {
         alreadyCompleted = true;
     } else {
+        if (!_completedHandlers) _completedHandlers = [NSMutableArray array];
         [_completedHandlers addObject:copied];
     }
     os_unfair_lock_unlock(&_cbLock);
@@ -3695,7 +3893,9 @@ static thread_local const void *sA830DeliveringCb = nullptr;
         _pendingWaits.clear();
     }
 
+    const uint64_t reap0 = a830ProfEnabled() ? nowNs() : 0ULL;
     [_queue reapRetiredResources];
+    if (reap0) gA830Prof.reapNs.fetch_add(nowNs() - reap0, std::memory_order_relaxed);
     // Emit all coalesced render & blit passes in this command buffer into a single IB1
     // (1 HWSCHED submission per CB instead of 1 per pass -> sub-20us scheduled_fence!).
     [self flushPendingBatch];
@@ -3743,10 +3943,12 @@ static thread_local const void *sA830DeliveringCb = nullptr;
     // and release our uncommitted active hold so the ring can advance safely!
     [_queue finishCommandBufferSlices:self fence:lastFence];
 
-    // Keep all referenced BOs/textures alive on the queue until GPU retires `lastFence`
-    // even for fire-and-forget async commits with no completion handler.
-    if (ibCount > 0 && lastFence > 0ULL && _retainedResources.count > 0) {
-        [_queue retainResources:[_retainedResources copy] untilFence:lastFence];
+    // Keep all referenced BOs/textures alive in EpochReclaimPool until GPU retires `lastFence`
+    // even for fire-and-forget async commits with no completion handler (zero NSArray copy!).
+    if (ibCount > 0 && lastFence > 0ULL && !_retainedPtrs.empty()) {
+        const uint64_t rc0 = a830ProfEnabled() ? nowNs() : 0ULL;
+        [_queue deferRetainedPtrs:_retainedPtrs untilFence:lastFence];
+        if (rc0) gA830Prof.retainNs.fetch_add(nowNs() - rc0, std::memory_order_relaxed);
     }
 
     // Return the _MTLCommandQueue semaphore slot immediately after ring push
@@ -3888,7 +4090,9 @@ static thread_local const void *sA830DeliveringCb = nullptr;
     for (id<MTLDrawable> d in drawablesCopy) {
         [d present];
     }
+    const uint64_t reap0 = a830ProfEnabled() ? nowNs() : 0ULL;
     [_queue reapRetiredResources];
+    if (reap0) gA830Prof.reapNs.fetch_add(nowNs() - reap0, std::memory_order_relaxed);
 
     if (compCopy && compCopy.count > 0) {
         A830DirectMetalCommandBuffer *strongSelf = self;
@@ -4785,9 +4989,6 @@ static thread_local const void *sA830DeliveringCb = nullptr;
     std::memset(_fsBufCpu, 0, sizeof(_fsBufCpu));
     for (int i = 0; i < 32; ++i) { _vsTextures[i] = nil; _fsTextures[i] = nil; }
     for (int i = 0; i < 16; ++i) { _vsSamplers[i] = nil; _fsSamplers[i] = nil; }
-    _localScratchIova = 0ULL;
-    _localScratchCpu  = nullptr;
-    _localScratchRem  = 0u;
     _stagedUboCount   = 0u;
     _vfdDirty         = NO;
     _prePassBarrierInserted = NO;
@@ -5034,9 +5235,9 @@ static thread_local const void *sA830DeliveringCb = nullptr;
     rp.render_height = _rtHeight;
     rp.sample_count  = sampleCount;
 
-    const char *envMode = std::getenv("A830_RENDER_MODE");
-    const bool forceSysmem = (envMode && std::strcmp(envMode, "sysmem") == 0);
-    const bool forceGmem   = (envMode && std::strcmp(envMode, "gmem") == 0);
+    const uint32_t envMode = a830RenderModeEnvOverride();
+    const bool forceSysmem = (envMode == 1u);
+    const bool forceGmem   = (envMode == 2u);
     rp.render_mode = (resolveCount > 0u || sampleCount > 1u) ? NM_RENDER_MODE_GMEM :
                      forceSysmem ? NM_RENDER_MODE_SYSMEM :
                      forceGmem   ? NM_RENDER_MODE_GMEM :
@@ -5075,7 +5276,7 @@ static thread_local const void *sA830DeliveringCb = nullptr;
     _vsBindlessDirty = pso->_vsHasBindless;
     _fsBindlessDirty = pso->_fsHasBindless;
     _vfdDirty = !pso->_vfdAttrs.empty() ? YES : NO;
-    [_cmdBuf retainResourceIfNeeded:pso];
+    a830RetainResourceFast(_cmdBuf, pso);
 }
 
 - (void)setViewport:(MTLViewport)vp {
@@ -5375,9 +5576,9 @@ static thread_local const void *sA830DeliveringCb = nullptr;
 - (void)setVertexBuffer:(id<MTLBuffer>)buf offset:(NSUInteger)off atIndex:(NSUInteger)idx {
     if (_ended || idx >= 32) return;
     A830DirectMetalBuffer *b = reinterpret_cast<A830DirectMetalBuffer *>(buf);
-    const uint64_t baseVa = b ? [b a830Iova] : 0ULL;
+    const uint64_t baseVa = b ? b->_bo.iova : 0ULL;
     const uint64_t baseSz = b ? b->_length : 0ULL;
-    const uint8_t *baseCpu = b ? reinterpret_cast<const uint8_t *>([b contents]) : nullptr;
+    const uint8_t *baseCpu = b ? reinterpret_cast<const uint8_t *>(b->_callerBytes ? b->_callerBytes : b->_bo.cpuPtr) : nullptr;
     const uint64_t va = baseVa ? (baseVa + off) : 0ULL;
     const uint64_t sz = (baseSz > off) ? (baseSz - off) : 0ULL;
     const uint8_t *cpu = (baseCpu && baseSz > off) ? (baseCpu + off) : nullptr;
@@ -5391,8 +5592,10 @@ static thread_local const void *sA830DeliveringCb = nullptr;
         _vsBindlessDirty = YES;
         _vfdDirty = YES;
     }
-    [_cmdBuf noteMirroredRead:b];
-    [_cmdBuf retainResourceIfNeeded:b];
+    if (b) {
+        if (b->_callerBytes) [_cmdBuf noteMirroredRead:b];
+        a830RetainResourceFast(_cmdBuf, b);
+    }
 }
 
 - (void)setVertexBufferOffset:(NSUInteger)off atIndex:(NSUInteger)idx {
@@ -5417,7 +5620,10 @@ static thread_local const void *sA830DeliveringCb = nullptr;
 
 - (void)setVertexBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)idx {
     if (_ended || idx >= 32 || !bytes || length == 0) return;
-    const uint64_t va = [_cmdBuf->_queue stageInlineBytes:bytes length:length forCmdBuf:_cmdBuf];
+    const uint64_t sb0 = a830ProfEnabled() ? nowNs() : 0ULL;
+    void *dst = nullptr;
+    const uint64_t va = a830AllocCmdBufScratch(_cmdBuf, static_cast<uint32_t>(length), &dst);
+    if (va && dst) std::memcpy(dst, bytes, length);
     _vsBufBaseIovas[idx] = va;
     _vsBufBaseSizes[idx] = length;
     _vsBufBaseCpu[idx]   = nullptr;
@@ -5426,14 +5632,18 @@ static thread_local const void *sA830DeliveringCb = nullptr;
     _vsBufCpu[idx]   = nullptr;
     _vsBindlessDirty = YES;
     _vfdDirty = YES;
+    if (sb0) {
+        gA830Prof.setBytesCalls.fetch_add(1ULL, std::memory_order_relaxed);
+        gA830Prof.setBytesNs.fetch_add(nowNs() - sb0, std::memory_order_relaxed);
+    }
 }
 
 - (void)setFragmentBuffer:(id<MTLBuffer>)buf offset:(NSUInteger)off atIndex:(NSUInteger)idx {
     if (_ended || idx >= 32) return;
     A830DirectMetalBuffer *b = reinterpret_cast<A830DirectMetalBuffer *>(buf);
-    const uint64_t baseVa = b ? [b a830Iova] : 0ULL;
+    const uint64_t baseVa = b ? b->_bo.iova : 0ULL;
     const uint64_t baseSz = b ? b->_length : 0ULL;
-    const uint8_t *baseCpu = b ? reinterpret_cast<const uint8_t *>([b contents]) : nullptr;
+    const uint8_t *baseCpu = b ? reinterpret_cast<const uint8_t *>(b->_callerBytes ? b->_callerBytes : b->_bo.cpuPtr) : nullptr;
     const uint64_t va = baseVa ? (baseVa + off) : 0ULL;
     const uint64_t sz = (baseSz > off) ? (baseSz - off) : 0ULL;
     const uint8_t *cpu = (baseCpu && baseSz > off) ? (baseCpu + off) : nullptr;
@@ -5446,8 +5656,10 @@ static thread_local const void *sA830DeliveringCb = nullptr;
         _fsBufCpu[idx]   = cpu;
         _fsBindlessDirty = YES;
     }
-    [_cmdBuf noteMirroredRead:b];
-    [_cmdBuf retainResourceIfNeeded:b];
+    if (b) {
+        if (b->_callerBytes) [_cmdBuf noteMirroredRead:b];
+        a830RetainResourceFast(_cmdBuf, b);
+    }
 }
 
 - (void)setFragmentBufferOffset:(NSUInteger)off atIndex:(NSUInteger)idx {
@@ -5471,7 +5683,10 @@ static thread_local const void *sA830DeliveringCb = nullptr;
 
 - (void)setFragmentBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)idx {
     if (_ended || idx >= 32 || !bytes || length == 0) return;
-    const uint64_t va = [_cmdBuf->_queue stageInlineBytes:bytes length:length forCmdBuf:_cmdBuf];
+    const uint64_t sb0 = a830ProfEnabled() ? nowNs() : 0ULL;
+    void *dst = nullptr;
+    const uint64_t va = a830AllocCmdBufScratch(_cmdBuf, static_cast<uint32_t>(length), &dst);
+    if (va && dst) std::memcpy(dst, bytes, length);
     _fsBufBaseIovas[idx] = va;
     _fsBufBaseSizes[idx] = length;
     _fsBufBaseCpu[idx]   = nullptr;
@@ -5479,6 +5694,10 @@ static thread_local const void *sA830DeliveringCb = nullptr;
     _fsBufSizes[idx] = length;
     _fsBufCpu[idx]   = nullptr;
     _fsBindlessDirty = YES;
+    if (sb0) {
+        gA830Prof.setBytesCalls.fetch_add(1ULL, std::memory_order_relaxed);
+        gA830Prof.setBytesNs.fetch_add(nowNs() - sb0, std::memory_order_relaxed);
+    }
 }
 
 - (void)checkDirtyRtTextureRead:(A830DirectMetalTexture *)t {
@@ -5502,10 +5721,12 @@ static thread_local const void *sA830DeliveringCb = nullptr;
         _vsTextures[idx] = t;
         _vsBindlessDirty = YES;
     }
-    [self checkDirtyRtTextureRead:t];
-    if (t && t->_iosurface) [_cmdBuf noteReadIOSurface:t->_iosurface];
-    [_cmdBuf noteMirroredRead:tex];
-    [_cmdBuf retainResourceIfNeeded:tex];
+    if (t) {
+        [self checkDirtyRtTextureRead:t];
+        if (t->_iosurface) [_cmdBuf noteReadIOSurface:t->_iosurface];
+        if (t->_parentBuffer || t->_parentTexture) [_cmdBuf noteMirroredRead:tex];
+        a830RetainResourceFast(_cmdBuf, tex);
+    }
 }
 
 - (void)setFragmentTexture:(id<MTLTexture>)tex atIndex:(NSUInteger)idx {
@@ -5515,10 +5736,12 @@ static thread_local const void *sA830DeliveringCb = nullptr;
         _fsTextures[idx] = t;
         _fsBindlessDirty = YES;
     }
-    [self checkDirtyRtTextureRead:t];
-    if (t && t->_iosurface) [_cmdBuf noteReadIOSurface:t->_iosurface];
-    [_cmdBuf noteMirroredRead:tex];
-    [_cmdBuf retainResourceIfNeeded:tex];
+    if (t) {
+        [self checkDirtyRtTextureRead:t];
+        if (t->_iosurface) [_cmdBuf noteReadIOSurface:t->_iosurface];
+        if (t->_parentBuffer || t->_parentTexture) [_cmdBuf noteMirroredRead:tex];
+        a830RetainResourceFast(_cmdBuf, tex);
+    }
 }
 
 - (void)setFragmentTextures:(const id<MTLTexture> *)textures withRange:(NSRange)range {
@@ -5534,7 +5757,7 @@ static thread_local const void *sA830DeliveringCb = nullptr;
         _vsSamplers[idx] = s;
         _vsBindlessDirty = YES;
     }
-    [_cmdBuf retainResourceIfNeeded:sampler];
+    if (sampler) a830RetainResourceFast(_cmdBuf, sampler);
 }
 
 - (void)setFragmentSamplerState:(id<MTLSamplerState>)sampler atIndex:(NSUInteger)idx {
@@ -5544,7 +5767,7 @@ static thread_local const void *sA830DeliveringCb = nullptr;
         _fsSamplers[idx] = s;
         _fsBindlessDirty = YES;
     }
-    [_cmdBuf retainResourceIfNeeded:sampler];
+    if (sampler) a830RetainResourceFast(_cmdBuf, sampler);
 }
 
 - (void)setFragmentSamplerStates:(const id<MTLSamplerState> *)samplers withRange:(NSRange)range {
@@ -5559,6 +5782,7 @@ static thread_local const void *sA830DeliveringCb = nullptr;
 
 - (void)prepareDrawState {
     if (!_pipeline || !_pipeline->_hasRealShaders) return;
+    const uint64_t dp0 = a830ProfEnabled() ? nowNs() : 0ULL;
     if (!_pipeBound) {
         _cmdBuf->_batch.bindRenderPipeline(_pipeline->_pipeBundle,
                                            _pipeline->_sdsIova,
@@ -5591,27 +5815,7 @@ static thread_local const void *sA830DeliveringCb = nullptr;
     }
 
     auto allocLocalScratch = [&](uint32_t bytes, void **outCpu) -> uint64_t {
-        const uint32_t aligned = (bytes + 63u) & ~63u;
-        if (aligned <= _localScratchRem) {
-            const uint64_t va = _localScratchIova;
-            if (outCpu) *outCpu = _localScratchCpu;
-            _localScratchIova += aligned;
-            _localScratchCpu  += aligned;
-            _localScratchRem  -= aligned;
-            return va;
-        }
-        const uint32_t chunkSz = (aligned > 65536u) ? aligned : 65536u;
-        void *chunkCpu = nullptr;
-        const uint64_t chunkVa = [_cmdBuf->_queue allocScratchSlab:chunkSz outCpuPtr:&chunkCpu zeroInit:NO forCmdBuf:_cmdBuf];
-        if (!chunkVa || !chunkCpu) {
-            if (outCpu) *outCpu = nullptr;
-            return 0ULL;
-        }
-        if (outCpu) *outCpu = chunkCpu;
-        _localScratchIova = chunkVa + aligned;
-        _localScratchCpu  = reinterpret_cast<uint8_t *>(chunkCpu) + aligned;
-        _localScratchRem  = chunkSz - aligned;
-        return chunkVa;
+        return a830AllocCmdBufScratch(_cmdBuf, bytes, outCpu);
     };
 
     auto stageMisalignedUboCached = [&](uint64_t origVa, const uint8_t *cpuPtr, uint64_t wantSz) -> uint64_t {
@@ -5697,7 +5901,9 @@ static thread_local const void *sA830DeliveringCb = nullptr;
             } else if (b.kind == NM_AIR_BIND_TEXTURE && b.metal_index < 32u) {
                 A830DirectMetalTexture *t = textures[b.metal_index];
                 if (t) {
-                    if (![t a830PackTextureDescriptor:dstDw]) {
+                    if (!t->_shadowIosurface && t->_hwTexDescValid) {
+                        std::memcpy(dstDw, t->_hwTexDesc, sizeof(uint32_t) * 16u);
+                    } else if (![t a830PackTextureDescriptor:dstDw]) {
                         std::memcpy(dstDw, nullTexDw, sizeof(uint32_t) * 16u);
                     }
                 } else {
@@ -5788,6 +5994,7 @@ static thread_local const void *sA830DeliveringCb = nullptr;
             _vfdDirty = NO;
         }
     }
+    if (dp0) gA830Prof.drawPrepNs.fetch_add(nowNs() - dp0, std::memory_order_relaxed);
 }
 
 - (void)drawPrimitives:(MTLPrimitiveType)type vertexStart:(NSUInteger)start vertexCount:(NSUInteger)count {
@@ -5873,6 +6080,7 @@ static thread_local const void *sA830DeliveringCb = nullptr;
 
 - (void)endEncoding {
     if (_ended) return;
+    const uint64_t rpe0 = a830ProfEnabled() ? nowNs() : 0ULL;
     _ended = YES;
     if (_hasRenderPass) {
         // Adreno 830 12 MiB GMEM uses 2-tile (1344x1312) + single-record IB2 natively,
@@ -5893,7 +6101,8 @@ static thread_local const void *sA830DeliveringCb = nullptr;
             [_cmdBuf markDirtyRtIova:_rp.depth_stencil.va isDepth:YES];
         }
     }
-    if (std::getenv("A830_DEBUG_QC") != nullptr) {
+    if (rpe0) gA830Prof.rpEndNs.fetch_add(nowNs() - rpe0, std::memory_order_relaxed);
+    if (a830DebugQcEnabled()) {
         static std::atomic<uint32_t> sPassCnt{0u};
         const uint32_t pn = sPassCnt.fetch_add(1u, std::memory_order_relaxed);
         if (pn < 4u) {
@@ -7441,21 +7650,26 @@ static NSArray *a830BuildReflectionBindings(const NmAirReflection &r) {
 }
 
 static inline uint64_t a830BoBucketSize(uint64_t alignedSize) {
-    // 21 geometric size classes (4 KiB .. 16 MiB) so animating QuartzCore offscreen
-    // blur/folder RTs (whose dimensions change by a few pixels every frame during
-    // App Library swipes) achieve ~100% BO pool hit rate with zero kernel BO allocs.
+    // 23 geometric size classes (4 KiB .. 32 MiB) so animating QuartzCore offscreen
+    // blur/folder RTs (including full-screen 1206x2622 RGBA16F = 25.3 MiB) hit the BO pool ~99%.
     static constexpr uint64_t kBuckets[] = {
         4ULL << 10,   8ULL << 10,  16ULL << 10,  32ULL << 10,
         64ULL << 10,  96ULL << 10, 128ULL << 10, 192ULL << 10,
         256ULL << 10, 384ULL << 10, 512ULL << 10, 768ULL << 10,
         1ULL << 20,   1536ULL << 10, 2ULL << 20, 3ULL << 20,
         4ULL << 20,   6ULL << 20,   8ULL << 20,  12ULL << 20,
-        16ULL << 20
+        16ULL << 20,  24ULL << 20,  32ULL << 20
     };
     for (uint64_t b : kBuckets) {
         if (alignedSize <= b) return b;
     }
     return alignedSize;
+}
+
+static inline uint32_t a830PoolKeyFlags(uint32_t flags) {
+    // Kernel handleBoAlloc only distinguishes CPU_MAP and READ_ONLY; UBWC5 private RTs
+    // and TILE6_3/Linear private RTs share identical physical GPU-only BOs.
+    return flags & (A830_BO_CPU_MAP | A830_BO_READ_ONLY);
 }
 
 - (BOOL)a830AcquirePooledBo:(uint64_t)sizeBytes
@@ -7468,16 +7682,17 @@ static inline uint64_t a830BoBucketSize(uint64_t alignedSize) {
     *outBo = A830BoAllocation{};
     const uint64_t alignedSize = (sizeBytes + 4095ULL) & ~4095ULL;
     if (alignedSize == 0ULL) return NO;
-    const uint64_t bucketSize = (conn == _boConn && ctxHandle == _boCtxHandle)
-                                    ? a830BoBucketSize(alignedSize)
-                                    : alignedSize;
-    if (conn == _boConn && ctxHandle == _boCtxHandle) {
+    const bool usePool = (conn == _boConn && ctxHandle == _boCtxHandle);
+    const uint64_t bucketSize = usePool ? a830BoBucketSize(alignedSize) : alignedSize;
+    const uint32_t poolFlags  = a830PoolKeyFlags(flags);
+
+    auto tryPopFromPool = [&]() -> bool {
         std::lock_guard<std::mutex> g(_boPoolLock);
         size_t bestIdx = SIZE_MAX;
         uint64_t bestSz = UINT64_MAX;
         for (size_t i = _boPool.size(); i > 0; --i) {
             const A830BoAllocation &cand = _boPool[i - 1u];
-            if (cand.allocFlags == flags &&
+            if (a830PoolKeyFlags(cand.allocFlags) == poolFlags &&
                 cand.sizeBytes >= alignedSize &&
                 cand.sizeBytes <= bucketSize) {
                 if (cand.sizeBytes < bestSz) {
@@ -7487,10 +7702,24 @@ static inline uint64_t a830BoBucketSize(uint64_t alignedSize) {
                 }
             }
         }
-        if (bestIdx != SIZE_MAX) {
-            *outBo = _boPool[bestIdx];
-            _boPool.erase(_boPool.begin() + static_cast<ptrdiff_t>(bestIdx));
-            _boPoolBytes = (_boPoolBytes >= outBo->sizeBytes) ? (_boPoolBytes - outBo->sizeBytes) : 0ULL;
+        if (bestIdx == SIZE_MAX) return false;
+        *outBo = _boPool[bestIdx];
+        _boPool.erase(_boPool.begin() + static_cast<ptrdiff_t>(bestIdx));
+        _boPoolBytes = (_boPoolBytes >= outBo->sizeBytes) ? (_boPoolBytes - outBo->sizeBytes) : 0ULL;
+        return true;
+    };
+
+    if (usePool) {
+        bool hit = tryPopFromPool();
+        if (!hit) {
+            // Reclaim retired resources from primary queue BEFORE falling back to BO_ALLOC syscall,
+            // so frame N's retired transient RTs recycle immediately into frame N+1!
+            A830DirectMetalCommandQueue *pq = _primaryQueue;
+            if (pq && [pq reapRetiredResources] > 0u) {
+                hit = tryPopFromPool();
+            }
+        }
+        if (hit) {
             if (zeroInit && outBo->cpuPtr) {
                 std::memset(outBo->cpuPtr, 0, static_cast<size_t>(sizeBytes));
             }
@@ -7511,16 +7740,16 @@ static inline uint64_t a830BoBucketSize(uint64_t alignedSize) {
                        conn:(io_connect_t)conn
                   ctxHandle:(uint32_t)ctxHandle {
     if (bo.handle == 0ULL) return;
-    static constexpr uint64_t kMaxSingleBoBytes = 16ULL << 20;  // 16 MiB
-    static constexpr uint64_t kMaxPoolBytes     = 128ULL << 20; // 128 MiB
-    static constexpr size_t   kMaxPoolEntries   = 256u;
+    static constexpr uint64_t kMaxSingleBoBytes = 32ULL << 20;  // 32 MiB (covers 1206x2622 RGBA16F)
+    const uint64_t maxPoolBytes = _isCompositor ? (256ULL << 20) : (96ULL << 20);
+    static constexpr size_t   kMaxPoolEntries   = 384u;
     if (conn == _boConn && ctxHandle == _boCtxHandle &&
         bo.sizeBytes > 0ULL && bo.sizeBytes <= kMaxSingleBoBytes) {
         std::vector<A830BoAllocation> evict;
         {
             std::lock_guard<std::mutex> g(_boPoolLock);
             while ((!_boPool.empty()) &&
-                   (_boPool.size() >= kMaxPoolEntries || _boPoolBytes + bo.sizeBytes > kMaxPoolBytes)) {
+                   (_boPool.size() >= kMaxPoolEntries || _boPoolBytes + bo.sizeBytes > maxPoolBytes)) {
                 A830BoAllocation old = _boPool.front();
                 _boPool.erase(_boPool.begin());
                 _boPoolBytes = (_boPoolBytes >= old.sizeBytes) ? (_boPoolBytes - old.sizeBytes) : 0ULL;
@@ -7545,8 +7774,8 @@ static inline uint64_t a830BoBucketSize(uint64_t alignedSize) {
                       outCached:(BOOL *)outCached {
     if (outCached) *outCached = NO;
     if (!surface || !outBo) return NO;
-    static constexpr uint64_t kMaxCacheSingleBytes = 16ULL << 20; // 16 MiB
-    static constexpr size_t   kMaxIdleEntries      = 16u;
+    static constexpr uint64_t kMaxCacheSingleBytes = 32ULL << 20; // 32 MiB
+    static constexpr size_t   kMaxIdleEntries      = 32u;
     const uint32_t sid = IOSurfaceGetID(surface);
     const uint64_t allocSz = static_cast<uint64_t>(IOSurfaceGetAllocSize(surface));
     if (conn != _boConn || ctxHandle != _boCtxHandle || sid == 0u || allocSz == 0ULL || allocSz > kMaxCacheSingleBytes) {
