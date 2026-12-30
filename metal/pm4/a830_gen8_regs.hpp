@@ -167,9 +167,10 @@ inline bool packA830UboDescriptor(uint64_t gpuIova, uint64_t sizeBytes, uint32_t
 }
 
 // Pack A8XX 16-dword SSBO descriptor (Gen8 Errata #6: FMT6_16_UINT = 0x18, <= 2 GiB, DW4..15 = 0).
+// FMT6_16_UINT requires 2-byte alignment (matching graphics descriptors_a830.cpp).
 inline bool packA830SsboDescriptor(uint64_t gpuIova, uint64_t sizeBytes, uint32_t outDw[16]) {
     if (!outDw || gpuIova == 0ULL || sizeBytes == 0ULL ||
-        sizeBytes > kGen8MaxSsboBytes || (gpuIova & 3ULL) != 0ULL) {
+        sizeBytes > kGen8MaxSsboBytes || (gpuIova & 1ULL) != 0ULL) {
         return false;
     }
     for (uint32_t i = 0; i < 16u; ++i) outDw[i] = 0u;

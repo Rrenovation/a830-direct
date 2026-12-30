@@ -670,8 +670,11 @@ NmAirStatus nm_air_cache_compute_key(uint32_t chip_id,
     if (req->stitched_functions && req->stitched_function_count > 0) {
         for (uint32_t si = 0; si < req->stitched_function_count; ++si) {
             const auto &sg = req->stitched_functions[si];
+            const bool is_void_kernel = (sg.output_node_index == UINT32_MAX);
             if (!sg.symbol_name || !sg.symbol_name[0] || sg.node_count == 0 || !sg.nodes ||
-                sg.output_node_index >= sg.node_count || (sg.function_count > 0 && !sg.functions)) {
+                (!is_void_kernel && sg.output_node_index >= sg.node_count) ||
+                (sg.function_count > 0 && !sg.functions) ||
+                (sg.input_count > 0 && !sg.inputs)) {
                 return NM_AIR_ERR_INVALID_ARGUMENT;
             }
             sg_map[strip_vis_suffix(sg.symbol_name)] = &sg;
@@ -682,13 +685,26 @@ NmAirStatus nm_air_cache_compute_key(uint32_t chip_id,
         const NmAirStitchGraph &sg = *sg_ptr;
         put_lstr(buf, sym);
         put_u32(buf, sg.output_node_index);
+        put_u32(buf, sg.input_count);
+        for (uint32_t ii = 0; ii < sg.input_count; ++ii) {
+            const auto &in = sg.inputs[ii];
+            put_u32(buf, in.kind);
+            put_u32(buf, in.binding);
+            put_u64(buf, in.byte_offset);
+            put_u32(buf, in.dereference ? 1u : 0u);
+        }
         put_u32(buf, sg.node_count);
         for (uint32_t ni = 0; ni < sg.node_count; ++ni) {
             const auto &sn = sg.nodes[ni];
-            if (!sn.callee_name || !sn.callee_name[0] || (sn.arg_count > 0 && !sn.args)) {
+            const bool is_early = (sn.is_early_return != 0u);
+            if ((!is_early && (!sn.callee_name || !sn.callee_name[0])) ||
+                (is_early && sn.arg_count != 1u) ||
+                (sn.arg_count > 0 && !sn.args) ||
+                (sn.control_dep_count > 0 && !sn.control_deps)) {
                 return NM_AIR_ERR_INVALID_ARGUMENT;
             }
-            put_lstr(buf, strip_vis_suffix(sn.callee_name));
+            put_u32(buf, is_early ? 1u : 0u);
+            put_lstr(buf, (sn.callee_name && sn.callee_name[0]) ? strip_vis_suffix(sn.callee_name) : std::string{});
             put_u32(buf, sn.arg_count);
             for (uint32_t ai = 0; ai < sn.arg_count; ++ai) {
                 const auto &sa = sn.args[ai];
@@ -697,6 +713,13 @@ NmAirStatus nm_air_cache_compute_key(uint32_t chip_id,
                 }
                 put_u32(buf, sa.is_input ? 1u : 0u);
                 put_u32(buf, sa.index);
+            }
+            put_u32(buf, sn.control_dep_count);
+            for (uint32_t di = 0; di < sn.control_dep_count; ++di) {
+                if (sn.control_deps[di] >= sg.node_count) {
+                    return NM_AIR_ERR_INVALID_ARGUMENT;
+                }
+                put_u32(buf, sn.control_deps[di]);
             }
         }
         std::map<std::string, LinkedCanon> gf_map;

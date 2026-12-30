@@ -135,22 +135,39 @@ static NSString *a830SafeNSString(const char *s, NSString *fallback) {
 
 static void a830LogDiag(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 static void a830LogDiag(const char *fmt, ...) {
-    char raw[384]{};
+    char raw[1024]{};
     va_list ap;
     va_start(ap, fmt);
     std::vsnprintf(raw, sizeof(raw), fmt, ap);
     va_end(ap);
 
-    char clean[240]{};
+    char clean[1024]{};
     const size_t n = a830::sanitizeDiagText(raw, clean, sizeof(clean));
     std::fprintf(stderr, "%s\n", clean);
 
     // Mirror non-hot-path compiler/specialization diagnostics to kern.annibale.say
-    // (capped per process) so launchd GUI apps (e.g. Geekbench 7) appear in serial log.
+    // (chunked to <=232B so kernel's 255B say buffer never truncates compiler error details).
     static std::atomic<uint32_t> sSayCount{0u};
     const uint32_t seq = sSayCount.fetch_add(1u, std::memory_order_relaxed);
-    if (seq < 128u && n > 0u) {
-        (void)sysctlbyname("kern.annibale.say", nullptr, nullptr, clean, n + 1u);
+    if (seq < 512u && n > 0u) {
+        constexpr size_t kChunk = 232u;
+        if (n <= kChunk) {
+            (void)sysctlbyname("kern.annibale.say", nullptr, nullptr, clean, n + 1u);
+        } else {
+            for (size_t off = 0u, part = 0u; off < n && part < 4u; off += kChunk, ++part) {
+                char seg[252]{};
+                const size_t take = (n - off > kChunk) ? kChunk : (n - off);
+                int len = 0;
+                if (part == 0u) {
+                    len = std::snprintf(seg, sizeof(seg), "%.*s", static_cast<int>(take), clean + off);
+                } else {
+                    len = std::snprintf(seg, sizeof(seg), "  +%zu: %.*s", part, static_cast<int>(take), clean + off);
+                }
+                if (len > 0) {
+                    (void)sysctlbyname("kern.annibale.say", nullptr, nullptr, seg, static_cast<size_t>(len) + 1u);
+                }
+            }
+        }
     }
 }
 
@@ -659,6 +676,7 @@ static inline uint8_t mtlSwizzleToNm(MTLTextureSwizzle s) {
     std::vector<NmAirInlineSamplerInfo> _inlineSamplers;
     uint32_t                      _maxDescSlot;
     BOOL                          _usesBindless;
+    BOOL                          _usesSimdgroupMatrix;
     BOOL                          _cacheHit;
     NSString                     *_kernelName;
 }
@@ -2985,7 +3003,7 @@ static bool a830FormatBlock(MTLPixelFormat format, uint32_t *outW, uint32_t *out
 
 - (id<MTLDevice>)device { return reinterpret_cast<id<MTLDevice>>(_device); }
 - (NSUInteger)maxTotalThreadsPerThreadgroup { return 1024; }
-- (NSUInteger)threadExecutionWidth { return 64; } // Adreno 830 native wave64
+- (NSUInteger)threadExecutionWidth { return _usesSimdgroupMatrix ? 32 : 64; } // Adreno 830 native wave64 (virtual 32-lane for simdgroup_matrix)
 - (NSUInteger)staticThreadgroupMemoryLength { return _sharedBytes; }
 - (NSUInteger)imageblockMemoryLengthForDimensions:(MTLSize)dims {
     if (_imageblockDataSize == 0u) return 0;
@@ -7462,7 +7480,9 @@ struct A830StitchStorage {
     std::string                      symbolName;
     std::vector<std::string>         calleeNames;
     std::vector<std::vector<NmAirStitchArg>> nodeArgs;
+    std::vector<std::vector<uint32_t>> nodeDeps;
     std::vector<NmAirStitchNode>     nodes;
+    std::vector<NmAirStitchInput>    inputs;
     std::deque<std::string>          fnNames;
     std::deque<std::string>          fnEntryNames;
     std::vector<NSData *>            fnBitcodes;
@@ -7513,6 +7533,15 @@ static bool a830AppendStitchGraph(A830DirectMetalStitchedFunction *sf, A830Linke
         }
     } else {
         id graph = sf->_graph;
+        Class graphSpiCls = NSClassFromString(@"MTLFunctionStitchingGraphSPI");
+        Class earlyRetCls = NSClassFromString(@"MTLFunctionStitchingEarlyReturnNode");
+        Class inTexCls    = NSClassFromString(@"MTLFunctionStitchingInputTexture");
+        Class inSmpCls    = NSClassFromString(@"MTLFunctionStitchingInputSampler");
+        Class inBufCls    = NSClassFromString(@"MTLFunctionStitchingInputBufferAddress");
+        Class inBufRawCls = NSClassFromString(@"MTLFunctionStitchingInputBuffer");
+        Class inTidCls    = NSClassFromString(@"MTLFunctionStitchingBuiltinThreadPositionInGrid");
+        const BOOL isKernelSpi = (graphSpiCls && [graph isKindOfClass:graphSpiCls]);
+
         NSMutableArray *list = [NSMutableArray array];
         NSArray *gnodes = [graph respondsToSelector:@selector(nodes)] ? [graph nodes] : nil;
         if (gnodes) [list addObjectsFromArray:gnodes];
@@ -7524,38 +7553,111 @@ static bool a830AppendStitchGraph(A830DirectMetalStitchedFunction *sf, A830Linke
             st.stitchKeep.pop_back();
             return false;
         }
-        ss.outputNodeIndex = outNode ? static_cast<uint32_t>([list indexOfObjectIdenticalTo:outNode])
-                                     : static_cast<uint32_t>(list.count - 1);
+        if (isKernelSpi && outNode == nil) {
+            ss.outputNodeIndex = UINT32_MAX;
+        } else {
+            ss.outputNodeIndex = outNode ? static_cast<uint32_t>([list indexOfObjectIdenticalTo:outNode])
+                                         : static_cast<uint32_t>(list.count - 1);
+        }
         ss.calleeNames.reserve(list.count);
         ss.nodeArgs.resize(list.count);
+        ss.nodeDeps.resize(list.count);
         ss.nodes.resize(list.count);
+        NSMutableArray *spiInputObjs = [NSMutableArray array];
 
         for (NSUInteger k = 0; k < list.count; ++k) {
             id node = list[k];
-            NSString *cname = [node respondsToSelector:@selector(name)] ? [node name] : nil;
-            if (!cname || cname.length == 0) {
-                st.stitchKeep.pop_back();
-                return false;
+            const BOOL isEarly = (earlyRetCls && [node isKindOfClass:earlyRetCls]);
+            NSArray *args = nil;
+            if (isEarly) {
+                id cond = [node respondsToSelector:@selector(condition)]
+                              ? ((id (*)(id, SEL))objc_msgSend)(node, @selector(condition)) : nil;
+                if (!cond) {
+                    st.stitchKeep.pop_back();
+                    return false;
+                }
+                ss.calleeNames.emplace_back();
+                args = @[cond];
+            } else {
+                NSString *cname = [node respondsToSelector:@selector(name)] ? [node name] : nil;
+                if (!cname || cname.length == 0) {
+                    st.stitchKeep.pop_back();
+                    return false;
+                }
+                ss.calleeNames.emplace_back([cname UTF8String]);
+                args = [node respondsToSelector:@selector(arguments)] ? [node arguments] : nil;
             }
-            ss.calleeNames.emplace_back([cname UTF8String]);
-            NSArray *args = [node respondsToSelector:@selector(arguments)] ? [node arguments] : nil;
             auto &avec = ss.nodeArgs[k];
             avec.reserve(args ? args.count : 0);
             for (id arg in args) {
                 NSUInteger at = [list indexOfObjectIdenticalTo:arg];
                 if (at != NSNotFound) {
                     avec.push_back(NmAirStitchArg{ 0u, static_cast<uint32_t>(at) });
-                } else if ([arg respondsToSelector:@selector(argumentIndex)]) {
+                } else if (!isKernelSpi && [arg respondsToSelector:@selector(argumentIndex)]) {
                     const NSUInteger idx = ((NSUInteger (*)(id, SEL))objc_msgSend)(arg, @selector(argumentIndex));
+                    avec.push_back(NmAirStitchArg{ 1u, static_cast<uint32_t>(idx) });
+                } else if (isKernelSpi && !isEarly) {
+                    NSUInteger idx = [spiInputObjs indexOfObjectIdenticalTo:arg];
+                    if (idx == NSNotFound) {
+                        NmAirStitchInput inp{};
+                        if (inTexCls && [arg isKindOfClass:inTexCls]) {
+                            inp.kind = NM_AIR_STITCH_INPUT_TEXTURE;
+                        } else if (inSmpCls && [arg isKindOfClass:inSmpCls]) {
+                            inp.kind = NM_AIR_STITCH_INPUT_SAMPLER;
+                        } else if ((inBufCls && [arg isKindOfClass:inBufCls]) ||
+                                   (inBufRawCls && [arg isKindOfClass:inBufRawCls])) {
+                            inp.kind = NM_AIR_STITCH_INPUT_BUFFER_ADDRESS;
+                            if ([arg respondsToSelector:sel_getUid("byteOffset")]) {
+                                inp.byte_offset = ((NSUInteger (*)(id, SEL))objc_msgSend)(arg, sel_getUid("byteOffset"));
+                            }
+                            if ([arg respondsToSelector:sel_getUid("dereference")]) {
+                                inp.dereference = ((BOOL (*)(id, SEL))objc_msgSend)(arg, sel_getUid("dereference")) ? 1u : 0u;
+                            }
+                        } else if (inTidCls && [arg isKindOfClass:inTidCls]) {
+                            inp.kind = NM_AIR_STITCH_INPUT_THREAD_POSITION;
+                        } else if ([arg respondsToSelector:@selector(argumentIndex)]) {
+                            // Fallback for mixed input nodes if any
+                            const NSUInteger aidx = ((NSUInteger (*)(id, SEL))objc_msgSend)(arg, @selector(argumentIndex));
+                            avec.push_back(NmAirStitchArg{ 1u, static_cast<uint32_t>(aidx) });
+                            continue;
+                        } else {
+                            st.stitchKeep.pop_back();
+                            return false;
+                        }
+                        if (inp.kind != NM_AIR_STITCH_INPUT_THREAD_POSITION) {
+                            inp.binding = static_cast<uint32_t>(((NSUInteger (*)(id, SEL))objc_msgSend)(arg, sel_getUid("bindIndex")));
+                        }
+                        idx = spiInputObjs.count;
+                        [spiInputObjs addObject:arg];
+                        ss.inputs.push_back(inp);
+                    }
                     avec.push_back(NmAirStitchArg{ 1u, static_cast<uint32_t>(idx) });
                 } else {
                     st.stitchKeep.pop_back();
                     return false;
                 }
             }
-            ss.nodes[k].callee_name = ss.calleeNames.back().c_str();
-            ss.nodes[k].args        = avec.empty() ? nullptr : avec.data();
-            ss.nodes[k].arg_count   = static_cast<uint32_t>(avec.size());
+            NSArray *after = [node respondsToSelector:@selector(controlDependencies)]
+                                 ? [node controlDependencies] : nil;
+            auto &dvec = ss.nodeDeps[k];
+            if (after && after.count > 0) {
+                dvec.reserve(after.count);
+                for (id dep in after) {
+                    NSUInteger dat = [list indexOfObjectIdenticalTo:dep];
+                    if (dat == NSNotFound || dat >= list.count) {
+                        st.stitchKeep.pop_back();
+                        return false;
+                    }
+                    dvec.push_back(static_cast<uint32_t>(dat));
+                }
+            }
+            ss.nodes[k] = NmAirStitchNode{};
+            ss.nodes[k].callee_name       = isEarly ? nullptr : ss.calleeNames.back().c_str();
+            ss.nodes[k].args              = avec.empty() ? nullptr : avec.data();
+            ss.nodes[k].arg_count         = static_cast<uint32_t>(avec.size());
+            ss.nodes[k].is_early_return   = isEarly ? 1u : 0u;
+            ss.nodes[k].control_deps      = dvec.empty() ? nullptr : dvec.data();
+            ss.nodes[k].control_dep_count = static_cast<uint32_t>(dvec.size());
         }
     }
 
@@ -7563,6 +7665,10 @@ static bool a830AppendStitchGraph(A830DirectMetalStitchedFunction *sf, A830Linke
         ss.fnBitcodes.reserve(sf->_functions.count);
         ss.fns.reserve(sf->_functions.count);
         for (id fn in sf->_functions) {
+            if ([fn isMemberOfClass:[A830DirectMetalStitchedFunction class]]) {
+                a830AppendStitchGraph(reinterpret_cast<A830DirectMetalStitchedFunction *>(fn), st);
+                continue;
+            }
             NSData *bc = nil;
             std::string entryName, pubName;
             const NmAirFuncConstValue *fcs = nullptr;
@@ -7592,14 +7698,20 @@ static bool a830AppendStitchGraph(A830DirectMetalStitchedFunction *sf, A830Linke
     sg.output_node_index = ss.outputNodeIndex;
     sg.functions         = ss.fns.empty() ? nullptr : ss.fns.data();
     sg.function_count    = static_cast<uint32_t>(ss.fns.size());
+    sg.inputs            = ss.inputs.empty() ? nullptr : ss.inputs.data();
+    sg.input_count       = static_cast<uint32_t>(ss.inputs.size());
     st.stitched.push_back(sg);
     return true;
 }
 
 static void a830PopulateLinkedAndStitched(id linkedObj, id<MTLFunction> entryFn,
                                           A830LinkedCompileStorage &st, NmAirCompileRequest &req) {
-    if (entryFn && [entryFn isKindOfClass:[A830DirectMetalStitchedFunction class]]) {
-        a830AppendStitchGraph(reinterpret_cast<A830DirectMetalStitchedFunction *>(entryFn), st);
+    if (entryFn && [entryFn isMemberOfClass:[A830DirectMetalStitchedFunction class]]) {
+        if (!a830AppendStitchGraph(reinterpret_cast<A830DirectMetalStitchedFunction *>(entryFn), st)) {
+            A830DirectMetalStitchedFunction *sf = reinterpret_cast<A830DirectMetalStitchedFunction *>(entryFn);
+            a830LogDiag("[A830DirectMetal] WARN: a830AppendStitchGraph failed for %s\n",
+                        sf->_name ? sf->_name.UTF8String : "?");
+        }
     }
     if (linkedObj) {
         NSMutableArray *all = [NSMutableArray array];
@@ -7623,7 +7735,7 @@ static void a830PopulateLinkedAndStitched(id linkedObj, id<MTLFunction> entryFn,
             }
         }
         for (id fn in all) {
-            if ([fn isKindOfClass:[A830DirectMetalStitchedFunction class]]) {
+            if ([fn isMemberOfClass:[A830DirectMetalStitchedFunction class]]) {
                 A830DirectMetalStitchedFunction *sf = reinterpret_cast<A830DirectMetalStitchedFunction *>(fn);
                 if (a830AppendStitchGraph(sf, st)) {
                     st.linkedNames.emplace_back([sf->_name UTF8String]);
@@ -7998,6 +8110,29 @@ static void a830ArmAirPoolTeardown(A830DirectMetalDevice *dev, uint64_t delayNs)
     });
 }
 
+// Process-local negative cache for compile requests refused by nm_air_compile
+// (verbatim pattern from Snapdragon-Hackintosh NativeMetal-x1e-fix-compile-budget.patch).
+static std::mutex gA830AirFailedLock;
+static std::unordered_map<std::string, NmAirStatus> &a830AirFailedKeys(void) {
+    static auto *keys = new std::unordered_map<std::string, NmAirStatus>();
+    return *keys;
+}
+static bool a830AirFailedBefore(const NmAirCacheKey &key, NmAirStatus *outSt) {
+    std::lock_guard<std::mutex> hold(gA830AirFailedLock);
+    auto &m = a830AirFailedKeys();
+    auto it = m.find(std::string(reinterpret_cast<const char *>(key.bytes), sizeof(key.bytes)));
+    if (it == m.end()) return false;
+    if (outSt) *outSt = it->second;
+    return true;
+}
+static void a830AirNoteFailure(const NmAirCacheKey &key, NmAirStatus st) {
+    std::lock_guard<std::mutex> hold(gA830AirFailedLock);
+    auto &m = a830AirFailedKeys();
+    if (m.size() < 1024u) {
+        m.emplace(std::string(reinterpret_cast<const char *>(key.bytes), sizeof(key.bytes)), st);
+    }
+}
+
 static NmAirStatus a830CompileAirPooled(A830DirectMetalDevice *dev,
                                         const NmAirCompileRequest *req,
                                         NmAirCompiledShader *outShader,
@@ -8012,12 +8147,19 @@ static NmAirStatus a830CompileAirPooled(A830DirectMetalDevice *dev,
     const bool captureDebug = (req->flags & (NM_AIR_FLAG_CAPTURE_DISASM | NM_AIR_FLAG_CAPTURE_NIR)) != 0u;
     NmAirCacheKey key{};
     bool haveKey = false;
-    if (!captureDebug && ph && (ph->writablePack || ph->sysSeedPack)) {
+    if (!captureDebug) {
         haveKey = (nm_air_cache_compute_key(NM_AIR_CHIP_ADRENO_830, req, &key) == NM_AIR_OK);
     }
 
+    // 0. Process-local negative cache: never re-run a multi-ms compile that already failed in this process.
+    NmAirStatus prevFail = NM_AIR_OK;
+    if (haveKey && a830AirFailedBefore(key, &prevFail)) {
+        outShader->error_detail_utf8 = strdup("cached prior compile failure");
+        return prevFail;
+    }
+
     // 1. Fast zero-mmap flock MetalPackStore lookup (zero compiler init on warm boot!)
-    if (haveKey && ph->writablePack) {
+    if (haveKey && ph && ph->writablePack) {
         std::vector<uint8_t> blob;
         if (ph->writablePack->load(key.bytes, blob)) {
             if (nm_air_cache_decode_blob(blob.data(), blob.size(), NM_AIR_CHIP_ADRENO_830, &key, outShader) == NM_AIR_CACHE_HIT) {
@@ -8028,7 +8170,7 @@ static NmAirStatus a830CompileAirPooled(A830DirectMetalDevice *dev,
         }
     }
     // 2. Read-only shared system seed pack (SpringBoard/apps reuse backboardd pre-warmed shaders)
-    if (haveKey && ph->sysSeedPack) {
+    if (haveKey && ph && ph->sysSeedPack) {
         std::vector<uint8_t> blob;
         if (ph->sysSeedPack->load(key.bytes, blob)) {
             if (nm_air_cache_decode_blob(blob.data(), blob.size(), NM_AIR_CHIP_ADRENO_830, &key, outShader) == NM_AIR_CACHE_HIT) {
@@ -8067,6 +8209,12 @@ static NmAirStatus a830CompileAirPooled(A830DirectMetalDevice *dev,
     dev->_airCompilerPool.release(lease, clock_gettime_nsec_np(CLOCK_UPTIME_RAW), &needArmTeardown);
     if (needArmTeardown) {
         a830ArmAirPoolTeardown(dev, a830AirIdleTeardownNs());
+    }
+
+    if (job.status != NM_AIR_OK && haveKey &&
+        job.status != NM_AIR_ERR_BACKEND_UNAVAILABLE &&
+        job.status != NM_AIR_ERR_OUT_OF_MEMORY) {
+        a830AirNoteFailure(key, job.status);
     }
 
     if (job.status == NM_AIR_OK) {
@@ -9318,6 +9466,7 @@ finish_evict:
     hw.pvtMemPerWave      = (r.flags & NM_AIR_REFL_PVTMEM_PER_WAVE) != 0u;
     hw.forceLinearDisp    = (r.flags & NM_AIR_REFL_CS_FORCE_LINEAR) != 0u;
     hw.roundRobinMode     = (r.flags & NM_AIR_REFL_CS_ROUND_ROBIN) != 0u;
+    pso->_usesSimdgroupMatrix = (r.flags & NM_AIR_REFL_USES_SIMDGROUP_MATRIX) != 0u;
     if (r.pvtmem_size_bytes > 0u) {
         uint64_t pf = (static_cast<uint64_t>(r.pvtmem_size_bytes) + 511ULL) & ~511ULL;
         uint64_t p2 = 512ULL;
@@ -9450,11 +9599,20 @@ finish_evict:
         A830LinkedCompileStorage fsLinkedStore{};
         NmAirCompileRequest vsReq{};
         NmAirCompileRequest fsReq{};
+        const uint32_t msaaSampleCount = static_cast<uint32_t>(desc.rasterSampleCount ? desc.rasterSampleCount : 1);
+        uint32_t msaaCompileFlags = 0u;
+        if (msaaSampleCount == 2u) {
+            msaaCompileFlags = NM_AIR_FLAG_RASTER_SAMPLES_2;
+        } else if (msaaSampleCount >= 4u) {
+            msaaCompileFlags = NM_AIR_FLAG_RASTER_SAMPLES_4;
+        } else {
+            msaaCompileFlags = NM_AIR_FLAG_SINGLE_SAMPLE;
+        }
         if (wantVs) {
             vsReq.bitcode_bytes       = reinterpret_cast<const uint8_t *>(vsBc.bytes);
             vsReq.bitcode_size        = vsBc.length;
             vsReq.function_name       = vsEntryName.empty() ? nullptr : vsEntryName.c_str();
-            vsReq.flags               = NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS;
+            vsReq.flags               = NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS | msaaCompileFlags;
             vsReq.func_constants      = vsFcs;
             vsReq.func_constant_count = vsFcCount;
             id vsLinked = [desc respondsToSelector:@selector(vertexLinkedFunctions)] ? desc.vertexLinkedFunctions : nil;
@@ -9464,7 +9622,7 @@ finish_evict:
             fsReq.bitcode_bytes       = reinterpret_cast<const uint8_t *>(fsBc.bytes);
             fsReq.bitcode_size        = fsBc.length;
             fsReq.function_name       = fsEntryName.empty() ? nullptr : fsEntryName.c_str();
-            fsReq.flags               = NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS | NM_AIR_FLAG_FS_DESC_SET_1;
+            fsReq.flags               = NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS | NM_AIR_FLAG_FS_DESC_SET_1 | msaaCompileFlags;
             fsReq.func_constants      = fsFcs;
             fsReq.func_constant_count = fsFcCount;
             id fsLinked = [desc respondsToSelector:@selector(fragmentLinkedFunctions)] ? desc.fragmentLinkedFunctions : nil;
@@ -9705,6 +9863,15 @@ finish_evict:
                 hasVs ? &linkage : nullptr,
                 static_cast<uint32_t>(desc.rasterSampleCount ? desc.rasterSampleCount : 1),
                 mrtCount, mrts);
+            if (desc.alphaToCoverageEnabled) {
+                pso->_pipeBundle.ext2.ext2_flags |= NM_EXT2_FLAG_ALPHA_TO_COVERAGE;
+            }
+            if (desc.alphaToOneEnabled) {
+                pso->_pipeBundle.ext2.ext2_flags |= NM_EXT2_FLAG_ALPHA_TO_ONE;
+            }
+            if (!desc.rasterizationEnabled) {
+                pso->_pipeBundle.ext2.ext2_flags |= NM_EXT2_FLAG_RASTER_DISCARD;
+            }
             // Allocate 6-SP private scratch memory BOs if VS or FS spills registers (pvtmem_size_bytes > 0).
             // SP_*_PVT_MEM_SIZE is PER-SP stride; Adreno 830 has 6 SPs (matches nmv2_pm4_encoder.c:5399).
             auto allocStagePvt = [&](uint32_t rawBytes, bool perWave, A830BoAllocation &outBo,

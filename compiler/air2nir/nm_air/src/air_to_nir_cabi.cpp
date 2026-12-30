@@ -1944,25 +1944,46 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
     if (req->stitched_functions && req->stitched_function_count > 0) {
         for (uint32_t si = 0; si < req->stitched_function_count; ++si) {
             const NmAirStitchGraph &sg = req->stitched_functions[si];
+            const bool is_void_kernel = (sg.output_node_index == UINT32_MAX);
             if (!sg.symbol_name || !sg.symbol_name[0] || sg.node_count == 0 || !sg.nodes ||
-                sg.output_node_index >= sg.node_count ||
-                (sg.function_count > 0 && !sg.functions)) {
+                (!is_void_kernel && sg.output_node_index >= sg.node_count) ||
+                (sg.function_count > 0 && !sg.functions) ||
+                (sg.input_count > 0 && !sg.inputs)) {
                 out_shader->error_detail_utf8 = dup_string("invalid NmAirStitchGraph descriptor");
                 return NM_AIR_ERR_INVALID_ARGUMENT;
             }
             nm::air::StitchGraphDef gd;
             gd.symbol_name = strip_vis_suffix(sg.symbol_name);
             gd.output_node_index = sg.output_node_index;
+            if (sg.input_count > 0) {
+                gd.inputs.reserve(sg.input_count);
+                for (uint32_t ii = 0; ii < sg.input_count; ++ii) {
+                    const NmAirStitchInput &in = sg.inputs[ii];
+                    nm::air::StitchInputDef idef;
+                    idef.kind = static_cast<nm::air::StitchInputKind>(in.kind);
+                    idef.binding = in.binding;
+                    idef.byte_offset = in.byte_offset;
+                    idef.dereference = (in.dereference != 0u);
+                    gd.inputs.push_back(idef);
+                }
+            }
             gd.nodes.reserve(sg.node_count);
             for (uint32_t ni = 0; ni < sg.node_count; ++ni) {
                 const NmAirStitchNode &sn = sg.nodes[ni];
-                if (!sn.callee_name || !sn.callee_name[0] || (sn.arg_count > 0 && !sn.args)) {
+                const bool is_early = (sn.is_early_return != 0u);
+                if ((!is_early && (!sn.callee_name || !sn.callee_name[0])) ||
+                    (is_early && sn.arg_count != 1u) ||
+                    (sn.arg_count > 0 && !sn.args) ||
+                    (sn.control_dep_count > 0 && !sn.control_deps)) {
                     out_shader->error_detail_utf8 =
                         dup_string("invalid NmAirStitchNode in stitched function: " + gd.symbol_name);
                     return NM_AIR_ERR_INVALID_ARGUMENT;
                 }
                 nm::air::StitchNodeDef nd;
-                nd.callee_name = strip_vis_suffix(sn.callee_name);
+                nd.is_early_return = is_early;
+                if (sn.callee_name && sn.callee_name[0]) {
+                    nd.callee_name = strip_vis_suffix(sn.callee_name);
+                }
                 nd.args.reserve(sn.arg_count);
                 for (uint32_t ai = 0; ai < sn.arg_count; ++ai) {
                     const NmAirStitchArg &sa = sn.args[ai];
@@ -1972,6 +1993,17 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
                         return NM_AIR_ERR_INVALID_ARGUMENT;
                     }
                     nd.args.push_back(nm::air::StitchArgDef{sa.is_input != 0, sa.index});
+                }
+                if (sn.control_dep_count > 0) {
+                    nd.control_deps.reserve(sn.control_dep_count);
+                    for (uint32_t di = 0; di < sn.control_dep_count; ++di) {
+                        if (sn.control_deps[di] >= sg.node_count) {
+                            out_shader->error_detail_utf8 =
+                                dup_string("out-of-range stitch control dependency in: " + gd.symbol_name);
+                            return NM_AIR_ERR_INVALID_ARGUMENT;
+                        }
+                        nd.control_deps.push_back(sn.control_deps[di]);
+                    }
                 }
                 gd.nodes.push_back(std::move(nd));
             }
@@ -2105,10 +2137,18 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
             return NM_AIR_ERR_FUNCTION_NOT_FOUND;
         }
         // Infer stage from output node callee (recursing if output node calls another stitched graph).
+        // Void GraphSPI compute kernels have output_node_index == UINT32_MAX (or explicit inputs).
         nm::air::AirStage inferred_stage = nm::air::AirStage::Fragment;
         const nm::air::StitchGraphDef *cur_g = &sit->second;
-        for (int depth = 0; depth < 16 && cur_g; ++depth) {
-            const std::string &cname = cur_g->nodes[cur_g->output_node_index].callee_name;
+        if (cur_g->output_node_index == UINT32_MAX || !cur_g->inputs.empty()) {
+            inferred_stage = nm::air::AirStage::Compute;
+        } else {
+            for (int depth = 0; depth < 16 && cur_g; ++depth) {
+                if (cur_g->output_node_index >= cur_g->nodes.size()) {
+                    inferred_stage = nm::air::AirStage::Compute;
+                    break;
+                }
+                const std::string &cname = cur_g->nodes[cur_g->output_node_index].callee_name;
             const nm::air::LinkedFunctionTarget *lt = nullptr;
             if (auto it = cur_g->functions.find(cname); it != cur_g->functions.end()) lt = &it->second;
             else if (auto it2 = lopts.linked_functions.find(cname); it2 != lopts.linked_functions.end()) lt = &it2->second;
@@ -2145,7 +2185,8 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
                 cur_g = &git->second;
                 continue;
             }
-            break;
+                break;
+            }
         }
         lopts.standalone_stitch_symbol = root_sym;
         synthetic_entry.stage = inferred_stage;

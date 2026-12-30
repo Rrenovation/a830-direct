@@ -1941,9 +1941,35 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
         return res;
     }
 
-    // Hard compile-time safety invariant (R5): Adreno a6xx/a7xx ir3_a6xx.c:emit_atomic() only
-    // supports integer atomic ops; float atomics (fadd/fmin/fmax) hit UNREACHABLE("boo").
-    // Reject unsupported atomic ops cleanly before calling ir3_shader_from_nir().
+    // Lower float atomics (fadd/fmin/fmax — e.g. CoreImage/ISP MIWB::makeIlluminantMap op=10)
+    // and 64-bit atomics to hardware 32-bit cmpxchg CAS loops using Mesa's built-in nir_lower_atomics.
+    {
+        auto adreno_hw_atomic_supported = [](const nir_instr *instr, const void *) -> bool {
+            const nir_intrinsic_instr *intr = nir_instr_as_intrinsic(instr);
+            if (intr->def.bit_size != 32u) return false;
+            switch (nir_intrinsic_atomic_op(intr)) {
+                case nir_atomic_op_iadd:
+                case nir_atomic_op_imin:
+                case nir_atomic_op_umin:
+                case nir_atomic_op_imax:
+                case nir_atomic_op_umax:
+                case nir_atomic_op_iand:
+                case nir_atomic_op_ior:
+                case nir_atomic_op_ixor:
+                case nir_atomic_op_xchg:
+                case nir_atomic_op_cmpxchg:
+                    return true;
+                default:
+                    return false;
+            }
+        };
+        if (nir_lower_atomics(nir, adreno_hw_atomic_supported)) {
+            nir_opt_copy_prop(nir);
+            nir_opt_dce(nir);
+        }
+    }
+
+    // Fail fast on any remaining atomic ops unsupported by Adreno hardware (e.g. fcmpxchg).
     {
         bool unsupported_atomic = false;
         nir_atomic_op bad_op = nir_atomic_op_iadd;
@@ -1998,6 +2024,15 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
             res.error_detail = "unsupported Adreno atomic op=" + std::to_string(static_cast<unsigned>(bad_op));
             return res;
         }
+    }
+
+    // Explicit Fail-Fast if surviving 64-bit float ALU remains after optimization (Adreno 830 has no native FP64).
+    nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+    if ((nir->info.bit_sizes_float & 64u) != 0u) {
+        ralloc_free(nir);
+        res.status = NM_AIR_ERR_UNSUPPORTED_OPCODE;
+        res.error_detail = "unsupported FP64 (double) operations on Adreno 830";
+        return res;
     }
 
     // Hard compile-time memory safety guard (#387): bound live NIR blocks * SSA defs before
@@ -2213,7 +2248,8 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
     if (v->writes_psize)           refl.flags |= NM_AIR_REFL_WRITES_PSIZE;
     if (v->pvtmem_per_wave)        refl.flags |= NM_AIR_REFL_PVTMEM_PER_WAVE;
     if (v->frag_face)              refl.flags |= NM_AIR_REFL_FRAG_FACE;
-    if (entry.stage == AirStage::Compute && (v->cs.force_linear_dispatch || res.meta.uses_subgroups)) refl.flags |= NM_AIR_REFL_CS_FORCE_LINEAR;
+    if (res.meta.uses_simdgroup_matrix) refl.flags |= NM_AIR_REFL_USES_SIMDGROUP_MATRIX;
+    if (entry.stage == AirStage::Compute && (v->cs.force_linear_dispatch || res.meta.uses_subgroups || res.meta.uses_simdgroup_matrix)) refl.flags |= NM_AIR_REFL_CS_FORCE_LINEAR;
     if (entry.stage == AirStage::Compute && v->cs.round_robin_mode)      refl.flags |= NM_AIR_REFL_CS_ROUND_ROBIN;
     if (entry.stage == AirStage::Compute && v->has_barrier)              refl.flags |= NM_AIR_REFL_CS_HAS_BARRIER;
 

@@ -26,6 +26,21 @@ struct LinkedFunctionTarget {
     bool is_empty_slot = false;  // True for sparse nil VFT slots
 };
 
+enum class StitchInputKind : uint32_t {
+    None           = 0,
+    Texture        = 1,
+    Sampler        = 2,
+    BufferAddress  = 3,
+    ThreadPosition = 4,
+};
+
+struct StitchInputDef {
+    StitchInputKind kind = StitchInputKind::None;
+    uint32_t binding = 0;
+    uint64_t byte_offset = 0;
+    bool dereference = false;
+};
+
 struct StitchArgDef {
     bool is_input = false;
     uint32_t index = 0;
@@ -34,12 +49,15 @@ struct StitchArgDef {
 struct StitchNodeDef {
     std::string callee_name;
     std::vector<StitchArgDef> args;
+    bool is_early_return = false;
+    std::vector<uint32_t> control_deps;
 };
 
 struct StitchGraphDef {
     std::string symbol_name;
     std::vector<StitchNodeDef> nodes;
-    uint32_t output_node_index = 0;
+    uint32_t output_node_index = 0; // UINT32_MAX for void GraphSPI compute kernels
+    std::vector<StitchInputDef> inputs;
     std::unordered_map<std::string, LinkedFunctionTarget> functions;
 };
 
@@ -55,6 +73,7 @@ struct LoweringOptions {
     bool capture_disasm = false;
     uint32_t raster_sample_count = 1u;
     uint32_t local_size_override[3] = {0, 0, 0};
+    uint32_t global_addr_buffer_mask = 0u;
     std::unordered_map<uint32_t, FuncConstBinding> func_constants;
     std::unordered_map<std::string, LinkedFunctionTarget> linked_functions;
     std::unordered_map<uint32_t, std::vector<LinkedFunctionTarget>> visible_function_tables;
@@ -117,6 +136,7 @@ struct LoweredReflectionMeta {
     bool uses_discard = false;
     bool uses_subgroups = false;
     bool uses_shared_mem = false;
+    bool uses_simdgroup_matrix = false;
     bool has_imageblock_write = false;
 };
 
@@ -165,7 +185,7 @@ inline uint32_t encode_air_fc_type_str(const std::string &raw) {
 // before post-lowering optimization and before ir3_shader_from_nir / ir3_ra / ir3_spill.
 // Compute kernels (e.g. MXI astc_enc_4x4/8x8) heavily spill under ir3_ra and spike multi-GiB
 // spill matrices when blocks * defs exceeds these tight limits.
-inline constexpr uint64_t kIr3PreFinalizeBlockDefLimit = 128000000ull;
+inline constexpr uint64_t kIr3PreFinalizeBlockDefLimit = 384000000ull;
 inline constexpr uint64_t kIr3PostFinalizeBlockDefLimit = 67108864ull;
 // Graphics uber-shaders (e.g. QuartzCore WindowServer fixed_frag_lph_cph with fc_generic=1:
 // pre-finalize 4699*31625 = 148.6M, post-finalize 3085*25976 = 80.1M, peak RSS 462 MiB) have

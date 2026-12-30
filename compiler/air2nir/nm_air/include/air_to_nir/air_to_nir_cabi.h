@@ -86,9 +86,10 @@ enum NmAirReflectionFlags {
     NM_AIR_REFL_WRITES_PSIZE      = 1u << 17, /* Writes VARYING_SLOT_PSIZ */
     NM_AIR_REFL_PVTMEM_PER_WAVE   = 1u << 18, /* SP_*_PVT_MEM_SIZE.PERWAVEMEMLAYOUT */
     NM_AIR_REFL_FRAG_FACE         = 1u << 19, /* GRAS_CL_INTERP_CNTL / RB_PS_INPUT_CNTL.FACENESS */
-    NM_AIR_REFL_CS_FORCE_LINEAR   = 1u << 20, /* SP_CS_WIE_CNTL_1.WORKITEMRASTORDER_LINEAR */
-    NM_AIR_REFL_CS_ROUND_ROBIN    = 1u << 21, /* SP_CS_CNTL_0.COMPUTERRMODEEN */
-    NM_AIR_REFL_CS_HAS_BARRIER    = 1u << 22, /* v->has_barrier: all WG waves must be concurrent */
+    NM_AIR_REFL_CS_FORCE_LINEAR       = 1u << 20, /* SP_CS_WIE_CNTL_1.WORKITEMRASTORDER_LINEAR */
+    NM_AIR_REFL_CS_ROUND_ROBIN        = 1u << 21, /* SP_CS_CNTL_0.COMPUTERRMODEEN */
+    NM_AIR_REFL_CS_HAS_BARRIER        = 1u << 22, /* v->has_barrier: all WG waves must be concurrent */
+    NM_AIR_REFL_USES_SIMDGROUP_MATRIX = 1u << 23, /* Uses simdgroup_matrix_8x8 / async_copy (virtual 32-lane simdgroup) */
 };
 
 typedef enum NmAirBindingKind {
@@ -164,25 +165,46 @@ typedef struct NmAirVisibleFunctionTable {
     uint32_t                   entry_count;
 } NmAirVisibleFunctionTable;
 
-/* Flat POD representation of Apple Metal MTLFunctionStitchingGraph (in-process lowering). */
+/* Flat POD representation of Apple Metal MTLFunctionStitchingGraph / GraphSPI (in-process lowering). */
+typedef enum NmAirStitchInputKind {
+    NM_AIR_STITCH_INPUT_NONE            = 0,
+    NM_AIR_STITCH_INPUT_TEXTURE         = 1,
+    NM_AIR_STITCH_INPUT_SAMPLER         = 2,
+    NM_AIR_STITCH_INPUT_BUFFER_ADDRESS  = 3,
+    NM_AIR_STITCH_INPUT_THREAD_POSITION = 4,
+} NmAirStitchInputKind;
+
+typedef struct NmAirStitchInput {
+    uint32_t kind;        /* NmAirStitchInputKind */
+    uint32_t binding;     /* Metal [[texture(N)]] / [[sampler(N)]] / [[buffer(N)]] bindIndex */
+    uint64_t byte_offset; /* Byte offset for BUFFER_ADDRESS */
+    uint32_t dereference; /* 1 if BUFFER_ADDRESS should be dereferenced when callee takes value */
+    uint32_t reserved;
+} NmAirStitchInput;
+
 typedef struct NmAirStitchArg {
     uint32_t is_input; /* 1 = stitched graph input param `index`; 0 = output of nodes[index] */
     uint32_t index;
 } NmAirStitchArg;
 
 typedef struct NmAirStitchNode {
-    const char           *callee_name;
+    const char           *callee_name;       /* NULL allowed when is_early_return != 0 */
     const NmAirStitchArg *args;
     uint32_t              arg_count;
+    uint32_t              is_early_return;   /* 1 = MTLFunctionStitchingEarlyReturnNode (args[0] = bool cond) */
+    const uint32_t       *control_deps;      /* Optional node indices that must execute before this node */
+    uint32_t              control_dep_count;
 } NmAirStitchNode;
 
 typedef struct NmAirStitchGraph {
     const char                *symbol_name;
     const NmAirStitchNode     *nodes;
     uint32_t                   node_count;
-    uint32_t                   output_node_index;
+    uint32_t                   output_node_index; /* UINT32_MAX for void GraphSPI compute kernels */
     const NmAirLinkedFunction *functions;
     uint32_t                   function_count;
+    const NmAirStitchInput    *inputs;            /* Optional GraphSPI explicit resource/builtin inputs */
+    uint32_t                   input_count;
 } NmAirStitchGraph;
 
 typedef struct NmAirCompileRequest {
