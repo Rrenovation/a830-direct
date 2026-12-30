@@ -60,8 +60,10 @@ void a830_dpu_log_ubwc5_latch(uint32_t iosurface_id,
                               uint32_t dpu_fsr,
                               uint64_t fault_iova);
 void a830_dpu_restore_linear_after_ubwc5(void);
+void a830_dpu_quiesce_ubwc5(void);
 uint32_t a830_ubwc5_scanout_backing_bytes(uint32_t width, uint32_t height, uint32_t format);
 void a830_ubwc5_unbind_surface(uint32_t iosurface_id);
+void a830_ubwc5_note_cpu_fallback(uint64_t duration_ns);
 
 /* Existing K90 GPU / BO / SMMU C exports (bsd/dev/annibale/annibale_gpu_dispatch.c) */
 bool     annibale_gpu_ready(void);
@@ -846,6 +848,30 @@ struct K90DpuMmio {
 static K90DpuMmio                                 gDpuMmio;
 static a830::scanout::ScanoutUbwc5SidecarTable    gUbwc5Sidecar;
 static bool                                       gServiceStarted = false;
+
+// Presenter-thread-owned DPU 12.0 UBWC 5.0 pipe state (serialized by MiniIOMobileFramebuffer fLock).
+// Avoids rewriting non-double-buffered SSPP_UBWC_STATIC_CTRL / SSPP_FETCH_CONFIG or all 70 pipe
+// registers mid-scanout on every 120 Hz flip or UBWC5<->Linear transition.
+struct DpuUbwc5PipeState {
+    bool     staticProgrammed = false;
+    bool     staticIs10Bit    = false;
+    bool     pipeActive       = false;
+    bool     bootMdssSaved    = false;
+    uint32_t bootMdssStatic   = 0u;
+    uint32_t bootMdssCtrl2    = 0u;
+    uint32_t bootMdssPred     = 0u;
+    uint32_t width            = 0u;
+    uint32_t height           = 0u;
+    uint32_t pixelStride      = 0u;
+    uint32_t metaStride       = 0u;
+    uint32_t srcFormat        = 0u;
+    uint32_t op0              = 0u;
+    uint32_t op1              = 0u;
+    uint64_t totalFlips       = 0ULL;
+    uint64_t fastFlips        = 0ULL;
+    uint64_t leaveCount       = 0ULL;
+};
+static DpuUbwc5PipeState                          gDpuUbwc5PipeState;
 
 static void a830_sidecar_set_active_ubwc5(uint32_t sid, bool active) {
     if (sid == 0u || !gUbwc5SidecarLock) return;
@@ -2125,14 +2151,55 @@ extern "C" bool a830_dpu_try_flip_ubwc5(uint32_t iosurface_id,
         return false;
     }
     a830::hw::Sm8750DpuUbwc5Hw<K90DpuMmio> dpuHw(gDpuMmio);
-    const bool ok = dpuHw.programDualPipeFlip(plan, extra_flush);
+    const bool is10Bit = plan.pipe[0].is10BitDx;
+    const bool needStatic = !gDpuUbwc5PipeState.staticProgrammed ||
+                            (gDpuUbwc5PipeState.staticIs10Bit != is10Bit);
+    const bool fastAddrOnly = gDpuUbwc5PipeState.pipeActive && !needStatic &&
+                              gDpuUbwc5PipeState.width       == width &&
+                              gDpuUbwc5PipeState.height      == height &&
+                              gDpuUbwc5PipeState.pixelStride == copy.geom.pixelStride &&
+                              gDpuUbwc5PipeState.metaStride  == copy.geom.metaStride &&
+                              gDpuUbwc5PipeState.srcFormat   == plan.pipe[0].regSrcFormat &&
+                              gDpuUbwc5PipeState.op0         == plan.pipe[0].regOpMode &&
+                              gDpuUbwc5PipeState.op1         == plan.pipe[1].regOpMode;
+    const uint32_t mdssStBefore = needStatic ? gDpuMmio.read32(a830::hw::MmioRegion::Mdss, a830::scanout::kMdssUbwcStatic) : 0u;
+    const uint32_t mdssC2Before = needStatic ? gDpuMmio.read32(a830::hw::MmioRegion::Mdss, a830::scanout::kMdssUbwcCtrl2) : 0u;
+    const uint32_t mdssPrBefore = needStatic ? gDpuMmio.read32(a830::hw::MmioRegion::Mdss, a830::scanout::kMdssUbwcPredictionMode) : 0u;
+    if (needStatic && !gDpuUbwc5PipeState.bootMdssSaved) {
+        gDpuUbwc5PipeState.bootMdssStatic = mdssStBefore;
+        gDpuUbwc5PipeState.bootMdssCtrl2  = mdssC2Before;
+        gDpuUbwc5PipeState.bootMdssPred   = mdssPrBefore;
+        gDpuUbwc5PipeState.bootMdssSaved  = true;
+    }
+    const bool ok = dpuHw.programDualPipeFlip(plan, extra_flush, fastAddrOnly, needStatic);
+    if (ok && needStatic) {
+        const uint32_t mdssStAfter = gDpuMmio.read32(a830::hw::MmioRegion::Mdss, a830::scanout::kMdssUbwcStatic);
+        const uint32_t mdssC2After = gDpuMmio.read32(a830::hw::MmioRegion::Mdss, a830::scanout::kMdssUbwcCtrl2);
+        const uint32_t mdssPrAfter = gDpuMmio.read32(a830::hw::MmioRegion::Mdss, a830::scanout::kMdssUbwcPredictionMode);
+        IOLog("a830: mdss ubwc5 top: static=%#x->%#x ctrl2=%#x->%#x pred=%#x->%#x\n",
+              mdssStBefore, mdssStAfter, mdssC2Before, mdssC2After, mdssPrBefore, mdssPrAfter);
+    }
+    if (ok) {
+        gDpuUbwc5PipeState.staticProgrammed = true;
+        gDpuUbwc5PipeState.staticIs10Bit    = is10Bit;
+        gDpuUbwc5PipeState.pipeActive       = true;
+        gDpuUbwc5PipeState.width            = width;
+        gDpuUbwc5PipeState.height           = height;
+        gDpuUbwc5PipeState.pixelStride      = copy.geom.pixelStride;
+        gDpuUbwc5PipeState.metaStride       = copy.geom.metaStride;
+        gDpuUbwc5PipeState.srcFormat        = plan.pipe[0].regSrcFormat;
+        gDpuUbwc5PipeState.op0              = plan.pipe[0].regOpMode;
+        gDpuUbwc5PipeState.op1              = plan.pipe[1].regOpMode;
+        gDpuUbwc5PipeState.totalFlips++;
+        if (fastAddrOnly) gDpuUbwc5PipeState.fastFlips++;
+    }
     static uint32_t sFlipLogs = 0u;
     if (ok && sFlipLogs < 8u) {
         ++sFlipLogs;
-        IOLog("a830: ubwc5 flip #%u sid=%u iova=%#x splitX=%u "
+        IOLog("a830: ubwc5 flip #%u sid=%u iova=%#x fast=%u static=%u splitX=%u "
               "vig0(src0=%#x src2=%#x xy=%#x sz=%#x fmt=%#x op=%#x ctrl=%#x fetch=%#x str=%u/%u) "
               "vig1(src0=%#x src2=%#x xy=%#x sz=%#x fmt=%#x op=%#x skip=%u)\n",
-              sFlipLogs, iosurface_id, dpu_iova, plan.splitX,
+              sFlipLogs, iosurface_id, dpu_iova, fastAddrOnly ? 1u : 0u, needStatic ? 1u : 0u, plan.splitX,
               plan.pipe[0].regSrc0Addr, plan.pipe[0].regSrc2Addr,
               plan.pipe[0].regSrcXy, plan.pipe[0].regSrcSize,
               plan.pipe[0].regSrcFormat, plan.pipe[0].regOpMode,
@@ -2202,8 +2269,38 @@ extern "C" void a830_ubwc5_note_cpu_fallback(uint64_t duration_ns) {
 }
 
 extern "C" void a830_dpu_restore_linear_after_ubwc5(void) {
+    gDpuUbwc5PipeState.pipeActive = false;
+    gDpuUbwc5PipeState.leaveCount++;
     if (!gDpuMmio.ensureMapped()) {
         return;
+    }
+    const uint32_t bases[2] = {
+        a830::scanout::kMdpOffset + a830::scanout::kVig0Base,
+        a830::scanout::kMdpOffset + a830::scanout::kVig1Base,
+    };
+    for (uint32_t i = 0u; i < 2u; ++i) {
+        gDpuMmio.write32(a830::hw::MmioRegion::Mdss, bases[i] + a830::scanout::sspp::kSrc2Addr, 0u);
+        gDpuMmio.write32(a830::hw::MmioRegion::Mdss, bases[i] + a830::scanout::sspp::kYStride1, 0u);
+    }
+    gDpuMmio.barrier();
+}
+
+extern "C" void a830_dpu_quiesce_ubwc5(void) {
+    gDpuUbwc5PipeState.pipeActive       = false;
+    gDpuUbwc5PipeState.staticProgrammed = false;
+    gDpuUbwc5PipeState.staticIs10Bit    = false;
+    if (!gDpuMmio.ensureMapped()) {
+        return;
+    }
+    // Called ONLY from fbd_quiesce() after linear splash scanout has latched,
+    // restoring static UBWC/fetch & MDSS top registers to bootloader defaults before exit.
+    if (gDpuUbwc5PipeState.bootMdssSaved) {
+        gDpuMmio.write32(a830::hw::MmioRegion::Mdss, a830::scanout::kMdssUbwcStatic,
+                         gDpuUbwc5PipeState.bootMdssStatic);
+        gDpuMmio.write32(a830::hw::MmioRegion::Mdss, a830::scanout::kMdssUbwcCtrl2,
+                         gDpuUbwc5PipeState.bootMdssCtrl2);
+        gDpuMmio.write32(a830::hw::MmioRegion::Mdss, a830::scanout::kMdssUbwcPredictionMode,
+                         gDpuUbwc5PipeState.bootMdssPred);
     }
     const uint32_t bases[2] = {
         a830::scanout::kMdpOffset + a830::scanout::kVig0Base,
@@ -2241,10 +2338,14 @@ extern "C" void a830_dpu_log_ubwc5_latch(uint32_t iosurface_id,
     const uint32_t fch0 = gDpuMmio.read32(a830::hw::MmioRegion::Mdss, b0 + a830::scanout::sspp::kFetchConfig);
     const uint32_t flsh = gDpuMmio.read32(a830::hw::MmioRegion::Mdss, a830::scanout::kMdpOffset + 0x15000u + a830::hw::dpu_reg::kCtlFlush);
     IOLog("a830: ubwc5 latch sid=%u taken=%u intf1=%u->%u(+%u) "
+          "flips=%llu fast=%llu leaves=%llu "
           "vig0_ubwc_err=%#x vig1_ubwc_err=%#x dpu_fsr=%#x fault=%#llx "
           "rb(fmt=%#x op0=%#x op1=%#x ctrl=%#x fetch=%#x ctl_flush=%#x)\n",
           iosurface_id, taken ? 1u : 0u, frames_before, frames_after,
-          frames_after - frames_before, err0, err1, dpu_fsr,
-          static_cast<unsigned long long>(fault_iova),
+          frames_after - frames_before,
+          static_cast<unsigned long long>(gDpuUbwc5PipeState.totalFlips),
+          static_cast<unsigned long long>(gDpuUbwc5PipeState.fastFlips),
+          static_cast<unsigned long long>(gDpuUbwc5PipeState.leaveCount),
+          err0, err1, dpu_fsr, static_cast<unsigned long long>(fault_iova),
           fmt0, op0, op1, ctl0, fch0, flsh);
 }

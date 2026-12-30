@@ -436,13 +436,43 @@ public:
 
     // Program both VIG0 (left) and VIG1 (right) for UBWC 5.0 dual-pipe scanout
     // and latch atomically with a single CTL_FLUSH write.
+    //
+    // Hardware invariant (SM8750 DPU 12.0, Linux dpu_hw_sspp.c):
+    //   - SSPP_UBWC_STATIC_CTRL (+0x44) and SSPP_FETCH_CONFIG (+0x48) are
+    //     non-double-buffered static registers; write them ONCE (writeStaticRegs=true)
+    //     and never toggle or zero them mid-scanout on steady-state flips or
+    //     UBWC5->Linear transitions.
+    //   - On steady-state UBWC5->UBWC5 flips with identical geometry/format
+    //     (fastAddrOnly=true), write ONLY double-buffered SRC0_ADDR + SRC2_ADDR
+    //     on VIG0/VIG1 + barrier + CTL_FLUSH (5 MMIO writes, matching linear
+    //     flip_program()).
     bool programDualPipeFlip(const scanout::DualPipeUbwc5Plan &plan,
-                             uint32_t extraFlush = 0u) {
+                             uint32_t extraFlush = 0u,
+                             bool fastAddrOnly = false,
+                             bool writeStaticRegs = true) {
         if (!plan.valid) return false;
         // Enforce UBWC 5.0 dual-pipe base-address invariant before touching hardware!
         if (plan.pipe[0].regSrc0Addr != plan.pipe[1].regSrc0Addr ||
             plan.pipe[0].regSrc2Addr != plan.pipe[1].regSrc2Addr) {
             return false;
+        }
+        if (fastAddrOnly) {
+            for (uint32_t i = 0; i < 2u; ++i) {
+                const auto &p = plan.pipe[i];
+                const uint32_t base = scanout::kMdpOffset + p.pipeBase;
+                mmio_.write32(MmioRegion::Mdss, base + scanout::sspp::kSrc0Addr, p.regSrc0Addr);
+                mmio_.write32(MmioRegion::Mdss, base + scanout::sspp::kSrc2Addr, p.regSrc2Addr);
+            }
+            mmio_.barrier();
+            mmio_.write32(MmioRegion::Mdss,
+                          scanout::kMdpOffset + ctlOffset_ + dpu_reg::kCtlFlush,
+                          plan.combinedFlush | dpu_reg::kCtlFlushCtlBit | extraFlush);
+            return true;
+        }
+        if (writeStaticRegs) {
+            mmio_.write32(MmioRegion::Mdss, scanout::kMdssUbwcStatic,         scanout::kSm8750MdssUbwcStatic);
+            mmio_.write32(MmioRegion::Mdss, scanout::kMdssUbwcCtrl2,          scanout::kSm8750MdssUbwcCtrl2);
+            mmio_.write32(MmioRegion::Mdss, scanout::kMdssUbwcPredictionMode, scanout::kSm8750MdssUbwcPredMode);
         }
         for (uint32_t i = 0; i < 2u; ++i) {
             const auto &p = plan.pipe[i];
@@ -456,11 +486,14 @@ public:
             mmio_.write32(MmioRegion::Mdss, base + scanout::sspp::kSrc2Addr,        p.regSrc2Addr);
             mmio_.write32(MmioRegion::Mdss, base + scanout::sspp::kYStride0,        p.regYStride0);
             mmio_.write32(MmioRegion::Mdss, base + scanout::sspp::kYStride1,        p.regYStride1);
-            mmio_.write32(MmioRegion::Mdss, base + scanout::sspp::kFetchConfig,     p.regFetchConfig);
-            mmio_.write32(MmioRegion::Mdss, base + scanout::sspp::kUbwcStaticCtrl,  p.regUbwcStaticCtrl);
-            mmio_.write32(MmioRegion::Mdss, base + scanout::sspp::kSrcFormat,       p.regSrcFormat);
-            mmio_.write32(MmioRegion::Mdss, base + scanout::sspp::kOpMode,          p.regOpMode);
-            mmio_.write32(MmioRegion::Mdss, base + scanout::sspp::kUbwcErrorStatus, (1u << 31));
+            if (writeStaticRegs) {
+                mmio_.write32(MmioRegion::Mdss, base + scanout::sspp::kFetchConfig,     p.regFetchConfig);
+                mmio_.write32(MmioRegion::Mdss, base + scanout::sspp::kUbwcStaticCtrl,  p.regUbwcStaticCtrl);
+                mmio_.write32(MmioRegion::Mdss, base + scanout::sspp::kUbwcErrorStatus, (1u << 31));
+            }
+            mmio_.write32(MmioRegion::Mdss, base + scanout::sspp::kSrcFormat,        p.regSrcFormat);
+            mmio_.write32(MmioRegion::Mdss, base + scanout::sspp::kSrcUnpackPattern, scanout::kSsppUnpackWzyxRgba);
+            mmio_.write32(MmioRegion::Mdss, base + scanout::sspp::kOpMode,           p.regOpMode);
             mmio_.write32(MmioRegion::Mdss, base + scanout::sspp::kSwPixExtC0Lr,    p.regSwPixExtLr);
             mmio_.write32(MmioRegion::Mdss, base + scanout::sspp::kSwPixExtC0Tb,    p.regSwPixExtTb);
             mmio_.write32(MmioRegion::Mdss, base + scanout::sspp::kSwPixExtC0Req,   p.regSwPixExtReq);

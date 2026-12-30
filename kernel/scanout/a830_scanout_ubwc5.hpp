@@ -31,6 +31,15 @@ namespace a830::scanout {
 // 1. SM8750 DPU 12.0 & REDMI K90 Display Constants
 // =========================================================================
 inline constexpr uint64_t kMdssPhysBase             = 0x0AE00000ULL;
+inline constexpr uint32_t kMdssUbwcStatic           = 0x0144u; // Linux msm_mdss.c: REG_MDSS_UBWC_STATIC
+inline constexpr uint32_t kMdssUbwcCtrl2            = 0x0150u; // Linux msm_mdss.c: REG_MDSS_UBWC_CTRL_2
+inline constexpr uint32_t kMdssUbwcPredictionMode   = 0x0154u; // Linux msm_mdss.c: REG_MDSS_UBWC_PREDICTION_MODE
+// SM8750 (sm8750_data, UBWC 5.0): swizzle=6, bank_spread=1, hbb=16 (3<<4), mal=32B (0<<8), macrotile=1 (1<<12)
+inline constexpr uint32_t kSm8750MdssUbwcStatic     = 0x0000103Eu;
+inline constexpr uint32_t kSm8750MdssUbwcCtrl2      = 4u; // qcom_ubwc_version_tag(UBWC_5_0)
+inline constexpr uint32_t kSm8750MdssUbwcPredMode   = 1u; // UBWC >= 4.0 prediction_mode=1
+// NativeMetal/Mesa TILE6_3+UBWC uses WZYX ([R,G,B,A]) memory order -> DPU unpack C3=A(3), C2=B(1), C1=G(0), C0=R(2)
+inline constexpr uint32_t kSsppUnpackWzyxRgba       = 0x03010002u;
 inline constexpr uint32_t kMdpOffset                = 0x1000u;
 inline constexpr uint32_t kVig0Base                 = 0x4000u;
 inline constexpr uint32_t kVig1Base                 = 0x6000u;

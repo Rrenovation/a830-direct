@@ -27,8 +27,14 @@ using namespace a830::scanout;
 using namespace a830::pm4;
 
 struct MockSm8750Mmio {
+    struct WriteRec {
+        MmioRegion reg;
+        uint32_t   off;
+        uint32_t   val;
+    };
     std::unordered_map<uint64_t, uint32_t> regs32;
     std::unordered_map<uint64_t, uint64_t> regs64;
+    std::vector<WriteRec>                  writes;
     uint32_t barriers      = 0u;
     uint32_t tlbSyncCount  = 0u;
     uint32_t tlbVaCount    = 0u;
@@ -53,6 +59,7 @@ struct MockSm8750Mmio {
 
     void write32(MmioRegion r, uint32_t off, uint32_t v) {
         regs32[key(r, off)] = v;
+        writes.push_back(WriteRec{r, off, v});
 
         // Hardware side-effect models matching SM8750 silicon:
         if (r == MmioRegion::Smmu) {
@@ -260,12 +267,52 @@ static void test_dpu_ubwc5_dual_pipe_flip() {
            (sspp::kOpModeSplitOrder | sspp::kOpModeBwcEn | sspp::kOpModePeOverride)) ==
           (sspp::kOpModeSplitOrder | sspp::kOpModeBwcEn | sspp::kOpModePeOverride));
     CHECK(mmio.read32(MmioRegion::Mdss, v1 + sspp::kUbwcStaticCtrl) == packSm8750Ubwc5StaticCtrl(false));
+    CHECK(mmio.read32(MmioRegion::Mdss, kMdssUbwcStatic) == kSm8750MdssUbwcStatic);
+    CHECK(mmio.read32(MmioRegion::Mdss, kMdssUbwcCtrl2) == kSm8750MdssUbwcCtrl2);
+    CHECK(mmio.read32(MmioRegion::Mdss, kMdssUbwcPredictionMode) == kSm8750MdssUbwcPredMode);
+    CHECK(mmio.read32(MmioRegion::Mdss, v0 + sspp::kSrcUnpackPattern) == kSsppUnpackWzyxRgba);
+    CHECK(mmio.read32(MmioRegion::Mdss, v1 + sspp::kSrcUnpackPattern) == kSsppUnpackWzyxRgba);
     CHECK(mmio.read32(MmioRegion::Mdss, v1 + sspp::kFetchConfig) == packSm8750FetchConfig(16u));
     CHECK(mmio.read32(MmioRegion::Mdss, v1 + sspp::kSwPixExtC0Lr) == 0u);
     CHECK(mmio.read32(MmioRegion::Mdss, v1 + sspp::kSwPixExtC1C2Req) == plan.pipe[1].regSrcSize);
     CHECK(mmio.read32(MmioRegion::Mdss, v1 + sspp::kSwPixExtC3Req) == plan.pipe[1].regSrcSize);
     CHECK(mmio.read32(MmioRegion::Mdss, kMdpOffset + 0x15000u + dpu_reg::kCtlFlush) ==
           (kVig0FlushBit | kVig1FlushBit | dpu_reg::kCtlFlushCtlBit));
+
+    // Steady-state UBWC5->UBWC5 fastAddrOnly flip must write ONLY SRC0/SRC2 on VIG0/1 + CTL_FLUSH (5 writes),
+    // never touching non-double-buffered MDSS top / SSPP_UBWC_STATIC_CTRL / SSPP_FETCH_CONFIG / QSEED3 mid-scanout!
+    const auto geom2 = validateUbwc5ScanoutReq(req, lay.totalBytes, 0x84000000u);
+    CHECK(geom2.ok());
+    const auto plan2 = planDualPipeUbwc5Scanout(geom2, kK90PanelW0, kK90PanelW1, kK90PanelH,
+                                                0x000236FFu, 0u, 0u);
+    CHECK(plan2.valid);
+    const size_t logBeforeFast = mmio.writes.size();
+    CHECK(dpuHw.programDualPipeFlip(plan2, 0u, /*fastAddrOnly=*/true, /*writeStaticRegs=*/false));
+    CHECK(mmio.writes.size() - logBeforeFast == 5u);
+    CHECK(mmio.read32(MmioRegion::Mdss, v0 + sspp::kSrc0Addr) == 0x84000000u + lay.pixelOffset);
+    CHECK(mmio.read32(MmioRegion::Mdss, v1 + sspp::kSrc0Addr) == 0x84000000u + lay.pixelOffset);
+    CHECK(mmio.read32(MmioRegion::Mdss, v0 + sspp::kSrc2Addr) == 0x84000000u);
+    CHECK(mmio.read32(MmioRegion::Mdss, v1 + sspp::kSrc2Addr) == 0x84000000u);
+    for (size_t wi = logBeforeFast; wi < mmio.writes.size(); ++wi) {
+        const uint32_t off = mmio.writes[wi].off;
+        CHECK(off != kMdssUbwcStatic && off != kMdssUbwcCtrl2 && off != kMdssUbwcPredictionMode);
+        CHECK(off != v0 + sspp::kUbwcStaticCtrl && off != v1 + sspp::kUbwcStaticCtrl);
+        CHECK(off != v0 + sspp::kFetchConfig    && off != v1 + sspp::kFetchConfig);
+        CHECK(off != v0 + sspp::kUbwcErrorStatus && off != v1 + sspp::kUbwcErrorStatus);
+    }
+
+    // Linear->UBWC5 re-entry (fastAddrOnly=false, writeStaticRegs=false) must reprogram double-buffered
+    // pipe/QSEED3 regs WITHOUT touching non-double-buffered MDSS top / SSPP_UBWC_STATIC_CTRL / SSPP_FETCH_CONFIG!
+    const size_t logBeforeReentry = mmio.writes.size();
+    CHECK(dpuHw.programDualPipeFlip(plan, 0u, /*fastAddrOnly=*/false, /*writeStaticRegs=*/false));
+    CHECK(mmio.writes.size() - logBeforeReentry > 5u);
+    for (size_t wi = logBeforeReentry; wi < mmio.writes.size(); ++wi) {
+        const uint32_t off = mmio.writes[wi].off;
+        CHECK(off != kMdssUbwcStatic && off != kMdssUbwcCtrl2 && off != kMdssUbwcPredictionMode);
+        CHECK(off != v0 + sspp::kUbwcStaticCtrl && off != v1 + sspp::kUbwcStaticCtrl);
+        CHECK(off != v0 + sspp::kFetchConfig    && off != v1 + sspp::kFetchConfig);
+        CHECK(off != v0 + sspp::kUbwcErrorStatus && off != v1 + sspp::kUbwcErrorStatus);
+    }
 
     printf("  [PASS] test_dpu_ubwc5_dual_pipe_flip\n");
 }
