@@ -1,72 +1,49 @@
 diff --git a/xnu/files/iokit/Kernel/MiniIOSurface.cpp b/xnu/files/iokit/Kernel/MiniIOSurface.cpp
-index d42e600..e064ad8 100644
+index d42e600..b9d6c21 100644
 --- a/xnu/files/iokit/Kernel/MiniIOSurface.cpp
 +++ b/xnu/files/iokit/Kernel/MiniIOSurface.cpp
-@@ -400,18 +400,41 @@ surfaceCreate(OSDictionary * props, IOReturn * error, MiniIOSurface * parent = N
- 					return NULL;
+@@ -411,7 +411,17 @@ surfaceCreate(OSDictionary * props, IOReturn * error, MiniIOSurface * parent = N
  				}
- 				p->bytesPerRow = (uint32_t) row;
--			}
--			p->size = dictNumber(pd, "IOSurfacePlaneSize", 0);
--			if (p->size == 0) {
--				uint64_t size = (uint64_t) p->bytesPerRow * (((uint64_t) p->height + peh - 1) / peh);
-+			} else if (parent == NULL && wrapped == NULL && (p->bytesPerRow & (MINISURF_ROW_ALIGN - 1)) != 0) {
-+				uint64_t row = alignUp((uint64_t) p->bytesPerRow, MINISURF_ROW_ALIGN);
- 
--				if (size > MINISURF_MAX_ALLOC) {
-+				if (row > MINISURF_MAX_ALLOC) {
- 					s->release();
- 					return NULL;
- 				}
--				p->size = (uint32_t) size;
-+				p->bytesPerRow = (uint32_t) row;
-+			}
-+			p->size = dictNumber(pd, "IOSurfacePlaneSize", 0);
-+			{
-+				uint64_t minSize = (uint64_t) p->bytesPerRow * (((uint64_t) p->height + peh - 1) / peh);
-+
-+				if (p->size == 0 || (parent == NULL && wrapped == NULL && p->size < minSize)) {
-+					if (minSize > MINISURF_MAX_ALLOC) {
-+						s->release();
-+						return NULL;
-+					}
-+					p->size = (uint32_t) minSize;
-+				}
-+			}
-+			{
-+				uint64_t defOff = (parent == NULL && wrapped == NULL) ? alignUp(needed, MINISURF_ROW_ALIGN) : needed;
-+
-+				p->offset = dictNumber(pd, "IOSurfacePlaneOffset", dictNumber(pd, "IOSurfacePlaneBase", (uint32_t) defOff));
-+				if (parent == NULL && wrapped == NULL && (p->offset & (MINISURF_ROW_ALIGN - 1)) != 0) {
-+					uint64_t off64 = alignUp((uint64_t) p->offset, MINISURF_ROW_ALIGN);
-+
-+					if (off64 > MINISURF_MAX_ALLOC) {
-+						s->release();
-+						return NULL;
-+					}
-+					p->offset = (uint32_t) off64;
-+				}
+ 				p->size = (uint32_t) size;
  			}
 -			p->offset = dictNumber(pd, "IOSurfacePlaneOffset", dictNumber(pd, "IOSurfacePlaneBase", (uint32_t) needed));
++			/*
++			 * Never override caller-specified multi-plane stride or plane offset
++			 * (camera/video/YUV/packed layouts may rely on exact requested offsets
++			 * and mutating plane 0 stride without shifting explicit plane 1 offset
++			 * would overlap planes). Only 64B-align the kernel-computed default
++			 * offset when the caller omitted both IOSurfacePlaneOffset and
++			 * IOSurfacePlaneBase.
++			 */
++			uint64_t defOff = (parent == NULL && wrapped == NULL)
++			    ? alignUp(needed, MINISURF_ROW_ALIGN) : needed;
++			p->offset = dictNumber(pd, "IOSurfacePlaneOffset", dictNumber(pd, "IOSurfacePlaneBase", (uint32_t) defOff));
  			p->extendedPixels[0] = dictNumber(pd, "IOSurfacePlaneExtendedPixelsOnLeft", 0);
  			p->extendedPixels[1] = dictNumber(pd, "IOSurfacePlaneExtendedPixelsOnRight", 0);
  			p->extendedPixels[2] = dictNumber(pd, "IOSurfacePlaneExtendedPixelsOnTop", 0);
-@@ -466,6 +489,18 @@ surfaceCreate(OSDictionary * props, IOReturn * error, MiniIOSurface * parent = N
- 		} else {
- 			uint64_t row = alignUp(((uint64_t) width + ew - 1) / ew * bpe, MINISURF_ROW_ALIGN);
- 
-+			if (row > MINISURF_MAX_ALLOC) {
-+				s->release();
-+				return NULL;
-+			}
-+			bpr = (uint32_t) row;
+@@ -472,6 +482,25 @@ surfaceCreate(OSDictionary * props, IOReturn * error, MiniIOSurface * parent = N
+ 			}
+ 			bpr = (uint32_t) row;
+ 		}
++	} else if (parent == NULL && wrapped == NULL && planeCount == 0 &&
++	    offset == 0 && width != 0 && height != 0 &&
++	    (bpr & (MINISURF_ROW_ALIGN - 1)) != 0) {
++		/*
++		 * Single-plane owned surface with non-64B stride (e.g. 16B-aligned
++		 * CoreGraphics/RenderBox UI layers): promote to Adreno 830's 64B
++		 * linear pitch requirement only when the caller did not constrain
++		 * IOSurfaceAllocSize below the 64B-aligned size. Tightly packed
++		 * callers with explicit IOSurfaceAllocSize keep their exact stride
++		 * and fall back safely to Metal's shadow BO.
++		 */
++		uint64_t row = alignUp((uint64_t) bpr, MINISURF_ROW_ALIGN);
++		uint64_t rows = ((uint64_t) height + eh - 1) / eh;
++		if (row <= MINISURF_MAX_ALLOC && rows <= MINISURF_MAX_ALLOC / row) {
++			uint64_t alignedNeeded = row * rows;
++			uint32_t reqAlloc = dictNumber(props, "IOSurfaceAllocSize", 0);
++			if (reqAlloc == 0 || (uint64_t) reqAlloc >= alignedNeeded)
++				bpr = (uint32_t) row;
 +		}
-+	} else if (parent == NULL && wrapped == NULL) {
-+		if (planeCount) {
-+			bpr = s->planes[0].bytesPerRow;
-+		} else if ((bpr & (MINISURF_ROW_ALIGN - 1)) != 0) {
-+			uint64_t row = alignUp((uint64_t) bpr, MINISURF_ROW_ALIGN);
-+
- 			if (row > MINISURF_MAX_ALLOC) {
- 				s->release();
- 				return NULL;
+ 	}
+ 	if (planeCount == 0) {
+ 		needed = (uint64_t) bpr * (((uint64_t) height + eh - 1) / eh);

@@ -432,30 +432,40 @@ struct Ubwc5SidecarEntry {
 class ScanoutUbwc5SidecarTable {
 public:
     static constexpr uint32_t kCapacity = 64u;
+    static constexpr uint32_t kDefaultLockFreeRetries = 64u;
+    static constexpr uint32_t kEntryWords =
+        static_cast<uint32_t>((sizeof(Ubwc5SidecarEntry) + sizeof(uint64_t) - 1u) / sizeof(uint64_t));
 
-    void reset() {
-        beginWrite_();
-        for (uint32_t i = 0; i < kCapacity; ++i) {
-            entries_[i] = Ubwc5SidecarEntry{};
-        }
-        seq_ = 0ULL;
-        endWrite_();
-    }
+    static_assert(__is_trivially_copyable(Ubwc5SidecarEntry),
+                  "Ubwc5SidecarEntry must be trivially copyable for atomic seqlock word transport");
 
-    // Bind (or update) a validated UBWC 5.0 scanout surface and precompute its K90 dual-pipe plan.
-    ValidateError bind(const A830BindScanoutUbwc5Req &req,
-                       uint64_t boBytes,
-                       uint32_t dpuIova,
-                       uint32_t bootSrcFormat,
-                       uint32_t bootOpMode0,
-                       uint32_t bootOpMode1,
-                       bool initiallyActive = true) {
+    struct PreparedBind {
+        ValidateError          error           = ValidateError::InvalidDimensions;
+        uint32_t               iosurfaceId     = 0u;
+        uint64_t               boHandle        = 0ULL;
+        bool                   initiallyActive = true;
+        Ubwc5ValidatedGeometry geom{};
+        DualPipeUbwc5Plan      k90Plan{};
+
+        bool ok() const { return error == ValidateError::Ok; }
+    };
+
+    static PreparedBind prepareBind(const A830BindScanoutUbwc5Req &req,
+                                    uint64_t boBytes,
+                                    uint32_t dpuIova,
+                                    uint32_t bootSrcFormat,
+                                    uint32_t bootOpMode0,
+                                    uint32_t bootOpMode1,
+                                    bool initiallyActive = true) {
+        PreparedBind out{};
         if (req.iosurface_id == 0u) {
-            return ValidateError::InvalidDimensions;
+            out.error = ValidateError::InvalidDimensions;
+            return out;
         }
         const Ubwc5ValidatedGeometry geom = validateUbwc5ScanoutReq(req, boBytes, dpuIova);
         if (!geom.ok()) {
-            return geom.error;
+            out.error = geom.error;
+            return out;
         }
         DualPipeUbwc5Plan plan{};
         if (req.width == kK90LogicalW && req.height == kK90LogicalH) {
@@ -466,37 +476,76 @@ public:
             plan = planDualPipeUbwc5Scanout(geom, req.width / 2u, req.width / 2u, req.height,
                                             bootSrcFormat, bootOpMode0, bootOpMode1);
         }
+        out.error           = ValidateError::Ok;
+        out.iosurfaceId     = req.iosurface_id;
+        out.boHandle        = req.bo_handle;
+        out.initiallyActive = initiallyActive;
+        out.geom            = geom;
+        out.k90Plan         = plan;
+        return out;
+    }
 
-        // Find existing entry, free slot, or LRU victim
-        Ubwc5SidecarEntry *target = nullptr;
-        Ubwc5SidecarEntry *freeSlot = nullptr;
-        Ubwc5SidecarEntry *lru = &entries_[0];
+    void reset() {
+        beginWrite_();
         for (uint32_t i = 0; i < kCapacity; ++i) {
-            if (entries_[i].inUse && entries_[i].iosurfaceId == req.iosurface_id) {
-                target = &entries_[i];
+            entries_[i] = Ubwc5SidecarEntry{};
+            publishSlot_(i);
+        }
+        seq_ = 0ULL;
+        endWrite_();
+    }
+
+    // Commit a pre-validated bind inside the caller's non-preemptible writer spinlock.
+    ValidateError commitPreparedBind(const PreparedBind &prep) {
+        if (!prep.ok()) {
+            return prep.error;
+        }
+        // Find existing entry, free slot, or LRU victim
+        uint32_t targetIdx = kCapacity;
+        uint32_t freeIdx = kCapacity;
+        uint32_t lruIdx = 0u;
+        for (uint32_t i = 0; i < kCapacity; ++i) {
+            if (entries_[i].inUse && entries_[i].iosurfaceId == prep.iosurfaceId) {
+                targetIdx = i;
                 break;
             }
-            if (!entries_[i].inUse && !freeSlot) {
-                freeSlot = &entries_[i];
+            if (!entries_[i].inUse && freeIdx == kCapacity) {
+                freeIdx = i;
             }
-            if (entries_[i].inUse && entries_[i].lastUsedSeq < lru->lastUsedSeq) {
-                lru = &entries_[i];
+            if (entries_[i].inUse && entries_[i].lastUsedSeq < entries_[lruIdx].lastUsedSeq) {
+                lruIdx = i;
             }
         }
-        if (!target) {
-            target = freeSlot ? freeSlot : lru;
+        if (targetIdx == kCapacity) {
+            targetIdx = (freeIdx != kCapacity) ? freeIdx : lruIdx;
         }
 
         beginWrite_();
-        target->inUse       = true;
-        target->activeUbwc5 = initiallyActive;
-        target->iosurfaceId = req.iosurface_id;
-        target->boHandle    = req.bo_handle;
-        target->lastUsedSeq = ++seq_;
-        target->geom        = geom;
-        target->k90Plan     = plan;
+        Ubwc5SidecarEntry &target = entries_[targetIdx];
+        target.inUse       = true;
+        target.activeUbwc5 = prep.initiallyActive;
+        target.iosurfaceId = prep.iosurfaceId;
+        target.boHandle    = prep.boHandle;
+        target.lastUsedSeq = ++seq_;
+        target.geom        = prep.geom;
+        target.k90Plan     = prep.k90Plan;
+        publishSlot_(targetIdx);
         endWrite_();
         return ValidateError::Ok;
+    }
+
+    // Bind (or update) a validated UBWC 5.0 scanout surface and precompute its K90 dual-pipe plan.
+    ValidateError bind(const A830BindScanoutUbwc5Req &req,
+                       uint64_t boBytes,
+                       uint32_t dpuIova,
+                       uint32_t bootSrcFormat,
+                       uint32_t bootOpMode0,
+                       uint32_t bootOpMode1,
+                       bool initiallyActive = true) {
+        const PreparedBind prep = prepareBind(req, boBytes, dpuIova,
+                                              bootSrcFormat, bootOpMode0, bootOpMode1,
+                                              initiallyActive);
+        return commitPreparedBind(prep);
     }
 
     const Ubwc5SidecarEntry *lookup(uint32_t iosurfaceId) {
@@ -524,19 +573,29 @@ public:
     }
 
     // Lock-free seqlock reader for the 120 Hz DPU flip hot path (zero mutexes, zero writes).
-    // Writers must still serialize via their own lock so beginWrite_/endWrite_ are single-writer.
-    bool lookupCopyLockFree(uint32_t iosurfaceId, Ubwc5SidecarEntry *out) const {
+    // - Uses atomic uint64_t word loads (no C++ data-race UB on struct copy).
+    // - Yields and bounds retries so a DPU realtime thread can never livelock.
+    // - Writers must serialize via a non-preemptible spinlock around beginWrite_/endWrite_.
+    bool lookupCopyLockFree(uint32_t iosurfaceId,
+                            Ubwc5SidecarEntry *out,
+                            uint32_t maxRetries = kDefaultLockFreeRetries,
+                            bool *outContended = nullptr) const {
+        if (outContended) *outContended = false;
         if (iosurfaceId == 0u || !out) return false;
-        for (;;) {
+        const uint32_t limit = (maxRetries == 0u) ? 1u : maxRetries;
+        const uint64_t wantKey = makeSlotKey_(iosurfaceId, /*inUse=*/true, /*activeUbwc5=*/true);
+
+        for (uint32_t attempt = 0u; attempt < limit; ++attempt) {
             const uint32_t s1 = __atomic_load_n(&seqlock_, __ATOMIC_ACQUIRE);
             if ((s1 & 1u) != 0u) {
+                cpuYield_();
                 continue;
             }
             bool found = false;
             Ubwc5SidecarEntry tmp{};
             for (uint32_t i = 0; i < kCapacity; ++i) {
-                if (entries_[i].inUse && entries_[i].activeUbwc5 && entries_[i].iosurfaceId == iosurfaceId) {
-                    tmp = entries_[i];
+                if (__atomic_load_n(&slotKey_[i], __ATOMIC_RELAXED) == wantKey) {
+                    atomicReadEntry_(i, &tmp);
                     found = true;
                     break;
                 }
@@ -547,7 +606,10 @@ public:
                 if (found) *out = tmp;
                 return found;
             }
+            cpuYield_();
         }
+        if (outContended) *outContended = true;
+        return false;
     }
 
     // Atomically toggle whether a bound scanout surface's latest GPU-rendered content is UBWC5 or Linear.
@@ -558,6 +620,7 @@ public:
                 beginWrite_();
                 entries_[i].activeUbwc5 = active;
                 entries_[i].lastUsedSeq = ++seq_;
+                publishSlot_(i);
                 endWrite_();
                 return true;
             }
@@ -570,6 +633,7 @@ public:
             if (entries_[i].inUse && entries_[i].iosurfaceId == iosurfaceId) {
                 beginWrite_();
                 entries_[i] = Ubwc5SidecarEntry{};
+                publishSlot_(i);
                 endWrite_();
                 return true;
             }
@@ -583,6 +647,7 @@ public:
         for (uint32_t i = 0; i < kCapacity; ++i) {
             if (entries_[i].inUse && entries_[i].boHandle == boHandle) {
                 entries_[i] = Ubwc5SidecarEntry{};
+                publishSlot_(i);
                 removed++;
             }
         }
@@ -598,11 +663,57 @@ public:
         return n;
     }
 
+    // Host test hook: inspect or simulate an in-progress writer (odd seqlock) for bounded-retry verification.
+    uint32_t debugSeqlockValue() const {
+        return __atomic_load_n(&seqlock_, __ATOMIC_ACQUIRE);
+    }
+    void debugBeginWriteForTest() { beginWrite_(); }
+    void debugEndWriteForTest() { endWrite_(); }
+
 private:
+    static inline uint64_t makeSlotKey_(uint32_t iosurfaceId, bool inUse, bool activeUbwc5) {
+        return (static_cast<uint64_t>(iosurfaceId) << 2) |
+               (activeUbwc5 ? 2ULL : 0ULL) |
+               (inUse ? 1ULL : 0ULL);
+    }
+
+    static inline void cpuYield_() {
+#if defined(__aarch64__) || defined(__arm64__)
+        __asm__ __volatile__("yield" ::: "memory");
+#elif defined(__x86_64__) || defined(__i386__)
+        __asm__ __volatile__("pause" ::: "memory");
+#else
+        __asm__ __volatile__("" ::: "memory");
+#endif
+    }
+
+    void publishSlot_(uint32_t idx) {
+        const Ubwc5SidecarEntry &src = entries_[idx];
+        uint64_t words[kEntryWords]{};
+        __builtin_memcpy(words, &src, sizeof(Ubwc5SidecarEntry));
+        for (uint32_t w = 0u; w < kEntryWords; ++w) {
+            __atomic_store_n(&rawSlots_[idx][w], words[w], __ATOMIC_RELAXED);
+        }
+        __atomic_store_n(&slotKey_[idx],
+                         makeSlotKey_(src.iosurfaceId, src.inUse, src.activeUbwc5),
+                         __ATOMIC_RELAXED);
+    }
+
+    void atomicReadEntry_(uint32_t idx, Ubwc5SidecarEntry *dst) const {
+        uint64_t words[kEntryWords]{};
+        for (uint32_t w = 0u; w < kEntryWords; ++w) {
+            words[w] = __atomic_load_n(&rawSlots_[idx][w], __ATOMIC_RELAXED);
+        }
+        __builtin_memcpy(dst, words, sizeof(Ubwc5SidecarEntry));
+    }
+
     void beginWrite_() {
         const uint32_t s = __atomic_load_n(&seqlock_, __ATOMIC_RELAXED);
         __atomic_store_n(&seqlock_, s + 1u, __ATOMIC_RELAXED);
-        __atomic_thread_fence(__ATOMIC_RELEASE);
+        // Full store-ordering fence so odd seqlock is globally visible BEFORE any
+        // subsequent relaxed atomic payload stores (RELEASE fence alone only orders
+        // prior ops, not subsequent stores).
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
     }
 
     void endWrite_() {
@@ -611,6 +722,8 @@ private:
     }
 
     Ubwc5SidecarEntry entries_[kCapacity]{};
+    uint64_t          slotKey_[kCapacity]{};
+    alignas(8) uint64_t rawSlots_[kCapacity][kEntryWords]{};
     uint64_t          seq_     = 0ULL;
     uint32_t          seqlock_ = 0u;
 };

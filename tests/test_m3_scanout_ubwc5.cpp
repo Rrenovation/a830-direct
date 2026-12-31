@@ -4,8 +4,10 @@
 // UBWC 5.0 scanout validator, Sidecar table, and K90 x=603 dual-pipe seam plan.
 #include "a830_scanout_ubwc5.hpp"
 
+#include <atomic>
 #include <stdio.h>
 #include <stdlib.h>
+#include <thread>
 
 #define CHECK(cond) do { \
     if (!(cond)) { \
@@ -186,7 +188,94 @@ static void test_sidecar_table_and_lru() {
     CHECK(tab.lookupCopy(99u, &snap));
     CHECK(snap.geom.width == kK90LogicalW && snap.geom.height == kK90LogicalH);
 
-    printf("  [PASS] test_sidecar_table_and_lru (+ deferred-active, lookupCopy, UBWC5<->linear toggle)\n");
+    // Verify lock-free atomic word copy matches locked snapshot
+    Ubwc5SidecarEntry lfSnap{};
+    bool contended = true;
+    CHECK(tab.lookupCopyLockFree(99u, &lfSnap, 64u, &contended));
+    CHECK(!contended);
+    CHECK(lfSnap.iosurfaceId == 99u && lfSnap.activeUbwc5 && lfSnap.inUse);
+    CHECK(lfSnap.geom.width == kK90LogicalW && lfSnap.geom.height == kK90LogicalH);
+    CHECK(lfSnap.geom.pixelOffset == lay.pixelOffset && lfSnap.geom.pixelStride == lay.pixelStride);
+    CHECK(lfSnap.k90Plan.valid && lfSnap.k90Plan.splitX == 603u);
+
+    // Verify prepareBind + commitPreparedBind path
+    const auto req101 = makeK90Req(101u, 0x2101ULL, 1u);
+    const auto prep = ScanoutUbwc5SidecarTable::prepareBind(
+        req101, lay.totalBytes, 0x84000000u, 0x000236FFu, 0u, 0u, /*initiallyActive=*/true);
+    CHECK(prep.ok());
+    CHECK(tab.commitPreparedBind(prep) == ValidateError::Ok);
+    CHECK(tab.lookupCopyLockFree(101u, &lfSnap, 64u, &contended));
+    CHECK(!contended && lfSnap.iosurfaceId == 101u && lfSnap.k90Plan.pipe[0].is10BitDx);
+
+    // Verify bounded retry exits cleanly when writer is stuck in odd seqlock (no livelock)
+    tab.debugBeginWriteForTest();
+    CHECK((tab.debugSeqlockValue() & 1u) == 1u);
+    contended = false;
+    CHECK(!tab.lookupCopyLockFree(99u, &lfSnap, /*maxRetries=*/8u, &contended));
+    CHECK(contended);
+    tab.debugEndWriteForTest();
+    CHECK((tab.debugSeqlockValue() & 1u) == 0u);
+    CHECK(tab.lookupCopyLockFree(99u, &lfSnap, /*maxRetries=*/8u, &contended));
+    CHECK(!contended && lfSnap.iosurfaceId == 99u);
+
+    printf("  [PASS] test_sidecar_table_and_lru (+ deferred-active, lock-free seqlock, bounded retry)\n");
+}
+
+static void test_seqlock_concurrent_stress() {
+    const Ubwc5Layout lay = computeA830Ubwc5Layout(kK90LogicalW, kK90LogicalH, Ubwc5Format::Bgra8Unorm);
+    ScanoutUbwc5SidecarTable tab;
+    const auto reqA = makeK90Req(777u, 0x7770ULL, 0u);
+    const auto reqB = makeK90Req(888u, 0x8880ULL, 1u);
+    CHECK(tab.bind(reqA, lay.totalBytes, 0x81000000u, 0x000236FFu, 0u, 0u, true) == ValidateError::Ok);
+    CHECK(tab.bind(reqB, lay.totalBytes, 0x82000000u, 0x000236FFu, 0u, 0u, true) == ValidateError::Ok);
+
+    std::atomic<bool> stop{false};
+    std::atomic<uint64_t> goodReads{0};
+    std::atomic<uint64_t> contendedReads{0};
+
+    auto readerFn = [&]() {
+        Ubwc5SidecarEntry snap{};
+        while (!stop.load(std::memory_order_relaxed)) {
+            for (uint32_t sid : {777u, 888u}) {
+                bool contended = false;
+                if (tab.lookupCopyLockFree(sid, &snap, 64u, &contended)) {
+                    // Validate zero torn reads across all fields
+                    CHECK(snap.inUse && snap.activeUbwc5 && snap.iosurfaceId == sid);
+                    CHECK(snap.geom.width == kK90LogicalW && snap.geom.height == kK90LogicalH);
+                    CHECK(snap.geom.pixelOffset == lay.pixelOffset);
+                    CHECK(snap.geom.pixelStride == lay.pixelStride);
+                    CHECK(snap.k90Plan.valid && snap.k90Plan.splitX == 603u);
+                    const bool expect10 = (sid == 888u);
+                    CHECK(snap.k90Plan.pipe[0].is10BitDx == expect10);
+                    goodReads.fetch_add(1u, std::memory_order_relaxed);
+                } else if (contended) {
+                    contendedReads.fetch_add(1u, std::memory_order_relaxed);
+                }
+            }
+        }
+    };
+
+    std::thread r1(readerFn);
+    std::thread r2(readerFn);
+
+    for (uint32_t iter = 0u; iter < 5000u; ++iter) {
+        const uint32_t sid = (iter & 1u) ? 888u : 777u;
+        const uint32_t fmt = (iter & 1u) ? 1u : 0u;
+        const uint32_t dpuIova = 0x81000000u + ((iter & 0xFu) << 16);
+        const auto req = makeK90Req(sid, 0x7000ULL + sid, fmt);
+        const auto prep = ScanoutUbwc5SidecarTable::prepareBind(
+            req, lay.totalBytes, dpuIova, 0x000236FFu, 0u, 0u, (iter % 3u) != 0u);
+        CHECK(tab.commitPreparedBind(prep) == ValidateError::Ok);
+        tab.setSurfaceUbwc5Active(sid, true);
+    }
+
+    stop.store(true, std::memory_order_relaxed);
+    r1.join();
+    r2.join();
+    CHECK(goodReads.load() > 0u);
+    printf("  [PASS] test_seqlock_concurrent_stress (goodReads=%llu contended=%llu, zero torn reads)\n",
+           static_cast<unsigned long long>(goodReads.load()),
+           static_cast<unsigned long long>(contendedReads.load()));
 }
 
 int main() {
@@ -194,6 +283,7 @@ int main() {
     test_ubwc5_validator_boundaries();
     test_k90_dual_pipe_x603_seam_plan();
     test_sidecar_table_and_lru();
+    test_seqlock_concurrent_stress();
     printf("ALL M3 UBWC 5.0 SCANOUT TESTS PASSED!\n");
     return 0;
 }

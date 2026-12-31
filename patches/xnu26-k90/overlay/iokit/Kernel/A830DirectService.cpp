@@ -288,7 +288,7 @@ struct FeederSlot {
 };
 
 static IOLock                                    *gColdLock = nullptr; // Cold-path BO/attach only
-static IOLock                                    *gUbwc5SidecarLock = nullptr; // Protects gUbwc5Sidecar across DPU presenter, feeder, and bind/unbind threads
+static IOSimpleLock                              *gUbwc5SidecarLock = nullptr; // Non-preemptible writer spinlock for gUbwc5Sidecar seqlock (prevents fb_pri=92 reader livelock)
 static FeederSlot                                 gFeederSlots[kMaxFeederSlots]{};
 static uint32_t                                   gHwSlotRefCount[kMaxHwSlots]{};
 static uint32_t                                   gHwSlotLastHwTs[kMaxHwSlots]{};
@@ -907,9 +907,9 @@ static DpuUbwc5PipeState                          gDpuUbwc5PipeState;
 
 static void a830_sidecar_set_active_ubwc5(uint32_t sid, bool active) {
     if (sid == 0u || !gUbwc5SidecarLock) return;
-    IOLockLock(gUbwc5SidecarLock);
+    const IOInterruptState st = IOSimpleLockLockDisableInterrupt(gUbwc5SidecarLock);
     (void)gUbwc5Sidecar.setSurfaceUbwc5Active(sid, active);
-    IOLockUnlock(gUbwc5SidecarLock);
+    IOSimpleLockUnlockEnableInterrupt(gUbwc5SidecarLock, st);
 }
 
 } // namespace
@@ -2009,9 +2009,9 @@ IOReturn A830DirectUserClient::handleBindScanoutUbwc5(IOExternalMethodArguments 
     }
     const auto *req = static_cast<const A830BindScanoutUbwc5Req *>(args->structureInput);
     if (req->width == 0u && req->height == 0u) {
-        IOLockLock(gUbwc5SidecarLock);
+        const IOInterruptState st = IOSimpleLockLockDisableInterrupt(gUbwc5SidecarLock);
         gUbwc5Sidecar.unbindBySurface(req->iosurface_id);
-        IOLockUnlock(gUbwc5SidecarLock);
+        IOSimpleLockUnlockEnableInterrupt(gUbwc5SidecarLock, st);
         return kIOReturnSuccess;
     }
     if (a830CurrentScanoutFlags(nowNs()) & A830_STAT_UBWC5_FORCE_LINEAR) {
@@ -2037,11 +2037,16 @@ IOReturn A830DirectUserClient::handleBindScanoutUbwc5(IOExternalMethodArguments 
     A830BindScanoutUbwc5Req cleanReq = *req;
     cleanReq.format &= 0xFFFFu;
 
-    IOLockLock(gUbwc5SidecarLock);
-    const auto err = gUbwc5Sidecar.bind(cleanReq, boBytes, a830::scanout::kDpuIovaBase,
-                                        0x000237FFu, 0x80000000u, 0x80000000u,
-                                        !deferActive);
-    IOLockUnlock(gUbwc5SidecarLock);
+    const auto prep = a830::scanout::ScanoutUbwc5SidecarTable::prepareBind(
+        cleanReq, boBytes, a830::scanout::kDpuIovaBase,
+        0x000237FFu, 0x80000000u, 0x80000000u,
+        !deferActive);
+    a830::scanout::ValidateError err = prep.error;
+    if (prep.ok()) {
+        const IOInterruptState st = IOSimpleLockLockDisableInterrupt(gUbwc5SidecarLock);
+        err = gUbwc5Sidecar.commitPreparedBind(prep);
+        IOSimpleLockUnlockEnableInterrupt(gUbwc5SidecarLock, st);
+    }
     IOLog("a830: ubwc5 bind sid=%u %ux%u fmt=%u defer=%u pixOff=%u pixStride=%u metaStride=%u boBytes=%llu -> err=%u\n",
           cleanReq.iosurface_id, cleanReq.width, cleanReq.height, cleanReq.format,
           deferActive ? 1u : 0u,
@@ -2085,7 +2090,7 @@ extern "C" bool A830DirectServiceStart(void) {
         if (!gColdLock) return false;
     }
     if (!gUbwc5SidecarLock) {
-        gUbwc5SidecarLock = IOLockAlloc();
+        gUbwc5SidecarLock = IOSimpleLockAlloc();
         if (!gUbwc5SidecarLock) return false;
     }
 
@@ -2261,9 +2266,9 @@ extern "C" uint32_t a830_ubwc5_scanout_backing_bytes(uint32_t width, uint32_t he
 
 extern "C" void a830_ubwc5_unbind_surface(uint32_t iosurface_id) {
     if (iosurface_id != 0u && gUbwc5SidecarLock) {
-        IOLockLock(gUbwc5SidecarLock);
+        const IOInterruptState st = IOSimpleLockLockDisableInterrupt(gUbwc5SidecarLock);
         gUbwc5Sidecar.unbindBySurface(iosurface_id);
-        IOLockUnlock(gUbwc5SidecarLock);
+        IOSimpleLockUnlockEnableInterrupt(gUbwc5SidecarLock, st);
     }
 }
 

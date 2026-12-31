@@ -77,7 +77,7 @@ clang++ -std=c++20 -Wall -Wextra -Werror -O2 -fsanitize=address,undefined -pthre
 "$OUT/test_m2_ir3_backend"
 
 echo "==> [9/16] C++20 M3 UBWC 5.0 Scanout & K90 x=603 Seam suite (ASan + UBSan)"
-clang++ -std=c++20 -Wall -Wextra -Werror -O2 -fsanitize=address,undefined \
+clang++ -std=c++20 -Wall -Wextra -Werror -O2 -fsanitize=address,undefined -pthread \
   -I"$ROOT/abi" \
   -I"$ROOT/metal/pm4" \
   -I"$ROOT/kernel/scanout" \
