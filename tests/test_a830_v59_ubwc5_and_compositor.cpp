@@ -548,13 +548,14 @@ static void test_47pass_app_library_compositor_sysmem_turbo() {
                 res.word_count, sc.ccuCntlWrites, sc.wfiCount, sc.wmwCount,
                 sc.evCcuCleanColor, sc.evCcuInvColor, sc.evCacheClean, sc.evCacheInv7);
 
-    // Hard Phase 7 + Phase 8 SYSMEM Turbo performance gates:
+    // Hard Phase 7 + Phase 8 + Mesa tu_clear_blit.cc:5400 SYSMEM Turbo gates:
     //   - RB_CCU_CACHE_CNTL programmed ONCE across all 47 passes (was 47+!)
-    //   - WFI <= 18 (segment prologue + pass-1 setup + 13 genuine RTT barriers + segment end; was 90+!)
+    //   - WFI <= 62 (16 base + 42 mandatory Mesa tu_clear_blit.cc:5400 post-clear WFIs; ZERO UCHE clean/inv on clears!)
     //   - EV_CACHE_INVALIDATE7 <= 16 (only genuine RTT barriers + segment open/end; was 45+!)
     //   - EV_CACHE_CLEAN <= 2 (Phase 8: 0 wasted UCHE writebacks on all 13 pure RB->TPL1 barriers; was 15!)
     CHECK(sc.ccuCntlWrites == 1u);
-    CHECK(sc.wfiCount <= 18u);
+    CHECK(sc.wfiCount <= 62u);
+    CHECK(sc.wmwCount <= 16u);
     CHECK(sc.evCacheInv7 <= 16u);
     CHECK(sc.evCacheClean <= 2u);
     nm_pm4_a830_release_borrowed();
@@ -1549,6 +1550,266 @@ static void test_format_table_and_backing_planner() {
     std::printf("  [PASS] test_format_table_and_backing_planner (constexpr A830FormatDesc + YUV64B + Indirect + FIRST_INDX=0 + VFD stepRate/compmask + PrimRestart)\n");
 }
 
+static void test_p1_p2_sysmem_wfi_ubwc_b2t_and_lrz_state_machine() {
+    const auto pipe = makeDummyPipe();
+
+    // 1. P1: SYSMEM UBWC5 A2D Clear MUST emit CCU_CLEAN_COLOR + CCU_INVALIDATE_COLOR + CP_WAIT_FOR_IDLE
+    //    (Mesa tu_clear_blit.cc:5391-5401) even on b6_mode >= 8 so UBWC5 fast-clear flags retire before draws.
+    {
+        NmA830Ubwc4Layout uLay{};
+        CHECK(nm_a830_compute_ubwc4_layout(480u, 512u, NM_FMT_BGRA8_UNORM, 1u, 1u, 1u, &uLay) == NM_EMIT_OK);
+        a830::pm4::A830Pm4BatchBuilder b;
+        b.reset(1ULL, 1201ULL, true);
+        NmRenderPassBeginPayload rp{};
+        rp.color_count            = 1u;
+        rp.render_width           = 480u;
+        rp.render_height          = 512u;
+        rp.sample_count           = 1u;
+        rp.render_mode            = NM_RENDER_MODE_SYSMEM;
+        rp.colors[0].va           = 0x1A0000000ULL;
+        rp.colors[0].size_bytes   = uLay.total_bo_bytes;
+        rp.colors[0].width        = 480u;
+        rp.colors[0].height       = 512u;
+        rp.colors[0].stride_bytes = uLay.pixel_pitch;
+        rp.colors[0].pixel_format = NM_FMT_BGRA8_UNORM;
+        rp.colors[0].layout       = NM_LAYOUT_UBWC_4;
+        rp.colors[0].load_action  = NM_LOAD_ACTION_CLEAR;
+        rp.colors[0].store_action = NM_STORE_ACTION_STORE;
+        rp.colors[0].sample_count = 1u;
+        b.beginRenderPass(rp);
+        b.bindRenderPipeline(pipe);
+        b.drawPrimitives(NM_PRIM_TRIANGLE_LIST, 0u, 3u, 1u, 0u);
+        b.endRenderPass();
+
+        std::vector<uint8_t> bytes;
+        b.build(bytes, false);
+        NmPm4EmitConfig cfg{};
+        cfg.max_dwords_per_ib = 65536u; cfg.max_bo_refs_per_ib = 256u;
+        cfg.max_relocs_per_ib = 256u;   cfg.max_segments = 4u;
+        cfg.chip_id = NM_ADRENO830_CHIP_ID;
+        cfg.flags = NM_PM4_EMIT_FLAG_NO_RELOC_TABLES;
+        NmPm4SegmentedResult res{};
+        CHECK(nm_pm4_a830_emit_batch_inprocess_borrowed(bytes.data(), bytes.size(), 1ULL, &cfg, &res) == NM_EMIT_OK);
+
+        // Locate CP_BLIT (A2D clear) and assert CCU_CLEAN_COLOR -> CCU_INVALIDATE_COLOR -> CP_WAIT_FOR_IDLE follows!
+        bool sawA2dClear = false;
+        bool sawCleanAfterClear = false;
+        bool sawInvAfterClear = false;
+        bool sawWfiAfterClearBeforeDraw = false;
+        uint32_t i = 0u;
+        while (i < res.word_count) {
+            const uint32_t hdr = res.words[i];
+            const uint32_t type = hdr >> 28u;
+            if (type == 4u) {
+                i += 1u + (hdr & 0x7Fu);
+            } else if (type == 7u) {
+                const uint32_t cnt = hdr & 0x3FFFu;
+                const uint32_t op  = (hdr >> 16u) & 0x7Fu;
+                if (op == NMV2_CP_BLIT) {
+                    sawA2dClear = true;
+                } else if (sawA2dClear && op == NMV2_CP_EVENT_WRITE7 && cnt >= 1u && i + 1u < res.word_count) {
+                    const uint32_t ev = res.words[i + 1u] & 0xFFu;
+                    if (ev == NMV2_EV_CCU_CLEAN_COLOR) sawCleanAfterClear = true;
+                    if (ev == NMV2_EV_CCU_INVALIDATE_COLOR && sawCleanAfterClear) sawInvAfterClear = true;
+                } else if (sawInvAfterClear && op == NMV2_CP_WAIT_FOR_IDLE) {
+                    sawWfiAfterClearBeforeDraw = true;
+                    break;
+                } else if (op == NMV2_CP_DRAW_INDX_OFFSET) {
+                    break;
+                }
+                i += 1u + cnt;
+            } else {
+                ++i;
+            }
+        }
+        nm_pm4_a830_release_borrowed();
+        CHECK(sawA2dClear);
+        CHECK(sawCleanAfterClear);
+        CHECK(sawInvAfterClear);
+        CHECK(sawWfiAfterClearBeforeDraw);
+    }
+
+    // 2. P1: Unaligned Buffer->Texture into UBWC5 MUST emit per-row WFI synchronization
+    //    so rows 0..3 inside the same 16x4 macroblock never race in CCU.
+    {
+        NmA830Ubwc4Layout uLay{};
+        CHECK(nm_a830_compute_ubwc4_layout(128u, 128u, NM_FMT_BGRA8_UNORM, 1u, 1u, 1u, &uLay) == NM_EMIT_OK);
+        a830::pm4::A830Pm4BatchBuilder b;
+        b.reset(1ULL, 1202ULL, true);
+        NmBufferTextureCopyPayload cp{};
+        cp.buf_va            = 0x1A1000004ULL; // intentionally unaligned (not 64B)
+        cp.tex_va            = 0x1A2000000ULL;
+        cp.tex_size_bytes    = uLay.total_bo_bytes;
+        cp.buf_bytes_per_row = 36u;            // intentionally unaligned (9 px * 4B)
+        cp.tex_bytes_per_row = uLay.pixel_pitch;
+        cp.tex_width         = 128u;
+        cp.tex_height        = 128u;
+        cp.origin_x          = 0u;
+        cp.origin_y          = 0u;
+        cp.copy_width        = 9u;
+        cp.copy_height       = 4u;
+        cp.pixel_format      = NM_FMT_BGRA8_UNORM;
+        cp.tex_layout        = NM_LAYOUT_UBWC_4;
+        b.blitCopyBufferToTexture(cp);
+
+        std::vector<uint8_t> bytes;
+        b.build(bytes, false);
+        NmPm4EmitConfig cfg{};
+        cfg.max_dwords_per_ib = 65536u; cfg.max_bo_refs_per_ib = 256u;
+        cfg.max_relocs_per_ib = 256u;   cfg.max_segments = 4u;
+        cfg.chip_id = NM_ADRENO830_CHIP_ID;
+        cfg.flags = NM_PM4_EMIT_FLAG_NO_RELOC_TABLES;
+        NmPm4SegmentedResult res{};
+        CHECK(nm_pm4_a830_emit_batch_inprocess_borrowed(bytes.data(), bytes.size(), 1ULL, &cfg, &res) == NM_EMIT_OK);
+        uint32_t blits = 0u, wfis = 0u;
+        uint32_t i = 0u;
+        while (i < res.word_count) {
+            const uint32_t hdr = res.words[i];
+            const uint32_t type = hdr >> 28u;
+            if (type == 4u) {
+                i += 1u + (hdr & 0x7Fu);
+            } else if (type == 7u) {
+                const uint32_t cnt = hdr & 0x3FFFu;
+                const uint32_t op  = (hdr >> 16u) & 0x7Fu;
+                if (op == NMV2_CP_BLIT) ++blits;
+                else if (op == NMV2_CP_WAIT_FOR_IDLE) ++wfis;
+                i += 1u + cnt;
+            } else {
+                ++i;
+            }
+        }
+        nm_pm4_a830_release_borrowed();
+        CHECK(blits == 4u);
+        CHECK(wfis >= 4u);
+    }
+
+    // 3. P2: HW LRZ state machine (a6xx_gras_lrz_cntl DIR bits [7:6], GRAS_LRZ_CNTL2=FC_ENABLE only,
+    //    and temporary disable on COMPARE_EQUAL without invalidating subsequent LESS draws).
+    {
+        nmv2_a830_lrz_layout_t lrzLay{};
+        CHECK(nmv2_a830_compute_lrz_layout(256u, 256u, 1u, &lrzLay));
+        NmA830Tiled63Layout dLay{};
+        CHECK(nm_a830_compute_tiled63_layout(256u, 256u, NM_FMT_DEPTH32_FLOAT, 1u, 1u, &dLay) == NM_EMIT_OK);
+
+        a830::pm4::A830Pm4BatchBuilder b;
+        b.reset(1ULL, 1203ULL, true);
+        NmRenderPassBeginPayload rp{};
+        rp.color_count                = 1u;
+        rp.has_depth_stencil          = 1u;
+        rp.render_width               = 256u;
+        rp.render_height              = 256u;
+        rp.sample_count               = 1u;
+        rp.render_mode                = NM_RENDER_MODE_SYSMEM;
+        rp.colors[0].va               = 0x1A3000000ULL;
+        rp.colors[0].size_bytes       = 256ULL * 256ULL * 4ULL;
+        rp.colors[0].width            = 256u;
+        rp.colors[0].height           = 256u;
+        rp.colors[0].stride_bytes     = 1024u;
+        rp.colors[0].pixel_format     = NM_FMT_BGRA8_UNORM;
+        rp.colors[0].layout           = NM_LAYOUT_LINEAR;
+        rp.colors[0].load_action      = NM_LOAD_ACTION_CLEAR;
+        rp.colors[0].store_action     = NM_STORE_ACTION_STORE;
+        rp.colors[0].sample_count     = 1u;
+        rp.depth_stencil.va           = 0x1A4000000ULL;
+        rp.depth_stencil.size_bytes   = dLay.total_bo_bytes;
+        rp.depth_stencil.width        = 256u;
+        rp.depth_stencil.height       = 256u;
+        rp.depth_stencil.stride_bytes = dLay.pixel_pitch;
+        rp.depth_stencil.pixel_format = NM_FMT_DEPTH32_FLOAT;
+        rp.depth_stencil.layout       = NM_LAYOUT_TILED_6_3;
+        rp.depth_stencil.load_action  = NM_LOAD_ACTION_CLEAR;
+        rp.depth_stencil.store_action = NM_STORE_ACTION_STORE;
+        rp.depth_stencil.sample_count = 1u;
+        rp.depth_stencil.flags        = NM_ATT_FLAG_HAS_LRZ;
+        const float cd = 1.0f;
+        std::memcpy(&rp.depth_stencil.clear_value[0], &cd, sizeof(cd));
+        const uint64_t kLrzVa = 0x1A5000000ULL;
+        rp.depth_stencil.clear_value[2] = static_cast<uint32_t>(kLrzVa & 0xFFFFFFFFULL);
+        rp.depth_stencil.clear_value[3] = static_cast<uint32_t>(kLrzVa >> 32u);
+        b.beginRenderPass(rp);
+        b.bindRenderPipeline(pipe);
+
+        // Draw 1: LESS + write -> LRZ enabled with DIR=LRZ_DIR_LE (1 << 6), CNTL2 = FC_ENABLE (1 << 1) only
+        NmDepthStencilPayload dsLess{};
+        dsLess.depth_test_enable  = 1u;
+        dsLess.depth_write_enable = 1u;
+        dsLess.depth_compare_func = static_cast<uint32_t>(NM_COMPARE_LESS);
+        b.setDepthStencilState(dsLess);
+        b.drawPrimitives(NM_PRIM_TRIANGLE_LIST, 0u, 3u, 1u, 0u);
+
+        // Draw 2: EQUAL -> MUST temporarily disable LRZ (GRAS_LRZ_CNTL == 0) per Mesa tu_lrz.cc:1422
+        NmDepthStencilPayload dsEq{};
+        dsEq.depth_test_enable  = 1u;
+        dsEq.depth_write_enable = 0u;
+        dsEq.depth_compare_func = static_cast<uint32_t>(NM_COMPARE_EQUAL);
+        b.setDepthStencilState(dsEq);
+        b.drawPrimitives(NM_PRIM_TRIANGLE_LIST, 0u, 3u, 1u, 0u);
+
+        // Draw 3: LESS + write again -> LRZ MUST still be valid & re-enabled!
+        b.setDepthStencilState(dsLess);
+        b.drawPrimitives(NM_PRIM_TRIANGLE_LIST, 0u, 3u, 1u, 0u);
+        b.endRenderPass();
+
+        std::vector<uint8_t> bytes;
+        b.build(bytes, false);
+        NmPm4EmitConfig cfg{};
+        cfg.max_dwords_per_ib = 65536u; cfg.max_bo_refs_per_ib = 256u;
+        cfg.max_relocs_per_ib = 256u;   cfg.max_segments = 4u;
+        cfg.chip_id = NM_ADRENO830_CHIP_ID;
+        cfg.flags = NM_PM4_EMIT_FLAG_NO_RELOC_TABLES;
+        NmPm4SegmentedResult res{};
+        CHECK(nm_pm4_a830_emit_batch_inprocess_borrowed(bytes.data(), bytes.size(), 1ULL, &cfg, &res) == NM_EMIT_OK);
+
+        std::vector<uint32_t> drawLrzCntl;
+        std::vector<uint32_t> drawLrzCntl2;
+        uint32_t curCntl = 0u, curCntl2 = 0u;
+        bool sawWrongDirBit = false;
+        uint32_t i = 0u;
+        while (i < res.word_count) {
+            const uint32_t hdr = res.words[i];
+            const uint32_t type = hdr >> 28u;
+            if (type == 4u) {
+                const uint32_t cnt = hdr & 0x7Fu;
+                const uint32_t reg = (hdr >> 8u) & 0x3FFFFu;
+                for (uint32_t k = 0u; k < cnt && (i + 1u + k) < res.word_count; ++k) {
+                    if (reg + k == NMV2_REG_A8XX_GRAS_LRZ_CNTL) curCntl = res.words[i + 1u + k];
+                    if (reg + k == NMV2_REG_A7XX_GRAS_LRZ_CNTL2) {
+                        curCntl2 = res.words[i + 1u + k];
+                        if ((curCntl2 & 1u) != 0u) sawWrongDirBit = true;
+                    }
+                }
+                i += 1u + cnt;
+            } else if (type == 7u) {
+                const uint32_t cnt = hdr & 0x3FFFu;
+                const uint32_t op  = (hdr >> 16u) & 0x7Fu;
+                if (op == NMV2_CP_DRAW_INDX_OFFSET) {
+                    drawLrzCntl.push_back(curCntl);
+                    drawLrzCntl2.push_back(curCntl2);
+                }
+                i += 1u + cnt;
+            } else {
+                ++i;
+            }
+        }
+        nm_pm4_a830_release_borrowed();
+        CHECK(!sawWrongDirBit);
+        CHECK(drawLrzCntl.size() == 3u);
+        // Draw 1 (LESS): ENABLE=1, LRZ_WRITE=1, DIR=1 (LE), CNTL2=FC_ENABLE(2)
+        CHECK((drawLrzCntl[0] & 1u) == 1u);
+        CHECK(((drawLrzCntl[0] >> 6u) & 0x3u) == 1u);
+        CHECK(drawLrzCntl2[0] == (1u << 1u));
+        // Draw 2 (EQUAL): temporarily disabled!
+        CHECK(drawLrzCntl[1] == 0u);
+        CHECK(drawLrzCntl2[1] == 0u);
+        // Draw 3 (LESS): re-enabled cleanly!
+        CHECK((drawLrzCntl[2] & 1u) == 1u);
+        CHECK(((drawLrzCntl[2] >> 6u) & 0x3u) == 1u);
+        CHECK(drawLrzCntl2[2] == (1u << 1u));
+    }
+
+    std::printf("  [PASS] test_p1_p2_sysmem_wfi_ubwc_b2t_and_lrz_state_machine (SYSMEM WFI + UBWC5 b2t row-sync + LRZ DIR/EQUAL)\n");
+}
+
 } // namespace
 
 int main() {
@@ -1562,6 +1823,7 @@ int main() {
     test_phase11_gmem_sds_subpass_slice_fence_and_12mb_tiling();
     test_a2d_hardware_rotation_transposed();
     test_format_table_and_backing_planner();
+    test_p1_p2_sysmem_wfi_ubwc_b2t_and_lrz_state_machine();
     std::printf("ALL PHASE 7/8/9/11 HOST GATES PASSED!\n");
     return 0;
 }

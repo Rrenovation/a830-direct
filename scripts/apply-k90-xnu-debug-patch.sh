@@ -49,6 +49,7 @@ PATCHES=(
   "$PACK/patches/06-a830-metal-plugin-switch.patch"
   "$PACK/patches/07-a830-iosurface-align64.patch"
   "$PACK/patches/08-a830-iosurface-ubwc5-coherency.patch"
+  "$PACK/patches/09-a830-memory-pool-and-slot-fallback.patch"
 )
 
 KERNEL_HEADERS=(

@@ -2194,20 +2194,30 @@ static nmv2_status_t emit_clear_2d_raw_ex(nmv2_pm4_stream_t *stream,
     if (st != NMV2_OK) return st;
 
     if (in_sysmem_rp && b6_mode >= 8u) {
-        /* Mesa 26.3.3 tu_clear_blit.cc:5391-5398 (tu_clear_sysmem_attachment):
-         * A2D clears write through Color CCU; CCU_CLEAN and CCU_INVALIDATE execute
-         * in-order inside RB/CCU without touching UCHE or issuing a whole-GPU WFI. */
+        /* Mesa 26.3.3 tu_clear_blit.cc:5391-5401 (tu_clear_sysmem_attachment):
+         * A2D clears write through Color CCU; flush CCU color/depth AND emit
+         * mandatory CP_WAIT_FOR_IDLE so UBWC5 fast-clear flags and depth/stencil
+         * clear lines are retired before subsequent 3D draws read/write CCU. */
         if (finfo->is_depth || surface->format == NMV2_FMT_STENCIL8) {
             st = emit_event7(stream, NMV2_EV_CCU_CLEAN_COLOR);
             if (st != NMV2_OK) return st;
             st = emit_event7(stream, NMV2_EV_CCU_CLEAN_DEPTH);
             if (st != NMV2_OK) return st;
-            return emit_event7(stream, NMV2_EV_CCU_INVALIDATE_DEPTH);
+            st = emit_event7(stream, NMV2_EV_CCU_INVALIDATE_DEPTH);
+            if (st != NMV2_OK) return st;
+            if (surface->format == NMV2_FMT_STENCIL8) {
+                st = emit_event7(stream, NMV2_EV_CCU_INVALIDATE_COLOR);
+                if (st != NMV2_OK) return st;
+            }
         } else {
             st = emit_event7(stream, NMV2_EV_CCU_CLEAN_COLOR);
             if (st != NMV2_OK) return st;
-            return emit_event7(stream, NMV2_EV_CCU_INVALIDATE_COLOR);
+            st = emit_event7(stream, NMV2_EV_CCU_INVALIDATE_COLOR);
+            if (st != NMV2_OK) return st;
         }
+        st = nmv2_pm4_emit_pkt7(stream, NMV2_CP_WAIT_FOR_IDLE, NULL, 0u);
+        if (st == NMV2_OK) b6_on_wfi(stream);
+        return st;
     }
 
     st = emit_event7(stream, NMV2_EV_CCU_RESOLVE_CLEAN);
@@ -4730,6 +4740,7 @@ static nmv2_status_t emit_rp_begin_internal(nmv2_pm4_stream_t *stream,
         stream->lrz_dir            = 0u;
         stream->lrz_write_disabled = 0u;
         stream->lrz_depth_fmt      = 0u;
+        stream->lrz_clear_dir      = 0u;
         static int s_lrz_dis_cached = -1;
         int lrz_dis_val = __atomic_load_n(&s_lrz_dis_cached, __ATOMIC_RELAXED);
         if (lrz_dis_val < 0) {
@@ -4765,15 +4776,20 @@ static nmv2_status_t emit_rp_begin_internal(nmv2_pm4_stream_t *stream,
             if (st != NMV2_OK) return st;
             st = nmv2_pm4_emit_reg(stream, NMV2_REG_A8XX_GRAS_LRZ_CB_CNTL, lrz_cb_cntl);
             if (st != NMV2_OK) return st;
-            st = nmv2_pm4_emit_reg(stream, NMV2_REG_A8XX_GRAS_LRZ_BUFFER_SLICE_PITCH, lrz_lay.lrz_slice_pitch);
+            /* a6xx.xml: GRAS_LRZ_BUFFER_SLICE_PITCH is bits [31:8] with shr=8 ((val >> 8) << 8). */
+            st = nmv2_pm4_emit_reg(stream, NMV2_REG_A8XX_GRAS_LRZ_BUFFER_SLICE_PITCH,
+                                   lrz_lay.lrz_slice_pitch & ~0xFFu);
             if (st != NMV2_OK) return st;
             st = nmv2_pm4_emit_reg(stream, NMV2_REG_A6XX_GRAS_LRZ_VIEW_INFO, 0u);
             if (st != NMV2_OK) return st;
             st = nmv2_pm4_emit_reg(stream, NMV2_REG_A8XX_GRAS_LRZ_DEPTH_CLEAR, f32_bits((float)desc->clear_depth));
             if (st != NMV2_OK) return st;
+            /* Mesa tu_lrz.cc:583: without an on-GPU direction tracking buffer, set FC_ENABLE
+             * (bit 1) ONLY and keep DISABLE_ON_WRONG_DIR (bit 0) = 0; software state machine
+             * tracks per-pass direction strictly. */
             st = nmv2_pm4_emit_reg(stream, NMV2_REG_A8XX_GRAS_LRZ_CNTL, 1u);
             if (st != NMV2_OK) return st;
-            st = nmv2_pm4_emit_reg(stream, NMV2_REG_A7XX_GRAS_LRZ_CNTL2, (1u << 1) | (1u << 0));
+            st = nmv2_pm4_emit_reg(stream, NMV2_REG_A7XX_GRAS_LRZ_CNTL2, (1u << 1));
             if (st != NMV2_OK) return st;
             st = emit_event7(stream, NMV2_EV_LRZ_CLEAR);
             if (st != NMV2_OK) return st;
@@ -4781,6 +4797,7 @@ static nmv2_status_t emit_rp_begin_internal(nmv2_pm4_stream_t *stream,
             if (st != NMV2_OK) return st;
             stream->lrz_valid     = 1u;
             stream->lrz_depth_fmt = (uint8_t)hw_dfmt;
+            stream->lrz_clear_dir = (desc->clear_depth == 0.0) ? 2u : 1u;
         } else {
             st = nmv2_pm4_emit_reg(stream, NMV2_REG_A8XX_GRAS_LRZ_CNTL, 0u);
             if (st != NMV2_OK) return st;
@@ -4791,6 +4808,15 @@ static nmv2_status_t emit_rp_begin_internal(nmv2_pm4_stream_t *stream,
             st = nmv2_pm4_emit_reg(stream, NMV2_REG_A6XX_RB_LRZ_CNTL, 0u);
             if (st != NMV2_OK) return st;
         }
+    } else {
+        /* Subsequent GMEM tiles (TILE_FAST / tile > 0): never leak the prior tile's tail
+         * GRAS_LRZ_CNTL into the next tile's clear/load/resolve window. */
+        st = nmv2_pm4_emit_reg(stream, NMV2_REG_A8XX_GRAS_LRZ_CNTL, 0u);
+        if (st != NMV2_OK) return st;
+        st = nmv2_pm4_emit_reg(stream, NMV2_REG_A7XX_GRAS_LRZ_CNTL2, 0u);
+        if (st != NMV2_OK) return st;
+        st = nmv2_pm4_emit_reg(stream, NMV2_REG_A6XX_RB_LRZ_CNTL, 0u);
+        if (st != NMV2_OK) return st;
     }
 
     /* Stage C-C3 2b (AGX-RULING-StageC-C3-2b Q4): fb-fetch bindless set-4 base +
@@ -6375,31 +6401,35 @@ nmv2_status_t nmv2_pm4_emit_draw_with_cabi_state(nmv2_pm4_stream_t *stream, cons
                 want_dir = 2u; /* GREATER */
                 break;
             case NMV2_COMPARE_EQUAL:
-                if (stream->lrz_dir != 0u) {
-                    want_dir = stream->lrz_dir;
-                } else {
-                    draw_use_lrz = false;
-                }
+            case NMV2_COMPARE_NEVER:
+                /* Mesa tu_lrz.cc:1422-1428: always temporarily disable LRZ on EQUAL/NEVER
+                 * so coplanar multi-pass geometry (e.g. VectorKit water/mask passes) is never
+                 * conservatively rejected by coarse LRZ tiles. */
+                draw_use_lrz = false;
                 break;
             default:
-                /* ALWAYS / NOT_EQUAL / NEVER: if writing depth, invalidate LRZ for rest of RP */
+                /* ALWAYS / NOT_EQUAL: if writing depth, invalidate LRZ for rest of RP */
                 if (z_write) {
                     stream->lrz_valid = 0u;
                 }
                 draw_use_lrz = false;
                 break;
             }
-            if (draw_use_lrz && stream->lrz_dir != 0u && want_dir != stream->lrz_dir) {
-                /* Depth direction flipped mid-pass -> invalidate LRZ safely for rest of RP */
-                stream->lrz_valid = 0u;
-                draw_use_lrz = false;
+            if (draw_use_lrz) {
+                const uint8_t active_dir = (stream->lrz_dir != 0u) ? stream->lrz_dir : stream->lrz_clear_dir;
+                if (active_dir != 0u && want_dir != active_dir) {
+                    /* Depth direction opposes cleared depth or prior pass direction. */
+                    if (z_write) {
+                        stream->lrz_valid = 0u;
+                    }
+                    draw_use_lrz = false;
+                }
             }
             if (draw_use_lrz) {
                 if (z_write && any_blend) {
                     stream->lrz_write_disabled = 1u;
                 }
-                lrz_w = z_write && (stream->lrz_write_disabled == 0u) &&
-                        (ds->depth_compare_func != NMV2_COMPARE_EQUAL);
+                lrz_w = z_write && (stream->lrz_write_disabled == 0u);
                 if (stream->lrz_dir == 0u && lrz_w) {
                     stream->lrz_dir = want_dir;
                 }
@@ -6408,15 +6438,21 @@ nmv2_status_t nmv2_pm4_emit_draw_with_cabi_state(nmv2_pm4_stream_t *stream, cons
             stream->lrz_write_disabled = 1u;
         }
         if (draw_use_lrz && stream->lrz_valid != 0u) {
+            /* a6xx.xml a6xx_gras_lrz_cntl:
+             * bit 0: ENABLE, bit 1: LRZ_WRITE, bit 2: GREATER, bit 4: Z_WRITE_ENABLE,
+             * bits 6..7: DIR (LRZ_DIR_LE=1, LRZ_DIR_GE=2), bits 11..13: Z_FUNC.
+             * GRAS_LRZ_CNTL2: FC_ENABLE (bit 1) only; DISABLE_ON_WRONG_DIR (bit 0) = 0
+             * because direction tracking is handled in software without a GPU dir buffer. */
             const uint32_t lrz_cntl =
                 1u /* ENABLE */ |
                 (lrz_w ? (1u << 1) : 0u) |
                 ((want_dir == 2u) ? (1u << 2) : 0u) |
                 (z_write ? (1u << 4) : 0u) |
+                (((uint32_t)want_dir & 0x3u) << 6) |
                 (((uint32_t)hw_zfunc & 0x7u) << 11);
             st = nmv2_pm4_emit_reg(stream, NMV2_REG_A8XX_GRAS_LRZ_CNTL, lrz_cntl);
             if (st != NMV2_OK) return st;
-            st = nmv2_pm4_emit_reg(stream, NMV2_REG_A7XX_GRAS_LRZ_CNTL2, (1u << 1) | (1u << 0));
+            st = nmv2_pm4_emit_reg(stream, NMV2_REG_A7XX_GRAS_LRZ_CNTL2, (1u << 1));
             if (st != NMV2_OK) return st;
             st = nmv2_pm4_emit_reg(stream, NMV2_REG_A8XX_GRAS_LRZ_DEPTH_BUFFER_INFO, (uint32_t)stream->lrz_depth_fmt);
             if (st != NMV2_OK) return st;
@@ -6434,6 +6470,8 @@ nmv2_status_t nmv2_pm4_emit_draw_with_cabi_state(nmv2_pm4_stream_t *stream, cons
         }
     } else {
         st = nmv2_pm4_emit_reg(stream, NMV2_REG_A8XX_GRAS_LRZ_CNTL, 0u);
+        if (st != NMV2_OK) return st;
+        st = nmv2_pm4_emit_reg(stream, NMV2_REG_A7XX_GRAS_LRZ_CNTL2, 0u);
         if (st != NMV2_OK) return st;
         st = nmv2_pm4_emit_reg(stream, NMV2_REG_A8XX_GRAS_LRZ_DEPTH_BUFFER_INFO, 0u);
         if (st != NMV2_OK) return st;

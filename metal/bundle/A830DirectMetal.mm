@@ -534,6 +534,7 @@ typedef NS_ENUM(uint8_t, A830TextureAdapterKind) {
     uint32_t                      _layoutGen; // Incremented on any dynamic layout change (e.g. UBWC5 <-> Linear)
     uint32_t                      _observedLayoutEpoch; // Last observed A830StatPage::layout_epoch
     BOOL                          _ubwcNeedsClear;
+    BOOL                          _ubwc5Forbidden;
     BOOL                          _kernelUbwc5Bound;
     BOOL                          _iosurfaceUbwc5Eligible;
     A830TextureAdapterKind        _adapterKind;
@@ -618,6 +619,8 @@ typedef NS_ENUM(uint8_t, A830TextureAdapterKind) {
                                        height:(uint32_t)h
                                         pitch:(uint32_t)pitch
                                         nmFmt:(uint16_t)nmFmt;
+- (void)degradeUbwc5ToLinearOnCommandBuffer:(A830DirectMetalCommandBuffer *)cb
+                             preservePixels:(BOOL)preservePixels;
 @end
 
 // =========================================================================
@@ -1026,6 +1029,7 @@ struct A830PendingEventSignal {
     uint64_t                       _submittedFence;
     uint64_t                       _commitNs;
     uint64_t                       _completeNs;
+    BOOL                           _hasGpuBufferWrites;
     uint32_t                       _writeIOSurfaces[A830_SLOT_MAX_WRITE_SURFS];
     uint8_t                        _writeIOSurfaceCount;
     uint32_t                       _readIOSurfaces[A830_SLOT_MAX_WAIT_SURFS];
@@ -2368,10 +2372,45 @@ static void a830PopulateUbwc5Backing(A830TextureBacking *bk, const NmA830Ubwc4La
     return YES;
 }
 
+- (void)degradeUbwc5ToLinearOnCommandBuffer:(A830DirectMetalCommandBuffer *)cb
+                             preservePixels:(BOOL)preservePixels {
+    _ubwc5Forbidden = YES;
+    if (![self isUbwc5]) return;
+    const BOOL wasKernelBound = _kernelUbwc5Bound;
+    const uint16_t scanNmFmt = (_nmPixelFormat != NM_FMT_NONE) ? _nmPixelFormat : NM_FMT_BGRA8_UNORM;
+    const uint32_t uPitch = _nmUbwcLayout.pixel_pitch;
+    const uint32_t lPitch = static_cast<uint32_t>(_linearBytesPerRow);
+    if (preservePixels && !_ubwcNeedsClear && cb && uPitch > 0u && lPitch > 0u) {
+        (void)[self repackScanoutLayoutFrom:NM_LAYOUT_UBWC_4 srcPitch:uPitch
+                                         to:NM_LAYOUT_LINEAR dstPitch:lPitch
+                                      nmFmt:scanNmFmt onCommandBuffer:cb];
+    }
+    _storageLayout    = A830StorageLayoutLinear;
+    _bytesPerRow      = _linearBytesPerRow;
+    _ubwcNeedsClear   = NO;
+    _kernelUbwc5Bound = NO;
+    _layoutGen++;
+    if (_iosurface) {
+        const uint32_t sid = IOSurfaceGetID(_iosurface);
+        const BOOL notifyKernel = wasKernelBound ||
+            (_device && [_device a830IsIOSurfaceUbwc5Bound:sid]);
+        if (_device) {
+            [_device a830SetIOSurfaceUbwc5State:sid bound:NO active:NO initialized:NO];
+        }
+        if (notifyKernel) {
+            if (cb) {
+                [cb noteWriteIOSurface:_iosurface isScanoutUbwc5:YES isUbwc5Now:NO];
+            } else {
+                [self unbindDpuScanout];
+            }
+        }
+    }
+}
+
 - (void)syncDpuScanoutWithStat:(const A830StatPage *)stat
                     loadAction:(MTLLoadAction)loadAction
                         cmdBuf:(A830DirectMetalCommandBuffer *)cb {
-    if (!_kernelUbwc5Bound || !stat || !_iosurface || !_ubwcLayout.valid) return;
+    if (!_kernelUbwc5Bound || _ubwc5Forbidden || !stat || !_iosurface || !_ubwcLayout.valid) return;
     const BOOL wantLinear = (__atomic_load_n(&stat->scanout_flags, __ATOMIC_ACQUIRE) &
                              A830_STAT_UBWC5_FORCE_LINEAR) != 0u;
     const BOOL isUbwcNow = [self isUbwc5];
@@ -3067,6 +3106,28 @@ static void a830PopulateUbwc5Backing(A830TextureBacking *bk, const NmA830Ubwc4La
                             swizzle.blue != MTLTextureSwizzleBlue ||
                             swizzle.alpha != MTLTextureSwizzleAlpha) ? YES : NO;
     _viewByteOffset      = [_backing offsetForLevel:_parentRelativeLevel slice:_parentRelativeSlice outPitch:nullptr];
+    // UBWC5 TextureView capability gate: same-geometry UBWC5-compatible format reinterpretation
+    // (e.g. BGRA8Unorm <-> BGRA8Unorm_sRGB) stays compressed natively. Any view that changes
+    // dimensions, mip/slice, texture type, or reinterprets into a non-UBWC5 format forbids UBWC5
+    // on the shared backing so TPL1/RB never compute mismatched flag/pixel offsets.
+    if ([_backing isUbwc5]) {
+        const auto viewFmtDesc   = a830::pm4::lookupA830Format(static_cast<uint32_t>(fmt));
+        const auto parentFmtDesc = a830::pm4::lookupA830Format(static_cast<uint32_t>(parent->_pixelFormat));
+        const BOOL viewUbwc5Compatible =
+            (type == MTLTextureType2D) &&
+            (_parentRelativeLevel == 0) && (_parentRelativeSlice == 0) &&
+            (_mipmapLevelCount == 1) && (_arrayLength == 1) &&
+            (_width == _backing->_width) && (_height == _backing->_height) &&
+            ((viewFmtDesc.caps & a830::pm4::A830_FMT_CAP_UBWC5) != 0u) &&
+            (viewFmtDesc.bpp == parentFmtDesc.bpp);
+        if (!viewUbwc5Compatible) {
+            if (_backing->_ubwcNeedsClear) {
+                [_backing degradeUbwc5ToLinearOnCommandBuffer:nil preservePixels:NO];
+            } else {
+                _backing->_ubwc5Forbidden = YES;
+            }
+        }
+    }
     [self a830BakeTextureDescriptor];
     return self;
 }
@@ -3111,6 +3172,9 @@ static void a830PopulateUbwc5Backing(A830TextureBacking *bk, const NmA830Ubwc4La
 }
 
 - (void)a830PrepareGpuReadOnCommandBuffer:(A830DirectMetalCommandBuffer *)cb {
+    if (_backing->_ubwc5Forbidden && [_backing isUbwc5]) {
+        [_backing degradeUbwc5ToLinearOnCommandBuffer:cb preservePixels:YES];
+    }
     if (_backing->_iosurface && cb && cb->_queue && cb->_queue->_stat) {
         [_backing syncCrossProcessLayoutWithStat:cb->_queue->_stat
                                         forWrite:NO
@@ -3124,6 +3188,10 @@ static void a830PopulateUbwc5Backing(A830TextureBacking *bk, const NmA830Ubwc4La
 
 - (void)a830PrepareRenderLoadOnCommandBuffer:(A830DirectMetalCommandBuffer *)cb
                                   loadAction:(MTLLoadAction)loadAction {
+    if (_backing->_ubwc5Forbidden && [_backing isUbwc5]) {
+        [_backing degradeUbwc5ToLinearOnCommandBuffer:cb
+                                       preservePixels:(loadAction == MTLLoadActionLoad)];
+    }
     if (_backing->_iosurface && cb && cb->_queue && cb->_queue->_stat) {
         [_backing syncCrossProcessLayoutWithStat:cb->_queue->_stat
                                         forWrite:YES
@@ -5090,6 +5158,11 @@ static thread_local const void *sA830DeliveringCb = nullptr;
     A830DirectMetalTexture *t = reinterpret_cast<A830DirectMetalTexture *>(texture);
     _csTextures[index] = t;
     if (t) {
+        if ((t->_usage & MTLTextureUsageShaderWrite) != 0 && [t->_backing isUbwc5]) {
+            // SP compute image stores (stib) cannot maintain UBWC5 flag metadata;
+            // degrade the backing to Linear via hardware A2D before binding.
+            [t->_backing degradeUbwc5ToLinearOnCommandBuffer:_cmdBuf preservePixels:YES];
+        }
         [t a830PrepareGpuReadOnCommandBuffer:_cmdBuf];
         if ((t->_usage & MTLTextureUsageShaderWrite) != 0) {
             [t a830NoteGpuWriteOnCommandBuffer:_cmdBuf];
@@ -5137,6 +5210,7 @@ static thread_local const void *sA830DeliveringCb = nullptr;
                       lastX:(uint32_t)llx Y:(uint32_t)lly Z:(uint32_t)llz
                indirectIova:(uint64_t)indirectIova {
     if (_ended || !_pipeline || !_ibSlice.valid()) return;
+    _cmdBuf->_hasGpuBufferWrites = YES;
 
     if (!_ctxInited) {
         a830::gen8::emitA830ComputeContextInit(_writer);
@@ -5436,6 +5510,7 @@ static thread_local const void *sA830DeliveringCb = nullptr;
     const uint64_t va = [b a830Iova] + range.location;
     if ((va & 3ULL) == 0ULL && (range.length & 3u) == 0u) {
         _cmdBuf->_batch.blitFillBuffer(va, range.length, value);
+        _cmdBuf->_hasGpuBufferWrites = YES;
     } else if ([b contents] && range.location + range.length <= [b length]) {
         std::memset(reinterpret_cast<uint8_t *>([b contents]) + range.location, value, range.length);
         __atomic_thread_fence(__ATOMIC_SEQ_CST);
@@ -5454,6 +5529,7 @@ static thread_local const void *sA830DeliveringCb = nullptr;
     const uint64_t dva = [db a830Iova] + dstOff;
     if ((sva & 3ULL) == 0ULL && (dva & 3ULL) == 0ULL && (size & 3u) == 0u) {
         _cmdBuf->_batch.blitCopyBuffer(sva, dva, size);
+        _cmdBuf->_hasGpuBufferWrites = YES;
     } else if ([sb contents] && [db contents] && srcOff + size <= [sb length] && dstOff + size <= [db length]) {
         std::memcpy(reinterpret_cast<uint8_t *>([db contents]) + dstOff,
                     reinterpret_cast<const uint8_t *>([sb contents]) + srcOff, size);
@@ -5492,11 +5568,51 @@ static thread_local const void *sA830DeliveringCb = nullptr;
                                             va:(dtBaseIova + texOff) width:lvlW height:lvlH
                                          pitch:texPitch nmFmt:dt->_nmPixelFormat];
 
+    uint64_t srcVa  = [sb a830Iova] + srcOff;
+    uint32_t effBpr = static_cast<uint32_t>(srcBpr);
+    const uint64_t texVa = dtBaseIova + texOff;
+    const BOOL srcUnalignedForA2d = ((srcVa & 63ULL) != 0ULL) || ((effBpr & 63u) != 0u);
+    const BOOL texAlignedForA2d   = ((texVa & 63ULL) == 0ULL) && ((texPitch & 63u) == 0u);
+    if (srcUnalignedForA2d && texAlignedForA2d && size.height > 1 &&
+        !_cmdBuf->_hasGpuBufferWrites && sb->_bo.cpuPtr != nullptr && sb->_device != nil) {
+        // Pack unaligned CPU-shared buffer uploads into a 64B-aligned pooled staging buffer
+        // so the GPU executes ONE ~50-dw A2D blit instead of hundreds/thousands of 1px row blits
+        // (eliminates both UBWC5 16x4 macroblock row-RMW races and monster multi-10k-dw IB1s).
+        uint32_t bw = 1u, bh = 1u, bbytes = pixelFormatBytesPerPixel(dt->_pixelFormat);
+        a830FormatBlock(dt->_pixelFormat, &bw, &bh, &bbytes);
+        const uint64_t blkW     = (bw > 1u) ? ((size.width + bw - 1u) / bw) : size.width;
+        const uint64_t blkH     = (bh > 1u) ? ((size.height + bh - 1u) / bh) : size.height;
+        const uint64_t rowBytes = blkW * bbytes;
+        const uint32_t stgBpr   = static_cast<uint32_t>((rowBytes + 63ULL) & ~63ULL);
+        const uint64_t stgBytes = static_cast<uint64_t>(stgBpr) * blkH;
+        const uint64_t needSrc  = (blkH > 0ULL)
+            ? (srcOff + (blkH - 1ULL) * static_cast<uint64_t>(effBpr) + rowBytes)
+            : srcOff;
+        if (rowBytes > 0ULL && rowBytes <= effBpr && stgBytes > 0ULL &&
+            stgBytes <= (64ULL * 1024ULL * 1024ULL) && needSrc <= sb->_length) {
+            A830DirectMetalBuffer *stg = [[A830DirectMetalBuffer alloc]
+                initWithDevice:sb->_device conn:sb->_conn ctxHandle:sb->_ctxHandle
+                        length:static_cast<NSUInteger>(stgBytes)
+                       options:MTLResourceStorageModeShared zeroInit:NO];
+            if (stg && stg->_bo.iova != 0ULL && stg->_bo.cpuPtr != nullptr) {
+                const uint8_t *sp = reinterpret_cast<const uint8_t *>(sb->_bo.cpuPtr) + srcOff;
+                uint8_t *dp = reinterpret_cast<uint8_t *>(stg->_bo.cpuPtr);
+                for (uint64_t r = 0ULL; r < blkH; ++r) {
+                    std::memcpy(dp + r * stgBpr, sp + r * effBpr, static_cast<size_t>(rowBytes));
+                }
+                __atomic_thread_fence(__ATOMIC_RELEASE);
+                [_cmdBuf retainResourceIfNeeded:stg];
+                srcVa  = stg->_bo.iova;
+                effBpr = stgBpr;
+            }
+        }
+    }
+
     NmBufferTextureCopyPayload cp{};
-    cp.buf_va            = [sb a830Iova] + srcOff;
-    cp.tex_va            = dtBaseIova + texOff;
+    cp.buf_va            = srcVa;
+    cp.tex_va            = texVa;
     cp.tex_size_bytes    = (dtBaseSize > texOff) ? (dtBaseSize - texOff) : 0ULL;
-    cp.buf_bytes_per_row = static_cast<uint32_t>(srcBpr);
+    cp.buf_bytes_per_row = effBpr;
     cp.tex_bytes_per_row = texPitch;
     cp.tex_width         = lvlW;
     cp.tex_height        = lvlH;
@@ -5575,6 +5691,7 @@ static thread_local const void *sA830DeliveringCb = nullptr;
     cp.pixel_format      = st->_nmPixelFormat;
     cp.tex_layout        = [st a830EffectiveLayout];
     _cmdBuf->_batch.blitCopyTextureToBuffer(cp);
+    _cmdBuf->_hasGpuBufferWrites = YES;
 }
 
 - (void)copyFromTexture:(id<MTLTexture>)src sourceSlice:(NSUInteger)srcSlice
@@ -5921,10 +6038,24 @@ static thread_local const void *sA830DeliveringCb = nullptr;
         const uint64_t tBaseSize = tMemless ? 0ULL : [t a830BaseSize];
         const uint64_t byteOff = tMemless ? 0ULL : [t a830OffsetForLevel:lvl slice:slc outPitch:&pitch];
         const uint64_t attVa = (tBaseIova != 0ULL) ? (tBaseIova + byteOff) : 0ULL;
+        const uint32_t descRtW = static_cast<uint32_t>(desc.renderTargetWidth);
+        const uint32_t descRtH = static_cast<uint32_t>(desc.renderTargetHeight);
+        const uint32_t effRtW  = (descRtW > 0u) ? descRtW : rtW;
+        const uint32_t effRtH  = (descRtH > 0u) ? descRtH : rtH;
+        const BOOL fullClearCover =
+            (ca.loadAction == MTLLoadActionClear) &&
+            (lvl == 0) && (slc == 0) &&
+            (effRtW == static_cast<uint32_t>(tbk->_width)) &&
+            (effRtH == static_cast<uint32_t>(tbk->_height)) &&
+            (attW == static_cast<uint32_t>(tbk->_width)) &&
+            (attH == static_cast<uint32_t>(tbk->_height));
         [tbk ensureUbwc5InitializedOnCommandBuffer:_cmdBuf
-                                     fullOverwrite:(ca.loadAction == MTLLoadActionClear)
-                                                va:attVa width:attW height:attH
-                                             pitch:pitch nmFmt:t->_nmPixelFormat];
+                                     fullOverwrite:fullClearCover
+                                                va:(fullClearCover ? attVa : tbk->_bo.iova)
+                                             width:(fullClearCover ? attW : static_cast<uint32_t>(tbk->_width))
+                                            height:(fullClearCover ? attH : static_cast<uint32_t>(tbk->_height))
+                                             pitch:(fullClearCover ? pitch : static_cast<uint32_t>(tbk->_bytesPerRow))
+                                             nmFmt:(fullClearCover ? t->_nmPixelFormat : tbk->_nmPixelFormat)];
         const uint64_t rootVa = tMemless ? 0ULL : tbk->_bo.iova;
         if (rootVa != 0ULL && _ownRtCount < 8u) {
             _ownRtStore[_ownRtCount] = (ca.storeAction != MTLStoreActionDontCare) ? YES : NO;

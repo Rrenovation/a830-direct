@@ -111,6 +111,8 @@ struct a830_k90_slot_hw {
 };
 
 bool     a830_k90_slot_acquire(bool is_compositor, int pid, struct a830_k90_slot_hw *out);
+bool     a830_k90_slot_acquire_shared_normal(struct a830_k90_slot_hw *out);
+bool     a830_k90_slot_is_failed(uint32_t slot);
 void     a830_k90_slot_release(uint32_t slot);
 uint32_t a830_k90_slot_publish_nodb(uint32_t slot,
                                     const uint64_t *iovas,
@@ -459,13 +461,17 @@ static void broadcastFeederState(uint32_t state) {
 
 static bool retireFeederSlot(FeederSlot &st, uint64_t curNs, uint64_t aoTs, uint32_t freqMhz, bool updateAo) {
     if (!st.hwTs || !st.statPage) return false;
+    const bool slotFailed = a830_k90_slot_is_failed(st.k90Slot);
     const uint32_t eop = __atomic_load_n(&st.hwTs->eop_ts, __ATOMIC_ACQUIRE);
     uint64_t best = st.statPage->done_fence;
     uint32_t bestRead = __atomic_load_n(&st.retiredReadIdx, __ATOMIC_RELAXED);
     bool stillInflight = false;
     for (uint32_t k = 0; k < 16u; ++k) {
         if (!st.inflight[k].active) continue;
-        if (!k90TsBefore(eop, st.inflight[k].hwTs)) {
+        if (slotFailed || !k90TsBefore(eop, st.inflight[k].hwTs)) {
+            if (slotFailed) {
+                st.statPage->fault_count++;
+            }
             if (st.inflight[k].fenceSeq > best) {
                 best = st.inflight[k].fenceSeq;
             }
@@ -476,6 +482,13 @@ static bool retireFeederSlot(FeederSlot &st, uint64_t curNs, uint64_t aoTs, uint
         } else {
             stillInflight = true;
         }
+    }
+    if (slotFailed && st.hasStashed) {
+        if (st.stashed.fence_seq > best) {
+            best = st.stashed.fence_seq;
+        }
+        st.statPage->fault_count++;
+        st.hasStashed = false;
     }
     if (!stillInflight && !st.hasStashed && st.submitRing) {
         const uint32_t curRead = __atomic_load_n(&st.submitRing->hdr.read_idx, __ATOMIC_ACQUIRE);
@@ -674,6 +687,28 @@ static void drainFeederSlot(uint32_t slotIdx, uint32_t &doorbellMask, uint32_t &
         return;
     }
     const uint32_t hwSlot = st.k90Slot;
+    if (a830_k90_slot_is_failed(hwSlot)) {
+        // Fault-fence circuit breaker: drain queued slots without submitting to the isolated HW
+        // context so faulted client threads never spin forever waiting on an unretirable fence.
+        uint64_t best = __atomic_load_n(&st.statPage->done_fence, __ATOMIC_ACQUIRE);
+        if (st.hasStashed) {
+            if (st.stashed.fence_seq > best) best = st.stashed.fence_seq;
+            st.hasStashed = false;
+            st.statPage->fault_count++;
+        }
+        A830SubmitSlot s{};
+        A830SlotSurfaces surfs{};
+        while (a830_ring_pop_ex(st.submitRing, &s, &surfs)) {
+            if (s.fence_seq > best) best = s.fence_seq;
+            st.statPage->fault_count++;
+        }
+        const uint32_t curRead = __atomic_load_n(&st.submitRing->hdr.read_idx, __ATOMIC_ACQUIRE);
+        __atomic_store_n(&st.retiredReadIdx, curRead, __ATOMIC_RELEASE);
+        if (best != st.statPage->done_fence) {
+            __atomic_store_n(&st.statPage->done_fence, best, __ATOMIC_RELEASE);
+        }
+        return;
+    }
     const uint32_t eop = __atomic_load_n(&st.hwTs->eop_ts, __ATOMIC_ACQUIRE);
     while (k90InflightCount(gHwSlotLastHwTs[hwSlot], eop) < kMaxInflight) {
         A830SubmitSlot s{};
@@ -2520,7 +2555,9 @@ static bool a830EnsureKernelBlitResourcesLocked(uint64_t needScratchBytes) {
     if (!gKernelBlitHwReady) {
         a830_k90_slot_hw hw{};
         AnnibaleGPULock();
-        const bool ok = a830_k90_slot_acquire(/*is_compositor=*/false, /*pid=*/0, &hw);
+        // Kernel A2D decompress runs exclusively inside a830_feeder_thread's drained window;
+        // reuse the shared RB1 slot directly so we never consume a dedicated app HWSCHED slot.
+        const bool ok = a830_k90_slot_acquire_shared_normal(&hw);
         AnnibaleGPUUnlock();
         if (!ok || hw.slot >= kMaxHwSlots || hw.timestamp_view == 0ULL) {
             return false;

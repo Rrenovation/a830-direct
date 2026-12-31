@@ -5094,11 +5094,14 @@ static NmEmitStatus emit_records_core(const NmCommandBatchHeader &hdr,
                         }
                         nmv2_rect_t rbr{src_x, 0u, tx_copy_w, 1u};
                         nmv2_rect_t rtr{tx_origin_x, tx_origin_y + row, tx_copy_w, 1u};
-                        /* G-P0-3: Hoist post-blit WFI/cache sync out of the per-row loop to the final row! */
+                        /* G-P0-3: Hoist post-blit WFI/cache sync out of the per-row loop to the final row
+                         * ONLY for non-UBWC targets. UBWC5 shares 16x4 macroblock flag bytes across 4 rows,
+                         * so back-to-back 1px rows into UBWC5 MUST synchronize per row if ever hit. */
                         const bool is_last_row = (row + 1u == tx_copy_h);
+                        const bool row_sync = is_last_row || (cp.tex_layout == NM_LAYOUT_UBWC_4);
                         const nmv2_status_t rst2 = (cmd.opcode == NM_CMD_BLIT_COPY_BUFFER_TO_TEXTURE)
-                            ? nmv2_pm4_emit_blit_2d_surfaces_ex(&ctx.stream, &rbs, &rbr, &rts, &rtr, false, is_last_row)
-                            : nmv2_pm4_emit_blit_2d_surfaces_ex(&ctx.stream, &rts, &rtr, &rbs, &rbr, false, is_last_row);
+                            ? nmv2_pm4_emit_blit_2d_surfaces_ex(&ctx.stream, &rbs, &rbr, &rts, &rtr, false, row_sync)
+                            : nmv2_pm4_emit_blit_2d_surfaces_ex(&ctx.stream, &rts, &rtr, &rbs, &rbr, false, row_sync);
                         if (rst2 != NMV2_OK) return fail_at(map_nmv2_status(rst2), __FILE__, __LINE__, ci, cmd.opcode, "b2t row blit");
                     }
                     ctx.ccu_or_a2d_dirty = true;

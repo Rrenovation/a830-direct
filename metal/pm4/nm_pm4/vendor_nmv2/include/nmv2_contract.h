@@ -871,6 +871,7 @@ typedef struct nmv2_pm4_stream {
     uint8_t  lrz_dir;             /* 0=unset, 1=LESS, 2=GREATER */
     uint8_t  lrz_write_disabled;  /* 1 = LRZ write disabled for rest of RP */
     uint8_t  lrz_depth_fmt;       /* nmv2_a6xx_depth_format */
+    uint8_t  lrz_clear_dir;       /* 1=LESS (clear 1.0), 2=GREATER (clear 0.0) */
 } nmv2_pm4_stream_t;
 
 #ifdef __cplusplus

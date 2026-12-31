@@ -1,0 +1,142 @@
+diff --git a/xnu/files/bsd/dev/adreno8/adreno8_context.c b/xnu/files/bsd/dev/adreno8/adreno8_context.c
+index 194d11c..f716291 100644
+--- a/xnu/files/bsd/dev/adreno8/adreno8_context.c
++++ b/xnu/files/bsd/dev/adreno8/adreno8_context.c
+@@ -1193,23 +1193,13 @@ adreno8_context_rebind_for_recovery(void)
+ }
+ 
+ /* Stage 2 zero-lock HWSCHED bridge for parallel A830DirectService (a830_direct=1). */
+-bool
+-a830_k90_slot_acquire(bool is_compositor, int pid, struct a830_k90_slot_hw *out)
++static bool
++a830_k90_fill_slot_hw(uint32_t slot, struct a830_k90_slot_hw *out)
+ {
+-	if (!out || !context_health())
+-		return false;
+-	int32_t slot = adreno8_context_acquire(is_compositor ? 0u : 1u, is_compositor, pid);
+-	if (slot < 0 || (uint32_t)slot >= context_slot_count())
+-		return false;
+-	if (!context_register_slot((uint32_t)slot)) {
+-		if (slot >= 2)
+-			adreno8_context_release((uint32_t)slot);
+-		return false;
+-	}
+ 	struct adreno8_context_slot *s = &context_slots[slot];
+ 	if (!s->queue || !s->timestamps || !s->queue_view || !s->timestamp_view)
+ 		return false;
+-	out->slot = (uint32_t)slot;
++	out->slot = slot;
+ 	out->hw_ctx_id = s->id;
+ 	out->doorbell_bit = s->doorbell_bit;
+ 	out->queue_gmu_addr = s->queue->gmu_address;
+@@ -1220,6 +1210,46 @@ a830_k90_slot_acquire(bool is_compositor, int pid, struct a830_k90_slot_hw *out)
+ 	return out->timestamps_phys != 0;
+ }
+ 
++bool
++a830_k90_slot_acquire(bool is_compositor, int pid, struct a830_k90_slot_hw *out)
++{
++	if (!out || !context_health())
++		return false;
++	int32_t slot = adreno8_context_acquire(is_compositor ? 0u : 1u, is_compositor, pid);
++	if (slot >= 0 && (uint32_t)slot < context_slot_count() &&
++	    context_register_slot((uint32_t)slot)) {
++		return a830_k90_fill_slot_hw((uint32_t)slot, out);
++	}
++	if (slot >= 2)
++		adreno8_context_release((uint32_t)slot);
++	/* N:M graceful fallback: when dedicated app slots are exhausted or fail registration,
++	 * share the already-registered normal-priority RB1 slot instead of refusing Metal contexts. */
++	if (!is_compositor && ADRENO8_CONTEXT_SLOT_NORMAL < context_slot_count() &&
++	    context_slot_health(ADRENO8_CONTEXT_SLOT_NORMAL) &&
++	    context_register_slot(ADRENO8_CONTEXT_SLOT_NORMAL)) {
++		return a830_k90_fill_slot_hw(ADRENO8_CONTEXT_SLOT_NORMAL, out);
++	}
++	return false;
++}
++
++bool
++a830_k90_slot_acquire_shared_normal(struct a830_k90_slot_hw *out)
++{
++	if (!out || !context_health() || ADRENO8_CONTEXT_SLOT_NORMAL >= context_slot_count() ||
++	    !context_slot_health(ADRENO8_CONTEXT_SLOT_NORMAL) ||
++	    !context_register_slot(ADRENO8_CONTEXT_SLOT_NORMAL))
++		return false;
++	return a830_k90_fill_slot_hw(ADRENO8_CONTEXT_SLOT_NORMAL, out);
++}
++
++bool
++a830_k90_slot_is_failed(uint32_t slot)
++{
++	if (context_failed || slot >= context_slot_count())
++		return true;
++	return context_slots[slot].state == CONTEXT_FAILED || context_slots[slot].reported;
++}
++
+ void
+ a830_k90_slot_release(uint32_t slot)
+ {
+diff --git a/xnu/files/bsd/dev/adreno8/adreno8_context_private.h b/xnu/files/bsd/dev/adreno8/adreno8_context_private.h
+index 76c9b9a..69f7866 100644
+--- a/xnu/files/bsd/dev/adreno8/adreno8_context_private.h
++++ b/xnu/files/bsd/dev/adreno8/adreno8_context_private.h
+@@ -78,6 +78,8 @@ struct a830_k90_slot_hw {
+ 	uint32_t last_hw_ts;
+ };
+ bool a830_k90_slot_acquire(bool is_compositor, int pid, struct a830_k90_slot_hw *out);
++bool a830_k90_slot_acquire_shared_normal(struct a830_k90_slot_hw *out);
++bool a830_k90_slot_is_failed(uint32_t slot);
+ void a830_k90_slot_release(uint32_t slot);
+ uint32_t a830_k90_slot_publish_nodb(uint32_t slot, const uint64_t *iovas, const uint32_t *dwords,
+     uint32_t count, bool notify_irq, uint32_t *out_doorbell_bit);
+diff --git a/xnu/files/bsd/dev/adreno8/adreno8_hfi.c b/xnu/files/bsd/dev/adreno8/adreno8_hfi.c
+index b9babf4..d54e7f6 100644
+--- a/xnu/files/bsd/dev/adreno8/adreno8_hfi.c
++++ b/xnu/files/bsd/dev/adreno8/adreno8_hfi.c
+@@ -470,6 +470,13 @@ adreno8_hfi_pump(uint32_t request, bool *ack, uint32_t *ack_val, uint32_t *ack_e
+ 				uint32_t ctx = words >= 2 ? resp[1] : 0;
+ 				uint32_t ts = words >= 3 ? resp[2] : 0;
+ 				uint32_t err = words >= 4 ? resp[3] : 0;
++				if (received_id == 150 && words >= 6 && resp[1] == 1u && resp[2] != 0u) {
++					/* Gen8 HWSCHED HFI_F2H_MSG_CONTEXT_BAD ver2 layout:
++					 * resp[1]=version(1), resp[2]=ctxt_id, resp[3]=policy, resp[4]=ts, resp[5]/resp[8]=err. */
++					ctx = resp[2];
++					ts = resp[4];
++					err = (words >= 9 && resp[5] == 0xffffffffu) ? resp[8] : resp[5];
++				}
+ 
+ 				printf("adreno8: %u: HFI fatal message %u data %#x (%d words)\n",
+ 				    adreno8_step, received_id, ctx, words);
+@@ -483,15 +490,14 @@ adreno8_hfi_pump(uint32_t request, bool *ack, uint32_t *ack_val, uint32_t *ack_e
+ 						used += (unsigned)snprintf(line + used, sizeof(line) - used, " %08x", resp[i]);
+ 					printf("adreno8: %u: HFI %u word %d:%s\n", adreno8_step, received_id, at, line);
+ 				}
++				/* Capture one-shot CP/RBBM hang snapshot while GX is still up before isolating. */
++				if (received_id == 150)
++					adreno8_gpu_hang_dump();
+ 				/* When preempt isolates a non-compositor app context, keep HFI alive for remaining contexts. */
+ 				if (received_id == 150 && !adreno8_direct_ring &&
+ 				    adreno8_context_record_fault(ctx, ts, err)) {
+ 					continue;
+ 				}
+-				/* The GMU reports the hang here, often before any wait times out and while
+-				 * GX is still up, so the CP state is read now. */
+-				if (received_id == 150)
+-					adreno8_gpu_hang_dump();
+ 				return false;
+ 			} else if (type == 0 && received_id == 133) {
+ 				/* EOP memory remains the completion check; this packet is a notification. */
+diff --git a/xnu/files/bsd/dev/adreno8/adreno8_memory.c b/xnu/files/bsd/dev/adreno8/adreno8_memory.c
+index 2186263..787a0d8 100644
+--- a/xnu/files/bsd/dev/adreno8/adreno8_memory.c
++++ b/xnu/files/bsd/dev/adreno8/adreno8_memory.c
+@@ -6,7 +6,8 @@
+ 
+ #define printf adreno8_say
+ #define MEMORY_GRANULE 4096u
+-#define MEMORY_COUNT 64u
++#define MEMORY_COUNT 128u
++_Static_assert(MEMORY_COUNT >= 32u + 16u * 3u, "MEMORY_COUNT must cover boot buffers + all 16 HWSCHED slots");
+ #define MEMORY_BLOCK_LIMIT (64u * 1024u * 1024u)
+ #define MEMORY_TOTAL_LIMIT (128u * 1024u * 1024u)
+ #define GPU_MATCH 0u
