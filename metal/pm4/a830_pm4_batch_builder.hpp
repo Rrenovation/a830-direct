@@ -722,7 +722,9 @@ public:
     void drawIndexedPrimitives(uint64_t indexIova, uint64_t indexBufBytes,
                                uint32_t primType, uint32_t indexType,
                                uint32_t indexCount, uint32_t instanceCount = 1u,
-                               int32_t baseVertex = 0, uint32_t baseInstance = 0u) {
+                               int32_t baseVertex = 0, uint32_t baseInstance = 0u,
+                               uint32_t primRestartFlags = 0u,
+                               uint32_t primRestartIndex = 0u) {
         NmCommandRecord rec{};
         rec.opcode         = NM_CMD_DRAW_INDEXED_PRIMITIVES;
         rec.flags          = inPass_ ? NM_CMD_FLAG_IN_UNSPLITTABLE_PASS : 0u;
@@ -735,6 +737,52 @@ public:
         rec.inline_args[3] = static_cast<uint64_t>(static_cast<uint32_t>(baseVertex)) |
                              (static_cast<uint64_t>(baseInstance) << 32);
         rec.inline_args[4] = indexBufBytes;
+        if (primRestartFlags != 0u) {
+            const uint32_t prWords[2] = { primRestartFlags, primRestartIndex };
+            rec.payload_offset = appendPayload(prWords, sizeof(prWords));
+            rec.payload_bytes  = sizeof(prWords);
+        }
+        commands_.push_back(rec);
+    }
+
+    void drawPrimitivesIndirect(uint64_t indirectIova, uint32_t primType,
+                                uint32_t drawCount = 1u, uint32_t stride = 16u) {
+        NmCommandRecord rec{};
+        rec.opcode         = NM_CMD_DRAW_PRIMITIVES_INDIRECT;
+        rec.flags          = inPass_ ? NM_CMD_FLAG_IN_UNSPLITTABLE_PASS : 0u;
+        rec.pass_id        = passId_;
+        rec.inline_args[0] = indirectIova;
+        rec.inline_args[1] = static_cast<uint64_t>(primType) |
+                             (static_cast<uint64_t>(drawCount) << 32);
+        rec.inline_args[2] = stride;
+        commands_.push_back(rec);
+    }
+
+    void drawIndexedPrimitivesIndirect(uint64_t indexIova, uint64_t indexBufBytes,
+                                       uint64_t indirectIova, uint32_t primType,
+                                       uint32_t indexType, uint32_t drawCount = 1u,
+                                       uint32_t stride = 20u,
+                                       uint32_t primRestartFlags = 0u,
+                                       uint32_t primRestartIndex = 0u) {
+        const uint64_t elemBytes = (indexType == NM_INDEX_TYPE_UINT32) ? 4ULL : 2ULL;
+        const uint64_t maxIdx64  = indexBufBytes / elemBytes;
+        const uint32_t maxIdx    = (maxIdx64 > 0xFFFFFFFFULL) ? 0xFFFFFFFFu : static_cast<uint32_t>(maxIdx64);
+        NmCommandRecord rec{};
+        rec.opcode         = NM_CMD_DRAW_INDEXED_PRIMITIVES_INDIRECT;
+        rec.flags          = inPass_ ? NM_CMD_FLAG_IN_UNSPLITTABLE_PASS : 0u;
+        rec.pass_id        = passId_;
+        rec.inline_args[0] = indexIova;
+        rec.inline_args[1] = indirectIova;
+        rec.inline_args[2] = static_cast<uint64_t>(primType) |
+                             (static_cast<uint64_t>(indexType) << 32);
+        rec.inline_args[3] = static_cast<uint64_t>(maxIdx) |
+                             (static_cast<uint64_t>(drawCount) << 32);
+        rec.inline_args[4] = stride;
+        if (primRestartFlags != 0u) {
+            const uint32_t prWords[2] = { primRestartFlags, primRestartIndex };
+            rec.payload_offset = appendPayload(prWords, sizeof(prWords));
+            rec.payload_bytes  = sizeof(prWords);
+        }
         commands_.push_back(rec);
     }
 

@@ -436,6 +436,38 @@ inline bool emitA830ComputeDispatch(pm4::Pm4Writer &w,
                                              localX, localY, localZ);
 }
 
+// Emit real Adreno 830v2 A8XX indirect compute dispatch (CP_EXEC_CS_INDIRECT).
+// Indirect buffer at `indirectIova` contains {uint32_t threadgroupsPerGrid[3]} (12 bytes, 4B aligned).
+inline bool emitA830ComputeDispatchIndirect(pm4::Pm4Writer &w,
+                                            uint64_t indirectIova,
+                                            uint32_t localX, uint32_t localY, uint32_t localZ) {
+    if (indirectIova == 0ULL || (indirectIova & 3ULL) != 0ULL ||
+        localX == 0u || localY == 0u || localZ == 0u ||
+        localX > 1024u || localY > 1024u || localZ > 64u ||
+        static_cast<uint64_t>(localX) * static_cast<uint64_t>(localY) * static_cast<uint64_t>(localZ) > 1024ULL) {
+        return false;
+    }
+    // Ensure CP ME sees any prior GPU writes to the indirect dispatch buffer.
+    w.emitRaw(pm4::pkt7Header(pm4::kCpEventWrite7, 1u));
+    w.emitRaw(static_cast<uint32_t>(kA8EvCacheClean));
+    w.emitWaitForIdle();
+    w.emitWaitForMe();
+
+    w.emitSetMarker(pm4::kMarkerCompute); // RM6_COMPUTE = 8!
+
+    const uint32_t nd0 = 3u | // kerneldim = 3
+                         (((localX - 1u) & 0x3FFu) << 2) |
+                         (((localY - 1u) & 0x3FFu) << 12) |
+                         (((localZ - 1u) & 0x3FFu) << 22);
+    const uint32_t nd7 = (((localX - 1u) & 0x3FFu) << 2) |
+                         (((localY - 1u) & 0x3FFu) << 12) |
+                         (((localZ - 1u) & 0x3FFu) << 22);
+    w.emitReg(reg::kSpCsNdrange0, nd0);
+    w.emitReg(reg::kSpCsNdrange7, nd7);
+    w.emitDispatchComputeIndirect(indirectIova, localX, localY, localZ);
+    return !w.overflowed();
+}
+
 // Clean & flush UCHE cache after compute writes so CPU / DPU sees updated DRAM bytes.
 inline void emitA830ComputeFlush(pm4::Pm4Writer &w) {
     w.emitWaitForIdle();
@@ -571,6 +603,210 @@ inline bool emitA830A2dLinearToUbwc5(pm4::Pm4Writer &w,
     w.emitRaw(pm4::pkt7Header(0x12u /* CP_WAIT_MEM_WRITES */, 0u));
     w.emitWaitForIdle();
     return !w.overflowed();
+}
+
+// Symmetric hardware Adreno 830v2 A2D UBWC 5.0 -> Linear decompressor (zero libc/heap,
+// compiles cleanly in XNU C++17 kernel & host C++20 tests). Used by MiniIOSurface::lockCommon
+// for on-demand CPU readback coherency without any software UBWC decoder.
+// Matches Mesa fd6_blitter.cc / nmv2_pm4_encoder.c:2634-2743:
+//   - UBWC5/TILE6_3 source always uses swap = WZYX (0) with FLAGS = 1.
+//   - Linear destination uses swap = WXYZ (1) for BGRA8/BGR10A2 Apple memory byte order.
+//   - Full post-sync tail (CCU_RESOLVE_CLEAN + CCU_CLEAN_COLOR + CCU_INVALIDATE_COLOR +
+//     CACHE_CLEAN + CACHE_INVALIDATE7 + WMW + WFI) ensures DRAM/LLCC visibility for CPU.
+inline bool emitA830A2dUbwc5ToLinear(pm4::Pm4Writer &w,
+                                     uint64_t srcUbwcBaseIova,
+                                     const pm4::Ubwc5Layout &lay,
+                                     uint64_t dstLinearIova,
+                                     uint32_t dstLinearPitch,
+                                     uint32_t width,
+                                     uint32_t height,
+                                     pm4::Ubwc5Format fmt = pm4::Ubwc5Format::Bgra8Unorm) {
+    if (!lay.valid || srcUbwcBaseIova == 0ULL || dstLinearIova == 0ULL ||
+        width == 0u || height == 0u || dstLinearPitch == 0u ||
+        (dstLinearPitch & 63u) != 0u || (srcUbwcBaseIova & 4095ULL) != 0ULL ||
+        (dstLinearIova & 63ULL) != 0ULL) {
+        return false;
+    }
+    if (!w.reserve(80u)) return false;
+
+    const bool is10Bit       = (fmt == pm4::Ubwc5Format::Rgba10A2);
+    const uint32_t srcHwFmt  = is10Bit ? 0x36u /* FMT6_10_10_10_2_UNORM */
+                                       : 0x30u /* FMT6_8_8_8_8_UNORM */;
+    const uint32_t dstHwFmt  = is10Bit ? 0x37u /* FMT6_10_10_10_2_UNORM_DEST */
+                                       : 0x30u /* FMT6_8_8_8_8_UNORM */;
+    const uint32_t r2dIfmt   = is10Bit ? 3u /* NMV2_R2D_FLOAT16 */ : 0u /* NMV2_R2D_UNORM8 */;
+    const uint32_t spIsF16   = is10Bit ? 1u : 0u;
+    const uint32_t linSwap   = 1u; /* NMV2_SWAP_WXYZ (BGRA / BGR10A2 Apple IOSurface byte order) */
+
+    // 1. Force BR pipe + SYSMEM CCU (6 CCUs * 128 KiB = 0xC0<<16) + invalidate CCU color
+    w.emitRaw(pm4::pkt7Header(0x17u /* CP_THREAD_CONTROL */, 1u));
+    w.emitRaw(1u /* BR */ | (1u << 27) /* CONCURRENT_BIN_DISABLE */);
+    w.emitWaitForIdle();
+    w.emitReg(0x88e5u /* RB_CCU_CACHE_CNTL */, (0xC0u << 16));
+    w.emitRaw(pm4::pkt7Header(pm4::kCpEventWrite7, 1u));
+    w.emitRaw(static_cast<uint32_t>(kA8EvCcuInvColor));
+    w.emitWaitForIdle();
+
+    // 2. Window scissor + zero window offsets across RB / SP / TPL1
+    const uint32_t winScissor[2] = {
+        0u,
+        ((width - 1u) & 0x3FFFu) | (((height - 1u) & 0x3FFFu) << 16),
+    };
+    w.emitRegs(reg::kGrasScWindowScissorTl, winScissor, 2u);
+    w.emitReg(0x8890u /* RB_WINDOW_OFFSET */, 0u);
+    w.emitReg(0xab07u /* SP_WINDOW_OFFSET */, 0u);
+    w.emitReg(0xb307u /* TPL1_WINDOW_OFFSET */, 0u);
+    w.emitReg(0xb2d1u /* TPL1_A2D_WINDOW_OFFSET */, 0u);
+
+    // 3. Configure A2D control
+    const uint32_t bltCntl = (dstHwFmt << 8) | (0xFu << 20) | (r2dIfmt << 24);
+    const uint32_t rbBlit[2] = { bltCntl, 0u };
+    w.emitRegs(0x8c00u /* RB_A2D_BLT_CNTL + PIXEL_CNTL */, rbBlit, 2u);
+    w.emitReg(0x8500u /* GRAS_A2D_BLT_CNTL */, bltCntl);
+    w.emitReg(0xb2d2u /* TPL1_A2D_BLT_CNTL */, (1u << 29)); // TEX_2D
+    w.emitReg(0xa9bfu /* SP_A2D_OUTPUT_INFO */, spIsF16 | (dstHwFmt << 3) | (0xFu << 12));
+
+    // 4. Source: UBWC 5.0 (TILE6_3=3, SWAP=WZYX=0, FLAGS=1)
+    const uint64_t srcPixIova  = srcUbwcBaseIova + lay.pixelOffset;
+    const uint64_t srcFlagIova = srcUbwcBaseIova + lay.metaOffset;
+    const uint32_t srcRegs[5] = {
+        srcHwFmt | (3u << 8) | (0u << 10) | (1u << 12) | (1u << 20) | (1u << 22),
+        (width & 0x7FFFu) | ((height & 0x7FFFu) << 15),
+        static_cast<uint32_t>(srcPixIova & 0xFFFFFFFFULL),
+        static_cast<uint32_t>(srcPixIova >> 32),
+        ((lay.pixelStride >> 6) & 0xFFFFu) << 9,
+    };
+    w.emitRegs(0xb2c0u /* TPL1_A2D_SRC_TEXTURE_INFO..PITCH */, srcRegs, 5u);
+
+    const uint32_t srcFlagRegs[3] = {
+        static_cast<uint32_t>(srcFlagIova & 0xFFFFFFFFULL),
+        static_cast<uint32_t>(srcFlagIova >> 32),
+        (lay.metaStride >> 6) & 0xFFu,
+    };
+    w.emitRegs(0xb2cau /* TPL1_A2D_SRC_TEXTURE_FLAG_BASE..PITCH */, srcFlagRegs, 3u);
+
+    // 5. Destination: Linear (TILE=0, SWAP=WXYZ=1, FLAGS=0)
+    const uint32_t dstRegs[4] = {
+        dstHwFmt | (0u << 8) | (linSwap << 10),
+        static_cast<uint32_t>(dstLinearIova & 0xFFFFFFFFULL),
+        static_cast<uint32_t>(dstLinearIova >> 32),
+        (dstLinearPitch >> 6) & 0xFFFFu,
+    };
+    w.emitRegs(0x8c17u /* RB_A2D_DEST_BUFFER_INFO..PITCH */, dstRegs, 4u);
+
+    const uint32_t dstFlagZero[3] = { 0u, 0u, 0u };
+    w.emitRegs(0x8c20u /* RB_A2D_DEST_FLAG_BUFFER_BASE..PITCH */, dstFlagZero, 3u);
+
+    // 6. Coordinates
+    const uint32_t coords[6] = {
+        0u, (width - 1u) << 8,
+        0u, (height - 1u) << 8,
+        0u, ((width - 1u) & 0x3FFFu) | (((height - 1u) & 0x3FFFu) << 16),
+    };
+    w.emitRegs(0x8501u /* GRAS_A2D_SRC_XMIN..DEST_BR */, coords, 6u);
+
+    // 7. Execute CP_BLIT(BLIT_OP_SCALE=3) + full CCU/UCHE flush & invalidate to DRAM/LLCC
+    w.emitRaw(pm4::pkt7Header(pm4::kCpBlit, 1u));
+    w.emitRaw(3u);
+    w.emitRaw(pm4::pkt7Header(pm4::kCpEventWrite7, 1u));
+    w.emitRaw(static_cast<uint32_t>(kA8EvCcuResolveClean));
+    w.emitRaw(pm4::pkt7Header(pm4::kCpEventWrite7, 1u));
+    w.emitRaw(static_cast<uint32_t>(kA8EvCcuCleanColor));
+    w.emitRaw(pm4::pkt7Header(pm4::kCpEventWrite7, 1u));
+    w.emitRaw(static_cast<uint32_t>(kA8EvCcuInvColor));
+    w.emitRaw(pm4::pkt7Header(pm4::kCpEventWrite7, 1u));
+    w.emitRaw(static_cast<uint32_t>(kA8EvCacheClean));
+    w.emitRaw(pm4::pkt7Header(pm4::kCpEventWrite7, 1u));
+    w.emitRaw(static_cast<uint32_t>(kA8EvCacheInvalidate7));
+    w.emitRaw(pm4::pkt7Header(0x12u /* CP_WAIT_MEM_WRITES */, 0u));
+    w.emitWaitForIdle();
+    return !w.overflowed();
+}
+
+// Byte-preserving 4-bpp hardware A2D Linear -> Linear copy (both sides WZYX=0, FMT6_8_8_8_8_UNORM).
+// Chains after emitA830A2dUbwc5ToLinear inside a single IB1 for zero-CPU-copy in-place decompression.
+inline bool emitA830A2dLinearToLinear(pm4::Pm4Writer &w,
+                                      uint64_t srcLinearIova,
+                                      uint32_t srcLinearPitch,
+                                      uint64_t dstLinearIova,
+                                      uint32_t dstLinearPitch,
+                                      uint32_t width,
+                                      uint32_t height) {
+    if (srcLinearIova == 0ULL || dstLinearIova == 0ULL ||
+        width == 0u || height == 0u ||
+        srcLinearPitch == 0u || dstLinearPitch == 0u ||
+        (srcLinearPitch & 63u) != 0u || (dstLinearPitch & 63u) != 0u ||
+        (srcLinearIova & 63ULL) != 0ULL || (dstLinearIova & 63ULL) != 0ULL) {
+        return false;
+    }
+    if (!w.reserve(64u)) return false;
+
+    const uint32_t bltCntl = (0x30u << 8) | (0xFu << 20);
+    const uint32_t rbBlit[2] = { bltCntl, 0u };
+    w.emitRegs(0x8c00u /* RB_A2D_BLT_CNTL + PIXEL_CNTL */, rbBlit, 2u);
+    w.emitReg(0x8500u /* GRAS_A2D_BLT_CNTL */, bltCntl);
+    w.emitReg(0xb2d2u /* TPL1_A2D_BLT_CNTL */, (1u << 29));
+    w.emitReg(0xa9bfu /* SP_A2D_OUTPUT_INFO */, (0x30u << 3) | (0xFu << 12));
+
+    const uint32_t srcRegs[5] = {
+        0x30u | (0u << 8) | (0u << 10) | (1u << 20) | (1u << 22),
+        (width & 0x7FFFu) | ((height & 0x7FFFu) << 15),
+        static_cast<uint32_t>(srcLinearIova & 0xFFFFFFFFULL),
+        static_cast<uint32_t>(srcLinearIova >> 32),
+        ((srcLinearPitch >> 6) & 0xFFFFu) << 9,
+    };
+    w.emitRegs(0xb2c0u /* TPL1_A2D_SRC_TEXTURE_INFO..PITCH */, srcRegs, 5u);
+    const uint32_t flagZero[3] = { 0u, 0u, 0u };
+    w.emitRegs(0xb2cau /* TPL1_A2D_SRC_TEXTURE_FLAG_BASE..PITCH */, flagZero, 3u);
+
+    const uint32_t dstRegs[4] = {
+        0x30u | (0u << 8) | (0u << 10),
+        static_cast<uint32_t>(dstLinearIova & 0xFFFFFFFFULL),
+        static_cast<uint32_t>(dstLinearIova >> 32),
+        (dstLinearPitch >> 6) & 0xFFFFu,
+    };
+    w.emitRegs(0x8c17u /* RB_A2D_DEST_BUFFER_INFO..PITCH */, dstRegs, 4u);
+    w.emitRegs(0x8c20u /* RB_A2D_DEST_FLAG_BUFFER_BASE..PITCH */, flagZero, 3u);
+
+    const uint32_t coords[6] = {
+        0u, (width - 1u) << 8,
+        0u, (height - 1u) << 8,
+        0u, ((width - 1u) & 0x3FFFu) | (((height - 1u) & 0x3FFFu) << 16),
+    };
+    w.emitRegs(0x8501u /* GRAS_A2D_SRC_XMIN..DEST_BR */, coords, 6u);
+
+    w.emitRaw(pm4::pkt7Header(pm4::kCpBlit, 1u));
+    w.emitRaw(3u);
+    w.emitRaw(pm4::pkt7Header(pm4::kCpEventWrite7, 1u));
+    w.emitRaw(static_cast<uint32_t>(kA8EvCcuResolveClean));
+    w.emitRaw(pm4::pkt7Header(pm4::kCpEventWrite7, 1u));
+    w.emitRaw(static_cast<uint32_t>(kA8EvCcuCleanColor));
+    w.emitRaw(pm4::pkt7Header(pm4::kCpEventWrite7, 1u));
+    w.emitRaw(static_cast<uint32_t>(kA8EvCcuInvColor));
+    w.emitRaw(pm4::pkt7Header(pm4::kCpEventWrite7, 1u));
+    w.emitRaw(static_cast<uint32_t>(kA8EvCacheClean));
+    w.emitRaw(pm4::pkt7Header(pm4::kCpEventWrite7, 1u));
+    w.emitRaw(static_cast<uint32_t>(kA8EvCacheInvalidate7));
+    w.emitRaw(pm4::pkt7Header(0x12u /* CP_WAIT_MEM_WRITES */, 0u));
+    w.emitWaitForIdle();
+    return !w.overflowed();
+}
+
+// Single-IB1 in-place hardware UBWC 5.0 -> Linear decompression via scratch BO:
+//   Stage 1: surfIova [UBWC 5.0] -> scratchIova [Linear]
+//   Stage 2: scratchIova [Linear] -> surfIova [Linear]
+// Preserves IOSurface physical pages, client mmaps, and gSurfaceKept retainCount.
+inline bool emitA830A2dUbwc5DecompressInPlace(pm4::Pm4Writer &w,
+                                              uint64_t surfIova,
+                                              uint32_t linearPitch,
+                                              const pm4::Ubwc5Layout &lay,
+                                              uint64_t scratchIova,
+                                              uint32_t width,
+                                              uint32_t height,
+                                              pm4::Ubwc5Format fmt = pm4::Ubwc5Format::Bgra8Unorm) {
+    if (surfIova == scratchIova) return false;
+    return emitA830A2dUbwc5ToLinear(w, surfIova, lay, scratchIova, linearPitch, width, height, fmt) &&
+           emitA830A2dLinearToLinear(w, scratchIova, linearPitch, surfIova, linearPitch, width, height);
 }
 
 } // namespace a830::gen8

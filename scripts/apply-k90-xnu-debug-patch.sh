@@ -48,11 +48,13 @@ PATCHES=(
   "$PACK/patches/05-a830-annibale-fastpath.patch"
   "$PACK/patches/06-a830-metal-plugin-switch.patch"
   "$PACK/patches/07-a830-iosurface-align64.patch"
+  "$PACK/patches/08-a830-iosurface-ubwc5-coherency.patch"
 )
 
 KERNEL_HEADERS=(
   "$ROOT/abi/a830_ring_abi.h"
   "$ROOT/metal/pm4/pm4_a830.hpp"
+  "$ROOT/metal/pm4/a830_gen8_regs.hpp"
   "$ROOT/kernel/smmu/a830_smmu_regs.hpp"
   "$ROOT/kernel/smmu/a830_pagetable.hpp"
   "$ROOT/kernel/smmu/a830_tlb_batch.hpp"

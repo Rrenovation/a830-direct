@@ -340,6 +340,7 @@ cp metal/bundle/Info.plist "$OUT_DIR/A830DirectMetal.bundle/Info.plist"
 "$IOS_CXX" "${IOS_LINK_FLAGS[@]}" \
   -bundle -fobjc-arc \
   "$OUT_DIR/A830DirectMetal.o" \
+  "$OUT_DIR/a830_ir3_mesa_bridge_ios.o" \
   "$REPO_ROOT/build/nm-air-ios-arm64e/liba830_nm_air_static.a" \
   "$REPO_ROOT/build/nm-pm4-ios-arm64e/liba830_nm_pm4_static.a" \
   "$REPO_ROOT/build/mesa-ir3-ios-arm64e/lib/liba830_ir3_static.a" \

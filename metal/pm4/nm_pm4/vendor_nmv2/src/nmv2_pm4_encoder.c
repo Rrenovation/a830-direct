@@ -2195,8 +2195,8 @@ static nmv2_status_t emit_clear_2d_raw_ex(nmv2_pm4_stream_t *stream,
 
     if (in_sysmem_rp && b6_mode >= 8u) {
         /* Mesa 26.3.3 tu_clear_blit.cc:5391-5398 (tu_clear_sysmem_attachment):
-         * A2D clears write through Color CCU; hand off cleanly to 3D SYSMEM RB
-         * inside the CCU without touching the 3 MiB UCHE or issuing a whole-GPU WFI. */
+         * A2D clears write through Color CCU; CCU_CLEAN and CCU_INVALIDATE execute
+         * in-order inside RB/CCU without touching UCHE or issuing a whole-GPU WFI. */
         if (finfo->is_depth || surface->format == NMV2_FMT_STENCIL8) {
             st = emit_event7(stream, NMV2_EV_CCU_CLEAN_COLOR);
             if (st != NMV2_OK) return st;
@@ -3266,6 +3266,8 @@ static nmv2_status_t emit_gmem_store_cp_blit_a830(nmv2_pm4_stream_t *stream,
      * which blanks multi-tile GMEM passes (Maps 173 multi-tile MSAA, Torchlight 3D). Always on
      * (edge tiles only); `NM_V2_POST_BLIT_WFI=0` is the explicit escape. */
     if (post_blit_wfi_enabled()) {
+        st = emit_event7(stream, NMV2_EV_CCU_RESOLVE_CLEAN);
+        if (st != NMV2_OK) return st;
         st = emit_event7(stream, NMV2_EV_CCU_CLEAN_COLOR);
         if (st != NMV2_OK) return st;
         b6_on_ccu_clean(stream);
@@ -5156,6 +5158,9 @@ gmem_pass_sysmem_teardown:
         if (st != NMV2_OK) return st;
         st = nmv2_pm4_emit_reg(stream, NMV2_REG_A8XX_VSC_BIN_SIZE, 0u);
         if (st != NMV2_OK) return st;
+        /* Reset window offset to (0,0) so the last GMEM tile's bin origin never leaks. */
+        st = emit_window_offset(stream, 0u, 0u);
+        if (st != NMV2_OK) return st;
         st = nmv2_pm4_emit_reg(stream, NMV2_REG_A7XX_RB_BUFFER_CNTL, 0x3FFu);
         if (st != NMV2_OK) return st;
         st = nmv2_pm4_emit_reg(stream, NMV2_REG_A7XX_RB_CLEAR_TARGET, 0u);
@@ -5836,6 +5841,32 @@ static nmv2_status_t emit_pso_sp_regs_a830(nmv2_pm4_stream_t *stream,
         st = nmv2_pm4_emit_reg(stream, NMV2_REG_A8XX_RB_PS_CNTL, 0u);
         if (st != NMV2_OK) return st;
         st = nmv2_pm4_emit_reg(stream, NMV2_REG_A7XX_SP_RENDER_CNTL, 1u /* fs_disable */);
+        if (st != NMV2_OK) return st;
+    }
+    return NMV2_OK;
+}
+
+static nmv2_status_t emit_prim_restart_a830(nmv2_pm4_stream_t *stream,
+                                            const nmv2_draw_desc_t *draw) {
+    bool use_prim_restart = false;
+    if (draw->indexed != 0u) {
+        if (draw->prim_restart_explicit != 0u) {
+            use_prim_restart = (draw->prim_restart_enable != 0u);
+        } else {
+            use_prim_restart = (draw->primitive_type == NMV2_PRIM_TRIANGLE_STRIP ||
+                                draw->primitive_type == NMV2_PRIM_LINE_STRIP);
+        }
+    }
+    const uint32_t pc_cntl_val = use_prim_restart ? 1u : 0u; /* PRIMITIVE_RESTART bit 0 */
+    nmv2_status_t st = nmv2_pm4_emit_reg(stream, NMV2_REG_A8XX_VPC_PC_CNTL, pc_cntl_val);
+    if (st != NMV2_OK) return st;
+    st = nmv2_pm4_emit_reg(stream, NMV2_REG_A8XX_PC_CNTL, pc_cntl_val);
+    if (st != NMV2_OK) return st;
+    if (use_prim_restart) {
+        const uint32_t restart_idx = (draw->prim_restart_explicit != 0u && draw->prim_restart_has_custom != 0u)
+            ? ((draw->index_type == 0u) ? (draw->prim_restart_custom_index & 0xFFFFu) : draw->prim_restart_custom_index)
+            : ((draw->index_type == 0u) ? 0xFFFFu : 0xFFFFFFFFu);
+        st = nmv2_pm4_emit_reg(stream, NMV2_REG_A8XX_PC_RESTART_INDEX, restart_idx);
         if (st != NMV2_OK) return st;
     }
     return NMV2_OK;
@@ -6563,27 +6594,8 @@ nmv2_status_t nmv2_pm4_emit_draw_with_cabi_state(nmv2_pm4_stream_t *stream, cons
 
     if (cabi && cabi->has_cabi_linkage) {
         /* Always program per-draw dynamic primitive restart even when immutable PSO linkage is cached/skipped. */
-        bool use_prim_restart = false;
-        if (draw->indexed != 0u) {
-            if (draw->prim_restart_explicit != 0u) {
-                use_prim_restart = (draw->prim_restart_enable != 0u);
-            } else {
-                use_prim_restart = (draw->primitive_type == NMV2_PRIM_TRIANGLE_STRIP ||
-                                    draw->primitive_type == NMV2_PRIM_LINE_STRIP);
-            }
-        }
-        uint32_t pc_cntl_val = use_prim_restart ? 1u : 0u; /* PRIMITIVE_RESTART bit 0 */
-        st = nmv2_pm4_emit_reg(stream, NMV2_REG_A8XX_VPC_PC_CNTL, pc_cntl_val);
+        st = emit_prim_restart_a830(stream, draw);
         if (st != NMV2_OK) return st;
-        st = nmv2_pm4_emit_reg(stream, NMV2_REG_A8XX_PC_CNTL, pc_cntl_val);
-        if (st != NMV2_OK) return st;
-        if (use_prim_restart) {
-            uint32_t restart_idx = (draw->prim_restart_explicit != 0u && draw->prim_restart_has_custom != 0u)
-                ? ((draw->index_type == 0u) ? (draw->prim_restart_custom_index & 0xFFFFu) : draw->prim_restart_custom_index)
-                : ((draw->index_type == 0u) ? 0xFFFFu : 0xFFFFFFFFu);
-            st = nmv2_pm4_emit_reg(stream, NMV2_REG_A8XX_PC_RESTART_INDEX, restart_idx);
-            if (st != NMV2_OK) return st;
-        }
         if (!skip_pso_imm) {
             st = emit_pso_linkage_mrt_a830(stream, fs, cabi);
             if (st != NMV2_OK) return st;
@@ -6767,19 +6779,8 @@ nmv2_status_t nmv2_pm4_emit_draw_with_cabi_state(nmv2_pm4_stream_t *stream, cons
                            ((nonpos_count > 0u) ? (1u << 16) : 0u) |
                            (0xFFu << 24) /* viewidloc */);
     if (st != NMV2_OK) return st;
-    bool use_prim_restart = (draw->indexed != 0u) &&
-        (draw->primitive_type == NMV2_PRIM_TRIANGLE_STRIP ||
-         draw->primitive_type == NMV2_PRIM_LINE_STRIP);
-    uint32_t pc_cntl_val = use_prim_restart ? 1u : 0u; /* PRIMITIVE_RESTART bit 0 */
-    st = nmv2_pm4_emit_reg(stream, NMV2_REG_A8XX_VPC_PC_CNTL, pc_cntl_val);
+    st = emit_prim_restart_a830(stream, draw);
     if (st != NMV2_OK) return st;
-    st = nmv2_pm4_emit_reg(stream, NMV2_REG_A8XX_PC_CNTL, pc_cntl_val);
-    if (st != NMV2_OK) return st;
-    if (use_prim_restart) {
-        uint32_t restart_idx = (draw->index_type == 0u) ? 0xFFFFu : 0xFFFFFFFFu;
-        st = nmv2_pm4_emit_reg(stream, NMV2_REG_A8XX_PC_RESTART_INDEX, restart_idx);
-        if (st != NMV2_OK) return st;
-    }
     st = nmv2_pm4_emit_reg(stream, NMV2_REG_A8XX_PC_VS_CNTL,
                            (max_loc & 0xFFu) | ((psize_loc != 0xFFu) ? (1u << 8) : 0u));
     if (st != NMV2_OK) return st;

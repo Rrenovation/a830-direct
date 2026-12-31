@@ -13,6 +13,7 @@
 //        hot-CCU RB->TPL1 barriers on genuine RTT producer->consumer edges.
 
 #include "../abi/a830_ring_abi.h"
+#include "a830_gen8_regs.hpp"
 #include "a830_pm4_batch_builder.hpp"
 #include "pm4_a830/descriptors_a830.h"
 #include "pm4_a830/layout_a830.h"
@@ -1219,7 +1220,10 @@ static void test_format_table_and_backing_planner() {
     CHECK(astc8x6.known && astc8x6.blockW == 8u && astc8x6.blockH == 6u && astc8x6.bpp == 16u);
     CHECK((astc8x6.caps & A830_FMT_CAP_COMPRESSED) != 0u);
 
-    // 2. Portrait opaque swapchain IOSurface (fbOnly=1) -> producer UBWC5 bind (zero process-name check!)
+    // 2. Model B full-system transparent UBWC 5.0:
+    //    Any kernel-qualified IOSurface (A830_SURFACE_CAP_UBWC5 from MiniIOSurface::ubwc5Eligible)
+    //    with framebufferOnly=1 promotes to UBWC 5.0 regardless of process role; unqualified
+    //    (e.g. wrapped/child) IOSurfaces stay Linear.
     {
         A830TexturePlanInput in{};
         in.mtlFormat = 80u; in.width = 1206u; in.height = 2622u;
@@ -1227,8 +1231,17 @@ static void test_format_table_and_backing_planner() {
         in.framebufferOnly = true;
         in.hasIOSurface = true; in.surfaceBytesPerRow = 4864u;
         in.deviceUbwc5ScanoutCapable = true;
-        const auto r = a830PlanTextureBacking(in);
-        CHECK(r.layout == A830PlannedLayout::Ubwc5 && r.wantBindKernelUbwc5 && !r.adoptKernelUbwc5);
+        in.kernelLayoutModifier = A830_SURFACE_LAYOUT_LINEAR | A830_SURFACE_CAP_UBWC5;
+        in.kernelSurfaceUbwc5Capable = true;
+        const auto rQualified = a830PlanTextureBacking(in);
+        CHECK(rQualified.layout == A830PlannedLayout::Ubwc5 &&
+              rQualified.wantBindKernelUbwc5 && !rQualified.adoptKernelUbwc5);
+
+        in.kernelLayoutModifier = A830_SURFACE_LAYOUT_LINEAR;
+        in.kernelSurfaceUbwc5Capable = false;
+        const auto rUnqualified = a830PlanTextureBacking(in);
+        CHECK(rUnqualified.layout == A830PlannedLayout::Linear &&
+              !rUnqualified.wantBindKernelUbwc5 && !rUnqualified.adoptKernelUbwc5);
     }
 
     // 3. CARenderServerSnapshot IOSurface (fbOnly=0, 1206x2622) -> Linear (never corrupts CPU/SpringBoard reader!)
@@ -1243,14 +1256,14 @@ static void test_format_table_and_backing_planner() {
         CHECK(r.layout == A830PlannedLayout::Linear && !r.wantBindKernelUbwc5 && !r.adoptKernelUbwc5);
     }
 
-    // 4. Cross-process consumer importing kernel-authoritative UBWC5 IOSurface (fbOnly=0, ShaderRead) -> adoptKernelUbwc5!
+    // 4. Cross-process consumer importing kernel-authoritative UBWC5 IOSurface (with CAP bit set!) -> adoptKernelUbwc5!
     {
         A830TexturePlanInput in{};
         in.mtlFormat = 80u; in.width = 1206u; in.height = 2622u;
         in.usage = kMtlUsageShaderRead;
         in.framebufferOnly = false;
         in.hasIOSurface = true; in.surfaceBytesPerRow = 4864u;
-        in.kernelLayoutModifier = A830_SURFACE_LAYOUT_UBWC5;
+        in.kernelLayoutModifier = A830_SURFACE_LAYOUT_UBWC5 | A830_SURFACE_CAP_UBWC5;
         in.deviceUbwc5ScanoutCapable = true;
         const auto r = a830PlanTextureBacking(in);
         CHECK(r.layout == A830PlannedLayout::Ubwc5 && r.adoptKernelUbwc5 && !r.wantBindKernelUbwc5);
@@ -1309,7 +1322,231 @@ static void test_format_table_and_backing_planner() {
         CHECK(a830PlanTextureBacking(in).layout == A830PlannedLayout::Memoryless);
     }
 
-    std::printf("  [PASS] test_format_table_and_backing_planner (constexpr A830FormatDesc + pure layout planner)\n");
+    // 9. Biplanar YCbCr IOSurface -> GPU compute YCbCr-to-RGB pipeline planner & ITU color matrices
+    {
+        A830TexturePlanInput in{};
+        in.mtlFormat = 500u; in.width = 844u; in.height = 1835u;
+        in.usage = kMtlUsageShaderRead;
+        in.hasIOSurface = true; in.planeCount = 2u; in.plane = 0u;
+        in.fourcc = 0x34323076u; /* '420v' */
+        in.surfaceBytesPerRow = 848u;
+        in.plane1BytesPerRow  = 848u;
+        in.plane1Offset       = 848ULL * 1835ULL;
+        const auto r = a830PlanTextureBacking(in);
+        CHECK(r.isCombinedYuv && r.adapter == A830PlannedAdapter::GpuYuvToRgb);
+        CHECK(r.effectiveNmFormat == NM_FMT_BGRA8_UNORM && r.outBpp == 4u);
+        CHECK(r.plannedBpr == 3392u && (r.plannedBpr & 63u) == 0u);
+
+        // Verify hardware TPL1 accepts planned 64B-aligned RGB output texture
+        uint32_t td[16]{};
+        NmA830TextureDescParams rgbTp{};
+        rgbTp.gpu_va = 0x120000000ULL;
+        rgbTp.width = in.width; rgbTp.height = in.height; rgbTp.depth_or_layers = 1u;
+        rgbTp.stride_bytes = r.plannedBpr;
+        rgbTp.mip_levels = 1u; rgbTp.sample_count = 1u;
+        rgbTp.pixel_format = r.effectiveNmFormat;
+        rgbTp.layout = NM_LAYOUT_LINEAR; rgbTp.tex_type = NM_A740_TEX_2D;
+        CHECK(nm_a830_pack_texture_descriptor(&rgbTp, td) == NM_EMIT_OK);
+
+        // 64B-aligned 420f and 10-bit P010 ('xf20') also route to GpuYuvToRgb (RGBA16 for 10-bit)
+        A830TexturePlanInput fIn = in;
+        fIn.width = 1920u; fIn.height = 1080u;
+        fIn.fourcc = 0x34323066u; /* '420f' */
+        fIn.surfaceBytesPerRow = 1920u;
+        fIn.plane1BytesPerRow  = 1920u;
+        fIn.plane1Offset       = 2076672ULL;
+        const auto fR = a830PlanTextureBacking(fIn);
+        CHECK(fR.isCombinedYuv && fR.adapter == A830PlannedAdapter::GpuYuvToRgb);
+        CHECK(fR.effectiveNmFormat == NM_FMT_BGRA8_UNORM && fR.plannedBpr == 7680u);
+
+        A830TexturePlanInput p10In = fIn;
+        p10In.mtlFormat = 505u;
+        p10In.fourcc = 0x78663230u; /* 'xf20' */
+        const auto p10R = a830PlanTextureBacking(p10In);
+        CHECK(p10R.isCombinedYuv && p10R.adapter == A830PlannedAdapter::GpuYuvToRgb);
+        CHECK(p10R.effectiveNmFormat == NM_FMT_RGBA16_UNORM && p10R.outBpp == 8u && (p10R.plannedBpr & 127u) == 0u);
+
+        // Verify BT.601 video-range white (Y=235, Cb=128, Cr=128) -> RGB=(1, 1, 1) & black (Y=16) -> (0, 0, 0)
+        float c3[4]{}, c4[4]{};
+        a830ComputeYuvColorMatrix(6u, false, false, c3, c4);
+        const float yWhite = ((235.0f / 255.0f) - c3[1]) * c3[0];
+        const float yBlack = ((16.0f  / 255.0f) - c3[1]) * c3[0];
+        CHECK(yWhite > 0.999f && yWhite < 1.001f);
+        CHECK(yBlack > -0.001f && yBlack < 0.001f);
+        // Verify BT.709 full-range neutral chroma
+        a830ComputeYuvColorMatrix(1u, true, false, c3, c4);
+        CHECK(c3[0] == 1.0f && c3[1] == 0.0f && c4[0] > 1.57f && c4[0] < 1.58f);
+    }
+
+    // 10. Indirect Compute Dispatch PM4 packet verification (CP_EXEC_CS_INDIRECT = 0x41)
+    {
+        uint32_t ib[64]{};
+        Pm4Writer w(ib, 64u);
+        CHECK(a830::gen8::emitA830ComputeDispatchIndirect(w, 0x200040000ULL, 8u, 8u, 1u));
+        bool foundExecInd = false;
+        bool foundWaitForMe = false;
+        for (uint32_t i = 0u; i < w.dwordsWritten(); ++i) {
+            if ((ib[i] >> 28) == 7u) {
+                const uint32_t op = (ib[i] >> 16) & 0x7Fu;
+                if (op == kCpWaitForMe) foundWaitForMe = true;
+                if (op == kCpExecCsIndirect) {
+                    foundExecInd = true;
+                    CHECK(i + 4u < w.dwordsWritten());
+                    CHECK(ib[i + 2u] == 0x00040000u);
+                    CHECK(ib[i + 3u] == 0x00000002u);
+                    const uint32_t expectLocal = ((7u & 0x3FFu) << 2) | ((7u & 0x3FFu) << 12) | ((0u & 0x3FFu) << 22);
+                    CHECK(ib[i + 4u] == expectLocal);
+                }
+            }
+        }
+        CHECK(foundWaitForMe && foundExecInd);
+    }
+
+    // 11. Mixed non-indexed (vertexStart=42) -> indexed draw FIRST_INDX=0 + Graphics Indirect + VFD stepRate
+    {
+        A830Pm4BatchBuilder bb;
+        bb.reset(1ULL, 99ULL, NM_BATCH_FLAG_ALLOW_GMEM_BINNING);
+        NmRenderPassBeginPayload rp{};
+        rp.color_count   = 1u;
+        rp.render_width  = 256u;
+        rp.render_height = 256u;
+        rp.sample_count  = 1u;
+        rp.render_mode   = NM_RENDER_MODE_SYSMEM;
+        rp.colors[0].va           = 0x180000000ULL;
+        rp.colors[0].size_bytes   = 256u * 256u * 4u;
+        rp.colors[0].width        = 256u;
+        rp.colors[0].height       = 256u;
+        rp.colors[0].stride_bytes = 1024u;
+        rp.colors[0].pixel_format = NM_FMT_BGRA8_UNORM;
+        rp.colors[0].layout       = NM_LAYOUT_LINEAR;
+        rp.colors[0].load_action  = NM_LOAD_ACTION_CLEAR;
+        rp.colors[0].store_action = NM_STORE_ACTION_STORE;
+        rp.colors[0].sample_count = 1u;
+        bb.beginRenderPass(rp);
+
+        NmAirReflection vs{}, fs{};
+        vs.instrlen_blocks = 1u; vs.constlen_vec4s = 4u; vs.full_reg_footprint = 4u; vs.branchstack = 2u;
+        vs.vs_vertex_id_regid = NM_AIR_INVALID_REGID; vs.vs_instance_id_regid = NM_AIR_INVALID_REGID; vs.vs_pos_regid = 0u;
+        fs.instrlen_blocks = 1u; fs.constlen_vec4s = 4u; fs.full_reg_footprint = 4u; fs.branchstack = 2u;
+        fs.fs_mrt_regid[0] = 0u; fs.fs_mrt_written_mask = 1u;
+        fs.fs_depth_regid = NM_AIR_INVALID_REGID; fs.fs_smask_out_regid = NM_AIR_INVALID_REGID;
+        fs.fs_face_regid = NM_AIR_INVALID_REGID; fs.fs_sample_id_regid = NM_AIR_INVALID_REGID;
+        fs.fs_sample_mask_in_regid = NM_AIR_INVALID_REGID; fs.fs_coord_xy_regid = NM_AIR_INVALID_REGID;
+        fs.fs_coord_zw_regid = NM_AIR_INVALID_REGID; fs.fs_stencilref_regid = NM_AIR_INVALID_REGID;
+        for (int k = 0; k < 7; ++k) fs.fs_ij_regid[k] = NM_AIR_INVALID_REGID;
+        NmAirVsFsLinkage link{};
+        link.stride_in_vpc = 4u; link.pos_loc = 0u;
+        link.psize_loc = link.layer_loc = link.viewport_loc = link.primid_loc = link.viewid_loc = 0xFFu;
+        link.clip_dist_03_loc = link.clip_dist_47_loc = 0xFFu;
+        link.vs_out_count = link.sp_out_reg_count = link.sp_vpc_dst_count = 1u;
+        link.vs_out_reg[0] = (0u) | (0xFu << 8);
+        link.vs_vpc_dst[0] = 0u;
+        NmRenderPipelineMrtState mrt0{};
+        mrt0.pixel_format = NM_FMT_BGRA8_UNORM;
+        mrt0.color_write_mask = 0xFu;
+        const auto pb = a830::pm4::buildNmRenderPipelineBundle(
+            0x190000000ULL, vs, 0x190001000ULL, &fs, &link, 1u, 1u, &mrt0);
+        bb.bindRenderPipeline(pb);
+
+        NmVertexInputPayload vi{};
+        vi.binding_count = 1u;
+        vi.attr_count = 1u;
+        vi.bindings[0].va = 0x1A0000000ULL;
+        vi.bindings[0].size_bytes = 4096ULL;
+        vi.bindings[0].stride = 16u;
+        vi.bindings[0].step_function = 1u | (4u << 16u); // PerInstance, stepRate=4
+        vi.attrs[0].buffer_index = 0u;
+        vi.attrs[0].offset = 0u;
+        vi.attrs[0].vertex_format = NM_VTX_FMT_FLOAT4;
+        // Pack shader compmask=0x3 (xy only) in bits [11:8] over FLOAT4 format -> VFD_DEST_CNTL.WRITEMASK MUST be 0x3, not 0xF!
+        vi.attrs[0].dst_regid = 4u | (0x3u << 8u);
+        bb.setVertexBuffers(vi);
+
+        // First draw: non-indexed with non-zero vertexStart=42
+        bb.drawPrimitives(NM_PRIM_TRIANGLE_LIST, 42u, 6u, 1u, 0u);
+        // Second draw: indexed strip with explicit PRIMITIVE RESTART DISABLED -> FIRST_INDX == 0 and PC_CNTL == 0
+        bb.drawIndexedPrimitives(0x1A0010000ULL, 1024ULL, NM_PRIM_TRIANGLE_STRIP, NM_INDEX_TYPE_UINT16, 18u, 1u, 0, 0u,
+                                 NM_PRIM_RESTART_FLAG_DISABLE, 0u);
+        // Third draw: indexed strip with custom restart index 0xBEEF -> PC_CNTL == 1 and PC_RESTART_INDEX == 0xBEEF
+        bb.drawIndexedPrimitives(0x1A0010000ULL, 1024ULL, NM_PRIM_TRIANGLE_STRIP, NM_INDEX_TYPE_UINT16, 18u, 1u, 0, 0u,
+                                 NM_PRIM_RESTART_FLAG_CUSTOM_INDEX, 0xBEEFu);
+        // Fourth & fifth draws: indirect non-indexed & indexed
+        bb.drawPrimitivesIndirect(0x1A0020000ULL, NM_PRIM_TRIANGLE_LIST, 1u, 16u);
+        bb.drawIndexedPrimitivesIndirect(0x1A0010000ULL, 1024ULL, 0x1A0020100ULL, NM_PRIM_TRIANGLE_LIST, NM_INDEX_TYPE_UINT16, 1u, 20u);
+        bb.endRenderPass();
+
+        std::vector<uint8_t> batchBytes;
+        bb.build(batchBytes, false);
+        NmPm4EmitConfig cfg{};
+        cfg.max_dwords_per_ib  = 65536u;
+        cfg.max_bo_refs_per_ib = 1024u;
+        cfg.max_relocs_per_ib  = 1024u;
+        cfg.max_segments       = 8u;
+        cfg.chip_id            = NM_ADRENO830_CHIP_ID;
+        cfg.flags              = NM_PM4_EMIT_FLAG_NO_RELOC_TABLES;
+        NmPm4SegmentedResult res{};
+        const NmEmitStatus st = nm_pm4_a830_emit_batch_inprocess_borrowed(batchBytes.data(), batchBytes.size(), 1ULL, &cfg, &res);
+        CHECK(st == NM_EMIT_OK && res.segment_count >= 1u);
+
+        bool foundIndexedFirstZero = false;
+        bool foundStepRate4 = false;
+        bool foundVfdCompmask3 = false;
+        bool foundCustomRestartBeef = false;
+        bool foundPrDisabledOnStrip = false;
+        uint32_t lastPcCntl = 0xFFFFFFFFu;
+        uint32_t idxDrawsSeen = 0u;
+        bool foundDrawInd = false;
+        bool foundDrawIdxInd = false;
+        for (uint32_t si = 0u; si < res.segment_count; ++si) {
+            const uint32_t *w = res.words + res.segments[si].word_offset;
+            const uint32_t n  = res.segments[si].word_count;
+            uint32_t i = 0u;
+            while (i < n) {
+                const uint32_t hdr = w[i];
+                const uint32_t type = hdr >> 28u;
+                if (type == 4u) {
+                    const uint32_t cnt = hdr & 0x7Fu;
+                    const uint32_t reg = (hdr >> 8u) & 0x3FFFFu;
+                    if (reg == NMV2_REG_A6XX_VFD_FETCH_INSTR_INSTR(0) && cnt >= 2u && i + 2u < n) {
+                        if (w[i + 2u] == 4u) foundStepRate4 = true;
+                    } else if (reg == NMV2_REG_A6XX_VFD_DEST_CNTL_INSTR(0) && cnt >= 1u && i + 1u < n) {
+                        if (w[i + 1u] == ((4u << 4u) | 0x3u)) foundVfdCompmask3 = true;
+                    } else if (reg == NMV2_REG_A8XX_PC_CNTL && cnt >= 1u && i + 1u < n) {
+                        lastPcCntl = w[i + 1u];
+                    } else if (reg == NMV2_REG_A8XX_PC_RESTART_INDEX && cnt >= 1u && i + 1u < n) {
+                        if (w[i + 1u] == 0xBEEFu) foundCustomRestartBeef = true;
+                    }
+                    i += 1u + cnt;
+                } else if (type == 7u) {
+                    const uint32_t cnt = hdr & 0x3FFFu;
+                    const uint32_t op  = (hdr >> 16u) & 0x7Fu;
+                    if (op == NMV2_CP_DRAW_INDX_OFFSET && cnt == 7u && i + 7u < n) {
+                        // Indexed DMA draw (7 payload dwords): pkt[3] = FIRST_INDX must be 0!
+                        CHECK(w[i + 4u] == 0u);
+                        foundIndexedFirstZero = true;
+                        if (idxDrawsSeen == 0u && lastPcCntl == 0u) foundPrDisabledOnStrip = true;
+                        ++idxDrawsSeen;
+                    } else if (op == NMV2_CP_DRAW_INDIRECT || op == NMV2_CP_DRAW_INDIRECT_MULTI) {
+                        foundDrawInd = true;
+                    } else if (op == NMV2_CP_DRAW_INDX_INDIRECT) {
+                        foundDrawIdxInd = true;
+                    }
+                    i += 1u + cnt;
+                } else {
+                    ++i;
+                }
+            }
+        }
+        CHECK(foundIndexedFirstZero);
+        CHECK(foundStepRate4);
+        CHECK(foundVfdCompmask3);
+        CHECK(foundPrDisabledOnStrip);
+        CHECK(foundCustomRestartBeef);
+        CHECK(foundDrawInd);
+        CHECK(foundDrawIdxInd);
+    }
+
+    std::printf("  [PASS] test_format_table_and_backing_planner (constexpr A830FormatDesc + YUV64B + Indirect + FIRST_INDX=0 + VFD stepRate/compmask + PrimRestart)\n");
 }
 
 } // namespace

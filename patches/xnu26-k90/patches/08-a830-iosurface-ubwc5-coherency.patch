@@ -1,0 +1,105 @@
+diff --git a/xnu/files/iokit/Kernel/MiniIOSurface.h b/xnu/files/iokit/Kernel/MiniIOSurface.h
+index 0000000..1111111 100644
+--- a/xnu/files/iokit/Kernel/MiniIOSurface.h
++++ b/xnu/files/iokit/Kernel/MiniIOSurface.h
+@@ -86,6 +86,15 @@ public:
+ 	uint32_t                        purgeable;
+ 	bool                            traced;         /* made by a program of boot-arg surftrace_of: its ports are said too */
+ 	uint32_t                        probeCount[4];  /* probe events emitted per kind (MiniIOSurfaceProbe) */
++	uint8_t                         ubwc5Layout;    /* Authoritative A830_SURFACE_LAYOUT_{LINEAR,UBWC5,UBWC5_DEFER} (atomic) */
++	uint8_t                         ubwc5Eligible;  /* 1 if owned single-plane BGRA/l10r backed for UBWC 5.0 */
++	uint8_t                         ubwc5Format;    /* 0 = BGRA8, 1 = BGR10A2/l10r */
++	uint8_t                         ubwc5Reserved;
++	uint32_t                        ubwc5PixelOffset;
++	uint32_t                        ubwc5PixelStride;
++	uint32_t                        ubwc5MetaStride;
++	uint32_t                        ubwc5MetaSize;
++	uint32_t                        ubwc5TotalBytes;
+ 
+ 	virtual bool
+ 	init(void) APPLE_KEXT_OVERRIDE
+@@ -95,6 +104,15 @@ public:
+ 		backingOffset = backingLength = 0;
+ 		drawnSince = 0;
+ 		probeCount[0] = probeCount[1] = probeCount[2] = probeCount[3] = 0;
++		ubwc5Layout = 0;
++		ubwc5Eligible = 0;
++		ubwc5Format = 0;
++		ubwc5Reserved = 0;
++		ubwc5PixelOffset = 0;
++		ubwc5PixelStride = 0;
++		ubwc5MetaStride = 0;
++		ubwc5MetaSize = 0;
++		ubwc5TotalBytes = 0;
+ 		return OSObject::init();
+ 	}
+ 	virtual void free(void) APPLE_KEXT_OVERRIDE;
+@@ -152,5 +170,6 @@ mach_port_name_t MiniIOSurfaceMakeSendRight(task_t task, MiniIOSurface * surface
+ IOReturn        MiniIOSurfaceWaitSharedEvent(task_t task, mach_port_name_t portName, uint64_t target, uint64_t timeoutMS);
+ IOReturn        MiniIOSurfaceSignalSharedEvent(task_t task, mach_port_name_t portName, uint64_t value);
+ 
++extern "C" bool a830_ubwc5_decompress_surface(MiniIOSurface * surface);
+ 
+ #endif /* _IOKIT_MINIIOSURFACE_H */
+diff --git a/xnu/files/iokit/Kernel/MiniIOSurface.cpp b/xnu/files/iokit/Kernel/MiniIOSurface.cpp
+index 0000000..1111111 100644
+--- a/xnu/files/iokit/Kernel/MiniIOSurface.cpp
++++ b/xnu/files/iokit/Kernel/MiniIOSurface.cpp
+@@ -562,12 +562,21 @@ surfaceCreate(OSDictionary * props, IOReturn * error, MiniIOSurface * parent = N
+ 	bool isDisplayContig = (parent == NULL && wrapped == NULL && surfaceForDisplay(props) &&
+ 	    MiniIOMobileFramebufferWantsContinuous(width, height));
+ 	uint32_t backingAlloc = wrapped ? alloc : alignUp(alloc, (uint32_t) PAGE_SIZE);
+-	if (parent == NULL && wrapped == NULL &&
+-	    MiniIOMobileFramebufferWantsContinuous(width, height)) {
++	if (parent == NULL && wrapped == NULL && planeCount == 0 && offset == 0 &&
++	    width >= 64 && height >= 64 && (bpr & 63u) == 0u) {
+ 		uint32_t ubwcBytes = a830_ubwc5_scanout_backing_bytes(width, height, format);
+-		if (ubwcBytes > backingAlloc && ubwcBytes <= (15u << 20)) {
+-			backingAlloc = alignUp(ubwcBytes, (uint32_t) PAGE_SIZE);
+-			s->backingLength = backingAlloc;
++		if (ubwcBytes > 0u && ubwcBytes <= (15u << 20)) {
++			if (ubwcBytes > backingAlloc) {
++				backingAlloc = alignUp(ubwcBytes, (uint32_t) PAGE_SIZE);
++				s->backingLength = backingAlloc;
++			}
++			/* Model B single source of truth: any owned single-plane 64B-aligned
++			 * BGRA/l10r surface with sufficient backing is objectively UBWC 5.0
++			 * eligible; CPU IOSurfaceLock transparently decompresses on demand. */
++			s->ubwc5Eligible = 1u;
++			s->ubwc5Format = (format == 0x6C313072u) ? 1u : 0u;
++			s->ubwc5TotalBytes = ubwcBytes;
++			s->ubwc5Layout = 0u;
+ 		}
+ 	}
+ 	s->memory = surfaceMemory(parent != NULL ? PAGE_SIZE :
+diff --git a/xnu/files/iokit/Kernel/MiniIOSurfaceUserClient.inc b/xnu/files/iokit/Kernel/MiniIOSurfaceUserClient.inc
+index 0000000..1111111 100644
+--- a/xnu/files/iokit/Kernel/MiniIOSurfaceUserClient.inc
++++ b/xnu/files/iokit/Kernel/MiniIOSurfaceUserClient.inc
+@@ -507,6 +507,7 @@ IOSurfaceRootUserClient::lockCommon(uint32_t sid, uint32_t options, user_addr_t
+ {
+ 	struct minisurf_client_ref * ref;
+ 	MiniIOSurface * waitSurface = NULL;
++	MiniIOSurface * decompressSurface = NULL;
+ 	MiniIOSurface * probeSurface = NULL;
+ 	uint32_t probeEvent = unlock ? MINISURF_PROBE_UNLOCK : MINISURF_PROBE_LOCK;
+ 	uint32_t seed = 0;
+@@ -518,10 +519,18 @@ IOSurfaceRootUserClient::lockCommon(uint32_t sid, uint32_t options, user_addr_t
+ 			waitSurface = ref->surface;
+ 			surfaceHold(waitSurface);
+ 		}
++		if (ref != NULL && __atomic_load_n(&ref->surface->ubwc5Layout, __ATOMIC_ACQUIRE) == 1u) {
++			decompressSurface = ref->surface;
++			surfaceHold(decompressSurface);
++		}
+ 		IOLockUnlock(gSurfaceLock);
+ 		if (waitSurface != NULL) {
+ 			(void) MiniIOSurfaceDrawn(waitSurface, 250);
+ 			MiniIOSurfaceDrop(waitSurface);
++		}
++		if (decompressSurface != NULL) {
++			(void) a830_ubwc5_decompress_surface(decompressSurface);
++			MiniIOSurfaceDrop(decompressSurface);
+ 		}
+ 	}
+ 	IOLockLock(gSurfaceLock);

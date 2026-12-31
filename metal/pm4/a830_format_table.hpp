@@ -283,14 +283,89 @@ constexpr A830FormatDesc lookupA830Format(uint32_t mtlFmt) {
     }
 }
 
-constexpr uint16_t a830ResolveYuvFourccNmFormat(uint32_t fourcc) {
+struct A830YuvFourccDesc {
+    uint16_t nmFormat;
+    uint8_t  plane0Bpp;
+    uint8_t  plane1Bpp;
+    bool     is10Bit;
+    bool     fullRange;
+};
+
+constexpr A830YuvFourccDesc a830LookupYuvFourcc(uint32_t fourcc) {
     switch (fourcc) {
-    case 0x34323066u: return NM_FMT_YCBCR_420F; /* '420f' */
-    case 0x34323076u: return NM_FMT_YCBCR_420V; /* '420v' */
-    case 0x78343230u: return NM_FMT_YCBCR_P010; /* 'x420' */
-    case 0x70303130u: return NM_FMT_YCBCR_P010; /* 'p010' */
-    default:          return NM_FMT_NONE;
+    case 0x34323066u: return { NM_FMT_YCBCR_420F, 1u, 2u, false, true  }; /* '420f' */
+    case 0x34323076u: return { NM_FMT_YCBCR_420V, 1u, 2u, false, false }; /* '420v' */
+    case 0x78343230u: return { NM_FMT_YCBCR_P010, 2u, 4u, true,  false }; /* 'x420' */
+    case 0x78663230u: return { NM_FMT_YCBCR_P010, 2u, 4u, true,  true  }; /* 'xf20' */
+    case 0x70303130u: return { NM_FMT_YCBCR_P010, 2u, 4u, true,  false }; /* 'p010' */
+    default:          return { NM_FMT_NONE,       0u, 0u, false, false };
     }
+}
+
+constexpr uint16_t a830ResolveYuvFourccNmFormat(uint32_t fourcc) {
+    return a830LookupYuvFourcc(fourcc).nmFormat;
+}
+
+// Compute YCbCr -> RGB push-constant coefficients (c3, c4) for the Adreno 830 GPU
+// compute converter. Matches ITU-R BT.601 (code 0/5/6), BT.709 (1), BT.2020 (9/10)
+// and Apple Metal's IOSurface YCbCr semantics (annibalemetal_yuv.inc).
+constexpr void a830ComputeYuvColorMatrix(uint32_t ituMatrixCode,
+                                         bool fullRange,
+                                         bool is10Bit,
+                                         float outC3[4],
+                                         float outC4[4]) {
+    // Base full-range Kr, Kb weights by ITU-R matrix code point:
+    //   1       = BT.709  (Kr=0.2126, Kb=0.0722)
+    //   9, 10   = BT.2020 (Kr=0.2627, Kb=0.0593)
+    //   default = BT.601  (0, 5, 6: Kr=0.2990, Kb=0.1140)
+    float rCr = 1.40200000f;
+    float gCb = -0.34413629f;
+    float gCr = -0.71413629f;
+    float bCb = 1.77200000f;
+    if (ituMatrixCode == 1u) {
+        rCr = 1.57480000f;
+        gCb = -0.18732427f;
+        gCr = -0.46812427f;
+        bCb = 1.85560000f;
+    } else if (ituMatrixCode == 9u || ituMatrixCode == 10u) {
+        rCr = 1.47460000f;
+        gCb = -0.16455313f;
+        gCr = -0.57135313f;
+        bCb = 1.88140000f;
+    }
+
+    float yScale = 1.0f;
+    float yBias  = 0.0f;
+    float cBias  = 128.0f / 255.0f;
+    float cScale = 1.0f;
+    if (!is10Bit) {
+        cBias = 128.0f / 255.0f;
+        if (!fullRange) {
+            yScale = 255.0f / 219.0f;
+            yBias  = 16.0f / 255.0f;
+            cScale = 255.0f / 224.0f;
+        }
+    } else {
+        // Apple P010 ('x420'/'xf20'/'p010'): 10-bit values in MSBs [15:6] of uint16.
+        cBias = 32768.0f / 65535.0f;
+        if (!fullRange) {
+            yScale = 65535.0f / 56064.0f; // (940 - 64) << 6 = 56064
+            yBias  = 4096.0f / 65535.0f;  // 64 << 6 = 4096
+            cScale = 65535.0f / 57344.0f; // (960 - 64) << 6 = 57344
+        } else {
+            yScale = 65535.0f / 65472.0f; // 1023 << 6 = 65472
+            cScale = 65535.0f / 65472.0f;
+        }
+    }
+
+    outC3[0] = yScale;
+    outC3[1] = yBias;
+    outC3[2] = cBias;
+    outC3[3] = cBias;
+    outC4[0] = rCr * cScale;
+    outC4[1] = gCb * cScale;
+    outC4[2] = gCr * cScale;
+    outC4[3] = bCb * cScale;
 }
 
 // =========================================================================
@@ -307,9 +382,10 @@ enum class A830PlannedLayout : uint8_t {
 
 enum class A830PlannedAdapter : uint8_t {
     None            = 0u,
-    CpuLinearStride = 1u,
-    CpuRgb2p        = 2u,
-    GpuRotate       = 3u,
+    CpuLinearStride = 1u, // Generic 1-plane TPL1 64B row/offset alignment adapter
+    CpuRgb2p        = 2u, // Apple 2-plane RGB+A (540/542/543/544, no color matrix)
+    GpuRotate       = 3u, // Hardware A2D rotated resolve
+    GpuYuvToRgb     = 4u, // Hardware GPU compute YCbCr (420v/420f/x420/xf20/p010) -> RGB
 };
 
 // Metal enum numeric values (so this header stays free of ObjC / Metal SDK headers)
@@ -323,6 +399,8 @@ inline constexpr uint32_t kMtlTexType2DMultisample  = 4u;
 inline constexpr uint32_t kMtlUsageShaderRead       = (1u << 0);
 inline constexpr uint32_t kMtlUsageShaderWrite      = (1u << 1);
 inline constexpr uint32_t kMtlUsageRenderTarget     = (1u << 2);
+
+inline constexpr uint32_t kMtlFmtBgra8Unorm         = 80u;
 
 struct A830TexturePlanInput {
     uint32_t mtlFormat                 = 0u;
@@ -344,12 +422,14 @@ struct A830TexturePlanInput {
     uint32_t planeCount                = 0u;
     uint32_t fourcc                    = 0u;
     uint32_t surfaceBytesPerRow        = 0u;
+    uint32_t plane1BytesPerRow         = 0u;
     uint64_t planeOffset               = 0ULL;
     uint64_t plane1Offset              = 0ULL;
     uint32_t kernelLayoutModifier      = A830_SURFACE_LAYOUT_LINEAR;
 
-    // Hardware/runtime capability gates (NO process names!)
+    // Hardware/runtime capability gates (NO process names or context-role heuristics!)
     bool     deviceUbwc5ScanoutCapable = false;
+    bool     kernelSurfaceUbwc5Capable = false; // Issued objectively by MiniIOSurface (A830_SURFACE_CAP_UBWC5)
     bool     forceLinearScanout        = false;
     bool     forceScanoutUbwc5Env      = false;
     bool     disableTiled63Env         = false;
@@ -363,6 +443,8 @@ struct A830TexturePlanResult {
     A830PlannedAdapter adapter              = A830PlannedAdapter::None;
     uint32_t           reqRowAlign          = 64u;
     uint32_t           plannedBpr           = 0u;
+    uint32_t           plannedPlane1Bpr     = 0u;
+    uint64_t           plannedPlane1Offset  = 0ULL;
     uint8_t            outBpp               = 4u;
     bool               wantBindKernelUbwc5  = false; // Producer registers UBWC5 in kernel
     bool               adoptKernelUbwc5     = false; // Consumer adopts kernel's active UBWC5
@@ -416,17 +498,27 @@ constexpr A830TexturePlanResult a830PlanTextureBacking(const A830TexturePlanInpu
             return res;
         }
 
-        // 2c. Combined biplanar YCbCr (NV12/P010 plane 0 carrying Y+UV)
-        const uint16_t yuvNm = a830ResolveYuvFourccNmFormat(in.fourcc);
+        // 2c. Combined biplanar YCbCr (NV12/P010 plane 0 carrying Y+UV).
+        //     Adreno 830 TPL1 FMT6_NV12/P010 does NOT apply a hardware YCbCr->RGB matrix
+        //     (raw Y,Cb,Cr output) and requires 64B plane alignment; route ALL combined
+        //     biplanar YCbCr surfaces through the zero-CPU-copy GPU compute converter
+        //     to 64B/128B-aligned linear BGRA8_UNORM (8-bit) or RGBA16_UNORM (10-bit).
+        const A830YuvFourccDesc yuv = a830LookupYuvFourcc(in.fourcc);
         const bool isYuvCandidate =
-            (in.planeCount == 2u && in.plane == 0u && yuvNm != NM_FMT_NONE &&
-             (((fmt.caps & A830_FMT_CAP_YUV_BIPLANAR) != 0u) || in.mtlFormat == 80u));
+            (in.planeCount == 2u && in.plane == 0u && yuv.nmFormat != NM_FMT_NONE &&
+             (((fmt.caps & A830_FMT_CAP_YUV_BIPLANAR) != 0u) || in.mtlFormat == kMtlFmtBgra8Unorm));
         if (isYuvCandidate) {
-            res.effectiveNmFormat = yuvNm;
-            res.isCombinedYuv     = true;
-            res.layout            = A830PlannedLayout::Linear;
-            res.adapter           = A830PlannedAdapter::None;
-            res.plannedBpr        = in.surfaceBytesPerRow;
+            const uint32_t align  = yuv.is10Bit ? 128u : detail::kA830LinearAlign;
+            const uint8_t  outBpp = yuv.is10Bit ? 8u : 4u;
+            res.effectiveNmFormat   = yuv.is10Bit ? NM_FMT_RGBA16_UNORM : NM_FMT_BGRA8_UNORM;
+            res.outBpp              = outBpp;
+            res.isCombinedYuv       = true;
+            res.layout              = A830PlannedLayout::Linear;
+            res.adapter             = A830PlannedAdapter::GpuYuvToRgb;
+            res.reqRowAlign         = align;
+            res.plannedBpr          = ((in.width * outBpp) + (align - 1u)) & ~(align - 1u);
+            res.plannedPlane1Bpr    = 0u;
+            res.plannedPlane1Offset = 0ULL;
             return res;
         }
 
@@ -445,8 +537,12 @@ constexpr A830TexturePlanResult a830PlanTextureBacking(const A830TexturePlanInpu
         const bool fmtScanoutUbwc5 = (fmt.caps & A830_FMT_CAP_SCANOUT_UBWC5) != 0u;
         const bool noShaderWrite = ((in.usage & kMtlUsageShaderWrite) == 0u);
 
+        const uint32_t layoutKind = a830_surface_layout_kind(in.kernelLayoutModifier);
+        const bool surfaceCapUbwc5 =
+            in.kernelSurfaceUbwc5Capable || a830_surface_cap_ubwc5(in.kernelLayoutModifier);
+
         if (singlePlane2d && ubwc5Enabled && fmtScanoutUbwc5 && noShaderWrite &&
-            in.kernelLayoutModifier == A830_SURFACE_LAYOUT_UBWC5 && !in.forceLinearScanout) {
+            layoutKind == A830_SURFACE_LAYOUT_UBWC5 && !in.forceLinearScanout) {
             res.layout           = A830PlannedLayout::Ubwc5;
             res.adapter          = A830PlannedAdapter::None;
             res.adoptKernelUbwc5 = true;
@@ -464,11 +560,14 @@ constexpr A830TexturePlanResult a830PlanTextureBacking(const A830TexturePlanInpu
             return res;
         }
 
-        // 2f. Producer UBWC 5.0 promotion: ANY process creating an opaque
-        //     framebufferOnly RenderTarget IOSurface with a scanout-UBWC5 format
-        //     (kernel validates backing size & adjudicates via BIND_SCANOUT_UBWC5).
+        // 2f. Model B full-system transparent UBWC 5.0 promotion:
+        //     Any kernel-qualified IOSurface (MiniIOSurface::ubwc5Eligible -> A830_SURFACE_CAP_UBWC5)
+        //     rendered as an opaque framebufferOnly render target promotes to UBWC 5.0 so GPU->GPU
+        //     compositing hits SM8750's 5.5 MiB LLCC (SCID 9). CPU IOSurfaceLock transparently
+        //     triggers hardware A2D UBWC5->Linear decompression and bumps A830StatPage::layout_epoch.
         const bool isRt = ((in.usage & kMtlUsageRenderTarget) != 0u);
         if (singlePlane2d && ubwc5Enabled && fmtScanoutUbwc5 && isRt && noShaderWrite &&
+            (surfaceCapUbwc5 || in.forceScanoutUbwc5Env) &&
             (in.framebufferOnly || in.forceScanoutUbwc5Env)) {
             res.layout              = in.forceLinearScanout ? A830PlannedLayout::Linear
                                                             : A830PlannedLayout::Ubwc5;

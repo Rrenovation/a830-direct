@@ -305,3 +305,155 @@ int32_t a830_mesa_ir3_compile_smoke_compute(A830MesaIr3Context *ctx,
 
     return a830_mesa_ir3_compile_nir(ctx, b.shader, 8u, emit_disasm, out);
 }
+
+int32_t a830_mesa_ir3_compile_yuv_to_rgb_compute(A830MesaIr3Context *ctx,
+                                                 bool is_10bit,
+                                                 bool emit_disasm,
+                                                 struct A830MesaIr3Program *out) {
+    if (!ctx || !ctx->compiler || !out) {
+        return A830_IR3_ERR_INVALID_ARG;
+    }
+
+    nir_builder b = nir_builder_init_simple_shader(
+        MESA_SHADER_COMPUTE,
+        &ctx->compiler->nir_options,
+        is_10bit ? "a830_yuv10_to_rgba16" : "a830_yuv8_to_bgra8");
+
+    b.shader->info.workgroup_size[0] = 16u;
+    b.shader->info.workgroup_size[1] = 8u;
+    b.shader->info.workgroup_size[2] = 1u;
+
+    nir_def *wg  = nir_load_workgroup_id(&b);
+    nir_def *lid = nir_load_local_invocation_id(&b);
+    nir_def *gx  = nir_iadd(&b, nir_ishl_imm(&b, nir_channel(&b, wg, 0), 4), nir_channel(&b, lid, 0));
+    nir_def *gy  = nir_iadd(&b, nir_ishl_imm(&b, nir_channel(&b, wg, 1), 3), nir_channel(&b, lid, 1));
+
+    /* Push constants c0..c4 (20 dwords):
+     *   c0.xy:   src_y_iova
+     *   c0.zw:   src_uv_iova
+     *   c1.xy:   dst_rgb_iova
+     *   c1.zw:   width, height
+     *   c2.xyzw: src_y_bpr, src_uv_bpr, dst_bpr, uv_max_xy
+     *   c3.xyzw: float4(y_scale, y_bias, cb_bias, cr_bias)
+     *   c4.xyzw: float4(r_from_cr, g_from_cb, g_from_cr, b_from_cb)
+     */
+    nir_def *c0_y   = nir_load_const_ir3(&b, 2, 32, nir_imm_int(&b, 0), .base = 0);
+    nir_def *c0_uv  = nir_load_const_ir3(&b, 2, 32, nir_imm_int(&b, 0), .base = 2);
+    nir_def *c1_dst = nir_load_const_ir3(&b, 2, 32, nir_imm_int(&b, 0), .base = 4);
+    nir_def *c1_wh  = nir_load_const_ir3(&b, 2, 32, nir_imm_int(&b, 0), .base = 6);
+    nir_def *c2_str = nir_load_const_ir3(&b, 4, 32, nir_imm_int(&b, 0), .base = 8);
+    nir_def *c3_yb  = nir_load_const_ir3(&b, 4, 32, nir_imm_int(&b, 0), .base = 12);
+    nir_def *c4_mat = nir_load_const_ir3(&b, 4, 32, nir_imm_int(&b, 0), .base = 16);
+
+    nir_def *width  = nir_channel(&b, c1_wh, 0);
+    nir_def *height = nir_channel(&b, c1_wh, 1);
+
+    nir_def *in_bounds = nir_iand(&b, nir_ult(&b, gx, width), nir_ult(&b, gy, height));
+    nir_push_if(&b, in_bounds);
+    {
+        nir_def *src_y_base  = nir_pack_64_2x32(&b, c0_y);
+        nir_def *src_uv_base = nir_pack_64_2x32(&b, c0_uv);
+        nir_def *dst_base    = nir_pack_64_2x32(&b, c1_dst);
+
+        nir_def *y_bpr     = nir_channel(&b, c2_str, 0);
+        nir_def *uv_bpr    = nir_channel(&b, c2_str, 1);
+        nir_def *dst_bpr   = nir_channel(&b, c2_str, 2);
+        nir_def *uv_max_xy = nir_channel(&b, c2_str, 3);
+
+        nir_def *uv_max_x = nir_iand_imm(&b, uv_max_xy, 0xFFFFu);
+        nir_def *uv_max_y = nir_ushr_imm(&b, uv_max_xy, 16);
+        nir_def *ux = nir_umin(&b, nir_ushr_imm(&b, gx, 1), uv_max_x);
+        nir_def *uy = nir_umin(&b, nir_ushr_imm(&b, gy, 1), uv_max_y);
+
+        nir_def *y_f = NULL;
+        nir_def *cb_f = NULL;
+        nir_def *cr_f = NULL;
+
+        if (!is_10bit) {
+            /* 8-bit NV12 ('420v'/'420f'): 32-bit aligned global loads + byte extract */
+            nir_def *y_off    = nir_iadd(&b, nir_imul(&b, gy, y_bpr), gx);
+            nir_def *y_al_off = nir_u2u64(&b, nir_iand_imm(&b, y_off, ~3u));
+            nir_def *y_shift  = nir_ishl_imm(&b, nir_iand_imm(&b, y_off, 3u), 3);
+            nir_def *y_word   = nir_load_global(&b, 1, 32, nir_iadd(&b, src_y_base, y_al_off), .align_mul = 4);
+            nir_def *y_u8     = nir_iand_imm(&b, nir_ushr(&b, y_word, y_shift), 0xFFu);
+
+            nir_def *uv_off    = nir_iadd(&b, nir_imul(&b, uy, uv_bpr), nir_ishl_imm(&b, ux, 1));
+            nir_def *uv_al_off = nir_u2u64(&b, nir_iand_imm(&b, uv_off, ~3u));
+            nir_def *uv_shift  = nir_ishl_imm(&b, nir_iand_imm(&b, uv_off, 2u), 3);
+            nir_def *uv_word   = nir_load_global(&b, 1, 32, nir_iadd(&b, src_uv_base, uv_al_off), .align_mul = 4);
+            nir_def *uv_pair   = nir_ushr(&b, uv_word, uv_shift);
+            nir_def *cb_u8     = nir_iand_imm(&b, uv_pair, 0xFFu);
+            nir_def *cr_u8     = nir_iand_imm(&b, nir_ushr_imm(&b, uv_pair, 8), 0xFFu);
+
+            nir_def *inv255 = nir_imm_float(&b, 1.0f / 255.0f);
+            y_f  = nir_fmul(&b, nir_u2f32(&b, y_u8),  inv255);
+            cb_f = nir_fmul(&b, nir_u2f32(&b, cb_u8), inv255);
+            cr_f = nir_fmul(&b, nir_u2f32(&b, cr_u8), inv255);
+        } else {
+            /* 10-bit P010 ('x420'/'xf20'/'p010'): uint16 samples in upper 10 bits */
+            nir_def *y_off    = nir_iadd(&b, nir_imul(&b, gy, y_bpr), nir_ishl_imm(&b, gx, 1));
+            nir_def *y_al_off = nir_u2u64(&b, nir_iand_imm(&b, y_off, ~3u));
+            nir_def *y_shift  = nir_ishl_imm(&b, nir_iand_imm(&b, y_off, 2u), 3);
+            nir_def *y_word   = nir_load_global(&b, 1, 32, nir_iadd(&b, src_y_base, y_al_off), .align_mul = 4);
+            nir_def *y_u16    = nir_iand_imm(&b, nir_ushr(&b, y_word, y_shift), 0xFFFFu);
+
+            nir_def *uv_off  = nir_u2u64(&b, nir_iadd(&b, nir_imul(&b, uy, uv_bpr), nir_ishl_imm(&b, ux, 2)));
+            nir_def *uv_word = nir_load_global(&b, 1, 32, nir_iadd(&b, src_uv_base, uv_off), .align_mul = 4);
+            nir_def *cb_u16  = nir_iand_imm(&b, uv_word, 0xFFFFu);
+            nir_def *cr_u16  = nir_ushr_imm(&b, uv_word, 16);
+
+            nir_def *inv65535 = nir_imm_float(&b, 1.0f / 65535.0f);
+            y_f  = nir_fmul(&b, nir_u2f32(&b, y_u16),  inv65535);
+            cb_f = nir_fmul(&b, nir_u2f32(&b, cb_u16), inv65535);
+            cr_f = nir_fmul(&b, nir_u2f32(&b, cr_u16), inv65535);
+        }
+
+        nir_def *y_scale = nir_channel(&b, c3_yb, 0);
+        nir_def *y_bias  = nir_channel(&b, c3_yb, 1);
+        nir_def *cb_bias = nir_channel(&b, c3_yb, 2);
+        nir_def *cr_bias = nir_channel(&b, c3_yb, 3);
+
+        nir_def *r_cr = nir_channel(&b, c4_mat, 0);
+        nir_def *g_cb = nir_channel(&b, c4_mat, 1);
+        nir_def *g_cr = nir_channel(&b, c4_mat, 2);
+        nir_def *b_cb = nir_channel(&b, c4_mat, 3);
+
+        nir_def *yv  = nir_fmul(&b, nir_fsub(&b, y_f, y_bias), y_scale);
+        nir_def *cbv = nir_fsub(&b, cb_f, cb_bias);
+        nir_def *crv = nir_fsub(&b, cr_f, cr_bias);
+
+        nir_def *rf = nir_fsat(&b, nir_fadd(&b, yv, nir_fmul(&b, r_cr, crv)));
+        nir_def *gf = nir_fsat(&b, nir_fadd(&b, nir_fadd(&b, yv, nir_fmul(&b, g_cb, cbv)),
+                                            nir_fmul(&b, g_cr, crv)));
+        nir_def *bf = nir_fsat(&b, nir_fadd(&b, yv, nir_fmul(&b, b_cb, cbv)));
+
+        if (!is_10bit) {
+            /* Pack BGRA8_UNORM: B | (G << 8) | (R << 16) | (0xFF << 24) */
+            nir_def *s255 = nir_imm_float(&b, 255.0f);
+            nir_def *half = nir_imm_float(&b, 0.5f);
+            nir_def *bu   = nir_f2u32(&b, nir_fadd(&b, nir_fmul(&b, bf, s255), half));
+            nir_def *gu   = nir_f2u32(&b, nir_fadd(&b, nir_fmul(&b, gf, s255), half));
+            nir_def *ru   = nir_f2u32(&b, nir_fadd(&b, nir_fmul(&b, rf, s255), half));
+            nir_def *bgra = nir_ior(&b,
+                                    nir_ior(&b, bu, nir_ishl_imm(&b, gu, 8)),
+                                    nir_ior(&b, nir_ishl_imm(&b, ru, 16), nir_imm_int(&b, (int)0xFF000000u)));
+            nir_def *dst_off = nir_u2u64(&b, nir_iadd(&b, nir_imul(&b, gy, dst_bpr), nir_ishl_imm(&b, gx, 2)));
+            nir_store_global(&b, bgra, nir_iadd(&b, dst_base, dst_off), .write_mask = 0x1, .align_mul = 4);
+        } else {
+            /* Pack RGBA16_UNORM: uvec2(R | (G << 16), B | (0xFFFF << 16)) */
+            nir_def *s65535 = nir_imm_float(&b, 65535.0f);
+            nir_def *half   = nir_imm_float(&b, 0.5f);
+            nir_def *ru     = nir_f2u32(&b, nir_fadd(&b, nir_fmul(&b, rf, s65535), half));
+            nir_def *gu     = nir_f2u32(&b, nir_fadd(&b, nir_fmul(&b, gf, s65535), half));
+            nir_def *bu     = nir_f2u32(&b, nir_fadd(&b, nir_fmul(&b, bf, s65535), half));
+            nir_def *rg16   = nir_ior(&b, ru, nir_ishl_imm(&b, gu, 16));
+            nir_def *ba16   = nir_ior(&b, bu, nir_imm_int(&b, (int)0xFFFF0000u));
+            nir_def *rgba16 = nir_vec2(&b, rg16, ba16);
+            nir_def *dst_off = nir_u2u64(&b, nir_iadd(&b, nir_imul(&b, gy, dst_bpr), nir_ishl_imm(&b, gx, 3)));
+            nir_store_global(&b, rgba16, nir_iadd(&b, dst_base, dst_off), .write_mask = 0x3, .align_mul = 8);
+        }
+    }
+    nir_pop_if(&b, NULL);
+
+    return a830_mesa_ir3_compile_nir(ctx, b.shader, 20u, emit_disasm, out);
+}

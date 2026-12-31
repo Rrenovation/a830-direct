@@ -915,6 +915,7 @@ struct EmitContext {
     bool dyn_neg1_to_1_valid = false;
     uint32_t dyn_neg1_to_1 = 0u;
     bool dyn_clip_valid = false;
+    bool dyn_cull_valid = false;
     uint32_t dyn_vp_xform_disable = 0u;
     uint32_t dyn_znear_clip_disable = 0u;
     uint32_t dyn_zfar_clip_disable = 0u;
@@ -982,6 +983,7 @@ struct EmitContext {
         dyn_neg1_to_1_valid = false;
         dyn_neg1_to_1 = 0u;
         dyn_clip_valid = false;
+        dyn_cull_valid = false;
         dyn_vp_xform_disable = 0u;
         dyn_znear_clip_disable = 0u;
         dyn_zfar_clip_disable = 0u;
@@ -1408,6 +1410,7 @@ static NmEmitStatus emit_mem_write_u32_ctx(EmitContext &ctx,
             ctx.a2d_uche_sync_needed = true;
             ctx.has_gpu_writes = true;
             ctx.in_compute_mode = false;
+            reset_barrier_satisfied(ctx);
             cur_dst += chunk_bytes;
             rem -= chunk_bytes;
         }
@@ -1527,6 +1530,7 @@ static NmEmitStatus emit_mem_copy_ctx(EmitContext &ctx,
             ctx.a2d_uche_sync_needed = true;
             ctx.has_gpu_writes = true;
             ctx.in_compute_mode = false;
+            reset_barrier_satisfied(ctx);
             cur_src += chunk_bytes;
             cur_dst += chunk_bytes;
             rem -= chunk_bytes;
@@ -1884,6 +1888,7 @@ static NmEmitStatus replay_pass_commands(EmitContext &ctx,
     ctx.dyn_neg1_to_1_valid = false;
     ctx.dyn_neg1_to_1 = 0u;
     ctx.dyn_clip_valid = false;
+    ctx.dyn_cull_valid = false;
     ctx.dyn_vp_xform_disable = 0u;
     ctx.dyn_znear_clip_disable = 0u;
     ctx.dyn_zfar_clip_disable = 0u;
@@ -2116,8 +2121,11 @@ static NmEmitStatus replay_pass_commands(EmitContext &ctx,
                 draw.vs_iova = pl.vs_va;
                 draw.fs = (pl.fs_va != 0ULL) ? &fs : nullptr;
                 draw.fs_iova = pl.fs_va;
-                draw.cull_mode = map_cull_mode(pl.cull_mode);
-                draw.winding = pl.front_facing_cw ? NMV2_WINDING_CW : NMV2_WINDING_CCW;
+                /* Metal dynamic cull/winding state persists across setRenderPipelineState: within a pass. */
+                if (!ctx.dyn_cull_valid) {
+                    draw.cull_mode = map_cull_mode(pl.cull_mode);
+                    draw.winding = pl.front_facing_cw ? NMV2_WINDING_CW : NMV2_WINDING_CCW;
+                }
 
                 /* Unpack Multi-MRT (0..7) state matching sysmem_3d.cpp:1865-1898 */
                 uint32_t eff_mrt_count = 0u;
@@ -2623,7 +2631,8 @@ static NmEmitStatus replay_pass_commands(EmitContext &ctx,
                     if (hw_vfmt == static_cast<uint32_t>(NMV2_FMT6_NONE)) {
                         return fail_at(NM_EMIT_ERR_UNSUPPORTED_FEATURE, __FILE__, __LINE__, ci, c.opcode, "bad vtx fmt");
                     }
-                    const bool instanced = (vi.bindings[a.buffer_index].step_function != 0u);
+                    const bool instanced = (vi.bindings[a.buffer_index].step_function & 0xFFFFu) != 0u;
+                    const uint32_t step_rate = (vi.bindings[a.buffer_index].step_function >> 16u) & 0xFFFFu;
                     const uint32_t eff_wrmask = (shader_wrmask != 0u) ? shader_wrmask : writemask;
                     next_vfd.fetch_instr[ai] =
                         (a.buffer_index & 0x1Fu) |
@@ -2633,7 +2642,7 @@ static NmEmitStatus replay_pass_commands(EmitContext &ctx,
                         ((vswap & 0x3u) << 28u) |
                         (1u << 30u) |
                         (is_float ? (1u << 31u) : 0u);
-                    next_vfd.fetch_step_rate[ai] = 1u;
+                    next_vfd.fetch_step_rate[ai] = (instanced && step_rate > 0u) ? step_rate : 1u;
                     next_vfd.dest_cntl[ai] = (eff_wrmask & 0xFu) | ((dst_reg & 0xFFu) << 4u);
                 }
                 vfd_st = next_vfd;
@@ -2659,6 +2668,7 @@ static NmEmitStatus replay_pass_commands(EmitContext &ctx,
                     draw.cull_mode = map_cull_mode((db_flags >> NM_DEPTH_BIAS_CULL_SHIFT) & NM_DEPTH_BIAS_CULL_MASK);
                     draw.winding = ((db_flags & NM_DEPTH_BIAS_FLAG_FRONT_CW) != 0u)
                                        ? NMV2_WINDING_CW : NMV2_WINDING_CCW;
+                    ctx.dyn_cull_valid = true;
                 }
                 if ((db_flags & NM_DEPTH_BIAS_FLAG_APPLY_CLIP_MODE) != 0u) {
                     const bool clamp_mode = (clip_clamp != 0u);
@@ -2685,8 +2695,11 @@ static NmEmitStatus replay_pass_commands(EmitContext &ctx,
                 draw.vertex_start = static_cast<uint32_t>(c.inline_args[1] & 0xFFFFFFFFu);
                 draw.vertex_count = static_cast<uint32_t>(c.inline_args[1] >> 32u);
                 draw.instance_count = static_cast<uint32_t>(c.inline_args[2] & 0xFFFFFFFFu);
+                draw.base_vertex = 0;
                 draw.base_instance = static_cast<uint32_t>(c.inline_args[2] >> 32u);
                 draw.indexed = 0u;
+                draw.index_bo = nullptr;
+                draw.index_offset = 0ULL;
                 draw.is_indirect = 0u;
                 draw.prim_restart_explicit = 0u;
                 draw.indirect_draw_count = 0u;
@@ -2731,12 +2744,14 @@ static NmEmitStatus replay_pass_commands(EmitContext &ctx,
                 idx_bo.size = c.inline_args[4];
                 draw.primitive_type = map_prim_type(static_cast<uint32_t>(c.inline_args[1] & 0xFFFFFFFFu));
                 draw.index_type = static_cast<uint32_t>(c.inline_args[1] >> 32u);
+                draw.vertex_start = 0u; /* idx_bo.iova already includes indexBufferOffset; never leak prior non-indexed vertex_start into FIRST_INDX */
                 draw.vertex_count = static_cast<uint32_t>(c.inline_args[2] & 0xFFFFFFFFu);
                 draw.instance_count = static_cast<uint32_t>(c.inline_args[2] >> 32u);
                 draw.base_vertex = static_cast<int32_t>(c.inline_args[3] & 0xFFFFFFFFu);
                 draw.base_instance = static_cast<uint32_t>(c.inline_args[3] >> 32u);
                 draw.indexed = 1u;
                 draw.index_bo = &idx_bo;
+                draw.index_offset = 0ULL;
                 draw.is_indirect = 0u;
                 draw.indirect_draw_count = 0u;
                 draw.indirect_stride = 0u;
@@ -2793,7 +2808,14 @@ static NmEmitStatus replay_pass_commands(EmitContext &ctx,
                 draw.primitive_type = map_prim_type(static_cast<uint32_t>(c.inline_args[1] & 0xFFFFFFFFu));
                 const uint32_t draw_count = static_cast<uint32_t>(c.inline_args[1] >> 32u);
                 const uint32_t stride = static_cast<uint32_t>(c.inline_args[2] & 0xFFFFFFFFu);
+                draw.vertex_start = 0u;
+                draw.vertex_count = 0u;
+                draw.instance_count = 0u;
+                draw.base_vertex = 0;
+                draw.base_instance = 0u;
                 draw.indexed = 0u;
+                draw.index_bo = nullptr;
+                draw.index_offset = 0ULL;
                 draw.is_indirect = 1u;
                 draw.indirect_iova = c.inline_args[0];
                 draw.indirect_offset = 0ULL;
@@ -2886,8 +2908,14 @@ static NmEmitStatus replay_pass_commands(EmitContext &ctx,
                 idx_bo.size = static_cast<uint64_t>(max_indices) * ((idx_type == NM_INDEX_TYPE_UINT32) ? 4u : 2u);
                 draw.primitive_type = map_prim_type(prim_type);
                 draw.index_type = idx_type;
+                draw.vertex_start = 0u;
+                draw.vertex_count = 0u;
+                draw.instance_count = 0u;
+                draw.base_vertex = 0;
+                draw.base_instance = 0u;
                 draw.indexed = 1u;
                 draw.index_bo = &idx_bo;
+                draw.index_offset = 0ULL;
                 draw.is_indirect = 1u;
                 draw.indirect_iova = ind_va;
                 draw.indirect_offset = 0ULL;
@@ -3900,6 +3928,7 @@ static NmEmitStatus emit_records_core(const NmCommandBatchHeader &hdr,
                 ctx.dyn_neg1_to_1_valid = false;
                 ctx.dyn_neg1_to_1 = 0u;
                 ctx.dyn_clip_valid = false;
+                ctx.dyn_cull_valid = false;
                 ctx.dyn_vp_xform_disable = 0u;
                 ctx.dyn_znear_clip_disable = 0u;
                 ctx.dyn_zfar_clip_disable = 0u;
@@ -5221,7 +5250,9 @@ static NmEmitStatus emit_records_core(const NmCommandBatchHeader &hdr,
                         }
                         if ((dst_s & ~kGfxDst) == 0ULL) {
                             const bool clean_d = ((src_s & NM_STAGE_DEPTH_STENCIL) != 0ULL) || ctx.ccu_depth_dirty;
-                            if (ctx.barrier_ccu_cleaned && ctx.barrier_uche_invalidated && ctx.barrier_cche_invalidated && ctx.barrier_wfi_done && !clean_d) {
+                            if (ctx.barrier_ccu_cleaned && ctx.barrier_uche_invalidated &&
+                                ctx.barrier_cche_invalidated && ctx.barrier_wfi_done &&
+                                !ctx.ccu_or_a2d_dirty && !ctx.cs_uche_dirty && !clean_d) {
                                 break;
                             }
                             ctx.cur_seg_flags |= NM_IB_SEG_HAS_POST_BARRIER;

@@ -317,6 +317,25 @@ public:
         *cur_++ = groupsZ;
     }
 
+    // Indirect compute grid dispatch (CP_EXEC_CS_INDIRECT, 4 payload dwords).
+    inline void emitDispatchComputeIndirect(uint64_t indirectIova,
+                                            uint32_t localX, uint32_t localY, uint32_t localZ) {
+        if (indirectIova == 0ULL || (indirectIova & 3ULL) != 0ULL ||
+            localX == 0u || localY == 0u || localZ == 0u) {
+            overflow_ = true;
+            return;
+        }
+        if (!reserve(5u)) return;
+        const uint32_t localEnc = (((localX - 1u) & 0x3FFu) << 2) |
+                                  (((localY - 1u) & 0x3FFu) << 12) |
+                                  (((localZ - 1u) & 0x3FFu) << 22);
+        *cur_++ = pkt7Header(kCpExecCsIndirect, 4u);
+        *cur_++ = 0u;
+        *cur_++ = static_cast<uint32_t>(indirectIova & 0xFFFFFFFFULL);
+        *cur_++ = static_cast<uint32_t>(indirectIova >> 32);
+        *cur_++ = localEnc;
+    }
+
     // GPU-side 64-bit memory write (e.g., timestamp / custom fence).
     inline void emitMemWrite64(uint64_t iova, uint64_t value) {
         if (!reserve(5u)) return;

@@ -227,7 +227,48 @@ void test_a2d_linear_to_ubwc5_emitter() {
     assert(a830::gen8::emitA830A2dLinearToUbwc5(
         w, 0x87000000ULL, 4928u, 0x88000000ULL, lay, 1206u, 2622u));
     assert(w.dwordsWritten() == 55u);
-    std::printf("  [PASS] test_a2d_linear_to_ubwc5_emitter (exact 55 dw silicon-verified A2D UBWC5)\n");
+
+    // Model B symmetric hardware A2D UBWC5 -> Linear in-place decompressor (single IB1)
+    uint32_t decBuf[256]{};
+    a830::pm4::Pm4Writer dw(decBuf, 256u);
+    assert(a830::gen8::emitA830A2dUbwc5DecompressInPlace(
+        dw, 0x88000000ULL, 4864u, lay, 0x8A000000ULL, 1206u, 2622u,
+        a830::pm4::Ubwc5Format::Bgra8Unorm));
+    assert(dw.dwordsWritten() > 100u && dw.dwordsWritten() <= 160u);
+
+    // Verify UBWC5 src has TILE6_3 + WZYX(0) + FLAGS(1) and Linear dst has TILE=0 + WXYZ(1)
+    bool foundUbwcSrcInfo = false;
+    bool foundLinBgraDstInfo = false;
+    bool foundResolveClean = false;
+    bool foundCacheInv7 = false;
+    const uint32_t wantSrcInfo = 0x30u | (3u << 8) | (0u << 10) | (1u << 12) | (1u << 20) | (1u << 22);
+    const uint32_t wantDstInfo = 0x30u | (0u << 8) | (1u << 10);
+    for (uint32_t i = 0u; i < dw.dwordsWritten(); ++i) {
+        if (decBuf[i] == wantSrcInfo) foundUbwcSrcInfo = true;
+        if (decBuf[i] == wantDstInfo) foundLinBgraDstInfo = true;
+        if (decBuf[i] == static_cast<uint32_t>(a830::gen8::kA8EvCcuResolveClean)) foundResolveClean = true;
+        if (decBuf[i] == static_cast<uint32_t>(a830::gen8::kA8EvCacheInvalidate7)) foundCacheInv7 = true;
+    }
+    assert(foundUbwcSrcInfo && foundLinBgraDstInfo && foundResolveClean && foundCacheInv7);
+
+    // Reject overlapping surf == scratch or misaligned pitch
+    a830::pm4::Pm4Writer badW(decBuf, 256u);
+    assert(!a830::gen8::emitA830A2dUbwc5DecompressInPlace(
+        badW, 0x88000000ULL, 4864u, lay, 0x88000000ULL, 1206u, 2622u));
+    assert(!a830::gen8::emitA830A2dUbwc5ToLinear(
+        badW, 0x88000000ULL, lay, 0x8A000000ULL, 4832u, 1206u, 2622u));
+
+    // Also verify 10-bit BGR10A2 ('l10r') A2D UBWC5 -> Linear encoding (0x36 src / 0x37 dst)
+    auto lay10 = a830::pm4::computeA830Ubwc5Layout(1206u, 2622u, a830::pm4::Ubwc5Format::Rgba10A2);
+    assert(lay10.valid);
+    a830::pm4::Pm4Writer dw10(decBuf, 256u);
+    assert(a830::gen8::emitA830A2dUbwc5ToLinear(
+        dw10, 0x88000000ULL, lay10, 0x8A000000ULL, 4864u, 1206u, 2622u,
+        a830::pm4::Ubwc5Format::Rgba10A2));
+    assert(dw10.dwordsWritten() >= 60u && dw10.dwordsWritten() <= 80u);
+
+    std::printf("  [PASS] test_a2d_linear_to_ubwc5_emitter (55 dw comp + %u dw dual-A2D decompress)\n",
+                dw.dwordsWritten());
 }
 
 void test_k90_1206x2622_4tile_gmem_ib2_fbfetch() {

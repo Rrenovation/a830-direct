@@ -219,6 +219,9 @@ public:
         ctx.asid         = asid;
         ctx.handle       = nextCtxHandle_++;
         ctx.isCompositor = isComp;
+        if (ctx.shared.statPage) {
+            __atomic_store_n(&ctx.shared.statPage->layout_epoch, layoutEpoch_, __ATOMIC_RELEASE);
+        }
 
         *out = A830CreateContextReply{};
         out->ctx_handle        = ctx.handle;
@@ -415,10 +418,22 @@ public:
         out->row_bytes       = surf.rowBytes;
         out->pixel_format    = surf.pixelFormat;
         out->layout_modifier = A830_SURFACE_LAYOUT_LINEAR;
+        const bool isUbwcFmt = (surf.pixelFormat == 0x42475241u /* 'BGRA' */ ||
+                                surf.pixelFormat == 0x6C313072u /* 'l10r' */);
+        if (isUbwcFmt && surf.width >= 64u && surf.height >= 64u && (surf.rowBytes & 63u) == 0u) {
+            const auto fmt = (surf.pixelFormat == 0x6C313072u)
+                                 ? pm4::Ubwc5Format::Rgba10A2
+                                 : pm4::Ubwc5Format::Bgra8Unorm;
+            const auto lay = pm4::computeA830Ubwc5Layout(surf.width, surf.height, fmt);
+            if (lay.valid && bytes >= lay.totalBytes) {
+                out->layout_modifier |= A830_SURFACE_CAP_UBWC5;
+            }
+        }
         scanout::Ubwc5SidecarEntry se{};
         if (scanoutSidecar_.lookupAnyCopy(req.iosurface_id, &se)) {
-            out->layout_modifier   = se.activeUbwc5 ? A830_SURFACE_LAYOUT_UBWC5
-                                                    : A830_SURFACE_LAYOUT_UBWC5_DEFER;
+            const uint32_t kind = se.activeUbwc5 ? A830_SURFACE_LAYOUT_UBWC5
+                                                 : A830_SURFACE_LAYOUT_UBWC5_DEFER;
+            out->layout_modifier   = (out->layout_modifier & ~A830_SURFACE_LAYOUT_MASK) | kind;
             out->ubwc_pixel_offset = se.geom.pixelOffset;
             out->ubwc_pixel_stride = se.geom.pixelStride;
             out->ubwc_meta_stride  = se.geom.metaStride;
@@ -432,14 +447,37 @@ public:
     ServiceStatus bindScanoutUbwc5(const A830BindScanoutUbwc5Req &req) {
         ContextRecord *ctx = findCtx(req.ctx_handle);
         if (!ctx) return ServiceStatus::NotFound;
+        if (req.width == 0u && req.height == 0u) {
+            if (scanoutSidecar_.unbindBySurface(req.iosurface_id)) {
+                bumpLayoutEpoch_();
+            }
+            return ServiceStatus::Ok;
+        }
         const BoRecord *bo = ctx->findBo(req.bo_handle);
         if (!bo) return ServiceStatus::NotFound;
 
+        const bool deferActive = (req.format & A830_BIND_UBWC5_DEFER_ACTIVE) != 0u;
+        A830BindScanoutUbwc5Req cleanReq = req;
+        cleanReq.format &= 0xFFFFu;
         const auto err = scanoutSidecar_.bind(
-            req, bo->bytes, bo->dpuIova,
-            bootDpuSrcFormat_, bootDpuOpMode0_, bootDpuOpMode1_);
+            cleanReq, bo->bytes, bo->dpuIova,
+            bootDpuSrcFormat_, bootDpuOpMode0_, bootDpuOpMode1_, !deferActive);
+        if (err == scanout::ValidateError::Ok) {
+            bumpLayoutEpoch_();
+        }
         return (err == scanout::ValidateError::Ok) ? ServiceStatus::Ok : ServiceStatus::InvalidArg;
     }
+
+    // Simulate / execute a layout transition (e.g. CPU lock decompress -> LINEAR)
+    bool setSurfaceUbwc5Active(uint32_t iosurfaceId, bool active) {
+        if (scanoutSidecar_.setSurfaceUbwc5Active(iosurfaceId, active)) {
+            bumpLayoutEpoch_();
+            return true;
+        }
+        return false;
+    }
+
+    uint32_t layoutEpoch() const { return layoutEpoch_; }
 
     // ---------------------------------------------------------------------
     // Selector 8: A830_METHOD_RING_DOORBELL (Cold wake only)
@@ -553,6 +591,15 @@ private:
         }
     };
 
+    void bumpLayoutEpoch_() {
+        const uint32_t next = ++layoutEpoch_;
+        for (uint32_t i = 0; i < kMaxContexts; ++i) {
+            if (ctxs_[i].inUse && ctxs_[i].shared.statPage) {
+                __atomic_store_n(&ctxs_[i].shared.statPage->layout_epoch, next, __ATOMIC_RELEASE);
+            }
+        }
+    }
+
     ContextRecord *findCtx(uint32_t handle) {
         if (handle == 0u) return nullptr;
         for (uint32_t i = 0; i < kMaxContexts; ++i) {
@@ -580,6 +627,7 @@ private:
     uint32_t bootDpuOpMode1_   = 0u;
     uint32_t nextCtxHandle_    = 1u;
     uint64_t nextBoHandle_     = 1ULL;
+    uint32_t layoutEpoch_      = 1u;
 };
 
 } // namespace a830::xnu

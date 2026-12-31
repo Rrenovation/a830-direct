@@ -188,9 +188,12 @@ int main() {
         kK90LogicalW,
         kK90LogicalH,
         k90Lay.pixelStride,
-        0u,
+        0x42475241u, /* 'BGRA' */
         0x84000000u
     };
+
+    const uint32_t epoch0 = hostMem.slots[0].stat.layout_epoch;
+    CHECK(epoch0 == 1u);
 
     A830ImportIOSurfaceReq ireq{};
     ireq.ctx_handle   = crep.ctx_handle;
@@ -199,7 +202,8 @@ int main() {
     A830ImportIOSurfaceReply irep{};
     CHECK(svc.importIOSurface(ireq, &irep) == ServiceStatus::Ok);
     CHECK(irep.width == 1206u && irep.height == 2622u);
-    CHECK(irep.layout_modifier == A830_SURFACE_LAYOUT_LINEAR);
+    CHECK(a830_surface_layout_kind(irep.layout_modifier) == A830_SURFACE_LAYOUT_LINEAR);
+    CHECK(a830_surface_cap_ubwc5(irep.layout_modifier));
     CHECK(irep.ubwc_pixel_offset == 0u && irep.ubwc_pixel_stride == 0u && irep.ubwc_meta_stride == 0u);
 
     A830BindScanoutUbwc5Req sreq{};
@@ -213,14 +217,23 @@ int main() {
     sreq.meta_stride  = k90Lay.metaStride;
     sreq.format       = 0u;
     CHECK(svc.bindScanoutUbwc5(sreq) == ServiceStatus::Ok);
+    CHECK(hostMem.slots[0].stat.layout_epoch == epoch0 + 1u);
 
     // Cross-process consumer importing the bound IOSurface must receive authoritative UBWC5 layout_modifier!
     A830ImportIOSurfaceReply irep2{};
     CHECK(svc.importIOSurface(ireq, &irep2) == ServiceStatus::Ok);
-    CHECK(irep2.layout_modifier == A830_SURFACE_LAYOUT_UBWC5);
+    CHECK(a830_surface_layout_kind(irep2.layout_modifier) == A830_SURFACE_LAYOUT_UBWC5);
+    CHECK(a830_surface_cap_ubwc5(irep2.layout_modifier));
     CHECK(irep2.ubwc_pixel_offset == k90Lay.pixelOffset);
     CHECK(irep2.ubwc_pixel_stride == k90Lay.pixelStride);
     CHECK(irep2.ubwc_meta_stride  == k90Lay.metaStride);
+
+    // Simulate CPU-lock decompress -> layout_epoch increments & surface reverts to non-active UBWC5!
+    const uint32_t epoch1 = hostMem.slots[0].stat.layout_epoch;
+    CHECK(svc.setSurfaceUbwc5Active(kSurfaceId, false));
+    CHECK(hostMem.slots[0].stat.layout_epoch == epoch1 + 1u);
+    CHECK(svc.setSurfaceUbwc5Active(kSurfaceId, true));
+    CHECK(hostMem.slots[0].stat.layout_epoch == epoch1 + 2u);
 
     // 5. Full userspace InlineRenderEncoder -> zero-syscall SPSC submit -> KMD drain -> DPU flip!
     static uint32_t ibCpu[4096];
