@@ -22,3 +22,5 @@ __pycache__/
 *.swo
 
 dist-m2-metal-linux/
+dist-m2-metal/
+dist-k90-kernel/

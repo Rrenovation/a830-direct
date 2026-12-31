@@ -10,7 +10,6 @@
 #include <stdio.h>
 #include <string.h>
 
-using namespace a830::pm4;
 using namespace a830::scanout;
 using namespace a830::probe;
 

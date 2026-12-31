@@ -16,7 +16,6 @@
     } \
 } while (0)
 
-using namespace a830::pm4;
 using namespace a830::scanout;
 
 static A830BindUbwc5Req makeK90Req(uint32_t sid, uint64_t boHandle, uint32_t fmt) {

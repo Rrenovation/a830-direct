@@ -83,23 +83,33 @@ if [[ "$MODE" == "check" ]]; then
   exit 0
 fi
 
+MARKER="$TARGET/.a830_debug_patches_applied"
+
 if [[ "$MODE" == "revert" ]]; then
   echo "==> Reverting A830Direct debug patches from $TARGET"
   for (( idx=${#PATCHES[@]}-1; idx>=0; idx-- )); do
     p="${PATCHES[$idx]}"
+    base="$(basename "$p")"
     if git -C "$TARGET" apply --reverse --check "$p" 2>/dev/null; then
-      echo "  [revert] $(basename "$p")"
+      echo "  [revert] $base"
       git -C "$TARGET" apply --reverse "$p"
+    elif [[ -f "$MARKER" ]] && grep -qxF "$base" "$MARKER"; then
+      echo "ERROR: patch $base recorded in marker failed to reverse cleanly; refusing to report OK" >&2
+      exit 1
     fi
   done
   rm -rf "$TARGET/xnu/files/iokit/Kernel/a830"
   rm -f  "$TARGET/xnu/files/iokit/Kernel/A830DirectService.cpp"
-  rm -f  "$TARGET/.a830_debug_patches_applied"
+  rm -f  "$MARKER"
   echo "OK: Reverted cleanly."
   exit 0
 fi
 
 echo "==> Syncing A830Direct zero-STL kernel headers into $TARGET/xnu/files/iokit/Kernel/a830/"
+rm -rf "$TARGET/xnu/files/iokit/Kernel/a830"
+if [[ -d "$TARGET/xnu-src/xnu-12377.121.6/iokit/Kernel/a830" ]]; then
+  rm -rf "$TARGET/xnu-src/xnu-12377.121.6/iokit/Kernel/a830"
+fi
 mkdir -p "$TARGET/xnu/files/iokit/Kernel/a830"
 for h in "${KERNEL_HEADERS[@]}"; do
   cp -p "$h" "$TARGET/xnu/files/iokit/Kernel/a830/"
@@ -107,7 +117,6 @@ done
 cp -p "$PACK/overlay/iokit/Kernel/A830DirectService.cpp" \
       "$TARGET/xnu/files/iokit/Kernel/A830DirectService.cpp"
 
-MARKER="$TARGET/.a830_debug_patches_applied"
 if [[ -f "$MARKER" ]] && grep -qx "applied" "$MARKER"; then
   # Upgrade legacy marker written by the 5-patch (00..04) script.
   printf "%s\n" \

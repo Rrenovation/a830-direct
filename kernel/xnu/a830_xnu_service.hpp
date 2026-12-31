@@ -422,9 +422,9 @@ public:
                                 surf.pixelFormat == 0x6C313072u /* 'l10r' */);
         if (isUbwcFmt && surf.width >= 64u && surf.height >= 64u && (surf.rowBytes & 63u) == 0u) {
             const auto fmt = (surf.pixelFormat == 0x6C313072u)
-                                 ? pm4::Ubwc5Format::Rgba10A2
-                                 : pm4::Ubwc5Format::Bgra8Unorm;
-            const auto lay = pm4::computeA830Ubwc5Layout(surf.width, surf.height, fmt);
+                                 ? scanout::Ubwc5Format::Rgba10A2
+                                 : scanout::Ubwc5Format::Bgra8Unorm;
+            const auto lay = scanout::computeA830Ubwc5Layout(surf.width, surf.height, fmt);
             if (lay.valid && bytes >= lay.total_size) {
                 out->layout_modifier |= A830_MOD_CAP_UBWC5;
             }

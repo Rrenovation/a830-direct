@@ -19,7 +19,7 @@
 #pragma once
 
 #include "a830_ring_abi.h"
-#include "pm4_a830.hpp"
+#include "a830_surface_layout.h"
 
 #include <stdint.h>
 #include <stddef.h>
@@ -148,9 +148,22 @@ enum class ValidateError : uint32_t {
     BadDpuIova          = 7u,
 };
 
+enum class Ubwc5Format : uint32_t {
+    Bgra8Unorm  = 0u, // 4 bpp, 16x4 block
+    Rgba10A2    = 1u, // 4 bpp, 16x4 block
+    Rgba16Float = 2u, // 8 bpp, 8x4 block
+};
+
+inline a830_surface_layout computeA830Ubwc5Layout(uint32_t width, uint32_t height, Ubwc5Format fmt) {
+    a830_surface_layout out{};
+    const uint32_t cpp = (fmt == Ubwc5Format::Rgba16Float) ? 8u : 4u;
+    (void)a830_compute_ubwc5_layout(width, height, cpp, &out);
+    return out;
+}
+
 struct Ubwc5ValidatedGeometry {
     ValidateError       error       = ValidateError::InvalidDimensions;
-    pm4::Ubwc5Format    format      = pm4::Ubwc5Format::Bgra8Unorm;
+    Ubwc5Format         format      = Ubwc5Format::Bgra8Unorm;
     a830_surface_layout expected{};
     uint32_t            width       = 0u;
     uint32_t            height      = 0u;
@@ -172,10 +185,10 @@ inline Ubwc5ValidatedGeometry validateUbwc5ScanoutReq(const A830BindUbwc5Req &re
         out.error = ValidateError::UnsupportedFormat;
         return out;
     }
-    const pm4::Ubwc5Format fmt = (req.format == 0u)
-                                     ? pm4::Ubwc5Format::Bgra8Unorm
-                                     : pm4::Ubwc5Format::Rgba10A2;
-    const a830_surface_layout lay = pm4::computeA830Ubwc5Layout(req.width, req.height, fmt);
+    const Ubwc5Format fmt = (req.format == 0u)
+                                     ? Ubwc5Format::Bgra8Unorm
+                                     : Ubwc5Format::Rgba10A2;
+    const a830_surface_layout lay = computeA830Ubwc5Layout(req.width, req.height, fmt);
     if (!lay.valid) {
         out.error = ValidateError::InvalidDimensions;
         return out;
@@ -192,8 +205,8 @@ inline Ubwc5ValidatedGeometry validateUbwc5ScanoutReq(const A830BindUbwc5Req &re
         out.error = ValidateError::BadMetaStride;
         return out;
     }
-    const uint64_t alignedH  = pm4::alignUp32(req.height, 16u);
-    const uint64_t reqPixSz  = pm4::alignUp32(static_cast<uint32_t>(req.pixel_stride * alignedH), 4096u);
+    const uint64_t alignedH  = a830_layout_align_up_u32(req.height, 16u);
+    const uint64_t reqPixSz  = a830_layout_align_up_u32(static_cast<uint32_t>(req.pixel_stride * alignedH), 4096u);
     const uint64_t minTotal  = static_cast<uint64_t>(req.pixel_offset) + reqPixSz;
     if (boBytes < minTotal) {
         out.error = ValidateError::BufferTooSmall;
@@ -334,7 +347,7 @@ inline DualPipeUbwc5Plan planDualPipeUbwc5Scanout(const Ubwc5ValidatedGeometry &
         }
     }
 
-    const bool is10Bit = (geom.format == pm4::Ubwc5Format::Rgba10A2);
+    const bool is10Bit = (geom.format == Ubwc5Format::Rgba10A2);
     const uint32_t srcFmt = (bootSrcFormat & ~(sspp::kFmtDxBit | sspp::kFmtFetchTypeMask)) |
                             sspp::kFmtFetchTypeUbwc |
                             sspp::kFmtUnpackTight |
@@ -375,7 +388,7 @@ inline DualPipeUbwc5Plan planDualPipeUbwc5Scanout(const Ubwc5ValidatedGeometry &
 
         p.ubwcBlockW        = kUbwcBlockW;
         p.ubwcTileStartX    = p.srcX & ~(kUbwcBlockW - 1u);
-        p.ubwcTileEndX      = pm4::alignUp32(p.srcX + p.srcW, kUbwcBlockW);
+        p.ubwcTileEndX      = a830_layout_align_up_u32(p.srcX + p.srcW, kUbwcBlockW);
         p.ubwcLeftSkipPx    = p.srcX - p.ubwcTileStartX;
         p.ubwcRightPadPx    = p.ubwcTileEndX - (p.srcX + p.srcW);
 

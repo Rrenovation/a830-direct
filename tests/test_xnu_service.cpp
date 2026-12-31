@@ -22,7 +22,6 @@
 using namespace a830::xnu;
 using namespace a830::hw;
 using namespace a830::smmu;
-using namespace a830::pm4;
 using namespace a830::runtime;
 using namespace a830::scanout;
 
@@ -259,7 +258,7 @@ int main() {
 
     InlineRenderEncoder enc;
     CHECK(enc.begin(rcfg, ib1, ib2));
-    enc.drawPrimitives(kPrimTriList, 6u, 1u);
+    enc.drawPrimitives(a830::pm4::kPrimTriList, 6u, 1u);
     EncodedRenderPass pass = enc.endEncoding();
     CHECK(pass.valid && pass.binPlan.numBinsX == 1u && pass.binPlan.numBinsY == 2u);
 

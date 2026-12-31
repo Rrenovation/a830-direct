@@ -24,7 +24,6 @@ using namespace a830::hw;
 using namespace a830::smmu;
 using namespace a830::dispatch;
 using namespace a830::scanout;
-using namespace a830::pm4;
 
 struct MockSm8750Mmio {
     struct WriteRec {

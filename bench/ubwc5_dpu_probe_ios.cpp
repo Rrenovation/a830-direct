@@ -476,7 +476,7 @@ int main(int argc, char **argv) {
 
     constexpr uint32_t kW = a830::scanout::kK90LogicalW; // 1206
     constexpr uint32_t kH = a830::scanout::kK90LogicalH; // 2622
-    const auto lay = a830::pm4::computeA830Ubwc5Layout(kW, kH, a830::pm4::Ubwc5Format::Bgra8Unorm);
+    const auto lay = a830::scanout::computeA830Ubwc5Layout(kW, kH, a830::scanout::Ubwc5Format::Bgra8Unorm);
 
     // MiniIOSurface clamps allocSize to alignUp(bpr * height, PAGE_SIZE).
     // Choosing bpr = 4928 yields needed = 12,921,216 -> alloc = 12,926,976 >= lay.totalBytes (12,849,152)

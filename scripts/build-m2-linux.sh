@@ -61,7 +61,7 @@ if [ "$CLEAN_AIR" = 1 ]; then
   rm -rf "$REPO_ROOT/build/nm-air-host" "$REPO_ROOT/build/nm-air-ios-arm64e"
 fi
 
-NM_AIR_DIR="$REPO_ROOT/compiler/air2nir/nm_air"
+NM_AIR_DIR="$REPO_ROOT/compiler/air_to_nir"
 NM_AIR_UNITS=(
   air_cache.cpp
   air_metadata.cpp
@@ -159,7 +159,6 @@ build_nm_pm4_archive() {
       "$NM_PM4_DIR/vendor_nmv2/include/nmv2_contract.h" \
       "$NM_PM4_DIR/vendor_nmv2/include/nmv2_a830_regs.h" \
       "$NM_PM4_DIR/vendor_nmv2/src/nmv2_pm4_encoder.c" \
-      "$NM_PM4_DIR/vendor_nmv2/src/nmv2_owned_tex_pool.c" \
       "$NM_PM4_DIR/include/pm4_a830/layout_a830.h" \
       "$NM_PM4_DIR/src/descriptors_a830.cpp" \
       "$NM_PM4_DIR/src/gmem_a830.cpp" \
@@ -177,12 +176,11 @@ build_nm_pm4_archive() {
   local c_flags=("${extra_flags[@]}" -std=c11 -O3 -fPIC -DNDEBUG -Wall -Wextra -Wno-unused-parameter
     -I"$NM_PM4_DIR/vendor_nmv2/include" -I"$NM_PM4_DIR/stage_c/include")
   local cxx_flags=("${extra_flags[@]}" -std=c++20 -O3 -fPIC -DNDEBUG -Wall -Wextra -Wno-unused-parameter
-    -I"$REPO_ROOT/abi" -I"$NM_PM4_DIR/schema/include" -I"$NM_PM4_DIR/include" -I"$NM_PM4_DIR/include/pm4_a830_compat"
+    -I"$REPO_ROOT/abi" -I"$NM_PM4_DIR/schema/include" -I"$NM_PM4_DIR/include"
     -I"$NM_PM4_DIR/vendor_nmv2/include" -I"$NM_PM4_DIR/stage_c/include")
 
   local pids=()
   "$cc"  "${c_flags[@]}"   -c "$NM_PM4_DIR/vendor_nmv2/src/nmv2_pm4_encoder.c"   -o "$out_dir/nmv2_pm4_encoder.o" & pids+=("$!")
-  "$cc"  "${c_flags[@]}"   -c "$NM_PM4_DIR/vendor_nmv2/src/nmv2_owned_tex_pool.c" -o "$out_dir/nmv2_owned_tex_pool.o" & pids+=("$!")
   "$cxx" "${cxx_flags[@]}" -c "$NM_PM4_DIR/src/descriptors_a830.cpp"             -o "$out_dir/descriptors_a830.o" & pids+=("$!")
   "$cxx" "${cxx_flags[@]}" -c "$NM_PM4_DIR/src/gmem_a830.cpp"                    -o "$out_dir/gmem_a830.o" & pids+=("$!")
   "$cxx" "${cxx_flags[@]}" -c "$NM_PM4_DIR/src/pm4_a830_cabi.cpp"                -o "$out_dir/pm4_a830_cabi.o" & pids+=("$!")
@@ -193,7 +191,7 @@ build_nm_pm4_archive() {
 
   rm -f "$archive"
   "$ar" rcs "$archive" \
-    "$out_dir/nmv2_pm4_encoder.o" "$out_dir/nmv2_owned_tex_pool.o" \
+    "$out_dir/nmv2_pm4_encoder.o" \
     "$out_dir/descriptors_a830.o" "$out_dir/gmem_a830.o" "$out_dir/pm4_a830_cabi.o"
   ls -lh "$archive"
 }
@@ -222,25 +220,19 @@ if [ "$SKIP_HOST" = 0 ]; then
   clang -std=gnu11 -O2 -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare -Wno-missing-field-initializers -Werror \
     -Icompiler/mesa-ir3 $HOST_CFLAGS \
     -c compiler/mesa-ir3/a830_ir3_mesa_bridge.c -o "$OUT_DIR/a830_ir3_mesa_bridge_host.o"
-  clang++ -std=c++20 -O2 -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare -Wno-missing-field-initializers -Wno-c99-designator -Wno-reorder-init-list -Wno-gnu-anonymous-struct -Wno-nested-anon-types -Werror \
-    -Iabi -Imetal/pm4 -Icompiler/pso-baker -Icompiler/mesa-ir3 -Icompiler/air2nir $HOST_CFLAGS \
-    -c compiler/air2nir/a830_air_to_nir.cpp -o "$OUT_DIR/a830_air_to_nir_host.o"
   clang -std=c11 -O2 -Wall -Wextra -Werror \
     -Icompiler/mesa-ir3 \
     -c compiler/mesa-ir3/a830_ir3_smoke_tool.c -o "$OUT_DIR/a830_ir3_smoke_tool_host.o"
-  clang -std=c11 -O2 -Wall -Wextra -Werror \
-    -Icompiler/mesa-ir3 -Icompiler/air2nir \
-    -c compiler/air2nir/a830_air_compile_tool.c -o "$OUT_DIR/a830_air_compile_tool_host.o"
   clang++ -std=c++20 -O2 -Wall -Wextra -Werror \
     -Iabi -Imetal/pm4 -I"$NM_AIR_DIR/include" -I"$NM_AIR_DIR/gen8/include" \
     -c tests/test_phase2_nm_air_gen8.cpp -o "$OUT_DIR/test_phase2_nm_air_gen8_host.o"
   clang++ -std=c++20 -O2 -Wall -Wextra -Werror \
     -Iabi -Imetal/pm4 -I"$NM_AIR_DIR/include" \
-    -I"$NM_PM4_DIR/schema/include" -I"$NM_PM4_DIR/include" -I"$NM_PM4_DIR/include/pm4_a830_compat" \
+    -I"$NM_PM4_DIR/schema/include" -I"$NM_PM4_DIR/include" \
     -c tests/test_phase3_pm4_a830.cpp -o "$OUT_DIR/test_phase3_pm4_a830_host.o"
   clang++ -std=c++20 -O2 -Wall -Wextra -Werror \
     -Iabi -Imetal/pm4 -I"$NM_AIR_DIR/include" \
-    -I"$NM_PM4_DIR/schema/include" -I"$NM_PM4_DIR/include" -I"$NM_PM4_DIR/include/pm4_a830_compat" \
+    -I"$NM_PM4_DIR/schema/include" -I"$NM_PM4_DIR/include" \
     -I"$NM_PM4_DIR/vendor_nmv2/include" \
     -c tests/test_a830_v59_ubwc5_and_compositor.cpp -o "$OUT_DIR/test_a830_v59_ubwc5_and_compositor_host.o"
 
@@ -250,13 +242,6 @@ if [ "$SKIP_HOST" = 0 ]; then
     "$REPO_ROOT/build/mesa-ir3-host/lib/liba830_ir3_static.a" \
     -lz -lm -lpthread \
     -o "$OUT_DIR/a830-ir3-smoke-host"
-  clang++ -O2 -fuse-ld=lld \
-    "$OUT_DIR/a830_ir3_mesa_bridge_host.o" \
-    "$OUT_DIR/a830_air_to_nir_host.o" \
-    "$OUT_DIR/a830_air_compile_tool_host.o" \
-    "$REPO_ROOT/build/mesa-ir3-host/lib/liba830_ir3_static.a" \
-    -lz -lm -lpthread \
-    -o "$OUT_DIR/a830-air-compile-host"
   clang++ -O2 -fuse-ld=lld \
     "$OUT_DIR/test_phase2_nm_air_gen8_host.o" \
     "$REPO_ROOT/build/nm-air-host/liba830_nm_air_static.a" \
@@ -300,11 +285,6 @@ build_nm_pm4_archive ios "$IOS_CC" "$IOS_CXX" llvm-ar \
   -std=gnu11 -O2 -fPIC -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare -Wno-missing-field-initializers -Werror \
   -Icompiler/mesa-ir3 $IOS_CFLAGS \
   -c compiler/mesa-ir3/a830_ir3_mesa_bridge.c -o "$OUT_DIR/a830_ir3_mesa_bridge_ios.o"
-"$IOS_CXX" "${IOS_BASE_FLAGS[@]}" \
-  -std=c++20 -O2 -fPIC -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare -Wno-missing-field-initializers -Wno-c99-designator -Wno-reorder-init-list -Wno-gnu-anonymous-struct -Wno-nested-anon-types -Werror \
-  -Iabi -Imetal/pm4 -Icompiler/pso-baker -Icompiler/mesa-ir3 -Icompiler/air2nir $IOS_CFLAGS \
-  -c compiler/air2nir/a830_air_to_nir.cpp -o "$OUT_DIR/a830_air_to_nir_ios.o"
-
 # 1) Standalone static ir3 smoke tool (arm64e)
 "$IOS_CC" "${IOS_BASE_FLAGS[@]}" \
   -std=c11 -O2 -Wall -Wextra -Werror \
@@ -332,15 +312,49 @@ build_nm_pm4_archive ios "$IOS_CC" "$IOS_CXX" llvm-ar \
 # 3) Native iOS 26 arm64e Metal Plugin Bundle: A830DirectMetal.bundle
 mkdir -p "$OUT_DIR/A830DirectMetal.bundle"
 cp metal/bundle/Info.plist "$OUT_DIR/A830DirectMetal.bundle/Info.plist"
-"$IOS_CXX" "${IOS_BASE_FLAGS[@]}" \
-  -x objective-c++ -fobjc-arc -std=c++20 -O3 -fPIC -Wall -Wextra -Wno-unused-parameter -Werror \
-  -Iabi -Imetal/pm4 -Imetal/runtime -Icompiler/pso-baker -Icompiler/mesa-ir3 -Icompiler/air2nir \
-  -I"$NM_AIR_DIR/include" -I"$NM_AIR_DIR/gen8/include" \
-  -I"$NM_PM4_DIR/schema/include" -I"$NM_PM4_DIR/include" -I"$NM_PM4_DIR/include/pm4_a830_compat" \
-  -c metal/bundle/A830DirectMetal.mm -o "$OUT_DIR/A830DirectMetal.o"
+BUNDLE_OBJ_DIR="$OUT_DIR/bundle_obj"
+rm -rf "$BUNDLE_OBJ_DIR"
+mkdir -p "$BUNDLE_OBJ_DIR"
+BUNDLE_SOURCES=(
+  A830MetalSupport.mm
+  A830MetalResources.mm
+  A830TextureBacking.mm
+  A830MetalTexture.mm
+  A830MetalCommandQueue.mm
+  A830MetalCommandBuffer.mm
+  A830MetalComputeEncoder.mm
+  A830MetalBlitEncoder.mm
+  A830MetalRenderEncoder.mm
+  A830MetalFunctionSpecialization.mm
+  A830MetalStitching.mm
+  A830MetalPipelines.mm
+  A830MetalDevice.mm
+)
+BUNDLE_OBJS=()
+BUNDLE_PIDS=()
+for SRC_NAME in "${BUNDLE_SOURCES[@]}"; do
+  OBJ_PATH="$BUNDLE_OBJ_DIR/${SRC_NAME%.mm}.o"
+  BUNDLE_OBJS+=("$OBJ_PATH")
+  "$IOS_CXX" "${IOS_BASE_FLAGS[@]}" \
+    -x objective-c++ -fobjc-arc -std=c++20 -O3 -fPIC -Wall -Wextra -Wno-unused-parameter -Werror \
+    -Iabi -Imetal/pm4 -Imetal/runtime -Icompiler/mesa-ir3 \
+    -I"$NM_AIR_DIR/include" -I"$NM_AIR_DIR/gen8/include" \
+    -I"$NM_PM4_DIR/schema/include" -I"$NM_PM4_DIR/include" \
+    -c "metal/bundle/$SRC_NAME" -o "$OBJ_PATH" &
+  BUNDLE_PIDS+=("$!")
+done
+BUNDLE_RC=0
+for PID in "${BUNDLE_PIDS[@]}"; do
+  wait "$PID" || BUNDLE_RC=1
+done
+if [ "$BUNDLE_RC" -ne 0 ]; then
+  echo "ERROR: A830DirectMetal bundle .mm compilation failed!" >&2
+  rm -rf "$BUNDLE_OBJ_DIR"
+  exit 1
+fi
 "$IOS_CXX" "${IOS_LINK_FLAGS[@]}" \
   -bundle -fobjc-arc \
-  "$OUT_DIR/A830DirectMetal.o" \
+  "${BUNDLE_OBJS[@]}" \
   "$OUT_DIR/a830_ir3_mesa_bridge_ios.o" \
   "$REPO_ROOT/build/nm-air-ios-arm64e/liba830_nm_air_static.a" \
   "$REPO_ROOT/build/nm-pm4-ios-arm64e/liba830_nm_pm4_static.a" \
@@ -400,6 +414,7 @@ cp metal/bundle/Info.plist "$OUT_DIR/A830DirectMetal.bundle/Info.plist"
   -o "$OUT_DIR/a830-screenshot-arm64e"
 
 rm -f "$OUT_DIR"/*.o
+rm -rf "$OUT_DIR/bundle_obj"
 
 echo "==> [4/5] Applying 4 KiB ad-hoc Mach-O code signatures & GPU-002 hard gates..."
 if grep -rnE "@try|@catch|@finally" metal/ bench/*.mm compiler/; then
@@ -434,8 +449,11 @@ for BIN in \
     echo "ERROR: Forbidden dynamic dependency detected in $BIN!" >&2
     exit 1
   fi
-  CTR_HITS="$(llvm-objdump -d "$BIN" 2>/dev/null | grep -i "ctr_el0" || true)"
-  if [ -n "$CTR_HITS" ]; then
+  if ! DISASM="$(llvm-objdump -d "$BIN")"; then
+    echo "ERROR: llvm-objdump failed on $BIN (CTR_COUNT gate cannot run)!" >&2
+    exit 1
+  fi
+  if CTR_HITS="$(grep -i "ctr_el0" <<< "$DISASM" || true)"; [ -n "$CTR_HITS" ]; then
     echo "ERROR: Forbidden EL0 ctr_el0 instruction in $BIN:" >&2
     echo "$CTR_HITS" >&2
     exit 1
