@@ -1430,6 +1430,139 @@ int main() {
             report("30_shared_event_gpu_wait_reg_mem_and_ooo_commit", ok);
         }
 
+        // 31: P1#2 MTLSharedEvent end-to-end (same-q GPU->GPU, CPU-signal wakeup, notifyListener & Fail-Fast handles)
+        {
+            id<MTLSharedEvent> ev = [dev newSharedEvent];
+            id<MTLTexture> texA = makeTex2D(dev, 32, 32, MTLPixelFormatBGRA8Unorm, MTLStorageModeShared,
+                                            MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
+            bool ok = (ev != nil && texA != nil && psoSolid != nil);
+
+            // Case A: Same-queue cross-CB sequential GPU->GPU hardware synchronization
+            if (ok) {
+                id<MTLCommandBuffer> cb1 = [q commandBuffer];
+                {
+                    MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+                    rp.colorAttachments[0].texture = texA;
+                    rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+                    rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+                    id<MTLRenderCommandEncoder> re = [cb1 renderCommandEncoderWithDescriptor:rp];
+                    const float cOrange[4] = { 0.80f, 0.40f, 0.10f, 1.0f };
+                    [re setRenderPipelineState:psoSolid];
+                    [re setFragmentBytes:cOrange length:sizeof(cOrange) atIndex:0];
+                    [re drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+                    [re endEncoding];
+                }
+                [cb1 encodeSignalEvent:ev value:1];
+                [cb1 commit];
+
+                // Write a distinct marker value (clear blue) via blit of another texture or readback gate:
+                // cb2 waits for value 1 before sampling texA so GPU cannot read stale pixels.
+                id<MTLTexture> texB = makeTex2D(dev, 32, 32, MTLPixelFormatBGRA8Unorm, MTLStorageModeShared,
+                                                MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
+                ok = (texB != nil && psoTex != nil && nearSamp != nil);
+                if (ok) {
+                    id<MTLCommandBuffer> cb2 = [q commandBuffer];
+                    [cb2 encodeWaitForEvent:ev value:1];
+                    {
+                        MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+                        rp.colorAttachments[0].texture = texB;
+                        rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+                        rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+                        id<MTLRenderCommandEncoder> re = [cb2 renderCommandEncoderWithDescriptor:rp];
+                        [re setRenderPipelineState:psoTex];
+                        [re setFragmentTexture:texA atIndex:0];
+                        [re setFragmentSamplerState:nearSamp atIndex:0];
+                        [re drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+                        [re endEncoding];
+                    }
+                    [cb2 encodeSignalEvent:ev value:2];
+                    [cb2 commit];
+                    [cb2 waitUntilCompleted];
+
+                    std::vector<uint8_t> pxA(32 * 32 * 4, 0), pxB(32 * 32 * 4, 0);
+                    [texA getBytes:pxA.data() bytesPerRow:32 * 4 fromRegion:MTLRegionMake2D(0, 0, 32, 32) mipmapLevel:0];
+                    [texB getBytes:pxB.data() bytesPerRow:32 * 4 fromRegion:MTLRegionMake2D(0, 0, 32, 32) mipmapLevel:0];
+                    bool exact = true;
+                    for (size_t i = 0; i < pxA.size(); ++i) {
+                        if (std::abs(int(pxA[i]) - int(pxB[i])) > 1) { exact = false; break; }
+                    }
+                    ok = exact &&
+                         checkBgraPx(pxA, 32, 16, 16, 204, 102, 26, 255, 4) &&
+                         (ev.signaledValue >= 2);
+                }
+            }
+
+            // Case B: Same-thread out-of-order submit (wait value 5) + CPU signal wakeup -> zero self-deadlock
+            bool okB = false;
+            if (ok && ev.signaledValue < 5) {
+                id<MTLSharedEvent> evB = [dev newSharedEvent];
+                id<MTLTexture> texW = makeTex2D(dev, 32, 32, MTLPixelFormatBGRA8Unorm, MTLStorageModeShared,
+                                                MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
+                okB = (evB != nil && texW != nil);
+                if (okB) {
+                    id<MTLCommandBuffer> cbWait = [q commandBuffer];
+                    [cbWait encodeWaitForEvent:evB value:5];
+                    {
+                        MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+                        rp.colorAttachments[0].texture = texW;
+                        rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+                        rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+                        id<MTLRenderCommandEncoder> re = [cbWait renderCommandEncoderWithDescriptor:rp];
+                        const float cGreen[4] = { 0.20f, 0.85f, 0.30f, 1.0f };
+                        [re setRenderPipelineState:psoSolid];
+                        [re setFragmentBytes:cGreen length:sizeof(cGreen) atIndex:0];
+                        [re drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+                        [re endEncoding];
+                    }
+                    [cbWait commit]; // Must return immediately without blocking CPU
+                    evB.signaledValue = 5;
+                    [cbWait waitUntilCompleted];
+
+                    std::vector<uint8_t> pxW(32 * 32 * 4, 0);
+                    [texW getBytes:pxW.data() bytesPerRow:32 * 4 fromRegion:MTLRegionMake2D(0, 0, 32, 32) mipmapLevel:0];
+                    okB = (cbWait.status == MTLCommandBufferStatusCompleted) &&
+                          checkBgraPx(pxW, 32, 16, 16, 51, 217, 77, 255, 4);
+                }
+            }
+
+            // Case C: notifyListener exact trigger + handle API Fail-Fast (nil)
+            bool okC = false;
+            if (okB) {
+                id<MTLSharedEvent> evC = [dev newSharedEvent];
+                okC = (evC != nil);
+                if (okC) {
+                    MTLSharedEventListener *listener = [[MTLSharedEventListener alloc] init];
+                    __block uint64_t cbLastVal = 0;
+                    __block int cbFired = 0;
+                    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+                    [evC notifyListener:listener atValue:10 block:^(id<MTLSharedEvent> _Nonnull e, uint64_t val) {
+                        (void)e;
+                        cbLastVal = val;
+                        cbFired += 1;
+                        dispatch_semaphore_signal(sem);
+                    }];
+
+                    // Must NOT fire early within 30ms while signaledValue is still 0
+                    const long early = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 30LL * NSEC_PER_MSEC));
+                    evC.signaledValue = 10;
+                    const long fired = dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 2LL * NSEC_PER_SEC));
+                    const uint64_t gotVal = cbLastVal;
+
+                    MTLSharedEventHandle *nilHandle = nil;
+                    MTLSharedEventHandle *h = [evC newSharedEventHandle];
+                    id<MTLSharedEvent> fromNil = [dev newSharedEventWithHandle:nilHandle];
+                    okC = (early != 0) && (fired == 0) && (gotVal >= 10) &&
+                          (cbFired == 1) && (h == nil) && (fromNil == nil);
+                    if (!okC) {
+                        std::fprintf(stderr, "    notify/handle diag: early=%ld fired=%ld gotVal=%llu cbFired=%d h=%p fromNil=%p\n",
+                                     early, fired, static_cast<unsigned long long>(gotVal),
+                                     cbFired, (__bridge void *)h, (__bridge void *)fromNil);
+                    }
+                }
+            }
+            report("31_shared_event_sameq_cpu_wakeup_notify_and_handles", ok && okB && okC);
+        }
+
         std::printf("[a830-pixel-regression] SUMMARY: %d/%d PASSED (%d FAILED)\n",
                     passed, passed + failed, failed);
         return (failed == 0) ? 0 : 1;

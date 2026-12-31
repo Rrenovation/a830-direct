@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Heap, SharedEvent, Buffer, Sampler and DepthStencilState implementations.
 #include "A830MetalDeviceClass.h"
+#include <chrono>
 
 @implementation A830DirectMetalHeap
 
@@ -106,32 +107,193 @@
     if (!self) return nil;
     _device = dev;
     _signaledValue.store(0ULL, std::memory_order_relaxed);
+    _eventIova = 0ULL;
+    _eventCpuPtr = nullptr;
+    _eventSlotId = UINT32_MAX;
+    _submittedGpuSignalValue = 0ULL;
+    _submittedGpuSignalQueue = 0;
+    if (!dev || ![dev a830AllocEventSlotOutIova:&_eventIova outCpuPtr:&_eventCpuPtr outSlotId:&_eventSlotId] || !_eventCpuPtr || !_eventIova) {
+        if (_eventSlotId != UINT32_MAX && dev) [dev a830FreeEventSlot:_eventSlotId];
+        _eventIova = 0ULL;
+        _eventCpuPtr = nullptr;
+        _eventSlotId = UINT32_MAX;
+        return nil;
+    }
+    __atomic_store_n(_eventCpuPtr, 0ULL, __ATOMIC_RELEASE);
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
     return self;
 }
 
-- (id<MTLDevice>)device { return reinterpret_cast<id<MTLDevice>>(_device); }
-- (uint64_t)signaledValue { return _signaledValue.load(std::memory_order_acquire); }
-- (void)setSignaledValue:(uint64_t)val {
-    uint64_t cur = _signaledValue.load(std::memory_order_relaxed);
-    while (val > cur && !_signaledValue.compare_exchange_weak(cur, val, std::memory_order_release)) {}
+- (void)dealloc {
+    A830DirectMetalDevice *dev = _device;
+    const uint32_t sid = _eventSlotId;
+    _eventSlotId = UINT32_MAX;
+    _eventIova = 0ULL;
+    _eventCpuPtr = nullptr;
+    if (dev && sid != UINT32_MAX) {
+        [dev a830FreeEventSlot:sid];
+    }
 }
+
+- (id<MTLDevice>)device { return reinterpret_cast<id<MTLDevice>>(_device); }
+
+- (uint64_t)signaledValue {
+    std::lock_guard<std::mutex> lk(_waitLock);
+    const uint64_t cur = _signaledValue.load(std::memory_order_acquire);
+    const uint64_t hwVal = _eventCpuPtr ? __atomic_load_n(_eventCpuPtr, __ATOMIC_ACQUIRE) : cur;
+    uint64_t newVal = (cur > hwVal) ? cur : hwVal;
+    _signaledValue.store(newVal, std::memory_order_release);
+    if (_eventCpuPtr && hwVal < newVal) {
+        __atomic_store_n(_eventCpuPtr, newVal, __ATOMIC_RELEASE);
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    }
+    return newVal;
+}
+
+- (void)setSignaledValue:(uint64_t)val {
+    [self a830AdvanceSignaledValue:val];
+}
+
+- (void)a830AdvanceSignaledValue:(uint64_t)val {
+    std::vector<A830SharedEventWaiter> ready;
+    uint64_t newVal = val;
+    {
+        std::lock_guard<std::mutex> lk(_waitLock);
+        const uint64_t cur = _signaledValue.load(std::memory_order_acquire);
+        const uint64_t hwVal = _eventCpuPtr ? __atomic_load_n(_eventCpuPtr, __ATOMIC_ACQUIRE) : newVal;
+        if (cur > newVal) newVal = cur;
+        if (hwVal > newVal) newVal = hwVal;
+        _signaledValue.store(newVal, std::memory_order_release);
+        if (_eventCpuPtr && hwVal < newVal) {
+            __atomic_store_n(_eventCpuPtr, newVal, __ATOMIC_RELEASE);
+            __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        }
+
+        size_t writeIdx = 0u;
+        for (size_t i = 0u; i < _waiters.size(); ++i) {
+            if (_waiters[i].value <= newVal) {
+                ready.push_back(std::move(_waiters[i]));
+            } else {
+                if (writeIdx != i) _waiters[writeIdx] = std::move(_waiters[i]);
+                ++writeIdx;
+            }
+        }
+        _waiters.erase(_waiters.begin() + static_cast<std::ptrdiff_t>(writeIdx), _waiters.end());
+        _waitCond.notify_all();
+    }
+
+    for (const auto &w : ready) {
+        if (!w.block) continue;
+        MTLSharedEventNotificationBlock blk = w.block;
+        dispatch_queue_t q = w.queue ? w.queue : dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0);
+        const uint64_t fireVal = newVal;
+        A830DirectMetalSharedEvent *strongSelf = self;
+        dispatch_async(q, ^{
+            blk(reinterpret_cast<id<MTLSharedEvent>>(strongSelf), fireVal);
+        });
+    }
+}
+
+- (void)a830NoteSubmittedGpuSignal:(uint64_t)val onPrimaryQueue:(uintptr_t)pqKey {
+    {
+        std::lock_guard<std::mutex> lk(_waitLock);
+        if (val > _submittedGpuSignalValue) _submittedGpuSignalValue = val;
+        if (pqKey != 0) _submittedGpuSignalQueue = pqKey;
+        _waitCond.notify_all();
+    }
+}
+
+- (BOOL)a830CanGpuWaitOnPrimaryQueue:(uintptr_t)pqKey value:(uint64_t)val {
+    if (val > 0xFFFFFFFFULL) return NO;
+    std::lock_guard<std::mutex> lk(_waitLock);
+    uint64_t cur = _signaledValue.load(std::memory_order_acquire);
+    if (_eventCpuPtr) {
+        const uint64_t hwVal = __atomic_load_n(_eventCpuPtr, __ATOMIC_ACQUIRE);
+        if (hwVal < cur) {
+            __atomic_store_n(_eventCpuPtr, cur, __ATOMIC_RELEASE);
+            __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        } else if (hwVal > cur) {
+            cur = hwVal;
+            _signaledValue.store(cur, std::memory_order_release);
+        }
+    }
+    // Already satisfied on CPU: caller uses a pure cache barrier, never CP_WAIT_REG_MEM.
+    if (cur >= val) return NO;
+    return (pqKey != 0 && _submittedGpuSignalQueue == pqKey && _submittedGpuSignalValue >= val);
+}
+
+- (BOOL)a830WaitUntilReadyForValue:(uint64_t)val
+                    onPrimaryQueue:(uintptr_t)pqKey
+                         timeoutMs:(uint32_t)ms
+                      outUseGpuWait:(BOOL *)outUseGpuWait {
+    if (outUseGpuWait) *outUseGpuWait = NO;
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(ms);
+    bool useGpu = false;
+    auto readyPred = [&]() -> bool {
+        uint64_t cur = _signaledValue.load(std::memory_order_acquire);
+        if (_eventCpuPtr) {
+            const uint64_t gpuVal = __atomic_load_n(_eventCpuPtr, __ATOMIC_ACQUIRE);
+            if (gpuVal > cur) cur = gpuVal;
+        }
+        if (cur >= val) {
+            const uint64_t prev = _signaledValue.load(std::memory_order_acquire);
+            if (cur > prev) _signaledValue.store(cur, std::memory_order_release);
+            useGpu = false;
+            return true;
+        }
+        if (val <= 0xFFFFFFFFULL && pqKey != 0 &&
+            _submittedGpuSignalQueue == pqKey && _submittedGpuSignalValue >= val) {
+            useGpu = true;
+            return true;
+        }
+        return false;
+    };
+
+    {
+        std::unique_lock<std::mutex> lk(_waitLock);
+        if (!readyPred()) {
+            if (ms == 0u) return NO;
+            (void)_waitCond.wait_until(lk, deadline, readyPred);
+        }
+        if (!readyPred()) return NO;
+    }
+    if (outUseGpuWait) *outUseGpuWait = useGpu ? YES : NO;
+    return YES;
+}
+
 - (MTLSharedEventHandle *)newSharedEventHandle { return nil; }
 - (void)notifyListener:(MTLSharedEventListener *)listener
                atValue:(uint64_t)value
                  block:(MTLSharedEventNotificationBlock)block {
     if (!block) return;
+    MTLSharedEventNotificationBlock copied = block;
     dispatch_queue_t q = (listener && listener.dispatchQueue) ? listener.dispatchQueue
                                                               : dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0);
     A830DirectMetalSharedEvent *strongSelf = self;
-    dispatch_async(q, ^{
-        const uint64_t startNs = nowNs();
-        while (strongSelf->_signaledValue.load(std::memory_order_acquire) < value) {
-            if ((nowNs() - startNs) > 5000000000ULL) break;
-            sched_yield();
+    uint64_t immediateVal = 0ULL;
+    bool fireNow = false;
+    {
+        std::lock_guard<std::mutex> lk(_waitLock);
+        uint64_t cur = _signaledValue.load(std::memory_order_acquire);
+        if (_eventCpuPtr) {
+            const uint64_t gpuVal = __atomic_load_n(_eventCpuPtr, __ATOMIC_ACQUIRE);
+            if (gpuVal > cur) {
+                cur = gpuVal;
+                _signaledValue.store(cur, std::memory_order_release);
+            }
         }
-        block(reinterpret_cast<id<MTLSharedEvent>>(strongSelf),
-              strongSelf->_signaledValue.load(std::memory_order_acquire));
-    });
+        if (cur >= value) {
+            immediateVal = cur;
+            fireNow = true;
+        } else {
+            _waiters.push_back(A830SharedEventWaiter{ value, q, copied });
+        }
+    }
+    if (fireNow) {
+        dispatch_async(q, ^{
+            copied(reinterpret_cast<id<MTLSharedEvent>>(strongSelf), immediateVal);
+        });
+    }
 }
 
 @end

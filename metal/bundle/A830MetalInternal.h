@@ -3,6 +3,7 @@
 #pragma once
 
 #include <atomic>
+#include <condition_variable>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -231,16 +232,33 @@ typedef NS_ENUM(uint8_t, A830TextureAdapterKind) {
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)desc offset:(NSUInteger)offset;
 @end
 
+struct A830SharedEventWaiter {
+    uint64_t                      value;
+    dispatch_queue_t              queue;
+    MTLSharedEventNotificationBlock block;
+};
+
 @interface A830DirectMetalSharedEvent : _MTLObjectWithLabel {
 @public
-    __weak A830DirectMetalDevice *_device;
+    A830DirectMetalDevice        *_device; // Strong: keeps event slot slab BO mapped for the event's lifetime
     std::atomic<uint64_t>         _signaledValue;
     std::mutex                    _waitLock;
+    uint64_t                      _eventIova;
+    uint64_t                     *_eventCpuPtr;
+    uint32_t                      _eventSlotId;
+    uint64_t                      _submittedGpuSignalValue;
+    uintptr_t                     _submittedGpuSignalQueue; // canonicalPrimaryQueue identity only (never dereferenced)
+    std::condition_variable       _waitCond;
+    std::vector<A830SharedEventWaiter> _waiters;
 }
 - (instancetype)initWithA830Device:(A830DirectMetalDevice *)dev;
 - (id<MTLDevice>)device;
 - (uint64_t)signaledValue;
 - (void)setSignaledValue:(uint64_t)val;
+- (void)a830AdvanceSignaledValue:(uint64_t)val;
+- (void)a830NoteSubmittedGpuSignal:(uint64_t)val onPrimaryQueue:(uintptr_t)pqKey;
+- (BOOL)a830CanGpuWaitOnPrimaryQueue:(uintptr_t)pqKey value:(uint64_t)val;
+- (BOOL)a830WaitUntilReadyForValue:(uint64_t)val onPrimaryQueue:(uintptr_t)pqKey timeoutMs:(uint32_t)ms outUseGpuWait:(BOOL *)outUseGpuWait;
 - (MTLSharedEventHandle *)newSharedEventHandle;
 - (void)notifyListener:(MTLSharedEventListener *)listener atValue:(uint64_t)value block:(MTLSharedEventNotificationBlock)block;
 @end
@@ -702,10 +720,13 @@ typedef NS_ENUM(uint8_t, A830TextureAdapterKind) {
     NSUInteger                    _backgroundGpuPriority;
     BOOL                          _ownsContext;
     A830DirectMetalCommandQueue  *_sharedTarget; // Shares process primary HW slot
+    dispatch_queue_t              _deferredCommitQueue; // Per-queue serial deferred commit queue (never forwarded to _sharedTarget)
+    std::atomic<uint32_t>         _deferredInFlight;
 }
 - (instancetype)initWithA830Device:(A830DirectMetalDevice *)dev
                         descriptor:(MTLCommandQueueDescriptor *)desc;
 - (uint64_t)lastSubmittedFence;
+- (A830DirectMetalCommandQueue *)canonicalPrimaryQueue;
 - (void)retainResources:(NSArray *)resources untilFence:(uint64_t)fence;
 - (void)deferRetainedPtrs:(std::vector<const void *> &)ptrs untilFence:(uint64_t)fence;
 - (uint32_t)reapRetiredResources;
@@ -798,6 +819,9 @@ typedef NS_ENUM(uint8_t, A830TextureAdapterKind) {
     std::atomic<bool>              _schedFinished;
     std::atomic<bool>              _compDispatched;
     std::atomic<bool>              _compFinished;
+    bool                           _submitReady;
+    std::mutex                     _submitLock;
+    std::condition_variable        _submitCond;
 }
 - (instancetype)initWithA830Queue:(A830DirectMetalCommandQueue *)queue
                retainedReferences:(BOOL)retained;

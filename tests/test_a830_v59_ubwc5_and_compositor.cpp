@@ -2099,7 +2099,84 @@ static void test_p1_shared_event_gpu_wait_reg_mem_and_mem_write() {
     nm_pm4_a830_release_borrowed();
     CHECK(sawWait && sawSig && sawWmwAfterSig);
     CHECK(waitPos < sigPos);
-    std::printf("  [PASS] test_p1_shared_event_gpu_wait_reg_mem_and_mem_write (CP_WAIT_REG_MEM WRITE_GE|POLL_MEMORY + CP_MEM_WRITE + WMW)\n");
+
+    auto emitRecords = [&](const a830::pm4::A830Pm4BatchBuilder &bb, NmPm4SegmentedResult &outRes) -> NmEmitStatus {
+        std::vector<uint8_t> bbytes;
+        bb.build(bbytes, false);
+        outRes = NmPm4SegmentedResult{};
+        return nm_pm4_a830_emit_batch_inprocess_borrowed(bbytes.data(), bbytes.size(), 1ULL, &cfg, &outRes);
+    };
+
+    auto countOp = [](const NmPm4SegmentedResult &r, uint32_t targetOp) -> uint32_t {
+        uint32_t cnt = 0u, k = 0u;
+        while (k < r.word_count) {
+            const uint32_t hdr = r.words[k];
+            if ((hdr >> 28u) == 4u) { k += 1u + (hdr & 0x7Fu); }
+            else if ((hdr >> 28u) == 7u) {
+                const uint32_t len = hdr & 0x3FFFu;
+                if (((hdr >> 16u) & 0x7Fu) == targetOp) ++cnt;
+                k += 1u + len;
+            } else { ++k; }
+        }
+        return cnt;
+    };
+
+    // Edge 1: 64-bit waitFence value > 0xFFFFFFFF must Fail-Fast (never truncate lo32)
+    {
+        a830::pm4::A830Pm4BatchBuilder b64;
+        b64.reset(1ULL, 1401ULL, false);
+        b64.waitFence(kEvIova, (1ULL << 32));
+        NmPm4SegmentedResult r64{};
+        CHECK(emitRecords(b64, r64) == NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+        nm_pm4_a830_release_borrowed();
+    }
+
+    // Edge 2: 64-bit signalFence encodes full lo32 + hi32 in CP_MEM_WRITE followed by WMW
+    {
+        a830::pm4::A830Pm4BatchBuilder bs64;
+        bs64.reset(1ULL, 1402ULL, false);
+        bs64.signalFence(kEvIova, 0x0000000512345678ULL);
+        NmPm4SegmentedResult rs{};
+        CHECK(emitRecords(bs64, rs) == NM_EMIT_OK);
+        bool foundMw64 = false, foundWmwAfterMw64 = false;
+        uint32_t k = 0u;
+        while (k < rs.word_count) {
+            const uint32_t hdr = rs.words[k];
+            if ((hdr >> 28u) == 4u) { k += 1u + (hdr & 0x7Fu); }
+            else if ((hdr >> 28u) == 7u) {
+                const uint32_t len = hdr & 0x3FFFu;
+                const uint32_t op = (hdr >> 16u) & 0x7Fu;
+                if (op == NMV2_CP_MEM_WRITE && len == 4u && !foundMw64) {
+                    const uint64_t mwAddr = static_cast<uint64_t>(rs.words[k + 1u]) |
+                                            (static_cast<uint64_t>(rs.words[k + 2u]) << 32u);
+                    if (mwAddr == kEvIova &&
+                        rs.words[k + 3u] == 0x12345678u &&
+                        rs.words[k + 4u] == 0x00000005u) {
+                        foundMw64 = true;
+                    }
+                } else if (op == NMV2_CP_WAIT_MEM_WRITES && foundMw64) {
+                    foundWmwAfterMw64 = true;
+                }
+                k += 1u + len;
+            } else { ++k; }
+        }
+        nm_pm4_a830_release_borrowed();
+        CHECK(foundMw64 && foundWmwAfterMw64);
+    }
+
+    // Edge 3: zero-address waitFence(0, 0) emits pure sync barrier without CP_WAIT_REG_MEM
+    {
+        a830::pm4::A830Pm4BatchBuilder bz;
+        bz.reset(1ULL, 1403ULL, false);
+        bz.waitFence(0ULL, 0ULL);
+        NmPm4SegmentedResult rz{};
+        CHECK(emitRecords(bz, rz) == NM_EMIT_OK);
+        CHECK(countOp(rz, NMV2_CP_WAIT_REG_MEM) == 0u);
+        CHECK(rz.word_count > 0u);
+        nm_pm4_a830_release_borrowed();
+    }
+
+    std::printf("  [PASS] test_p1_shared_event_gpu_wait_reg_mem_and_mem_write (CP_WAIT_REG_MEM WRITE_GE|POLL_MEMORY + CP_MEM_WRITE 64b + WMW + 64b-wait Fail-Fast + zero-VA pure barrier)\n");
 }
 
 } // namespace

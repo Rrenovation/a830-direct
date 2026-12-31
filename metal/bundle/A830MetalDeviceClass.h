@@ -57,11 +57,20 @@
     };
     std::mutex                       _yuvPipeLock;
     A830GpuYuvPipeline               _yuvPipelines[2]; // [0]=8-bit NV12->BGRA8, [1]=10-bit P010->RGBA16
+    struct A830EventSlab {
+        A830BoAllocation bo{};
+        uint64_t         usedMask = 0ULL;
+    };
+    std::mutex                       _eventSlotLock;
+    std::vector<A830EventSlab>       _eventSlabs;
+    std::vector<uint32_t>            _eventFreeSlots;
 }
 - (instancetype)initWithAcceleratorPort:(io_service_t)port;
 - (io_connect_t)boConnection;
 - (uint32_t)boContextHandle;
 - (void)a830HandleMemoryPressure:(dispatch_source_memorypressure_flags_t)flags;
+- (BOOL)a830AllocEventSlotOutIova:(uint64_t *)outIova outCpuPtr:(uint64_t **)outCpu outSlotId:(uint32_t *)outId;
+- (void)a830FreeEventSlot:(uint32_t)slotId;
 - (BOOL)a830AcquireIOSurfaceBo:(IOSurfaceRef)surface
                           conn:(io_connect_t)conn
                      ctxHandle:(uint32_t)ctxHandle

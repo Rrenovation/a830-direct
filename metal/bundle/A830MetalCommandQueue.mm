@@ -44,6 +44,8 @@
         dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0);
     _fenceWaitQueue = dispatch_queue_create("com.a830direct.metal.fencewait", hiAttr);
     _handlerQueue   = dispatch_queue_create("com.a830direct.metal.handlers", hiAttr);
+    _deferredCommitQueue = dispatch_queue_create("com.a830direct.metal.deferredcommit", hiAttr);
+    _deferredInFlight.store(0u, std::memory_order_release);
 
     // Share the device's A830DirectUserClient so all device BOs share the exact same SMMU TTBR0!
     // Adopt the device's primary context first so a process consumes only 1 GMU HW slot out of 16!
@@ -217,6 +219,7 @@
     }
 }
 
+- (A830DirectMetalCommandQueue *)canonicalPrimaryQueue { return _sharedTarget ? _sharedTarget : self; }
 - (id<MTLDevice>)device { return reinterpret_cast<id<MTLDevice>>(_device); }
 
 - (id<MTLCommandBuffer>)commandBuffer {

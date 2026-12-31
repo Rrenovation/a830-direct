@@ -5476,6 +5476,11 @@ static NmEmitStatus emit_records_core(const NmCommandBatchHeader &hdr,
                      * CP_WAIT_REG_MEM (0x3C): FUNCTION=WRITE_GE(5) | POLL=POLL_MEMORY(1<<4). */
                     const uint64_t ev_va  = cmd.inline_args[0];
                     const uint64_t ev_val = cmd.inline_args[1];
+                    /* CP_WAIT_REG_MEM compares a 32-bit value; values above 32 bits must
+                     * fail fast rather than silently truncating to lo32 (1<<32 -> 0). */
+                    if (ev_val > 0xFFFFFFFFULL) {
+                        return fail_at(NM_EMIT_ERR_UNSUPPORTED_FEATURE, __FILE__, __LINE__, ci, cmd.opcode, "wait_reg_mem >32b");
+                    }
                     const uint32_t wrm[6] = {
                         5u | (1u << 4u), /* WRITE_GE (unsigned >=) | POLL_MEMORY */
                         static_cast<uint32_t>(ev_va & 0xFFFFFFFFULL),

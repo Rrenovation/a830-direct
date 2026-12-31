@@ -578,6 +578,71 @@ finish_evict:
     }
 }
 
+- (BOOL)a830AllocEventSlotOutIova:(uint64_t *)outIova outCpuPtr:(uint64_t **)outCpu outSlotId:(uint32_t *)outId {
+    if (!outIova || !outCpu || !outId) return NO;
+    *outIova = 0ULL;
+    *outCpu = nullptr;
+    *outId = UINT32_MAX;
+
+    std::lock_guard<std::mutex> lk(_eventSlotLock);
+    if (!_eventFreeSlots.empty()) {
+        const uint32_t slotId = _eventFreeSlots.back();
+        _eventFreeSlots.pop_back();
+        const uint32_t slabIdx = slotId / 64u;
+        const uint32_t slotOff = slotId % 64u;
+        if (slabIdx >= _eventSlabs.size()) return NO;
+        auto &slab = _eventSlabs[slabIdx];
+        if (!slab.bo.cpuPtr || !slab.bo.iova) return NO;
+        slab.usedMask |= (1ULL << slotOff);
+        uint64_t *cpu = reinterpret_cast<uint64_t *>(
+            reinterpret_cast<uint8_t *>(slab.bo.cpuPtr) + static_cast<uint64_t>(slotOff) * 64ULL);
+        __atomic_store_n(cpu, 0ULL, __ATOMIC_RELAXED);
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        *outIova = slab.bo.iova + static_cast<uint64_t>(slotOff) * 64ULL;
+        *outCpu = cpu;
+        *outId = slotId;
+        return YES;
+    }
+
+    A830BoAllocation bo{};
+    if (!a830AllocBo(_boConn, _boCtxHandle, 4096ULL, A830_BO_CPU_MAP, bo) || !bo.cpuPtr || !bo.iova) {
+        a830FreeBo(_boConn, _boCtxHandle, bo);
+        return NO;
+    }
+    std::memset(bo.cpuPtr, 0, 4096u);
+    A830EventSlab slab{};
+    slab.bo = bo;
+    slab.usedMask = 1ULL;
+    const uint32_t slabIdx = static_cast<uint32_t>(_eventSlabs.size());
+    _eventSlabs.push_back(slab);
+    for (uint32_t s = 63u; s >= 1u; --s) {
+        _eventFreeSlots.push_back(slabIdx * 64u + s);
+    }
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    *outIova = bo.iova;
+    *outCpu = reinterpret_cast<uint64_t *>(bo.cpuPtr);
+    *outId = slabIdx * 64u;
+    return YES;
+}
+
+- (void)a830FreeEventSlot:(uint32_t)slotId {
+    if (slotId == UINT32_MAX) return;
+    std::lock_guard<std::mutex> lk(_eventSlotLock);
+    const uint32_t slabIdx = slotId / 64u;
+    const uint32_t slotOff = slotId % 64u;
+    if (slabIdx >= _eventSlabs.size()) return;
+    auto &slab = _eventSlabs[slabIdx];
+    const uint64_t bit = (1ULL << slotOff);
+    if ((slab.usedMask & bit) == 0ULL) return;
+    if (slab.bo.cpuPtr) {
+        uint64_t *cpu = reinterpret_cast<uint64_t *>(
+            reinterpret_cast<uint8_t *>(slab.bo.cpuPtr) + static_cast<uint64_t>(slotOff) * 64ULL);
+        __atomic_store_n(cpu, 0ULL, __ATOMIC_RELAXED);
+    }
+    slab.usedMask &= ~bit;
+    _eventFreeSlots.push_back(slotId);
+}
+
 - (void)dealloc {
     if (_memPressureSource) {
         dispatch_source_cancel(_memPressureSource);
@@ -613,6 +678,17 @@ finish_evict:
                 _yuvPipelines[i].shaderBo = A830BoAllocation{};
             }
             _yuvPipelines[i].ready = false;
+        }
+    }
+    {
+        std::vector<A830EventSlab> slabs;
+        {
+            std::lock_guard<std::mutex> g(_eventSlotLock);
+            slabs.swap(_eventSlabs);
+            _eventFreeSlots.clear();
+        }
+        for (auto &s : slabs) {
+            if (s.bo.handle != 0ULL) a830FreeBo(_boConn, _boCtxHandle, s.bo);
         }
     }
     auto &io = a830::iokit::api();
@@ -1187,7 +1263,8 @@ finish_evict:
 }
 - (id<MTLSharedEvent>)newSharedEventWithHandle:(MTLSharedEventHandle *)handle {
     (void)handle;
-    return [self newSharedEvent];
+    a830LogDiag("[A830DirectMetal] newSharedEventWithHandle unsupported cross-process shared handle: fail-fast nil");
+    return nil;
 }
 
 - (MTLSize)maxThreadsPerThreadgroup { return MTLSizeMake(1024, 1024, 1024); }
