@@ -8,7 +8,7 @@
 #pragma once
 
 #include "../../abi/a830_ring_abi.h"
-#include "native_metal/resource_contract.h"
+#include "a830_pm4/resource_contract.h"
 
 #include <cstdint>
 

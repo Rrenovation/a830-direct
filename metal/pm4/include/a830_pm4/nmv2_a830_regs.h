@@ -11,6 +11,7 @@
 #ifndef NMV2_A830_REGS_H
 #define NMV2_A830_REGS_H
 
+#include <stdbool.h>
 #include <stdint.h>
 
 #ifdef __cplusplus

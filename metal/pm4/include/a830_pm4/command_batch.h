@@ -7,8 +7,8 @@
 #include <stdint.h>
 #include <string.h>
 
-#include "fence_contract.h"
-#include "resource_contract.h"
+#include "a830_pm4/fence_contract.h"
+#include "a830_pm4/resource_contract.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -75,6 +75,8 @@ enum NmVisibilityResultType {
 /* Inline flag bits for NM_CMD_BEGIN_PASS (`inline_args[2]`). */
 #define NM_BEGIN_PASS_FLAG_RASTER_ORDER_FEEDBACK (UINT64_C(1) << 0)
 #define NM_BEGIN_PASS_FLAG_VISIBILITY_ACCUMULATE (UINT64_C(1) << 1)
+#define NM_BEGIN_PASS_FLAG_PREPASS_RB_TO_TPL1       (UINT64_C(1) << 2)
+#define NM_BEGIN_PASS_FLAG_PREPASS_RB_TO_TPL1_DEPTH (UINT64_C(1) << 3)
 
 /* Phase 3 3D Graphics enums (ABI v1.1) */
 enum NmLoadAction {

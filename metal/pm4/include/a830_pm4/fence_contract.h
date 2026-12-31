@@ -6,7 +6,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#include "resource_contract.h"
+#include "a830_pm4/resource_contract.h"
 
 #ifdef __cplusplus
 extern "C" {

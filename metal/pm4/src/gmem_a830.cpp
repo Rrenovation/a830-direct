@@ -3,8 +3,8 @@
  * Rejects NM_LAYOUT_UBWC_4 in Stages A-B; computes 32x16 aligned tile bins and per-RT offsets.
  */
 
-#include "pm4_a830/gmem_a830.h"
-#include "pm4_a830/pm4_a830_regs_ext.h"
+#include "a830_pm4/gmem_a830.h"
+#include "a830_pm4/pm4_a830_regs_ext.h"
 
 #include <cstring>
 

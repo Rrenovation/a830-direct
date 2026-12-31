@@ -29,7 +29,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 
-#include "nmv2_contract.h" /* nmv2_status_t, nmv2_stage_t */
+#include "a830_pm4/nmv2_contract.h" /* nmv2_status_t, nmv2_stage_t */
 
 #ifdef __cplusplus
 extern "C" {

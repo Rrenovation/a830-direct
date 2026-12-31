@@ -4,6 +4,7 @@
 // `pm4-a830` 3D/GMEM/SYSMEM/Descriptors/YCbCr/UBWC5 core (ZERO Rust!).
 
 #include "a830_pm4_batch_builder.hpp"
+#include "a830_air_pm4_bridge.hpp"
 #include "a830_gen8_regs.hpp"
 
 #include <cassert>
@@ -176,9 +177,6 @@ void test_3d_sysmem_and_gmem_batch_emit() {
         }
         b.endRenderPass();
 
-        std::vector<uint8_t> batchBytes;
-        b.build(batchBytes, true);
-        assert(nm_command_batch_validate(batchBytes.data(), batchBytes.size(), 1ULL) == NM_EMIT_OK);
 
         NmPm4EmitConfig cfg{};
         cfg.max_dwords_per_ib = 65536u;
@@ -189,8 +187,10 @@ void test_3d_sysmem_and_gmem_batch_emit() {
         cfg.flags             = NM_PM4_EMIT_FLAG_GMEM_IB2 | NM_PM4_EMIT_FLAG_NO_RELOC_TABLES;
 
         NmPm4SegmentedResult res{};
-        const NmEmitStatus st = nm_pm4_a830_emit_batch_inprocess_borrowed(
-            batchBytes.data(), batchBytes.size(), 1ULL, &cfg, &res);
+        const NmEmitStatus st = nm_pm4_a830_emit_records_inprocess_borrowed(
+            b.commandsData(), static_cast<uint32_t>(b.commandCount()),
+            b.payloadData(), b.payloadBytes(),
+            b.batchFlags(), b.asGen(), b.batchId(), &cfg, &res);
         assert(st == NM_EMIT_OK);
         assert(res.word_count > 64u);
         assert(res.segment_count >= 1u);
@@ -344,8 +344,6 @@ void test_k90_1206x2622_4tile_gmem_ib2_fbfetch() {
     b.drawPrimitives(NM_PRIM_TRIANGLE_LIST, 0u, 3u, 1u, 0u);
     b.endRenderPass();
 
-    std::vector<uint8_t> batchBytes;
-    b.build(batchBytes, false);
 
     NmPm4EmitConfig cfg{};
     cfg.max_dwords_per_ib  = 262144u;
@@ -356,7 +354,10 @@ void test_k90_1206x2622_4tile_gmem_ib2_fbfetch() {
     cfg.flags              = NM_PM4_EMIT_FLAG_GMEM_IB2 | NM_PM4_EMIT_FLAG_NO_RELOC_TABLES;
 
     NmPm4SegmentedResult res{};
-    assert(nm_pm4_a830_emit_batch_inprocess_borrowed(batchBytes.data(), batchBytes.size(), 1ULL, &cfg, &res) == NM_EMIT_OK);
+    assert(nm_pm4_a830_emit_records_inprocess_borrowed(
+               b.commandsData(), static_cast<uint32_t>(b.commandCount()),
+               b.payloadData(), b.payloadBytes(),
+               b.batchFlags(), b.asGen(), b.batchId(), &cfg, &res) == NM_EMIT_OK);
     assert(res.segment_count == 1u);
     assert(res.ib2_word_count > 128u);
     uint32_t ib1TilePatches = 0u, ib2SelfPatches = 0u;

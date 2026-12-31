@@ -4,8 +4,8 @@
  * encoder and structural validator backed by nmv2_contract.h.
  */
 
-#include "nmv2_pm4_a830.h"
-#include "nmv2_pvtmem.h" /* Stage C C.5: pure-C pvtmem isolation layer */
+#include "a830_pm4/nmv2_pm4_a830.h"
+#include "a830_pm4/nmv2_pvtmem.h" /* Stage C C.5: pure-C pvtmem isolation layer */
 
 #include <math.h>
 #include <stdio.h>

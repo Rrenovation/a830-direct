@@ -8,12 +8,12 @@
  */
 
 #include "a830_surface_layout.h"
-#include "pm4_a830/descriptors_a830.h"
-#include "pm4_a830/layout_a830.h"
-#include "pm4_a830/pm4_a830_regs_ext.h"
+#include "a830_pm4/descriptors_a830.h"
+#include "a830_pm4/layout_a830.h"
+#include "a830_pm4/pm4_a830_regs_ext.h"
 
 #define NMV2_PM4_NO_ADRENO_ALIASES 1
-#include "nmv2_a830_regs.h"
+#include "a830_pm4/nmv2_a830_regs.h"
 
 #include <cmath>
 #include <cstddef>

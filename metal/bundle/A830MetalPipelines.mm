@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // AIR compiler pool + MetalPackStore cache, reflection, and PSO compilation factories.
 #include "A830MetalCompileInternal.h"
+#include "a830_air_pm4_bridge.hpp"
 #include "X1EMetalPackCache.hpp"
 #include "air_to_nir/air_cache_cabi.h"
 #include "air_to_nir_gen8_errata.h"

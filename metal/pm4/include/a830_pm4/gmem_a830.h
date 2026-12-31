@@ -5,8 +5,8 @@
 
 #include <stdint.h>
 
-#include "native_metal/command_batch.h"
-#include "native_metal/resource_contract.h"
+#include "a830_pm4/command_batch.h"
+#include "a830_pm4/resource_contract.h"
 
 #ifdef __cplusplus
 extern "C" {

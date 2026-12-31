@@ -8,8 +8,8 @@
 #ifndef NMV2_PM4_A830_H
 #define NMV2_PM4_A830_H
 
-#include "nmv2_contract.h"
-#include "nmv2_a830_regs.h"
+#include "a830_pm4/nmv2_contract.h"
+#include "a830_pm4/nmv2_a830_regs.h"
 
 #ifdef __cplusplus
 extern "C" {

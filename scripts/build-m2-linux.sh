@@ -137,7 +137,7 @@ build_nm_air_archive() {
   ls -lh "$archive"
 }
 
-NM_PM4_DIR="$REPO_ROOT/metal/pm4/nm_pm4"
+NM_PM4_DIR="$REPO_ROOT/metal/pm4"
 
 build_nm_pm4_archive() {
   local mode="$1"      # host | ios
@@ -156,10 +156,10 @@ build_nm_pm4_archive() {
   else
     for src in \
       "$REPO_ROOT/abi/a830_surface_layout.h" \
-      "$NM_PM4_DIR/vendor_nmv2/include/nmv2_contract.h" \
-      "$NM_PM4_DIR/vendor_nmv2/include/nmv2_a830_regs.h" \
-      "$NM_PM4_DIR/vendor_nmv2/src/nmv2_pm4_encoder.c" \
-      "$NM_PM4_DIR/include/pm4_a830/layout_a830.h" \
+      "$NM_PM4_DIR/include/a830_pm4/nmv2_contract.h" \
+      "$NM_PM4_DIR/include/a830_pm4/nmv2_a830_regs.h" \
+      "$NM_PM4_DIR/src/nmv2_pm4_encoder.c" \
+      "$NM_PM4_DIR/include/a830_pm4/layout_a830.h" \
       "$NM_PM4_DIR/src/descriptors_a830.cpp" \
       "$NM_PM4_DIR/src/gmem_a830.cpp" \
       "$NM_PM4_DIR/src/pm4_a830_cabi.cpp"; do
@@ -174,13 +174,13 @@ build_nm_pm4_archive() {
 
   echo "    Compiling pure C/C++20 Gen8 pm4-a830 (${mode}, ZERO Rust)..."
   local c_flags=("${extra_flags[@]}" -std=c11 -O3 -fPIC -DNDEBUG -Wall -Wextra -Wno-unused-parameter
-    -I"$NM_PM4_DIR/vendor_nmv2/include" -I"$NM_PM4_DIR/stage_c/include")
+    -I"$NM_PM4_DIR/include")
   local cxx_flags=("${extra_flags[@]}" -std=c++20 -O3 -fPIC -DNDEBUG -Wall -Wextra -Wno-unused-parameter
-    -I"$REPO_ROOT/abi" -I"$NM_PM4_DIR/schema/include" -I"$NM_PM4_DIR/include"
-    -I"$NM_PM4_DIR/vendor_nmv2/include" -I"$NM_PM4_DIR/stage_c/include")
+    -I"$REPO_ROOT/abi" -I"$NM_PM4_DIR/include"
+    -I"$NM_PM4_DIR/include")
 
   local pids=()
-  "$cc"  "${c_flags[@]}"   -c "$NM_PM4_DIR/vendor_nmv2/src/nmv2_pm4_encoder.c"   -o "$out_dir/nmv2_pm4_encoder.o" & pids+=("$!")
+  "$cc"  "${c_flags[@]}"   -c "$NM_PM4_DIR/src/nmv2_pm4_encoder.c"   -o "$out_dir/nmv2_pm4_encoder.o" & pids+=("$!")
   "$cxx" "${cxx_flags[@]}" -c "$NM_PM4_DIR/src/descriptors_a830.cpp"             -o "$out_dir/descriptors_a830.o" & pids+=("$!")
   "$cxx" "${cxx_flags[@]}" -c "$NM_PM4_DIR/src/gmem_a830.cpp"                    -o "$out_dir/gmem_a830.o" & pids+=("$!")
   "$cxx" "${cxx_flags[@]}" -c "$NM_PM4_DIR/src/pm4_a830_cabi.cpp"                -o "$out_dir/pm4_a830_cabi.o" & pids+=("$!")
@@ -228,12 +228,11 @@ if [ "$SKIP_HOST" = 0 ]; then
     -c tests/test_phase2_nm_air_gen8.cpp -o "$OUT_DIR/test_phase2_nm_air_gen8_host.o"
   clang++ -std=c++20 -O2 -Wall -Wextra -Werror \
     -Iabi -Imetal/pm4 -I"$NM_AIR_DIR/include" \
-    -I"$NM_PM4_DIR/schema/include" -I"$NM_PM4_DIR/include" \
+    -I"$NM_PM4_DIR/include" \
     -c tests/test_phase3_pm4_a830.cpp -o "$OUT_DIR/test_phase3_pm4_a830_host.o"
   clang++ -std=c++20 -O2 -Wall -Wextra -Werror \
     -Iabi -Imetal/pm4 -I"$NM_AIR_DIR/include" \
-    -I"$NM_PM4_DIR/schema/include" -I"$NM_PM4_DIR/include" \
-    -I"$NM_PM4_DIR/vendor_nmv2/include" \
+    -I"$NM_PM4_DIR/include" \
     -c tests/test_a830_v59_ubwc5_and_compositor.cpp -o "$OUT_DIR/test_a830_v59_ubwc5_and_compositor_host.o"
 
   clang++ -O2 -fuse-ld=lld \
@@ -339,7 +338,7 @@ for SRC_NAME in "${BUNDLE_SOURCES[@]}"; do
     -x objective-c++ -fobjc-arc -std=c++20 -O3 -fPIC -Wall -Wextra -Wno-unused-parameter -Werror \
     -Iabi -Imetal/pm4 -Imetal/runtime -Icompiler/mesa-ir3 \
     -I"$NM_AIR_DIR/include" -I"$NM_AIR_DIR/gen8/include" \
-    -I"$NM_PM4_DIR/schema/include" -I"$NM_PM4_DIR/include" \
+    -I"$NM_PM4_DIR/include" \
     -c "metal/bundle/$SRC_NAME" -o "$OBJ_PATH" &
   BUNDLE_PIDS+=("$!")
 done

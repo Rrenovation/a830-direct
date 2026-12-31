@@ -472,24 +472,45 @@ static void a830EmitPm4BatchToCommandBuffer(const a830::pm4::A830Pm4BatchBuilder
     A830DirectMetalCommandQueue *pq = [_queue canonicalPrimaryQueue];
     const uintptr_t pqKey = reinterpret_cast<uintptr_t>(pq);
 
-    a830::pm4::A830Pm4BatchBuilder preBatch;
-    preBatch.reset(1ULL, 1ULL, true);
-    bool anyCmd = false;
+    // Stack-local NmCommandRecord array: zero heap allocation for <= 16 event waits.
+    NmCommandRecord waitRecs[16]{};
+    uint32_t waitCount = 0u;
+    std::vector<NmCommandRecord> spillRecs;
+    auto appendWaitRec = [&](uint64_t iova, uint64_t val) {
+        if (waitCount < 16u && spillRecs.empty()) {
+            NmCommandRecord &rec = waitRecs[waitCount++];
+            std::memset(&rec, 0, sizeof(rec));
+            rec.opcode = NM_CMD_WAIT_FENCE;
+            rec.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
+            rec.inline_args[0] = iova;
+            rec.inline_args[1] = val;
+            return;
+        }
+        if (spillRecs.empty()) {
+            spillRecs.assign(waitRecs, waitRecs + waitCount);
+        }
+        NmCommandRecord rec{};
+        rec.opcode = NM_CMD_WAIT_FENCE;
+        rec.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT;
+        rec.inline_args[0] = iova;
+        rec.inline_args[1] = val;
+        spillRecs.push_back(rec);
+        ++waitCount;
+    };
+
     for (const auto &w : _pendingWaits) {
         if (!w.event) continue;
         const uint64_t cur = [w.event signaledValue];
         if (cur >= w.value) {
-            preBatch.waitFence(0ULL, 0ULL);
-            anyCmd = true;
+            appendWaitRec(0ULL, 0ULL);
             continue;
         }
         if (w.value <= UINT32_MAX && [w.event a830CanGpuWaitOnPrimaryQueue:pqKey value:w.value]) {
-            preBatch.waitFence(w.event->_eventIova, w.value);
-            anyCmd = true;
+            appendWaitRec(w.event->_eventIova, w.value);
         }
     }
     // Only clear _pendingWaits AFTER the pre-wait IB1 emission and insertion fully succeed.
-    if (!anyCmd) return YES;
+    if (waitCount == 0u) return YES;
 
     NmPm4EmitConfig cfg{};
     cfg.max_dwords_per_ib  = 65536u;
@@ -499,10 +520,11 @@ static void a830EmitPm4BatchToCommandBuffer(const a830::pm4::A830Pm4BatchBuilder
     cfg.chip_id            = NM_ADRENO830_CHIP_ID;
     cfg.flags              = NM_PM4_EMIT_FLAG_GMEM_IB2 | NM_PM4_EMIT_FLAG_NO_RELOC_TABLES;
     NmPm4SegmentedResult res{};
+    const NmCommandRecord *cmdPtr = spillRecs.empty() ? waitRecs : spillRecs.data();
     const NmEmitStatus st = nm_pm4_a830_emit_records_inprocess_borrowed(
-        preBatch.commandsData(), static_cast<uint32_t>(preBatch.commandCount()),
-        preBatch.payloadData(), preBatch.payloadBytes(),
-        preBatch.batchFlags(), preBatch.asGen(), preBatch.batchId(), &cfg, &res);
+        cmdPtr, waitCount,
+        nullptr, 0u,
+        NM_BATCH_FLAG_ALLOW_GMEM_BINNING, 1ULL, 1ULL, &cfg, &res);
     if (st != NM_EMIT_OK || !res.words || res.word_count == 0u) {
         nm_pm4_a830_release_borrowed();
         return NO;

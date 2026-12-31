@@ -2,8 +2,8 @@
 #include <cstdint>
 #include <cstdio>
 
-#include "pm4_a830/descriptors_a830.h"
-#include "pm4_a830/layout_a830.h"
+#include "a830_pm4/descriptors_a830.h"
+#include "a830_pm4/layout_a830.h"
 
 int main() {
     std::printf("Running A830 linear mipmap fdl_pitch hardware contract tests...\n");

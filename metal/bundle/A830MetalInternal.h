@@ -28,11 +28,11 @@
 #include "a830_surface_layout.h"
 #include "pm4_a830.hpp"
 #include "a830_gen8_regs.hpp"
-#include "inline_encoder.hpp"
+#include "ib_arena.hpp"
 #include "epoch_pool.hpp"
 #include "a830_pm4_batch_builder.hpp"
-#include "pm4_a830/descriptors_a830.h"
-#include "pm4_a830/layout_a830.h"
+#include "a830_pm4/descriptors_a830.h"
+#include "a830_pm4/layout_a830.h"
 #include "a830_iokit_loader.hpp"
 #include "air_to_nir/air_to_nir_cabi.h"
 
@@ -101,6 +101,15 @@ struct A830EpochOverflowEntry {
     uint64_t    fence;
     const void *cfRef;
 };
+
+namespace a830::runtime {
+// Minimal submission result used by the Metal bundle.
+struct CommitResult {
+    bool     ok               = false;
+    bool     rangDoorbell     = false;
+    uint64_t fenceSeq         = 0ULL;
+};
+} // namespace a830::runtime
 
 struct A830RecordedIb {
     uint64_t ib1Iova;
