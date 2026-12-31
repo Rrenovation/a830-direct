@@ -27,7 +27,7 @@ extern "C" {
 #endif
 
 #define A830_ABI_MAGIC              0x30333841u /* 'A830' */
-#define A830_ABI_VERSION            1u
+#define A830_ABI_VERSION            2u /* v2: A830SlotSurfaces 64B -> 128B (12 wait + 16 write SIDs) */
 #define A830_CHIP_ID_A830V2         0x44050001u
 #define A830_GMEM_BYTES             (12u * 1024u * 1024u)
 #define A830_CCU_COUNT              6u
@@ -270,13 +270,13 @@ A830_STATIC_ASSERT(offsetof(struct A830SubmitRingHeader, pending_surf) == 24, "p
 A830_STATIC_ASSERT(offsetof(struct A830SubmitRingHeader, read_idx) == 64, "read_idx on separate cache line");
 
 /*
- * Per-slot multi-surface hazard & write-fence list (exact 64B cache line).
+ * Per-slot multi-surface hazard & write-fence list (exact 128B, two cache lines).
  * Allows backboardd on RB0 to serialize against ALL client IOSurfaces sampled in
- * one compositing CB (up to 8 explicit IDs, or A830_SUBMIT_WAIT_ALL_READS if >8),
- * and lets multi-RT client CBs publish fences for up to 4 written IOSurfaces.
+ * one compositing CB (up to 12 explicit IDs, or A830_SUBMIT_WAIT_ALL_READS if >12),
+ * and lets multi-RT client CBs publish fences for up to 16 written IOSurfaces.
  */
-#define A830_SLOT_MAX_WAIT_SURFS    8u
-#define A830_SLOT_MAX_WRITE_SURFS   4u
+#define A830_SLOT_MAX_WAIT_SURFS    12u
+#define A830_SLOT_MAX_WRITE_SURFS   16u
 #define A830_RING_PENDING_SURFS     16u
 
 struct A830SlotSurfaces {
@@ -287,12 +287,12 @@ struct A830SlotSurfaces {
     uint32_t write_ubwc5_mask;  /* bit i: write_sids[i] written as UBWC 5.0 (0 => slot flags) */
     uint32_t write_linear_mask; /* bit i: write_sids[i] explicitly written as LINEAR */
 };
-A830_STATIC_ASSERT(sizeof(struct A830SlotSurfaces) == 64, "A830SlotSurfaces must be 64 bytes");
+A830_STATIC_ASSERT(sizeof(struct A830SlotSurfaces) == 128, "A830SlotSurfaces must be 128 bytes");
 
 /*
  * Full shared submit ring page layout:
  *   128B header + 64*64B slots (4096B) + 128B extended pending_surf_ext[12] +
- *   64*64B per-slot surface lists (4096B) = 8448B (fits in 1x16 KiB ARM64 page).
+ *   64*128B per-slot surface lists (8192B) = 12544B (fits in 1x16 KiB ARM64 page).
  */
 struct A830SubmitRing {
     struct A830SubmitRingHeader hdr;
@@ -303,7 +303,8 @@ struct A830SubmitRing {
 };
 A830_STATIC_ASSERT(offsetof(struct A830SubmitRing, slots) == 128, "slots aligned to cache line");
 A830_STATIC_ASSERT(offsetof(struct A830SubmitRing, slot_surfs) == 4352, "slot_surfs aligned to cache line");
-A830_STATIC_ASSERT(sizeof(struct A830SubmitRing) == 8448, "A830SubmitRing total size");
+A830_STATIC_ASSERT(sizeof(struct A830SubmitRing) == 12544, "A830SubmitRing total size");
+A830_STATIC_ASSERT(sizeof(struct A830SubmitRing) < 16384, "A830SubmitRing fits one 16 KiB page");
 
 /*
  * Direct read-only view of Adreno 830 HWSCHED hardware timestamp page (`s->timestamps`).

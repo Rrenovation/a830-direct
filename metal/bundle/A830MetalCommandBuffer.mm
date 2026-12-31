@@ -34,9 +34,10 @@ static inline bool a830SyncCommitSurface() {
     return sSync;
 }
 
-static void a830EmitPm4BatchToCommandBuffer(const a830::pm4::A830Pm4BatchBuilder &batch,
-                                            A830DirectMetalCommandBuffer *cmdBuf) {
-    if (batch.empty() || !cmdBuf || !cmdBuf->_queue) return;
+static bool a830EmitRawPm4RangeToCommandBuffer(const NmCommandRecord *cmds, uint32_t cmdCount,
+                                              const uint8_t *payloadBytesPtr, size_t payloadByteCount,
+                                              uint32_t batchFlags, A830DirectMetalCommandBuffer *cmdBuf) {
+    if (cmdCount == 0u) return true;
     const bool prof = a830ProfEnabled();
     const uint64_t t0 = prof ? nowNs() : 0ULL;
     const uint64_t t1 = t0;
@@ -51,10 +52,10 @@ static void a830EmitPm4BatchToCommandBuffer(const a830::pm4::A830Pm4BatchBuilder
 
     NmPm4SegmentedResult res{};
     const NmEmitStatus st = nm_pm4_a830_emit_records_inprocess_borrowed(
-        batch.commandsData(), static_cast<uint32_t>(batch.commandCount()),
-        batch.payloadData(), batch.payloadBytes(),
-        batch.batchFlags(), batch.asGen(), batch.batchId(), &cfg, &res);
+        cmds, cmdCount, payloadBytesPtr, payloadByteCount,
+        batchFlags, 1ULL, 1ULL, &cfg, &res);
     const uint64_t t2 = prof ? nowNs() : 0ULL;
+    bool slicesOk = true;
     if (st == NM_EMIT_OK && res.words && res.word_count > 0u) {
         uint64_t ib2BaseIova = 0ULL;
         if (res.ib2_words && res.ib2_word_count > 0u) {
@@ -62,8 +63,6 @@ static void a830EmitPm4BatchToCommandBuffer(const a830::pm4::A830Pm4BatchBuilder
             if (ib2Slice.valid()) {
                 std::memcpy(ib2Slice.cpuPtr, res.ib2_words, res.ib2_word_count * sizeof(uint32_t));
                 ib2BaseIova = ib2Slice.iova;
-                // Apply IB2-internal self-patches (segment_index == UINT32_MAX, e.g. GMEM fb-fetch
-                // texture descriptor table references inside single-record GMEM draw IB2!).
                 if (res.ib2_patches && res.ib2_patch_count > 0u) {
                     for (uint32_t pi = 0u; pi < res.ib2_patch_count; ++pi) {
                         const auto &p = res.ib2_patches[pi];
@@ -81,9 +80,8 @@ static void a830EmitPm4BatchToCommandBuffer(const a830::pm4::A830Pm4BatchBuilder
             const auto &seg = res.segments[si];
             if (seg.word_count == 0u) continue;
             auto ib1Slice = [cmdBuf->_queue allocIbSlice:seg.word_count forCmdBuf:cmdBuf];
-            if (!ib1Slice.valid()) continue;
+            if (!ib1Slice.valid()) { slicesOk = false; continue; }
             std::memcpy(ib1Slice.cpuPtr, res.words + seg.word_offset, seg.word_count * sizeof(uint32_t));
-            // Note: NmPm4Ib2Patch.ib1_word_offset is segment-local (0-based within seg.ib_index).
             if (ib2BaseIova != 0ULL && res.ib2_patches && res.ib2_patch_count > 0u) {
                 for (uint32_t pi = 0u; pi < res.ib2_patch_count; ++pi) {
                     const auto &p = res.ib2_patches[pi];
@@ -113,38 +111,18 @@ static void a830EmitPm4BatchToCommandBuffer(const a830::pm4::A830Pm4BatchBuilder
         }
     } else {
         const char *detail = nm_pm4_a830_last_error_detail() ? nm_pm4_a830_last_error_detail() : "(null)";
-        fprintf(stderr, "[A830DirectMetal] pm4-a830 emit failed st=%d detail=%s cmds=%zu payload=%zu\n",
-                static_cast<int>(st), detail, batch.commandCount(), batch.payloadBytes());
-        if (batch.commandCount() > 0u && batch.commandsData() && batch.payloadData()) {
-            // Locate the actual failing command index from "(cmd=N, ...)" and dump its active BEGIN_PASS.
-            size_t failIdx = 0u;
-            if (const char *p = std::strstr(detail, "cmd=")) {
-                unsigned long parsed = std::strtoul(p + 4, nullptr, 10);
-                if (parsed < batch.commandCount()) failIdx = static_cast<size_t>(parsed);
-            }
-            size_t rpIdx = failIdx;
-            while (rpIdx > 0u && batch.commandsData()[rpIdx].opcode != NM_CMD_BEGIN_PASS) {
-                --rpIdx;
-            }
-            const NmCommandRecord &cr = batch.commandsData()[rpIdx];
-            if (cr.opcode == NM_CMD_BEGIN_PASS &&
-                cr.payload_bytes >= sizeof(NmRenderPassBeginPayload) &&
-                cr.payload_offset + sizeof(NmRenderPassBeginPayload) <= batch.payloadBytes()) {
-                NmRenderPassBeginPayload rpd{};
-                std::memcpy(&rpd, batch.payloadData() + cr.payload_offset, sizeof(rpd));
-                fprintf(stderr, "[A830DirectMetal]   rp[cmd=%zu] %ux%u cc=%u ds=%u samp=%u mode=%u c0(va=0x%llx sz=%llu fmt=%u str=%u ld=%u st=%u fl=0x%x) ds(va=0x%llx fmt=%u str=%u ld=%u st=%u fl=0x%x)\n",
-                        rpIdx, rpd.render_width, rpd.render_height, rpd.color_count, rpd.has_depth_stencil,
-                        rpd.sample_count, rpd.render_mode,
-                        (unsigned long long)rpd.colors[0].va, (unsigned long long)rpd.colors[0].size_bytes,
-                        rpd.colors[0].pixel_format, rpd.colors[0].stride_bytes,
-                        rpd.colors[0].load_action, rpd.colors[0].store_action, rpd.colors[0].flags,
-                        (unsigned long long)rpd.depth_stencil.va, rpd.depth_stencil.pixel_format,
-                        rpd.depth_stencil.stride_bytes, rpd.depth_stencil.load_action,
-                        rpd.depth_stencil.store_action, rpd.depth_stencil.flags);
-            }
-        }
+        fprintf(stderr, "[A830DirectMetal] pm4-a830 emit failed st=%d detail=%s cmds=%u payload=%zu\n",
+                static_cast<int>(st), detail, cmdCount, payloadByteCount);
     }
     nm_pm4_a830_release_borrowed();
+    return st == NM_EMIT_OK && slicesOk;
+}
+
+static bool a830EmitPm4BatchToCommandBuffer(const a830::pm4::A830Pm4BatchBuilder &batch,
+                                             A830DirectMetalCommandBuffer *cmdBuf) {
+    if (batch.empty()) return true;
+    return a830EmitRawPm4RangeToCommandBuffer(batch.commandsData(), static_cast<uint32_t>(batch.commandCount()),
+                                             batch.payloadData(), batch.payloadBytes(), batch.batchFlags(), cmdBuf);
 }
 
 @implementation A830DirectMetalCommandBuffer
@@ -169,6 +147,7 @@ static void a830EmitPm4BatchToCommandBuffer(const a830::pm4::A830Pm4BatchBuilder
     _cbLock                 = OS_UNFAIR_LOCK_INIT;
     _status                 = MTLCommandBufferStatusNotEnqueued;
     _writeIOSurfaceCount    = 0u;
+    _batchFlushedCmdCount   = 0u;
     _readIOSurfaceCount     = 0u;
     _readIOSurfaceOverflow  = NO;
     _writeUbwc5             = NO;
@@ -270,12 +249,37 @@ static void a830EmitPm4BatchToCommandBuffer(const a830::pm4::A830Pm4BatchBuilder
     _dirtyRtHasDepth = false;
 }
 
-- (void)flushPendingBatch {
-    if (!_batch.empty()) {
-        a830EmitPm4BatchToCommandBuffer(_batch, self);
-        _batch.reset(1ULL, 1ULL, true);
+- (BOOL)flushPendingBatch {
+    const size_t n = _batch.commandCount();
+    if (_batchFlushedCmdCount < n) {
+        if (![self flushBatchRange:NSMakeRange(_batchFlushedCmdCount, n - _batchFlushedCmdCount)]) {
+            return NO;
+        }
     }
     [self clearDirtyRts];
+    return YES;
+}
+
+// Emit unflushed records [range.location, NSMaxRange(range)) from _batch without resetting
+// the builder. Advances _batchFlushedCmdCount only when emission succeeds (or range is empty).
+- (NSUInteger)batchFlushedCmdCount { return static_cast<NSUInteger>(_batchFlushedCmdCount); }
+
+- (BOOL)flushBatchRange:(NSRange)range {
+    const size_t n = _batch.commandCount();
+    const size_t endIdx = std::min(n, NSMaxRange(range));
+    const size_t beginIdx = std::min(endIdx, static_cast<size_t>(range.location));
+    if (beginIdx >= endIdx) return YES;
+    const NmCommandRecord *cmds = _batch.commandsData();
+    BOOL ok = NO;
+    if (beginIdx == 0u && endIdx == n) {
+        ok = a830EmitPm4BatchToCommandBuffer(_batch, self);
+    } else {
+        ok = a830EmitRawPm4RangeToCommandBuffer(cmds + beginIdx, static_cast<uint32_t>(endIdx - beginIdx),
+                                               _batch.payloadData(), _batch.payloadBytes(),
+                                               _batch.batchFlags(), self);
+    }
+    if (ok) _batchFlushedCmdCount = endIdx;
+    return ok;
 }
 
 - (void)appendIb:(const A830RecordedIb &)ib {
@@ -295,9 +299,15 @@ static void a830EmitPm4BatchToCommandBuffer(const a830::pm4::A830Pm4BatchBuilder
         if (isUbwc5Now) _writeUbwc5  = YES;
         else            _writeLinear = YES;
     }
-    for (uint8_t i = 0u; i < _writeIOSurfaceCount; ++i) {
+    for (uint32_t i = 0u; i < _writeIOSurfaceCount; ++i) {
         if (_writeIOSurfaces[i] == sid) {
             if (layoutTag != 0u) _writeIOSurfaceLayout[i] = layoutTag;
+            return;
+        }
+    }
+    for (size_t i = 0u; i < _writeOverflowSurfs.size(); ++i) {
+        if (_writeOverflowSurfs[i].sid == sid) {
+            if (layoutTag != 0u) _writeOverflowSurfs[i].layoutTag = layoutTag;
             return;
         }
     }
@@ -306,9 +316,8 @@ static void a830EmitPm4BatchToCommandBuffer(const a830::pm4::A830Pm4BatchBuilder
         _writeIOSurfaceLayout[_writeIOSurfaceCount] = layoutTag;
         _writeIOSurfaceCount++;
     } else {
-        // Always keep the last written surface (e.g. primary swapchain) tracked.
-        _writeIOSurfaces[A830_SLOT_MAX_WRITE_SURFS - 1u]      = sid;
-        _writeIOSurfaceLayout[A830_SLOT_MAX_WRITE_SURFS - 1u] = layoutTag;
+        // Overflow only (>A830_SLOT_MAX_WRITE_SURFS): never overwrite an earlier tracked write SID.
+        _writeOverflowSurfs.push_back({ sid, layoutTag });
     }
 }
 
@@ -316,14 +325,18 @@ static void a830EmitPm4BatchToCommandBuffer(const a830::pm4::A830Pm4BatchBuilder
     if (!surf) return;
     const uint32_t sid = IOSurfaceGetID(surf);
     if (sid == 0u) return;
-    for (uint8_t i = 0u; i < _writeIOSurfaceCount; ++i) {
+    for (uint32_t i = 0u; i < _writeIOSurfaceCount; ++i) {
         if (_writeIOSurfaces[i] == sid) return;
+    }
+    for (size_t i = 0u; i < _writeOverflowSurfs.size(); ++i) {
+        if (_writeOverflowSurfs[i].sid == sid) return;
     }
     for (uint8_t i = 0u; i < _readIOSurfaceCount; ++i) {
         if (_readIOSurfaces[i] == sid) return;
     }
     if (_readIOSurfaceCount < A830_SLOT_MAX_WAIT_SURFS) {
-        _readIOSurfaces[_readIOSurfaceCount++] = sid;
+        _readIOSurfaces[_readIOSurfaceCount] = sid;
+        _readIOSurfaceCount++;
     } else {
         _readIOSurfaceOverflow = YES;
     }
@@ -561,6 +574,7 @@ static void a830EmitPm4BatchToCommandBuffer(const a830::pm4::A830Pm4BatchBuilder
 }
 
 - (void)a830FailCommitWithCode:(MTLCommandBufferError)code {
+    _writeOverflowSurfs.clear();
     NSError *err = [NSError errorWithDomain:MTLCommandBufferErrorDomain
                                        code:code
                                    userInfo:@{ NSLocalizedDescriptionKey: (code == MTLCommandBufferErrorTimeout
@@ -655,7 +669,7 @@ static void a830EmitPm4BatchToCommandBuffer(const a830::pm4::A830Pm4BatchBuilder
                 sFlags |= A830_SUBMIT_WAIT_ALL_READS;
             }
         }
-        if (idx + 1u == ibCount) {
+        if (_writeOverflowSurfs.empty() && idx + 1u == ibCount) {
             surfs.write_count = _writeIOSurfaceCount;
             uint32_t ubwcMask = 0u;
             uint32_t linMask  = 0u;
@@ -680,6 +694,70 @@ static void a830EmitPm4BatchToCommandBuffer(const a830::pm4::A830Pm4BatchBuilder
                                flags:sFlags surfaces:&surfs];
         if (res.ok) lastFence = res.fenceSeq;
     }
+
+    // Overflow write surfaces: emit tiny 1-dword Type-7 CP_NOP (0x70108000) sync slots carrying up to
+    // A830_SLOT_MAX_WRITE_SURFS write SIDs + per-surface layout masks each. Only runs on overflow.
+    if (ibCount == 0u || !_writeOverflowSurfs.empty()) {
+        void *nopRaw = nullptr;
+        const uint64_t nopIova = [_queue allocScratchSlab:64u outCpuPtr:&nopRaw zeroInit:YES forCmdBuf:self];
+        if (nopIova != 0ULL) {
+            uint32_t *nopDw = static_cast<uint32_t *>(nopRaw);
+            nopDw[0] = a830::pm4::pkt7Header(a830::pm4::kCpNop, 0u); // 0x70108000u (Type-7 CP_NOP, count 0)
+            __atomic_thread_fence(__ATOMIC_RELEASE);
+            if (ibCount == 0u && (_writeIOSurfaceCount > 0u || _readIOSurfaceCount > 0u)) {
+                A830SlotSurfaces surfs{};
+                if (_readIOSurfaceCount > 0u) {
+                    surfs.wait_count = _readIOSurfaceCount;
+                    for (uint8_t k = 0u; k < _readIOSurfaceCount; ++k) surfs.wait_sids[k] = _readIOSurfaces[k];
+                }
+                uint32_t sFlags = _readIOSurfaceOverflow ? A830_SUBMIT_WAIT_ALL_READS : 0u;
+                uint32_t ubwcMask = 0u, linMask = 0u;
+                if (_writeOverflowSurfs.empty() && _writeIOSurfaceCount > 0u) {
+                    surfs.write_count = _writeIOSurfaceCount;
+                    for (uint8_t k = 0u; k < _writeIOSurfaceCount; ++k) {
+                        surfs.write_sids[k] = _writeIOSurfaces[k];
+                        if (_writeIOSurfaceLayout[k] == 1u) ubwcMask |= (1u << k);
+                        else if (_writeIOSurfaceLayout[k] == 2u) linMask |= (1u << k);
+                    }
+                    surfs.write_ubwc5_mask = ubwcMask;
+                    surfs.write_linear_mask = linMask;
+                    if (linMask != 0u && ubwcMask == 0u) sFlags |= A830_SUBMIT_LINEAR_WRITE;
+                    else if (ubwcMask != 0u && linMask == 0u) sFlags |= A830_SUBMIT_UBWC5_WRITE;
+                    else if (_writeLinear) sFlags |= A830_SUBMIT_LINEAR_WRITE;
+                    else if (_writeUbwc5) sFlags |= A830_SUBMIT_UBWC5_WRITE;
+                }
+                auto res = [_queue submitIb1:nopIova dwords:1u
+                                     ib2Iova:0ULL ib2Dwords:0u
+                                       flags:sFlags surfaces:&surfs];
+                if (res.ok) lastFence = res.fenceSeq;
+            }
+            const size_t ovCount = _writeOverflowSurfs.size();
+            for (size_t off = 0u; off < ovCount; off += A830_SLOT_MAX_WRITE_SURFS) {
+                A830SlotSurfaces surfs{};
+                uint32_t ubwcMask = 0u;
+                uint32_t linMask  = 0u;
+                uint32_t n = 0u;
+                for (size_t j = off; j < ovCount && n < A830_SLOT_MAX_WRITE_SURFS; ++j, ++n) {
+                    const auto &ov = _writeOverflowSurfs[j];
+                    surfs.write_sids[n] = ov.sid;
+                    if (ov.layoutTag == 1u) ubwcMask |= (1u << n);
+                    else if (ov.layoutTag == 2u) linMask |= (1u << n);
+                }
+                surfs.write_count       = n;
+                surfs.write_ubwc5_mask  = ubwcMask;
+                surfs.write_linear_mask = linMask;
+                uint32_t sFlags = 0u;
+                if (linMask != 0u && ubwcMask == 0u) sFlags |= A830_SUBMIT_LINEAR_WRITE;
+                else if (ubwcMask != 0u && linMask == 0u) sFlags |= A830_SUBMIT_UBWC5_WRITE;
+                auto res = [_queue submitIb1:nopIova dwords:1u
+                                     ib2Iova:0ULL ib2Dwords:0u
+                                       flags:sFlags surfaces:&surfs];
+                if (res.ok) lastFence = res.fenceSeq;
+            }
+        }
+        _writeOverflowSurfs.clear();
+    }
+
     if (lastFence == 0ULL) {
         lastFence = [_queue lastSubmittedFence];
     }

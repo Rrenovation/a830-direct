@@ -93,8 +93,18 @@
     const uint64_t texVa = dtBaseIova + texOff;
     const BOOL srcUnalignedForA2d = ((srcVa & 63ULL) != 0ULL) || ((effBpr & 63u) != 0u);
     const BOOL texAlignedForA2d   = ((texVa & 63ULL) == 0ULL) && ((texPitch & 63u) == 0u);
+    // CPU staging reads sb->_bo.cpuPtr: ensure prior GPU work submitted on this queue (even from
+    // earlier command buffers) has retired. Zero syscall / zero wait when the queue is idle.
     if (srcUnalignedForA2d && texAlignedForA2d && size.height > 1 &&
         !_cmdBuf->_hasGpuBufferWrites && sb->_bo.cpuPtr != nullptr && sb->_device != nil) {
+        A830DirectMetalCommandQueue *cq = [_cmdBuf->_queue canonicalPrimaryQueue];
+        const uint64_t lastF = [cq lastSubmittedFence];
+        if (lastF > 0ULL) {
+            const uint64_t doneF = __atomic_load_n(&cq->_stat->done_fence, __ATOMIC_ACQUIRE);
+            if (doneF < lastF) {
+                [cq waitForFenceSeq:lastF scheduledOnly:NO];
+            }
+        }
         // Pack unaligned CPU-shared buffer uploads into a 64B-aligned pooled staging buffer
         // so the GPU executes ONE ~50-dw A2D blit instead of hundreds/thousands of 1px row blits
         // (eliminates both UBWC5 16x4 macroblock row-RMW races and monster multi-10k-dw IB1s).
@@ -182,18 +192,14 @@
     uint64_t texSz    = (stBaseSize > relOff) ? (stBaseSize - relOff) : 0ULL;
     uint32_t lvlW     = (st->_width >> srcLevel) ? static_cast<uint32_t>(st->_width >> srcLevel) : 1u;
     uint32_t lvlH     = (st->_height >> srcLevel) ? static_cast<uint32_t>(st->_height >> srcLevel) : 1u;
-    if ([st a830IsGpuRotated] && srcLevel == 0 && srcSlice == 0 &&
-        srcOrig.x + size.width <= sbk->_physWidth &&
-        srcOrig.y + size.height <= sbk->_physHeight) {
-        texVa    = sbk->_physBo.iova;
-        texSz    = sbk->_physBo.sizeBytes;
-        texPitch = static_cast<uint32_t>(sbk->_physBytesPerRow);
-        lvlW     = static_cast<uint32_t>(sbk->_physWidth);
-        lvlH     = static_cast<uint32_t>(sbk->_physHeight);
-    }
     if ([_cmdBuf isDirtyRtIova:sbk->_bo.iova] || [_cmdBuf isDirtyRtIova:texVa]) {
         _cmdBuf->_batch.barrierRbToTpl1(_cmdBuf->_dirtyRtHasDepth);
         [_cmdBuf clearDirtyRts];
+    }
+    if ([st a830IsGpuRotated]) {
+        // Inverse-rotate physical _physBo -> logical _bo, then read logical coordinates from _bo.
+        [sbk emitGpuRotateLoadOnCommandBuffer:_cmdBuf];
+        texVa = [st a830BaseIova] + [st a830OffsetForLevel:srcLevel slice:srcSlice outPitch:&texPitch];
     }
 
     NmBufferTextureCopyPayload cp{};
@@ -257,14 +263,10 @@
     const uint16_t dLayout = [dt a830EffectiveLayout];
     uint32_t sLvlW = (st->_width >> srcLevel) ? static_cast<uint32_t>(st->_width >> srcLevel) : 1u;
     uint32_t sLvlH = (st->_height >> srcLevel) ? static_cast<uint32_t>(st->_height >> srcLevel) : 1u;
-    if ([st a830IsGpuRotated] && srcLevel == 0 && srcSlice == 0 &&
-        srcOrig.x + size.width <= sbk->_physWidth &&
-        srcOrig.y + size.height <= sbk->_physHeight) {
-        sBase   = sbk->_physBo.iova;
-        sPitch  = static_cast<uint32_t>(sbk->_physBytesPerRow);
-        sLayout = NM_LAYOUT_LINEAR;
-        sLvlW   = static_cast<uint32_t>(sbk->_physWidth);
-        sLvlH   = static_cast<uint32_t>(sbk->_physHeight);
+    if ([st a830IsGpuRotated]) {
+        // Inverse-rotate physical _physBo -> logical _bo, then copy from logical _bo in logical coordinates.
+        [sbk emitGpuRotateLoadOnCommandBuffer:_cmdBuf];
+        sBase = [st a830BaseIova] + [st a830OffsetForLevel:srcLevel slice:srcSlice outPitch:&sPitch];
     }
 
     if ([_cmdBuf isDirtyRtIova:sbk->_bo.iova] || [_cmdBuf isDirtyRtIova:sBase]) {

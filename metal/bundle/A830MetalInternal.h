@@ -413,6 +413,7 @@ struct A830SharedEventWaiter {
 - (void)emitGpuRotateLoadOnCommandBuffer:(A830DirectMetalCommandBuffer *)cb;
 - (void)emitGpuRotateStoreOnCommandBuffer:(A830DirectMetalCommandBuffer *)cb;
 - (void)emitGpuYuvToRgbOnCommandBuffer:(A830DirectMetalCommandBuffer *)cb;
+- (void)emitGpuYuvToRgbOnCommandBuffer:(A830DirectMetalCommandBuffer *)cb flushBatch:(BOOL)flushBatch;
 - (void)syncIOSurfaceLayoutFromKernel:(const A830StatPage *)stat;
 - (void)prepareIOSurfaceForWrite:(const A830StatPage *)stat
                    fullOverwrite:(BOOL)fullOverwrite
@@ -802,6 +803,12 @@ struct A830SharedEventWaiter {
     uint32_t                       _writeIOSurfaces[A830_SLOT_MAX_WRITE_SURFS];
     uint8_t                        _writeIOSurfaceLayout[A830_SLOT_MAX_WRITE_SURFS]; // 0=none, 1=UBWC5, 2=LINEAR
     uint8_t                        _writeIOSurfaceCount;
+    struct A830OverflowWriteSurf {
+        uint32_t sid;
+        uint8_t layoutTag; // 0=none, 1=UBWC5, 2=LINEAR
+    };
+    std::vector<A830OverflowWriteSurf> _writeOverflowSurfs;
+    size_t                         _batchFlushedCmdCount; // unflushed _batch records live at [_batchFlushedCmdCount, commandCount())
     uint32_t                       _readIOSurfaces[A830_SLOT_MAX_WAIT_SURFS];
     uint8_t                        _readIOSurfaceCount;
     BOOL                           _readIOSurfaceOverflow;
@@ -834,7 +841,9 @@ struct A830SharedEventWaiter {
 }
 - (instancetype)initWithA830Queue:(A830DirectMetalCommandQueue *)queue
                retainedReferences:(BOOL)retained;
-- (void)flushPendingBatch;
+- (BOOL)flushPendingBatch;
+- (BOOL)flushBatchRange:(NSRange)range;
+- (NSUInteger)batchFlushedCmdCount;
 - (void)appendIb:(const A830RecordedIb &)ib;
 - (void)retainResourceIfNeeded:(id)res;
 - (void)noteWriteIOSurface:(IOSurfaceRef)surf;
@@ -1034,6 +1043,10 @@ struct A830SharedEventWaiter {
     }                                  _stagedUbos[16];
     uint32_t                           _stagedUboCount;
     size_t                             _beginPassCmdIdx;
+    NmRenderPassAttachmentDesc         _rpResolveDescs[8];
+    uint32_t                           _rpResolveCount;
+    NmRenderPassBeginPayload           _savedSplitRp;
+    NmRenderPassAttachmentDesc         _savedSplitSepStencil;
     BOOL                               _prePassBarrierInserted;
     uint64_t                           _ownRtIovas[8];
     BOOL                               _ownRtStore[8];
@@ -1177,6 +1190,9 @@ struct A830SharedEventWaiter {
 - (void)setFragmentBuffers:(const id<MTLBuffer> *)buffers offsets:(const NSUInteger *)offsets withRange:(NSRange)range;
 - (void)setFragmentBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)idx;
 - (void)checkDirtyRtTextureRead:(A830DirectMetalTexture *)t;
+- (void)prepareTextureForShaderRead:(A830DirectMetalTexture *)t isVertexStage:(BOOL)isVs;
+- (BOOL)beginSplitPassForExternalComputeIb;
+- (void)finishSplitPassForExternalComputeIb;
 - (void)setVertexTexture:(id<MTLTexture>)tex atIndex:(NSUInteger)idx;
 - (void)setFragmentTexture:(id<MTLTexture>)tex atIndex:(NSUInteger)idx;
 - (void)setFragmentTextures:(const id<MTLTexture> *)textures withRange:(NSRange)range;

@@ -322,7 +322,8 @@ enum KernelBlitState : uint32_t {
     kKernelBlitPending   = 1u,
     kKernelBlitSubmitted = 2u,
     kKernelBlitDone      = 3u,
-    kKernelBlitError     = 4u,
+    kKernelBlitAbandoned = 5u, /* Caller timed out on Claimed/Submitted: feeder owns unmap + cleanup on EOP */
+    kKernelBlitClaimed   = 6u, /* Feeder atomically claimed Pending before writing HWSCHED queue */
 };
 
 struct KernelBlitRequest {
@@ -331,6 +332,8 @@ struct KernelBlitRequest {
     uint32_t          ibDwords;
     uint32_t          targetSid;
     uint32_t          hwTs;
+    uint64_t          surfIova;   /* Owned by Abandoned cleanup until EOP retires (0 otherwise) */
+    uint64_t          surfBytes;  /* Mapping size paired with surfIova */
 };
 
 static KernelBlitRequest                          gKernelBlitReq{};
@@ -416,7 +419,9 @@ static bool anyFeederWorkPending() {
     if (__atomic_load_n(&gDoorbellPending, __ATOMIC_ACQUIRE) != 0u) {
         return true;
     }
-    if (__atomic_load_n(&gKernelBlitReq.state, __ATOMIC_ACQUIRE) == kKernelBlitPending) {
+    const uint32_t kBlitState = __atomic_load_n(&gKernelBlitReq.state, __ATOMIC_ACQUIRE);
+    if (kBlitState == kKernelBlitPending || kBlitState == kKernelBlitClaimed ||
+        kBlitState == kKernelBlitAbandoned) {
         return true;
     }
     for (uint32_t i = 0; i < kMaxFeederSlots; ++i) {
@@ -432,7 +437,9 @@ static bool anyFeederWorkPending() {
 }
 
 static bool anyFeederInflight() {
-    if (__atomic_load_n(&gKernelBlitReq.state, __ATOMIC_ACQUIRE) == kKernelBlitSubmitted) {
+    const uint32_t kBlitState = __atomic_load_n(&gKernelBlitReq.state, __ATOMIC_ACQUIRE);
+    if (kBlitState == kKernelBlitSubmitted || kBlitState == kKernelBlitClaimed ||
+        kBlitState == kKernelBlitAbandoned) {
         return true;
     }
     for (uint32_t i = 0; i < kMaxFeederSlots; ++i) {
@@ -923,7 +930,9 @@ static void a830_feeder_thread(void *, wait_result_t) {
             }
         }
         const uint32_t kBlitState = __atomic_load_n(&gKernelBlitReq.state, __ATOMIC_ACQUIRE);
-        const bool anyWork = anyActive || (kBlitState == kKernelBlitPending) || (kBlitState == kKernelBlitSubmitted);
+        const bool anyWork = anyActive || (kBlitState == kKernelBlitPending) ||
+                             (kBlitState == kKernelBlitClaimed) || (kBlitState == kKernelBlitSubmitted) ||
+                             (kBlitState == kKernelBlitAbandoned);
 
         bool holdDrainForDcvs = false;
         if (anyWork) {
@@ -942,13 +951,32 @@ static void a830_feeder_thread(void *, wait_result_t) {
                     (void)retireFeederSlot(gFeederSlots[i], curNs, aoCache, freqCache, refreshAo);
                 }
             }
-            // Retire in-flight kernel A2D UBWC5->Linear decompress request
-            if (__atomic_load_n(&gKernelBlitReq.state, __ATOMIC_ACQUIRE) == kKernelBlitSubmitted &&
+            // Retire in-flight kernel A2D UBWC5->Linear decompress request.
+            // For Abandoned (CPU caller timed out), ONLY the feeder unmaps surfIova once EOP
+            // retires, clears targetSid (blockedSid) and returns state to Idle (never Done).
+            const uint32_t kBlitRetireState = __atomic_load_n(&gKernelBlitReq.state, __ATOMIC_ACQUIRE);
+            if ((kBlitRetireState == kKernelBlitSubmitted ||
+                 (kBlitRetireState == kKernelBlitAbandoned && __atomic_load_n(&gKernelBlitReq.hwTs, __ATOMIC_ACQUIRE) != 0u)) &&
                 gKernelBlitHwReady && gKernelBlitHw.timestamp_view != 0ULL) {
                 const auto *hwTsPtr = reinterpret_cast<volatile A830HwTimestamps *>(gKernelBlitHw.timestamp_view);
                 const uint32_t eop = __atomic_load_n(&hwTsPtr->eop_ts, __ATOMIC_ACQUIRE);
-                if (!k90TsBefore(eop, gKernelBlitReq.hwTs)) {
-                    __atomic_store_n(&gKernelBlitReq.state, kKernelBlitDone, __ATOMIC_RELEASE);
+                const bool completed = !k90TsBefore(eop, gKernelBlitReq.hwTs) ||
+                                       a830_k90_slot_is_failed(gKernelBlitHw.slot) ||
+                                       !annibale_gpu_accepting();
+                if (completed) {
+                    if (kBlitRetireState == kKernelBlitAbandoned) {
+                        const uint64_t iova = gKernelBlitReq.surfIova;
+                        const uint64_t bytes = gKernelBlitReq.surfBytes;
+                        gKernelBlitReq.surfIova = 0ULL;
+                        gKernelBlitReq.surfBytes = 0ULL;
+                        if (iova != 0ULL) {
+                            (void)a830UnmapMemoryFromGpu(iova, bytes);
+                        }
+                        gKernelBlitReq.targetSid = 0u;
+                        __atomic_store_n(&gKernelBlitReq.state, kKernelBlitIdle, __ATOMIC_RELEASE);
+                    } else {
+                        __atomic_store_n(&gKernelBlitReq.state, kKernelBlitDone, __ATOMIC_RELEASE);
+                    }
                     thread_wakeup(reinterpret_cast<event_t>(&gKernelBlitDoneEvent));
                 }
             }
@@ -1035,7 +1063,9 @@ static void a830_feeder_thread(void *, wait_result_t) {
 
         const uint32_t kBlitStateNow = __atomic_load_n(&gKernelBlitReq.state, __ATOMIC_ACQUIRE);
         const bool kernelBlitActive = (kBlitStateNow == kKernelBlitPending ||
+                                       kBlitStateNow == kKernelBlitClaimed ||
                                        kBlitStateNow == kKernelBlitSubmitted ||
+                                       kBlitStateNow == kKernelBlitAbandoned ||
                                        kBlitStateNow == kKernelBlitDone);
         const uint32_t blockedSid = kernelBlitActive ? gKernelBlitReq.targetSid : 0u;
 
@@ -1051,19 +1081,50 @@ static void a830_feeder_thread(void *, wait_result_t) {
                 if (!kbSlotReady || isSurfaceInflightOnAnySlot(blockedSid)) {
                     deferred++;
                 } else {
-                    const uint64_t iova = gKernelBlitReq.ibIova;
-                    const uint32_t dwords = gKernelBlitReq.ibDwords;
-                    uint32_t dbBit = 0u;
-                    const uint32_t hwTs = a830_k90_slot_publish_nodb(
-                        gKernelBlitHw.slot, &iova, &dwords, 1u, /*notify_irq=*/true, &dbBit);
-                    if (hwTs != 0u) {
-                        gHwSlotLastHwTs[gKernelBlitHw.slot] = hwTs;
-                        gKernelBlitReq.hwTs = hwTs;
-                        __atomic_store_n(&gKernelBlitReq.state, kKernelBlitSubmitted, __ATOMIC_RELEASE);
-                        doorbellMask |= dbBit;
-                        submitted++;
-                    } else {
+                    uint32_t expectedPending = kKernelBlitPending;
+                    if (!__atomic_compare_exchange_n(&gKernelBlitReq.state, &expectedPending,
+                                                     kKernelBlitClaimed, false,
+                                                     __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                        // Caller cancelled Pending -> Idle concurrently; never publish it.
                         deferred++;
+                    } else {
+                        const uint64_t iova = gKernelBlitReq.ibIova;
+                        const uint32_t dwords = gKernelBlitReq.ibDwords;
+                        uint32_t dbBit = 0u;
+                        const uint32_t hwTs = a830_k90_slot_publish_nodb(
+                            gKernelBlitHw.slot, &iova, &dwords, 1u, /*notify_irq=*/true, &dbBit);
+                        if (hwTs != 0u) {
+                            gHwSlotLastHwTs[gKernelBlitHw.slot] = hwTs;
+                            __atomic_store_n(&gKernelBlitReq.hwTs, hwTs, __ATOMIC_RELEASE);
+                            uint32_t expectedClaimed = kKernelBlitClaimed;
+                            // If caller already marked Abandoned, keep Abandoned for EOP cleanup.
+                            (void)__atomic_compare_exchange_n(&gKernelBlitReq.state, &expectedClaimed,
+                                                              kKernelBlitSubmitted, false,
+                                                              __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
+                            doorbellMask |= dbBit;
+                            submitted++;
+                        } else {
+                            // Not queued to HWSCHED: return claim to Pending for retry, unless caller
+                            // already abandoned it (then unmap immediately since GPU never saw it).
+                            uint32_t expectedClaimed = kKernelBlitClaimed;
+                            if (!__atomic_compare_exchange_n(&gKernelBlitReq.state, &expectedClaimed,
+                                                             kKernelBlitPending, false,
+                                                             __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                                if (expectedClaimed == kKernelBlitAbandoned) {
+                                    const uint64_t io = gKernelBlitReq.surfIova;
+                                    const uint64_t bytes = gKernelBlitReq.surfBytes;
+                                    if (io != 0ULL) {
+                                        (void)a830UnmapMemoryFromGpu(io, bytes);
+                                    }
+                                    gKernelBlitReq.surfIova = 0ULL;
+                                    gKernelBlitReq.surfBytes = 0ULL;
+                                    gKernelBlitReq.targetSid = 0u;
+                                    __atomic_store_n(&gKernelBlitReq.state, kKernelBlitIdle, __ATOMIC_RELEASE);
+                                    thread_wakeup(reinterpret_cast<event_t>(&gKernelBlitDoneEvent));
+                                }
+                            }
+                            deferred++;
+                        }
                     }
                 }
             } else if (kBlitStateNow == kKernelBlitSubmitted) {
@@ -2168,11 +2229,13 @@ IOReturn A830DirectUserClient::handleImportIOSurface(IOExternalMethodArguments *
         MiniIOSurfaceDrop(s);
         return kIOReturnUnsupported;
     }
-    if ((req->flags & A830_IMPORT_REQUIRE_LINEAR) != 0u &&
-        __atomic_load_n(&s->ubwc5Layout, __ATOMIC_ACQUIRE) == A830_MOD_UBWC5) {
-        if (!a830_ubwc5_decompress_surface(s)) {
-            MiniIOSurfaceDrop(s);
-            return kIOReturnBusy;
+    if ((req->flags & A830_IMPORT_REQUIRE_LINEAR) != 0u) {
+        (void)a830_surface_wait_pending(s->sid, 250u);
+        if (__atomic_load_n(&s->ubwc5Layout, __ATOMIC_ACQUIRE) == A830_MOD_UBWC5) {
+            if (!a830_ubwc5_decompress_surface(s)) {
+                MiniIOSurfaceDrop(s);
+                return kIOReturnBusy;
+            }
         }
     }
 
@@ -2225,6 +2288,9 @@ IOReturn A830DirectUserClient::handleImportIOSurface(IOExternalMethodArguments *
     }
     IOLockUnlock(gColdLock);
     a830GarbageFlush(garbage);
+
+    // Cache miss (first import): wait for prior surface writers before determining real layout_modifier.
+    (void)a830_surface_wait_pending(s->sid, 250u);
 
     IOMemoryDescriptor *pixelsMemory = (s->backing != nullptr) ? s->backing : s->memory;
     const uint64_t pixelsOffset = (s->backing != nullptr) ? s->backingOffset : PAGE_SIZE;
@@ -2757,12 +2823,37 @@ extern "C" bool a830_ubwc5_decompress_surface(MiniIOSurface *s) {
 
     const uint64_t t0 = nowNs();
     // Wait for any in-flight GPU renders targeting this IOSurface before acquiring gKernelBlitLock
-    (void)a830_surface_wait_pending(s->sid, 250u);
+    if (!a830_surface_wait_pending(s->sid, 250u)) {
+        return false;
+    }
 
     IOLockLock(gKernelBlitLock);
     if (__atomic_load_n(&s->ubwc5Layout, __ATOMIC_ACQUIRE) != A830_MOD_UBWC5) {
         IOLockUnlock(gKernelBlitLock);
         return true;
+    }
+
+    // Never overwrite an in-flight or abandoned blit request that still owns gKernelBlitIbMem/surfIova.
+    {
+        const uint64_t prevDoneDeadlineNs = nowNs() + 250000000ULL;
+        while (true) {
+            const uint32_t prevState = __atomic_load_n(&gKernelBlitReq.state, __ATOMIC_ACQUIRE);
+            if (prevState != kKernelBlitPending && prevState != kKernelBlitClaimed &&
+                prevState != kKernelBlitSubmitted && prevState != kKernelBlitAbandoned) {
+                break;
+            }
+            if (!annibale_gpu_accepting() || nowNs() >= prevDoneDeadlineNs) {
+                IOLockUnlock(gKernelBlitLock);
+                return false;
+            }
+            uint64_t waitDl = 0ULL;
+            clock_interval_to_deadline(200u, kMicrosecondScale, &waitDl);
+            if (assert_wait_deadline(reinterpret_cast<event_t>(&gKernelBlitDoneEvent),
+                                     THREAD_UNINT, waitDl) == THREAD_WAITING) {
+                thread_wakeup(reinterpret_cast<event_t>(&gKernelBlitDoneEvent));
+                thread_block(THREAD_CONTINUE_NULL);
+            }
+        }
     }
 
     const uint32_t w = s->info.width;
@@ -2797,18 +2888,23 @@ extern "C" bool a830_ubwc5_decompress_surface(MiniIOSurface *s) {
         IOLockUnlock(gKernelBlitLock);
         return false;
     }
+    // Pre-populate targetSid & surfIova fields before encoding so failure paths restore Idle cleanly.
+    gKernelBlitReq.targetSid = s->sid;
+    gKernelBlitReq.surfIova  = surfIova;
+    gKernelBlitReq.surfBytes = surfBytes;
 
     auto *ibWords = static_cast<uint32_t *>(gKernelBlitIbMem->getBytesNoCopy());
     a830::pm4::Pm4Writer writer(ibWords, static_cast<uint32_t>(PAGE_SIZE / sizeof(uint32_t)));
     const bool encoded = a830::gen8::emitA830A2dUbwc5DecompressInPlace(
         writer, surfIova, linPitch, lay, gKernelBlitScratchIova, w, h, ubwcFmt);
     bool ok = false;
+    bool publishedBlit = false;
     if (encoded && writer.dwordsWritten() > 0u) {
         cleanPagesToMemory(gKernelBlitIbMem, PAGE_SIZE);
         gKernelBlitReq.ibIova    = gKernelBlitIbIova;
         gKernelBlitReq.ibDwords  = writer.dwordsWritten();
-        gKernelBlitReq.targetSid = s->sid;
-        gKernelBlitReq.hwTs      = 0u;
+        __atomic_store_n(&gKernelBlitReq.hwTs, 0u, __ATOMIC_RELEASE);
+        publishedBlit = true;
         __atomic_store_n(&gKernelBlitReq.state, kKernelBlitPending, __ATOMIC_RELEASE);
         wakeFeederThread();
 
@@ -2819,26 +2915,73 @@ extern "C" bool a830_ubwc5_decompress_surface(MiniIOSurface *s) {
                 ok = true;
                 break;
             }
-            if (st == kKernelBlitError || !annibale_gpu_accepting() || nowNs() >= deadlineNs) {
+            if (!annibale_gpu_accepting() || nowNs() >= deadlineNs) {
                 break;
             }
             uint64_t waitDl = 0ULL;
             clock_interval_to_deadline(200u, kMicrosecondScale, &waitDl);
             if (assert_wait_deadline(reinterpret_cast<event_t>(&gKernelBlitDoneEvent),
                                      THREAD_UNINT, waitDl) == THREAD_WAITING) {
-                if (__atomic_load_n(&gKernelBlitReq.state, __ATOMIC_ACQUIRE) >= kKernelBlitDone) {
+                if (__atomic_load_n(&gKernelBlitReq.state, __ATOMIC_ACQUIRE) == kKernelBlitDone) {
                     thread_wakeup(reinterpret_cast<event_t>(&gKernelBlitDoneEvent));
                 }
                 thread_block(THREAD_CONTINUE_NULL);
             }
         }
-        if (!ok && __atomic_load_n(&gKernelBlitReq.state, __ATOMIC_ACQUIRE) == kKernelBlitDone) {
-            ok = true;
+    }
+
+    // handedToFeeder == true means feeder owns surfIova/targetSid cleanup (state is Abandoned).
+    bool handedToFeeder = false;
+    if (!ok && publishedBlit) {
+        // Converge on one of four terminal outcomes (no attempt-count bailout that leaks surfIova):
+        //  - kKernelBlitDone: GPU finished -> commit LINEAR via ok path.
+        //  - kKernelBlitPending -> CAS Idle: caller unmaps surfIova & clears targetSid below.
+        //  - kKernelBlitClaimed / kKernelBlitSubmitted -> CAS Abandoned: feeder cleans on EOP.
+        //  - kKernelBlitIdle / kKernelBlitAbandoned already reached concurrently.
+        for (;;) {
+            const uint32_t st = __atomic_load_n(&gKernelBlitReq.state, __ATOMIC_ACQUIRE);
+            if (st == kKernelBlitDone) {
+                ok = true;
+                break;
+            }
+            if (st == kKernelBlitAbandoned) {
+                handedToFeeder = true;
+                break;
+            }
+            if (st == kKernelBlitIdle) {
+                break;
+            }
+            const uint32_t nextState = (st == kKernelBlitPending) ? kKernelBlitIdle : kKernelBlitAbandoned;
+            uint32_t expected = st;
+            if (!__atomic_compare_exchange_n(&gKernelBlitReq.state, &expected, nextState, false,
+                                             __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                continue;
+            }
+            if (nextState == kKernelBlitAbandoned) {
+                handedToFeeder = true;
+                IOLog("a830: ubwc5 A2D decompress TIMEOUT sid=%u state=%u abandoned -> feeder EOP cleanup\n",
+                      s->sid, st);
+            }
+            break;
         }
+        wakeFeederThread();
+    }
+
+    if (!ok && !handedToFeeder) {
+        // Never published, cancelled Pending -> Idle, or already Idle: GPU is not writing surfIova.
+        // Caller unmaps surfIova exactly once and clears targetSid.
+        (void)a830UnmapMemoryFromGpu(surfIova, surfBytes);
+        gKernelBlitReq.surfIova  = 0ULL;
+        gKernelBlitReq.surfBytes = 0ULL;
+        gKernelBlitReq.targetSid = 0u;
+        __atomic_store_n(&gKernelBlitReq.state, kKernelBlitIdle, __ATOMIC_RELEASE);
     }
 
     if (ok) {
+        // Only reached on kKernelBlitDone (feeder never unmaps kKernelBlitDone surfIova).
         (void)a830UnmapMemoryFromGpu(surfIova, surfBytes);
+        gKernelBlitReq.surfIova  = 0ULL;
+        gKernelBlitReq.surfBytes = 0ULL;
         if (!adreno8_gpu_coherent && s->kpixels) {
             annibale_gpu_to_memory(s->kpixels, linBytes);
             annibale_gpu_to_memory(nullptr, 0ULL);
@@ -2859,15 +3002,6 @@ extern "C" bool a830_ubwc5_decompress_surface(MiniIOSurface *s) {
                   static_cast<unsigned long long>(us), static_cast<unsigned long long>(cnt));
         }
     } else {
-        uint32_t expectedPending = kKernelBlitPending;
-        if (!encoded ||
-            __atomic_compare_exchange_n(&gKernelBlitReq.state, &expectedPending,
-                                        kKernelBlitIdle, false,
-                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-            gKernelBlitReq.targetSid = 0u;
-            (void)a830UnmapMemoryFromGpu(surfIova, surfBytes);
-            wakeFeederThread();
-        }
         IOLog("a830: ubwc5 A2D decompress FAILED sid=%u %ux%u state=%u\n",
               s->sid, w, h, __atomic_load_n(&gKernelBlitReq.state, __ATOMIC_ACQUIRE));
     }

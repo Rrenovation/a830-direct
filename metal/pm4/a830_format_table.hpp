@@ -93,6 +93,9 @@ inline constexpr uint32_t kCapDepthOnly =
 inline constexpr uint32_t kCapDepthStencilNoTile =
     A830_FMT_CAP_SAMPLE | A830_FMT_CAP_RENDER | A830_FMT_CAP_DEPTH_STENCIL;
 
+inline constexpr uint32_t kCapDepthStencilTile =
+    A830_FMT_CAP_SAMPLE | A830_FMT_CAP_RENDER | A830_FMT_CAP_TILED63 | A830_FMT_CAP_DEPTH_STENCIL;
+
 } // namespace detail
 
 // Compile-time lookup table for Apple Metal MTLPixelFormat -> Adreno 830v2 capabilities.
@@ -247,7 +250,7 @@ constexpr A830FormatDesc lookupA830Format(uint32_t mtlFmt) {
     case 252: return makeUncomp(252u, NM_FMT_DEPTH32_FLOAT,           4u, kCapDepthOnly);
     case 253: return makeUncomp(253u, NM_FMT_STENCIL8,                1u, kCapDepthOnly);
     case 255: return makeUncomp(255u, NM_FMT_DEPTH32_FLOAT_STENCIL8,  4u, kCapDepthStencilNoTile);
-    case 260: return makeUncomp(260u, NM_FMT_DEPTH32_FLOAT_STENCIL8,  8u, kCapDepthStencilNoTile);
+    case 260: return makeUncomp(260u, NM_FMT_DEPTH32_FLOAT_STENCIL8,  8u, kCapDepthStencilTile);
     case 261: return makeUncomp(261u, NM_FMT_STENCIL8,                8u, kCapDepthStencilNoTile);
     case 262: return makeUncomp(262u, NM_FMT_STENCIL8,                4u, kCapDepthStencilNoTile);
 
@@ -579,6 +582,18 @@ constexpr A830TexturePlanResult a830PlanTextureBacking(const A830TexturePlanInpu
     }
 
     // 3. Private / Shared non-IOSurface texture (fixed once at creation time!)
+    //    Depth/Stencil render targets (D16, D32F, S8, D32F_S8): TILE6_3 even for <32px and Shared.
+    const bool isDsTiled63Fmt = (in.mtlFormat == 250u || in.mtlFormat == 252u ||
+                                 in.mtlFormat == 253u || in.mtlFormat == 260u);
+    if (isDsTiled63Fmt &&
+        (((in.usage & kMtlUsageRenderTarget) != 0u) || in.usage == 0u) &&
+        !in.disableTiled63Env) {
+        res.tileMode   = A830_TILE_6_3;
+        res.ubwc       = false;
+        res.plannedBpr = defaultPrivateBpr;
+        return res;
+    }
+
     const bool allowUbwcUsage = (in.usage != 0u) && ((in.usage & kMtlUsageShaderWrite) == 0u);
     const bool isPrivate2d = (in.storageMode == kMtlStorageModePrivate) &&
                              (in.mipLevels == 1u) &&
@@ -586,7 +601,7 @@ constexpr A830TexturePlanResult a830PlanTextureBacking(const A830TexturePlanInpu
                              ((in.usage & kMtlUsageRenderTarget) != 0u) &&
                              allowUbwcUsage;
 
-    if (!in.disableUbwc5Env && !in.disableTiled63Env &&
+    if (!in.disableUbwc5Env && !in.disableTiled63Env && in.deviceUbwc5Capable &&
         isPrivate2d &&
         in.textureType == kMtlTexType2D &&
         in.sampleCount == 1u &&

@@ -820,7 +820,12 @@ static void test_phase11_multi_surface_ring_and_16_pending_surfs() {
     CHECK(a830_ring_has_any_pending_surface_after(&ring, 1015u));
     CHECK(!a830_ring_has_any_pending_surface_after(&ring, 1016u));
 
-    // 2. Verify a830_ring_push_ex / a830_ring_pop_ex round-trip 8 wait_sids + 4 write_sids + flags
+    // 2. Verify exact ABI layout and a830_ring_push_ex / a830_ring_pop_ex round-trip
+    //    12 wait_sids + 16 write_sids + flags
+    CHECK(A830_SLOT_MAX_WAIT_SURFS == 12u && A830_SLOT_MAX_WRITE_SURFS == 16u);
+    CHECK(sizeof(A830SlotSurfaces) == 128u);
+    CHECK(sizeof(A830SubmitRing) == 12544u && sizeof(A830SubmitRing) < 16384u);
+    CHECK(offsetof(A830SubmitRing, slot_surfs) == 4352u);
     A830SubmitSlot inSlot{};
     inSlot.ib1_iova          = 0x180000000ULL;
     inSlot.ib1_dwords        = 64u;
@@ -846,7 +851,7 @@ static void test_phase11_multi_surface_ring_and_16_pending_surfs() {
     for (uint32_t i = 0u; i < A830_SLOT_MAX_WAIT_SURFS; ++i)  CHECK(outSurfs.wait_sids[i]  == 501u + i);
     for (uint32_t i = 0u; i < A830_SLOT_MAX_WRITE_SURFS; ++i) CHECK(outSurfs.write_sids[i] == 901u + i);
 
-    std::printf("  [PASS] test_phase11_multi_surface_ring_and_16_pending_surfs (16 pending_surfs, 8 wait + 4 write sids, WAIT_ALL_READS)\n");
+    std::printf("  [PASS] test_phase11_multi_surface_ring_and_16_pending_surfs (16 pending_surfs, 12 wait + 16 write sids, WAIT_ALL_READS)\n");
 }
 
 static void test_phase11_gmem_sds_subpass_slice_fence_and_12mb_tiling() {
@@ -1222,7 +1227,7 @@ static void test_format_table_and_backing_planner() {
 
     const A830FormatDesc d32s8 = lookupA830Format(260u);
     CHECK(d32s8.known && d32s8.nmFormat == NM_FMT_DEPTH32_FLOAT_STENCIL8);
-    CHECK((d32s8.caps & (A830_FMT_CAP_TILED63 | A830_FMT_CAP_UBWC5)) == 0u);
+    CHECK((d32s8.caps & A830_FMT_CAP_TILED63) != 0u && (d32s8.caps & A830_FMT_CAP_UBWC5) == 0u);
 
     const A830FormatDesc astc8x6 = lookupA830Format(211u);
     CHECK(astc8x6.known && astc8x6.blockW == 8u && astc8x6.blockH == 6u && astc8x6.bpp == 16u);
@@ -1333,11 +1338,17 @@ static void test_format_table_and_backing_planner() {
         CHECK(r.adapter == A830PlannedAdapter::CpuRgb2p && r.effectiveNmFormat == NM_FMT_RGBA16_UNORM && r.reqRowAlign == 128u);
     }
 
-    // 8. Private RT -> TILE6_3+UBWC, Private MSAA RT -> TILE6_3, Private D32S8 -> LINEAR, Memoryless -> memoryless
+    // 8. Private RT -> TILE6_3+UBWC (only when deviceUbwc5Capable), Private MSAA RT -> TILE6_3,
+    //    Private D32S8 -> TILE6_3, Memoryless -> memoryless
     {
         A830TexturePlanInput in{};
         in.mtlFormat = 115u; in.width = 256u; in.height = 256u;
         in.storageMode = kMtlStorageModePrivate; in.usage = kMtlUsageRenderTarget;
+        in.deviceUbwc5Capable = false;
+        const auto rNoCap = a830PlanTextureBacking(in);
+        CHECK(rNoCap.tileMode == A830_TILE_6_3 && !rNoCap.ubwc && !rNoCap.memoryless);
+
+        in.deviceUbwc5Capable = true;
         const auto rUbwc = a830PlanTextureBacking(in);
         CHECK(rUbwc.tileMode == A830_TILE_6_3 && rUbwc.ubwc && !rUbwc.memoryless);
 
@@ -1346,12 +1357,50 @@ static void test_format_table_and_backing_planner() {
         CHECK(rTiled.tileMode == A830_TILE_6_3 && !rTiled.ubwc && !rTiled.memoryless);
 
         in.textureType = kMtlTexType2D; in.sampleCount = 1u; in.mtlFormat = 260u;
-        const auto rLin = a830PlanTextureBacking(in);
-        CHECK(rLin.tileMode == A830_TILE_LINEAR && !rLin.ubwc && !rLin.memoryless);
+        const auto rDs = a830PlanTextureBacking(in);
+        CHECK(rDs.tileMode == A830_TILE_6_3 && !rDs.ubwc && !rDs.memoryless);
 
         in.storageMode = kMtlStorageModeMemoryless;
         const auto rMem = a830PlanTextureBacking(in);
         CHECK(rMem.memoryless && rMem.tileMode == A830_TILE_LINEAR && !rMem.ubwc);
+
+        // Explicit Private UBWC5 device gate matrix: capable=false never plans Private UBWC5.
+        A830TexturePlanInput privUbwc{};
+        privUbwc.mtlFormat = 80u; privUbwc.width = 128u; privUbwc.height = 128u;
+        privUbwc.storageMode = kMtlStorageModePrivate;
+        privUbwc.usage = kMtlUsageRenderTarget | kMtlUsageShaderRead;
+        privUbwc.deviceUbwc5Capable = false;
+        CHECK(!a830PlanTextureBacking(privUbwc).ubwc);
+        privUbwc.deviceUbwc5Capable = true;
+        CHECK(a830PlanTextureBacking(privUbwc).ubwc &&
+              a830PlanTextureBacking(privUbwc).tileMode == A830_TILE_6_3);
+
+        // All 4 D/S formats plan A830_TILE_6_3 for RT or usage==0, including 16x16 & Shared+RT.
+        const uint32_t dsFormats[] = {250u, 252u, 253u, 260u};
+        for (uint32_t fmtId : dsFormats) {
+            for (uint32_t storage : {kMtlStorageModeShared, kMtlStorageModePrivate}) {
+                A830TexturePlanInput d{};
+                d.mtlFormat = fmtId;
+                d.width = 16u; d.height = 16u;
+                d.storageMode = storage;
+                d.deviceUbwc5Capable = false;
+                d.usage = kMtlUsageRenderTarget;
+                const auto rRt = a830PlanTextureBacking(d);
+                CHECK(rRt.tileMode == A830_TILE_6_3 && !rRt.ubwc && !rRt.memoryless);
+
+                d.usage = 0u;
+                const auto rUnknown = a830PlanTextureBacking(d);
+                CHECK(rUnknown.tileMode == A830_TILE_6_3 && !rUnknown.ubwc);
+
+                d.usage = kMtlUsageShaderRead | kMtlUsageRenderTarget;
+                const auto rRtRead = a830PlanTextureBacking(d);
+                CHECK(rRtRead.tileMode == A830_TILE_6_3 && !rRtRead.ubwc);
+
+                d.usage = kMtlUsageShaderRead;
+                const auto rReadOnly = a830PlanTextureBacking(d);
+                CHECK(rReadOnly.tileMode == A830_TILE_LINEAR);
+            }
+        }
     }
 
     // 9. Biplanar YCbCr IOSurface -> GPU compute YCbCr-to-RGB pipeline planner & ITU color matrices

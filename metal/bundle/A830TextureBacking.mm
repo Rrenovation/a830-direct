@@ -327,6 +327,10 @@
 }
 
 - (void)emitGpuYuvToRgbOnCommandBuffer:(A830DirectMetalCommandBuffer *)cb {
+    [self emitGpuYuvToRgbOnCommandBuffer:cb flushBatch:YES];
+}
+
+- (void)emitGpuYuvToRgbOnCommandBuffer:(A830DirectMetalCommandBuffer *)cb flushBatch:(BOOL)flushBatch {
     if (![self isGpuYuvToRgb] || !cb || !cb->_queue || !_iosurface) return;
     std::lock_guard<std::mutex> g(_syncLock);
     const uint32_t seed = IOSurfaceGetSeed(_iosurface);
@@ -387,6 +391,9 @@
     a830::gen8::emitA830ComputeFlush(wr);
     if (wr.overflowed()) return;
 
+    // Flush prior coalesced render/blit records into _ibs before appending the YUV compute IB1
+    // so compute never overtakes earlier unflushed _batch passes (skipped only when mid-pass).
+    if (flushBatch) [cb flushPendingBatch];
     A830RecordedIb rec{};
     rec.ib1Iova   = slice.iova;
     rec.ib1Dwords = wr.dwordsWritten();

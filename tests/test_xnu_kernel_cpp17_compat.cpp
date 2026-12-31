@@ -24,7 +24,10 @@
 
 int main() {
     static_assert(sizeof(A830SubmitSlot) == 64u, "ABI slot size");
-    static_assert(sizeof(A830SlotSurfaces) == 64u, "ABI slot surfaces size");
+    static_assert(A830_ABI_VERSION == 2u, "ABI version for 128B slot surfaces");
+    static_assert(sizeof(A830SlotSurfaces) == 128u, "ABI slot surfaces size");
+    static_assert(sizeof(A830SubmitRing) == 12544u, "ABI submit ring size");
+    static_assert(sizeof(A830SubmitRing) < 16384u, "ABI submit ring page size");
     static_assert(a830::smmu::kCbTcrSplit39 == 0xB5193519u, "Split TCR");
     static_assert(a830::smmu::kCbMair0 == 0xF404FF44u, "MAIR0");
     static_assert(a830::scanout::kK90LogicalW == 1206u, "K90 width");

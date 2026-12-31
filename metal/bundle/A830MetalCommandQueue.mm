@@ -99,9 +99,15 @@
     kern_return_t m1 = io.mapMem64(_conn, _ringToken, mach_task_self(), &ringVa, &ringSz, 1);
     kern_return_t m2 = io.mapMem64(_conn, _hwTsToken, mach_task_self(), &tsVa, &tsSz, 1);
     kern_return_t m3 = io.mapMem64(_conn, _statToken, mach_task_self(), &statVa, &statSz, 1);
-    if (m1 != KERN_SUCCESS || m2 != KERN_SUCCESS || m3 != KERN_SUCCESS) {
-        fprintf(stderr, "[A830DirectMetal] CommandQueue mapMem64 failed m1=0x%x m2=0x%x m3=0x%x (toks=%u,%u,%u)\n",
-                (unsigned)m1, (unsigned)m2, (unsigned)m3, _ringToken, _hwTsToken, _statToken);
+    const uint32_t ringAbiVer = (m1 == KERN_SUCCESS)
+        ? reinterpret_cast<const A830SubmitRing *>(ringVa)->hdr.abi_version : 0u;
+    if (m1 != KERN_SUCCESS || m2 != KERN_SUCCESS || m3 != KERN_SUCCESS ||
+        ringAbiVer != A830_ABI_VERSION) {
+        fprintf(stderr, "[A830DirectMetal] CommandQueue mapMem64/ABI failed m1=0x%x m2=0x%x m3=0x%x ringAbi=%u expected=%u (toks=%u,%u,%u)\n",
+                (unsigned)m1, (unsigned)m2, (unsigned)m3, ringAbiVer, A830_ABI_VERSION, _ringToken, _hwTsToken, _statToken);
+        if (m1 == KERN_SUCCESS) io.unmapMem64(_conn, _ringToken, mach_task_self(), ringVa);
+        if (m2 == KERN_SUCCESS) io.unmapMem64(_conn, _hwTsToken, mach_task_self(), tsVa);
+        if (m3 == KERN_SUCCESS) io.unmapMem64(_conn, _statToken, mach_task_self(), statVa);
         if (_ownsContext) {
             A830DestroyContextReq dreq{ _ctxHandle, 0u };
             io.callStruct(_conn, A830_METHOD_DESTROY_CONTEXT, &dreq, sizeof(dreq), nullptr, nullptr);

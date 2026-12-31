@@ -292,7 +292,7 @@ static inline uint32_t a830RenderModeEnvOverride() {
             sepStencilDesc.width        = stW;
             sepStencilDesc.height       = stH;
             sepStencilDesc.pixel_format = NM_FMT_STENCIL8;
-            sepStencilDesc.layout       = NM_LAYOUT_LINEAR;
+            sepStencilDesc.layout       = (sbk->_layout.tile_mode == A830_TILE_6_3) ? NM_LAYOUT_TILED_6_3 : NM_LAYOUT_LINEAR;
             sepStencilDesc.load_action  = sLoad;
             sepStencilDesc.store_action = sStore;
             sepStencilDesc.sample_count = sbk->_sampleCount ? static_cast<uint32_t>(sbk->_sampleCount) : sampleCount;
@@ -300,9 +300,9 @@ static inline uint32_t a830RenderModeEnvOverride() {
                 sepStencilDesc.flags |= NM_ATT_FLAG_MEMORYLESS;
             } else if (sbk == dbk && sbk->_plane1Offset != 0ULL) {
                 const uint32_t sPitch = sbk->_plane1BytesPerRow ? sbk->_plane1BytesPerRow : ((stW + 63u) & ~63u);
-                const uint32_t alignedH = (static_cast<uint32_t>(st->_height) + 3u) & ~3u;
-                const uint64_t sSliceBytes = ((static_cast<uint64_t>(alignedH) * sPitch) + 4095ULL) & ~4095ULL;
-                const uint64_t sOff = sbk->_plane1Offset + static_cast<uint64_t>(sslc) * sSliceBytes;
+                const uint64_t sSliceStride = sbk->_layout.layer_size ? sbk->_layout.layer_size
+                                                                       : ((static_cast<uint64_t>(sbk->_height) * sPitch + 4095ULL) & ~4095ULL);
+                const uint64_t sOff = sbk->_plane1Offset + static_cast<uint64_t>(sslc) * sSliceStride;
                 sepStencilDesc.va           = sbk->_bo.iova ? (sbk->_bo.iova + sOff) : 0ULL;
                 sepStencilDesc.size_bytes   = (sbk->_bo.sizeBytes > sOff) ? (sbk->_bo.sizeBytes - sOff) : 0ULL;
                 sepStencilDesc.stride_bytes = sPitch;
@@ -353,7 +353,7 @@ static inline uint32_t a830RenderModeEnvOverride() {
         rp.depth_stencil.height       = attH;
         rp.depth_stencil.stride_bytes = pitch;
         rp.depth_stencil.pixel_format = NM_FMT_STENCIL8;
-        rp.depth_stencil.layout       = NM_LAYOUT_LINEAR;
+        rp.depth_stencil.layout       = (sbk->_layout.tile_mode == A830_TILE_6_3) ? NM_LAYOUT_TILED_6_3 : NM_LAYOUT_LINEAR;
         rp.depth_stencil.load_action  = (desc.stencilAttachment.loadAction == MTLLoadActionClear) ? NM_LOAD_ACTION_CLEAR :
                                         (desc.stencilAttachment.loadAction == MTLLoadActionLoad)  ? NM_LOAD_ACTION_LOAD :
                                                                                                     NM_LOAD_ACTION_DONT_CARE;
@@ -400,6 +400,8 @@ static inline uint32_t a830RenderModeEnvOverride() {
     _vpDirty = NO; // pm4-a830 initializes full-RT viewport/scissor on BEGIN_PASS; keeps GMEM IB2 active!
 
     if (_hasRenderPass) {
+        std::memcpy(_rpResolveDescs, resolveDescs, sizeof(resolveDescs));
+        _rpResolveCount = resolveCount;
         _beginPassCmdIdx = _cmdBuf->_batch.commandCount();
         _cmdBuf->_batch.beginRenderPass(_rp, resolveDescs, resolveCount, _hasSepStencil ? &_sepStencil : nullptr);
     }
@@ -915,6 +917,119 @@ static inline void a830MapRenderBarrier(MTLBarrierScope scope,
     }
 }
 
+// Close and re-open the current in-progress pass around an external compute IB (e.g. YUV conversion)
+// so prior unflushed passes flush before the compute IB and this pass's later draws execute after it.
+// Returns YES when Part-1 was closed & flushed and Part-2 must be re-opened AFTER the YUV compute IB.
+- (BOOL)beginSplitPassForExternalComputeIb {
+    if (!_hasRenderPass || _ended) return NO;
+    // Never split a pass containing memoryless attachments (GMEM contents cannot survive cross-pass LOAD).
+    for (uint32_t i = 0u; i < 8u; ++i) {
+        if ((_rp.colors[i].flags & NM_ATT_FLAG_MEMORYLESS) != 0u) return NO;
+    }
+    if (_rp.has_depth_stencil && (_rp.depth_stencil.flags & NM_ATT_FLAG_MEMORYLESS) != 0u) return NO;
+    if (_hasSepStencil && (_sepStencil.flags & NM_ATT_FLAG_MEMORYLESS) != 0u) return NO;
+
+    // Close Part-1 temporarily forcing STORE on non-memoryless planes so sysmem backing is up to date.
+    _savedSplitRp = _rp;
+    _savedSplitSepStencil = _sepStencil;
+    for (uint32_t i = 0; i < 8; ++i) {
+        if (_rp.colors[i].pixel_format != NM_FMT_NONE &&
+            _rp.colors[i].store_action == NM_STORE_ACTION_DONT_CARE) {
+            _rp.colors[i].store_action = NM_STORE_ACTION_STORE;
+        }
+    }
+    if (_rp.has_depth_stencil && _rp.depth_stencil.pixel_format != NM_FMT_NONE &&
+        _rp.depth_stencil.store_action == NM_STORE_ACTION_DONT_CARE) {
+        _rp.depth_stencil.store_action = NM_STORE_ACTION_STORE;
+    }
+    if (_hasSepStencil && _sepStencil.store_action == NM_STORE_ACTION_DONT_CARE) {
+        _sepStencil.store_action = NM_STORE_ACTION_STORE;
+    }
+    _cmdBuf->_batch.updateRenderPassBegin(_rp);
+    _cmdBuf->_batch.updateRenderPassSepStencil(_sepStencil);
+    _cmdBuf->_batch.endRenderPass();
+    if (![_cmdBuf flushPendingBatch]) {
+        // Emission failed (records stay unflushed in _batch): restore pass records and re-open
+        // so BEGIN_PASS/END_PASS pairing stays intact; fall back to non-split path.
+        _rp = _savedSplitRp;
+        _sepStencil = _savedSplitSepStencil;
+        _cmdBuf->_batch.beginRenderPass(_rp, _rpResolveDescs, _rpResolveCount,
+                                       _hasSepStencil ? &_sepStencil : nullptr);
+        _beginPassCmdIdx = _cmdBuf->_batch.commandCount() - 1u;
+        return NO;
+    }
+    _rp = _savedSplitRp;
+    _sepStencil = _savedSplitSepStencil;
+    return YES;
+}
+
+- (void)finishSplitPassForExternalComputeIb {
+    // Re-open Part-2 as a LOAD continuation AFTER the YUV compute IB has been appended to _ibs.
+    for (uint32_t i = 0; i < 8; ++i) {
+        if (_rp.colors[i].pixel_format != NM_FMT_NONE) {
+            _rp.colors[i].load_action = NM_LOAD_ACTION_LOAD;
+        }
+    }
+    if (_rp.has_depth_stencil && _rp.depth_stencil.pixel_format != NM_FMT_NONE) {
+        _rp.depth_stencil.load_action = NM_LOAD_ACTION_LOAD;
+        _rp.depth_stencil.flags &= ~static_cast<uint32_t>(NM_ATT_FLAG_STENCIL_LOAD_MASK << NM_ATT_FLAG_STENCIL_LOAD_SHIFT);
+        _rp.depth_stencil.flags |= ((NM_LOAD_ACTION_LOAD & NM_ATT_FLAG_STENCIL_LOAD_MASK) << NM_ATT_FLAG_STENCIL_LOAD_SHIFT);
+    }
+    if (_hasSepStencil) {
+        _sepStencil.load_action = NM_LOAD_ACTION_LOAD;
+    }
+    _cmdBuf->_batch.beginRenderPass(_rp, _rpResolveDescs, _rpResolveCount,
+                                   _hasSepStencil ? &_sepStencil : nullptr);
+    _beginPassCmdIdx = _cmdBuf->_batch.commandCount() - 1u;
+    _prePassBarrierInserted = NO;
+
+    // Force draw state to re-emit PSO / viewport / bindless / VFD into the continuation pass.
+    _pipeBound = NO;
+    _vpDirty = YES;
+    _vsBindlessDirty = YES;
+    _fsBindlessDirty = YES;
+    _vfdDirty = (_pipeline != nil) && !_pipeline->_vfdAttrs.empty();
+    if (_hasDsState) _cmdBuf->_batch.setDepthStencilState(_dsPayload);
+    if (_hasBlendColor) _cmdBuf->_batch.setBlendColor(_blendR, _blendG, _blendB, _blendA);
+    [self emitCullBiasClipState:NO];
+}
+
+- (void)prepareTextureForShaderRead:(A830DirectMetalTexture *)t isVertexStage:(BOOL)isVs {
+    A830TextureBacking *bk = t->_backing;
+    if (bk->_adapterKind == A830TextureAdapterGpuYuvToRgb) {
+        // isGpuYuvToRgb guarantees bk->_iosurface is non-null. Check seed in O(1) so unchanged YUV never locks.
+        if (IOSurfaceGetSeed(bk->_iosurface) != bk->_lastSeed) {
+            if (!_hasRenderPass || _ended) {
+                [bk emitGpuYuvToRgbOnCommandBuffer:_cmdBuf flushBatch:YES];
+            } else if ([self beginSplitPassForExternalComputeIb]) {
+                [bk emitGpuYuvToRgbOnCommandBuffer:_cmdBuf flushBatch:YES];
+                [self finishSplitPassForExternalComputeIb];
+            } else {
+                // Current pass has memoryless attachments: flush ONLY complete passes preceding this pass
+                // ([flushed, _beginPassCmdIdx)), leaving the open memoryless pass [_beginPassCmdIdx, n) intact
+                // in _batch so its final commit lands AFTER this YUV compute IB in _ibs.
+                const NSUInteger flushedBefore = [_cmdBuf batchFlushedCmdCount];
+                if (_beginPassCmdIdx > flushedBefore) {
+                    [_cmdBuf flushBatchRange:NSMakeRange(flushedBefore, _beginPassCmdIdx - flushedBefore)];
+                }
+                [bk emitGpuYuvToRgbOnCommandBuffer:_cmdBuf flushBatch:NO];
+            }
+        }
+        [_cmdBuf noteReadIOSurface:bk->_iosurface];
+    } else if (bk->_iosurface != nullptr) {
+        const A830StatPage *st = _cmdBuf->_queue->_stat;
+        [bk syncIOSurfaceLayoutFromKernel:st];
+        if ([bk needsCpuSync]) [bk syncFromIOSurface];
+        [_cmdBuf noteReadIOSurface:bk->_iosurface];
+    }
+
+    if (t->_hwTexDescLayoutGen != bk->_layoutGen) {
+        [t a830BakeTextureDescriptor];
+        if (isVs) _vsBindlessDirty = YES;
+        else      _fsBindlessDirty = YES;
+    }
+}
+
 - (void)setVertexTexture:(id<MTLTexture>)tex atIndex:(NSUInteger)idx {
     if (_ended || idx >= 32) return;
     A830DirectMetalTexture *t = reinterpret_cast<A830DirectMetalTexture *>(tex);
@@ -924,10 +1039,7 @@ static inline void a830MapRenderBarrier(MTLBarrierScope scope,
     }
     if (t) {
         if (_cmdBuf->_dirtyRtCount != 0u || _cmdBuf->_dirtyRtOverflow) [self checkDirtyRtTextureRead:t];
-        if (t->_backing->_adapterKind == A830TextureAdapterGpuYuvToRgb) {
-            [t->_backing emitGpuYuvToRgbOnCommandBuffer:_cmdBuf];
-        }
-        if (t->_backing->_iosurface) [_cmdBuf noteReadIOSurface:t->_backing->_iosurface];
+        [self prepareTextureForShaderRead:t isVertexStage:YES];
         a830RetainResourceFast(_cmdBuf, tex);
     }
 }
@@ -941,10 +1053,7 @@ static inline void a830MapRenderBarrier(MTLBarrierScope scope,
     }
     if (t) {
         if (_cmdBuf->_dirtyRtCount != 0u || _cmdBuf->_dirtyRtOverflow) [self checkDirtyRtTextureRead:t];
-        if (t->_backing->_adapterKind == A830TextureAdapterGpuYuvToRgb) {
-            [t->_backing emitGpuYuvToRgbOnCommandBuffer:_cmdBuf];
-        }
-        if (t->_backing->_iosurface) [_cmdBuf noteReadIOSurface:t->_backing->_iosurface];
+        [self prepareTextureForShaderRead:t isVertexStage:NO];
         a830RetainResourceFast(_cmdBuf, tex);
     }
 }

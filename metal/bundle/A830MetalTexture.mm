@@ -372,44 +372,39 @@ static inline uint8_t mtlSwizzleToNm(MTLTextureSwizzle s) {
                 ? [dev a830AcquirePooledBo:ubwcLay.total_size flags:A830_BO_UBWC5 conn:conn ctxHandle:ctxHandle zeroInit:NO outBo:&bk->_bo]
                 : a830AllocBo(conn, ctxHandle, ubwcLay.total_size, A830_BO_UBWC5, bk->_bo);
             if (!ok) return nil;
-        } else if (plan.tileMode == A830_TILE_6_3 &&
-                   nm_a830_compute_tiled63_layout(static_cast<uint32_t>(_width),
-                                                  static_cast<uint32_t>(_height),
-                                                  _nmPixelFormat,
-                                                  static_cast<uint32_t>(sampleCount),
-                                                  layers ? layers : 1u,
-                                                  &tmpTiled) == NM_EMIT_OK &&
-                   tmpTiled.total_bo_bytes > 0ULL) {
+        } else if (plan.tileMode == A830_TILE_6_3) {
+            if (nm_a830_compute_tiled63_layout(static_cast<uint32_t>(_width),
+                                               static_cast<uint32_t>(_height),
+                                               _nmPixelFormat,
+                                               static_cast<uint32_t>(sampleCount),
+                                               layers ? layers : 1u,
+                                               &tmpTiled) != NM_EMIT_OK) {
+                return nil;
+            }
             bk->_layout.tile_mode      = A830_TILE_6_3;
             bk->_layout.ubwc           = false;
             bk->_layout.pitch          = tmpTiled.pixel_pitch;
             bk->_layout.height_aligned = tmpTiled.pixel_height_aligned;
             bk->_layout.layer_size     = tmpTiled.layer_size;
             bk->_layout.total_size     = tmpTiled.total_bo_bytes;
+            if (_nmPixelFormat == NM_FMT_DEPTH32_FLOAT_STENCIL8) {
+                NmA830Tiled63Layout sLay{};
+                if (nm_a830_compute_d32s8_stencil_plane(static_cast<uint32_t>(_width),
+                                                        static_cast<uint32_t>(_height),
+                                                        tmpTiled.pixel_pitch,
+                                                        static_cast<uint32_t>(sampleCount),
+                                                        &bk->_plane1Offset,
+                                                        &sLay) != NM_EMIT_OK) {
+                    return nil;
+                }
+                bk->_plane1BytesPerRow = sLay.pixel_pitch;
+            }
             if (a830ProfEnabled()) gA830Prof.tiled63Allocs.fetch_add(1ULL, std::memory_order_relaxed);
             bk->_bytesPerRow = tmpTiled.pixel_pitch;
-            const BOOL ok = dev
-                ? [dev a830AcquirePooledBo:tmpTiled.total_bo_bytes flags:0u conn:conn ctxHandle:ctxHandle zeroInit:NO outBo:&bk->_bo]
-                : a830AllocBo(conn, ctxHandle, tmpTiled.total_bo_bytes, 0u, bk->_bo);
-            if (!ok) return nil;
-        } else if (_nmPixelFormat == NM_FMT_DEPTH32_FLOAT_STENCIL8) {
-            const uint32_t sc = static_cast<uint32_t>(sampleCount);
-            const uint32_t alignedH = (static_cast<uint32_t>(_height) + 3u) & ~3u;
-            const uint32_t depthStride = ((static_cast<uint32_t>(_width) * 4u * sc) + 63u) & ~63u;
-            const uint32_t stencilStride = ((static_cast<uint32_t>(_width) * sc) + 63u) & ~63u;
-            const uint64_t depthSliceBytes = ((static_cast<uint64_t>(alignedH) * depthStride) + 4095ULL) & ~4095ULL;
-            const uint64_t stencilSliceBytes = ((static_cast<uint64_t>(alignedH) * stencilStride) + 4095ULL) & ~4095ULL;
-            const uint64_t allDepthBytes = depthSliceBytes * (layers ? layers : 1u);
-            const uint64_t totalBytes = allDepthBytes + stencilSliceBytes * (layers ? layers : 1u);
-            bk->_bytesPerRow       = depthStride;
-            bk->_linearPitch       = depthStride;
-            bk->_layout.pitch      = depthStride;
-            bk->_plane1Offset      = allDepthBytes;
-            bk->_plane1BytesPerRow = stencilStride;
             const uint32_t boFlags = (sm == MTLStorageModePrivate) ? 0u : A830_BO_CPU_MAP;
             const BOOL ok = dev
-                ? [dev a830AcquirePooledBo:(totalBytes ? totalBytes : 4096ULL) flags:boFlags conn:conn ctxHandle:ctxHandle zeroInit:NO outBo:&bk->_bo]
-                : a830AllocBo(conn, ctxHandle, totalBytes ? totalBytes : 4096ULL, boFlags, bk->_bo);
+                ? [dev a830AcquirePooledBo:tmpTiled.total_bo_bytes flags:boFlags conn:conn ctxHandle:ctxHandle zeroInit:NO outBo:&bk->_bo]
+                : a830AllocBo(conn, ctxHandle, tmpTiled.total_bo_bytes, boFlags, bk->_bo);
             if (!ok) return nil;
         } else {
             uint64_t sz = static_cast<uint64_t>(plan.plannedBpr) * _height * layers;
