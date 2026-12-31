@@ -905,6 +905,7 @@ struct A830SharedEventWaiter {
     uint32_t                        _emittedSharedBytes;
     uint32_t                        _boundBufMask;
     uint32_t                        _dispatchCount;
+    uint32_t                        _csTexWriteMask;
     BOOL                            _ctxInited;
     BOOL                            _pipeEmitted;
     BOOL                            _ended;
@@ -925,7 +926,7 @@ struct A830SharedEventWaiter {
 - (void)useResource:(id<MTLResource>)res usage:(MTLResourceUsage)usage;
 - (void)useResources:(const id<MTLResource> *)res count:(NSUInteger)cnt usage:(MTLResourceUsage)usage;
 - (void)memoryBarrierWithScope:(MTLBarrierScope)scope;
-- (void)a830DispatchGroupsX:(uint32_t)gx Y:(uint32_t)gy Z:(uint32_t)gz localX:(uint32_t)lx Y:(uint32_t)ly Z:(uint32_t)lz lastX:(uint32_t)llx Y:(uint32_t)lly Z:(uint32_t)llz indirectIova:(uint64_t)indirectIova;
+- (void)a830DispatchGroupsX:(uint32_t)gx Y:(uint32_t)gy Z:(uint32_t)gz localX:(uint32_t)lx Y:(uint32_t)ly Z:(uint32_t)lz lastX:(uint32_t)llx Y:(uint32_t)lly Z:(uint32_t)llz indirectIova:(uint64_t)indirectIova gridX:(uint32_t)gridX gridY:(uint32_t)gridY gridZ:(uint32_t)gridZ;
 - (void)dispatchThreadgroups:(MTLSize)threadgroupsPerGrid threadsPerThreadgroup:(MTLSize)threadsPerThreadgroup;
 - (void)dispatchThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)indirectBuffer indirectBufferOffset:(NSUInteger)indirectBufferOffset threadsPerThreadgroup:(MTLSize)threadsPerThreadgroup;
 - (void)dispatchThreads:(MTLSize)threadsPerGrid threadsPerThreadgroup:(MTLSize)threadsPerThreadgroup;

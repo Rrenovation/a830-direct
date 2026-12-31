@@ -440,18 +440,22 @@ inline bool emitA830ComputeDispatch(pm4::Pm4Writer &w,
 // Indirect buffer at `indirectIova` contains {uint32_t threadgroupsPerGrid[3]} (12 bytes, 4B aligned).
 inline bool emitA830ComputeDispatchIndirect(pm4::Pm4Writer &w,
                                             uint64_t indirectIova,
-                                            uint32_t localX, uint32_t localY, uint32_t localZ) {
+                                            uint32_t localX, uint32_t localY, uint32_t localZ,
+                                            bool skipFlush = false) {
     if (indirectIova == 0ULL || (indirectIova & 3ULL) != 0ULL ||
         localX == 0u || localY == 0u || localZ == 0u ||
         localX > 1024u || localY > 1024u || localZ > 64u ||
         static_cast<uint64_t>(localX) * static_cast<uint64_t>(localY) * static_cast<uint64_t>(localZ) > 1024ULL) {
         return false;
     }
-    // Ensure CP ME sees any prior GPU writes to the indirect dispatch buffer.
-    w.emitRaw(pm4::pkt7Header(pm4::kCpEventWrite7, 1u));
-    w.emitRaw(static_cast<uint32_t>(kA8EvCacheClean));
-    w.emitWaitForIdle();
-    w.emitWaitForMe();
+    // Ensure CP ME sees any prior GPU writes to the indirect dispatch buffer
+    // (skipped when caller already flushed for indirect driver_params upload).
+    if (!skipFlush) {
+        w.emitRaw(pm4::pkt7Header(pm4::kCpEventWrite7, 1u));
+        w.emitRaw(static_cast<uint32_t>(kA8EvCacheClean));
+        w.emitWaitForIdle();
+        w.emitWaitForMe();
+    }
 
     w.emitSetMarker(pm4::kMarkerCompute); // RM6_COMPUTE = 8!
 

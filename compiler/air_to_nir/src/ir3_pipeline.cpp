@@ -514,6 +514,10 @@ bool opt_undef_phi_cycles(nir_shader *nir) {
 // Scoped strictly to fragment shaders with >= 2 derivatives and zero implicit-LOD texture ops,
 // discards, or quad intrinsics so `ir3_legalize` never emits an early `(eq)` before `shfl`.
 bool lower_fs_deriv_to_shfl_xor(nir_shader *nir, uint32_t chip_id) {
+    static const bool s_enable_shfl = []() {
+        const char *e = std::getenv("NM_AIR_SHFL_DERIV");
+        return e && e[0] == '1';
+    }();
     static const bool s_disable = []() {
         const char *e = std::getenv("NM_AIR_NO_SHFL_DERIV");
         return e && e[0] != '\0' && e[0] != '0';
@@ -522,7 +526,8 @@ bool lower_fs_deriv_to_shfl_xor(nir_shader *nir, uint32_t chip_id) {
         const char *e = std::getenv("NM_AIR_FORCE_FINE_DERIV");
         return e && e[0] != '\0' && e[0] != '0';
     }();
-    if (s_disable || s_force_fine || !nir || nir->info.stage != MESA_SHADER_FRAGMENT ||
+    // Default to native Mesa ir3 dsx/dsy (OPC_DSX/OPC_DSY); shfl.xor emulation is opt-in only.
+    if (!s_enable_shfl || s_disable || s_force_fine || !nir || nir->info.stage != MESA_SHADER_FRAGMENT ||
         chip_id < 0x43050000u) {
         return false;
     }

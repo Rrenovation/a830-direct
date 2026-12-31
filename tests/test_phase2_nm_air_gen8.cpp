@@ -16,6 +16,7 @@
 #include <cstring>
 #include <limits>
 #include <string>
+#include <sys/wait.h>
 #include <unistd.h>
 #include <vector>
 
@@ -393,14 +394,343 @@ entry:
                 ir3Bytes);
 }
 
+struct CompiledProbe {
+    NmAirStatus status = NM_AIR_ERR_INVALID_ARGUMENT;
+    std::string nir;
+    std::string disasm;
+    std::vector<NmAirBinding> bindings;
+};
+
+CompiledProbe compile_ll_probe(NmAirCompiler *c, const std::string &ll, const char *fn, uint32_t extra_flags = 0u) {
+    std::vector<uint8_t> bc;
+    assert(assembleLlToBc(ll, bc));
+    NmAirCompileRequest req{};
+    req.bitcode_bytes = bc.data();
+    req.bitcode_size  = bc.size();
+    req.function_name = fn;
+    req.flags         = NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS |
+                        NM_AIR_FLAG_CAPTURE_NIR | NM_AIR_FLAG_CAPTURE_DISASM | extra_flags;
+    NmAirCompiledShader out{};
+    CompiledProbe res;
+    res.status = nm_air_compile(c, &req, &out);
+    if (out.nir_utf8) res.nir.assign(out.nir_utf8, out.nir_bytes);
+    if (out.disasm_utf8) res.disasm.assign(out.disasm_utf8, out.disasm_bytes);
+    if (out.reflection.bindings && out.reflection.binding_count > 0u) {
+        res.bindings.assign(out.reflection.bindings,
+                            out.reflection.bindings + out.reflection.binding_count);
+    }
+    nm_air_shader_free(&out);
+    return res;
+}
+
+void run_fresh_process_with_env(const char *self_argv0, const char *child_flag,
+                                const char *key, const char *value) {
+    fflush(stdout);
+    fflush(stderr);
+    const pid_t pid = fork();
+    assert(pid >= 0);
+    if (pid == 0) {
+        setenv(key, value, 1);
+        execl(self_argv0, self_argv0, child_flag, static_cast<char *>(nullptr));
+        _exit(127);
+    }
+    int status = 0;
+    assert(waitpid(pid, &status, 0) == pid);
+    assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+
+void check_addr_imul24_bounds() {
+    NmAirCompiler *c = nullptr;
+    assert(nm_air_compiler_create(NM_AIR_CHIP_ADRENO_830, &c) == NM_AIR_OK);
+    const std::string ll = R"LL(
+target datalayout = "e-p:64:64:64-i32:32:32-f32:32:32-n8:16:32"
+target triple = "air64-apple-ios18.0.0"
+
+define void @k_imul(ptr addrspace(1) %buf, ptr addrspace(1) %params, <3 x i32> %lidArg) {
+entry:
+  %lid = extractelement <3 x i32> %lidArg, i32 0
+  %p0 = load i32, ptr addrspace(1) %params, align 4
+  %m_neg = mul i32 %lid, -7
+  %m_big = mul i32 %lid, -10000000
+  %m_unk = mul i32 %lid, %p0
+  %m_pos = mul i32 %lid, 3
+  %g_neg = getelementptr i8, ptr addrspace(1) %buf, i32 %m_neg
+  %v_neg = load i32, ptr addrspace(1) %g_neg, align 1
+  %g_big = getelementptr i8, ptr addrspace(1) %buf, i32 %m_big
+  %v_big = load i32, ptr addrspace(1) %g_big, align 1
+  %g_unk = getelementptr i8, ptr addrspace(1) %buf, i32 %m_unk
+  %v_unk = load i32, ptr addrspace(1) %g_unk, align 1
+  %g_pos = getelementptr i8, ptr addrspace(1) %buf, i32 %m_pos
+  %v_pos = load i32, ptr addrspace(1) %g_pos, align 1
+  %s = add i32 %v_neg, %v_unk
+  %s1 = add i32 %s, %v_big
+  %s2 = add i32 %s1, %v_pos
+  %out = getelementptr i32, ptr addrspace(1) %buf, i32 8
+  store i32 %s2, ptr addrspace(1) %out, align 4
+  ret void
+}
+!air.kernel = !{!0}
+!0 = !{ptr @k_imul, !1, !2}
+!1 = !{}
+!2 = !{!3, !4, !5}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_name", !"uchar*", !"air.arg_name", !"buf"}
+!4 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_name", !"int*", !"air.arg_name", !"params"}
+!5 = !{i32 2, !"air.thread_position_in_threadgroup", !"air.arg_type_name", !"uint3", !"air.arg_name", !"lid"}
+)LL";
+    const CompiledProbe p = compile_ll_probe(c, ll, "k_imul");
+    nm_air_compiler_destroy(c);
+    assert(p.status == NM_AIR_OK);
+    // Positive control: provably non-negative small lid * 3 lowers to umul24.
+    assert(p.nir.find("umul24") != std::string::npos);
+    // Negative controls: lid * (-7), lid * (-10000000) (outside signed 24-bit) and
+    // lid * unknown_i32 must stay 32-bit imul (not imul24/umul24).
+    assert(p.nir.find("0xfffffff9") != std::string::npos); // -7 hex
+    assert(p.nir.find("0xff676980") != std::string::npos); // -10000000 hex (fits neither 24-bit signed nor unsigned)
+    bool found_neg7_imul = false;
+    bool found_big_imul = false;
+    unsigned total_mul24 = 0u;
+    size_t line_start = 0u;
+    while (line_start < p.nir.size()) {
+        const size_t line_end = p.nir.find('\n', line_start);
+        const std::string line = p.nir.substr(
+            line_start, (line_end == std::string::npos ? p.nir.size() : line_end) - line_start);
+        line_start = (line_end == std::string::npos) ? p.nir.size() : line_end + 1u;
+        if (line.find("umul24") != std::string::npos || line.find("imul24") != std::string::npos) {
+            ++total_mul24;
+        } else if (line.find("= imul ") != std::string::npos) {
+            if (line.find("0xfffffff9") != std::string::npos) found_neg7_imul = true;
+            if (line.find("0xff676980") != std::string::npos) found_big_imul = true;
+        }
+    }
+    assert(found_neg7_imul);
+    assert(found_big_imul);
+    assert(total_mul24 == 1u); // only the positive control lid * 3 became mul24
+}
+
+void check_flatten_ro_guard_load_global() {
+    NmAirCompiler *c = nullptr;
+    assert(nm_air_compiler_create(NM_AIR_CHIP_ADRENO_830, &c) == NM_AIR_OK);
+    const std::string ll = R"LL(
+target datalayout = "e-p:64:64:64-i32:32:32-f32:32:32-n8:16:32"
+target triple = "air64-apple-ios18.0.0"
+
+define void @k_loop_lg(ptr addrspace(1) %base, ptr addrspace(1) %outBuf, ptr addrspace(1) %nPtr) {
+entry:
+  %n = load i32, ptr addrspace(1) %nPtr, align 4
+  %kp = getelementptr i32, ptr addrspace(1) %nPtr, i32 1
+  %k = load i32, ptr addrspace(1) %kp, align 4
+  br label %loop
+loop:
+  %iv = phi i32 [ 0, %entry ], [ %iv_next, %after_if ]
+  %acc = phi i32 [ 0, %entry ], [ %acc_next, %after_if ]
+  %done = icmp uge i32 %iv, %n
+  br i1 %done, label %exit, label %cond_blk
+cond_blk:
+  %cond = icmp ne i32 %iv, %k
+  br i1 %cond, label %then, label %after_if
+then:
+  %byte_off = shl i32 %iv, 2
+  %addr_va = zext i32 %byte_off to i64
+  %addr = inttoptr i64 %addr_va to ptr addrspace(1)
+  %v = load i32, ptr addrspace(1) %addr, align 4
+  br label %after_if
+after_if:
+  %phi_v = phi i32 [ %v, %then ], [ %acc, %cond_blk ]
+  %acc_next = add i32 %acc, %phi_v
+  %iv_next = add i32 %iv, 1
+  br label %loop
+exit:
+  %og = getelementptr i32, ptr addrspace(1) %outBuf, i32 0
+  store i32 %acc, ptr addrspace(1) %og, align 4
+  ret void
+}
+!air.kernel = !{!0}
+!0 = !{ptr @k_loop_lg, !1, !2}
+!1 = !{}
+!2 = !{!3, !4, !5}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_name", !"uchar*", !"air.arg_name", !"base"}
+!4 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_name", !"int*", !"air.arg_name", !"outBuf"}
+!5 = !{i32 2, !"air.buffer", !"air.location_index", i32 2, i32 1, !"air.read", !"air.address_space", i32 1, !"air.arg_type_name", !"int*", !"air.arg_name", !"nPtr"}
+)LL";
+    const CompiledProbe p = compile_ll_probe(c, ll, "k_loop_lg");
+    nm_air_compiler_destroy(c);
+    assert(p.status == NM_AIR_OK);
+    const std::string body = p.nir;
+    assert(body.find("@load_global") != std::string::npos);
+    // The `if (...)` guarding load_global inside the loop must survive (not be flattened
+    // into an unconditional `bcsel` with a hoisted @load_global).
+    const size_t loop_pos = body.find("con loop {");
+    assert(loop_pos != std::string::npos);
+    const std::string loop_txt = body.substr(loop_pos);
+    const size_t lg_pos = loop_txt.find("@load_global");
+    assert(lg_pos != std::string::npos);
+    const std::string prefix = loop_txt.substr(0, lg_pos);
+    const size_t if_pos = prefix.rfind("if ");
+    const size_t loop_inner_if_end = prefix.rfind("}");
+    assert(if_pos != std::string::npos && (loop_inner_if_end == std::string::npos || if_pos > loop_inner_if_end));
+}
+
+void check_ro_ssbo_ubo_promotion_default() {
+    NmAirCompiler *c = nullptr;
+    assert(nm_air_compiler_create(NM_AIR_CHIP_ADRENO_830, &c) == NM_AIR_OK);
+    const std::string ll = R"LL(
+target datalayout = "e-p:64:64:64-i32:32:32-f32:32:32-n8:16:32"
+target triple = "air64-apple-ios18.0.0"
+
+define void @k_rodev(ptr addrspace(1) %roBuf, ptr addrspace(1) %outBuf, <3 x i32> %tidArg) {
+entry:
+  %g = getelementptr i32, ptr addrspace(1) %roBuf, i32 1
+  %v = load i32, ptr addrspace(1) %g, align 4
+  %og = getelementptr i32, ptr addrspace(1) %outBuf, i32 0
+  store i32 %v, ptr addrspace(1) %og, align 4
+  ret void
+}
+!air.kernel = !{!0}
+!0 = !{ptr @k_rodev, !1, !2}
+!1 = !{}
+!2 = !{!3, !4, !5}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 1, !"air.buffer_size", i32 256, !"air.arg_type_name", !"int*", !"air.arg_name", !"roBuf"}
+!4 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_name", !"int*", !"air.arg_name", !"outBuf"}
+!5 = !{i32 2, !"air.thread_position_in_threadgroup", !"air.arg_type_name", !"uint3", !"air.arg_name", !"tid"}
+)LL";
+    const CompiledProbe p = compile_ll_probe(c, ll, "k_rodev");
+    nm_air_compiler_destroy(c);
+    assert(p.status == NM_AIR_OK);
+    bool saw_ro_device = false;
+    for (const auto &b : p.bindings) {
+        if (b.metal_index == 0u) {
+            assert(b.kind == NM_AIR_BIND_BUFFER_DEVICE);
+            assert(b.kind != NM_AIR_BIND_BUFFER_CONSTANT);
+            saw_ro_device = true;
+        }
+    }
+    assert(saw_ro_device);
+}
+
+void check_ro_ssbo_ubo_promotion_opt_in_child() {
+    NmAirCompiler *c = nullptr;
+    assert(nm_air_compiler_create(NM_AIR_CHIP_ADRENO_830, &c) == NM_AIR_OK);
+    const std::string ll = R"LL(
+target datalayout = "e-p:64:64:64-i32:32:32-f32:32:32-n8:16:32"
+target triple = "air64-apple-ios18.0.0"
+
+define void @k_rodev(ptr addrspace(1) %roBuf, ptr addrspace(1) %outBuf, <3 x i32> %tidArg) {
+entry:
+  %g = getelementptr i32, ptr addrspace(1) %roBuf, i32 1
+  %v = load i32, ptr addrspace(1) %g, align 4
+  %og = getelementptr i32, ptr addrspace(1) %outBuf, i32 0
+  store i32 %v, ptr addrspace(1) %og, align 4
+  ret void
+}
+!air.kernel = !{!0}
+!0 = !{ptr @k_rodev, !1, !2}
+!1 = !{}
+!2 = !{!3, !4, !5}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 1, !"air.buffer_size", i32 256, !"air.arg_type_name", !"int*", !"air.arg_name", !"roBuf"}
+!4 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_name", !"int*", !"air.arg_name", !"outBuf"}
+!5 = !{i32 2, !"air.thread_position_in_threadgroup", !"air.arg_type_name", !"uint3", !"air.arg_name", !"tid"}
+)LL";
+    const CompiledProbe p = compile_ll_probe(c, ll, "k_rodev");
+    nm_air_compiler_destroy(c);
+    assert(p.status == NM_AIR_OK);
+    bool saw_ubo = false;
+    for (const auto &b : p.bindings) {
+        if (b.metal_index == 0u && b.kind == NM_AIR_BIND_BUFFER_CONSTANT) saw_ubo = true;
+    }
+    assert(saw_ubo);
+}
+
+void check_fs_deriv_native_dsx_dsy() {
+    NmAirCompiler *c = nullptr;
+    assert(nm_air_compiler_create(NM_AIR_CHIP_ADRENO_830, &c) == NM_AIR_OK);
+    const std::string ll = R"LL(
+target datalayout = "e-p:64:64:64-i32:32:32-f32:32:32-n8:16:32"
+target triple = "air64-apple-ios18.0.0"
+
+declare <4 x float> @air.dfdx.v4f32(<4 x float>)
+declare <4 x float> @air.dfdy.v4f32(<4 x float>)
+define <4 x float> @f_deriv(<4 x float> %x) {
+entry:
+  %dx = call <4 x float> @air.dfdx.v4f32(<4 x float> %x)
+  %dy = call <4 x float> @air.dfdy.v4f32(<4 x float> %x)
+  %s = fadd <4 x float> %x, %dx
+  %r = fadd <4 x float> %s, %dy
+  ret <4 x float> %r
+}
+!air.fragment = !{!0}
+!0 = !{ptr @f_deriv, !1, !2}
+!1 = !{!4}
+!2 = !{!3}
+!3 = !{i32 0, !"air.fragment_input", !"user(locn0)", !"air.arg_type_name", !"float4", !"air.arg_name", !"x"}
+!4 = !{!"air.render_target", i32 0, i32 0}
+)LL";
+    const CompiledProbe p = compile_ll_probe(c, ll, "f_deriv");
+    nm_air_compiler_destroy(c);
+    assert(p.status == NM_AIR_OK);
+    assert(p.disasm.find("dsx") != std::string::npos);
+    assert(p.disasm.find("dsy") != std::string::npos);
+    assert(p.disasm.find("shfl.xor") == std::string::npos);
+}
+
+void check_fs_deriv_shfl_opt_in_child() {
+    NmAirCompiler *c = nullptr;
+    assert(nm_air_compiler_create(NM_AIR_CHIP_ADRENO_830, &c) == NM_AIR_OK);
+    const std::string ll = R"LL(
+target datalayout = "e-p:64:64:64-i32:32:32-f32:32:32-n8:16:32"
+target triple = "air64-apple-ios18.0.0"
+
+declare <4 x float> @air.dfdx.v4f32(<4 x float>)
+declare <4 x float> @air.dfdy.v4f32(<4 x float>)
+define <4 x float> @f_deriv(<4 x float> %x) {
+entry:
+  %dx = call <4 x float> @air.dfdx.v4f32(<4 x float> %x)
+  %dy = call <4 x float> @air.dfdy.v4f32(<4 x float> %x)
+  %s = fadd <4 x float> %x, %dx
+  %r = fadd <4 x float> %s, %dy
+  ret <4 x float> %r
+}
+!air.fragment = !{!0}
+!0 = !{ptr @f_deriv, !1, !2}
+!1 = !{!4}
+!2 = !{!3}
+!3 = !{i32 0, !"air.fragment_input", !"user(locn0)", !"air.arg_type_name", !"float4", !"air.arg_name", !"x"}
+!4 = !{!"air.render_target", i32 0, i32 0}
+)LL";
+    const CompiledProbe p = compile_ll_probe(c, ll, "f_deriv");
+    nm_air_compiler_destroy(c);
+    assert(p.status == NM_AIR_OK);
+    assert(p.disasm.find("shfl.xor") != std::string::npos);
+}
+
+void test_v59_and_deriv_compiler_invariants(const char *self_argv0) {
+    run_fresh_process_with_env(self_argv0, "--opt-in-ubo-child",
+                               "NM_AIR_PROMOTE_RO_SSBO_TO_UBO", "1");
+    run_fresh_process_with_env(self_argv0, "--opt-in-shfl-child",
+                               "NM_AIR_SHFL_DERIV", "1");
+    check_addr_imul24_bounds();
+    check_flatten_ro_guard_load_global();
+    check_ro_ssbo_ubo_promotion_default();
+    check_fs_deriv_native_dsx_dsy();
+    std::printf("  [PASS] test_v59_and_deriv_compiler_invariants (imul24 bounds, guarded load_global kept, UBO promote opt-in, native dsx/dsy)\n");
+}
+
 } // namespace
 
-int main() {
+int main(int argc, char **argv) {
+    if (argc > 1 && std::strcmp(argv[1], "--opt-in-ubo-child") == 0) {
+        check_ro_ssbo_ubo_promotion_opt_in_child();
+        return 0;
+    }
+    if (argc > 1 && std::strcmp(argv[1], "--opt-in-shfl-child") == 0) {
+        check_fs_deriv_shfl_opt_in_child();
+        return 0;
+    }
     std::printf("Running Phase 2/9 Gen8 nm_air + Errata + Format-v3 Cache + imgBlk tests...\n");
     test_gen8_compiler_create();
     test_gen8_errata_guardrails();
     test_format_v3_atomic_disk_cache();
     test_phase9_compute_imageblock_air_to_ir3();
+    test_v59_and_deriv_compiler_invariants(argv[0]);
     std::printf("ALL PHASE 2/9 NM_AIR GEN8 HOST TESTS PASSED!\n");
     return 0;
 }

@@ -742,17 +742,9 @@ bool opt_flatten_ro_ine_guard_in_loops(nir_shader *nir) {
                                 break;
                             }
                             ++ssbo_loads;
-                        } else if (intr->intrinsic == nir_intrinsic_load_global) {
-                            uint32_t va_slot = 0u;
-                            if (!try_extract_va_table_slot(intr->src[0].ssa, va_slot) ||
-                                va_slot >= 64u ||
-                                (written_ssbo_slots & (1ULL << va_slot)) != 0ULL) {
-                                body_ok = false;
-                                break;
-                            }
-                            ++ssbo_loads;
                         } else if (intr->intrinsic != nir_intrinsic_load_ubo &&
                                    intr->intrinsic != nir_intrinsic_load_ubo_vec4) {
+                            // Default-deny all other loads (incl. raw load_global with no hw bounds check).
                             body_ok = false;
                             break;
                         }
@@ -1354,17 +1346,111 @@ bool opt_lower_addr_imul_to_24bit(nir_shader *nir) {
         return false;
     };
 
-    auto is_grid_or_local_id = [](nir_def *d, bool &is_wgid, bool &is_wgsize, bool &is_lid) {
+    auto is_grid_or_local_id = [](nir_def *d, bool &is_wgid, bool &is_wgsize) {
         is_wgid = false;
         is_wgsize = false;
-        is_lid = false;
         if (!d) return;
         nir_instr *ins = nir_def_instr(d);
         if (!ins || ins->type != nir_instr_type_intrinsic) return;
         const nir_intrinsic_op op = nir_instr_as_intrinsic(ins)->intrinsic;
         if (op == nir_intrinsic_load_workgroup_id) is_wgid = true;
         else if (op == nir_intrinsic_load_workgroup_size) is_wgsize = true;
-        else if (op == nir_intrinsic_load_local_invocation_id) is_lid = true;
+    };
+
+    // Prove 0 <= d <= 0x7FFFFF (strictly below 2^23) so that unary negation of such
+    // a value or subtraction of two such values stays strictly inside [-8388608, 8388607].
+    std::function<bool(nir_def *, int)> is_known_nonneg_u23 = [&](nir_def *d, int depth) -> bool {
+        if (!d || d->bit_size != 32u || d->num_components != 1u || depth > 8) return false;
+        nir_instr *ins = nir_def_instr(d);
+        if (!ins) return false;
+        if (ins->type == nir_instr_type_load_const) {
+            const nir_load_const_instr *lc = nir_instr_as_load_const(ins);
+            return lc->def.bit_size <= 32u && lc->value[0].u32 <= 0x7FFFFFu;
+        }
+        if (ins->type == nir_instr_type_intrinsic) {
+            switch (nir_instr_as_intrinsic(ins)->intrinsic) {
+                // Grid/workgroup dimensions on Gen8 are bounded by max_workgroup_count (65535)
+                // and max_workgroup_invocations (<= 1024), well below 2^23. Note that
+                // global_invocation_id is intentionally excluded (may exceed 2^23).
+                case nir_intrinsic_load_workgroup_id:
+                case nir_intrinsic_load_local_invocation_id:
+                case nir_intrinsic_load_local_invocation_index:
+                case nir_intrinsic_load_workgroup_size:
+                case nir_intrinsic_load_num_workgroups:
+                case nir_intrinsic_load_subgroup_invocation:
+                    return true;
+                default:
+                    return false;
+            }
+        }
+        if (ins->type == nir_instr_type_alu) {
+            const nir_alu_instr *alu = nir_instr_as_alu(ins);
+            switch (alu->op) {
+                case nir_op_ushr:
+                    if (nir_src_is_const(alu->src[1].src)) {
+                        const uint32_t sh = nir_src_as_uint(alu->src[1].src) & 31u;
+                        if (sh >= 9u) return true;
+                    }
+                    return false;
+                case nir_op_iand:
+                    for (unsigned i = 0; i < 2; ++i) {
+                        if (nir_src_is_const(alu->src[i].src) &&
+                            nir_src_as_uint(alu->src[i].src) <= 0x7FFFFFu) {
+                            return true;
+                        }
+                    }
+                    return false;
+                case nir_op_umin:
+                    // Unsigned min(a,b) <= x whenever either operand <= x (and result >= 0).
+                    return is_known_nonneg_u23(alu->src[0].src.ssa, depth + 1) ||
+                           is_known_nonneg_u23(alu->src[1].src.ssa, depth + 1);
+                case nir_op_u2u32: {
+                    const uint32_t sb = alu->src[0].src.ssa ? alu->src[0].src.ssa->bit_size : 32u;
+                    return sb <= 22u; // zero-extended <= 2^22 - 1
+                }
+                default:
+                    return false;
+            }
+        }
+        return false;
+    };
+
+    // Strictly prove value in [-8388608, 8388607] (signed 24-bit range for imul24).
+    std::function<bool(nir_def *, int)> is_known_signed_24bit_index = [&](nir_def *d, int depth) -> bool {
+        if (!d || d->bit_size != 32u || d->num_components != 1u || depth > 8) return false;
+        nir_instr *ins = nir_def_instr(d);
+        if (!ins) return false;
+        if (ins->type == nir_instr_type_load_const) {
+            const nir_load_const_instr *lc = nir_instr_as_load_const(ins);
+            if (lc->def.bit_size > 32u) return false;
+            const int32_t sv = static_cast<int32_t>(lc->value[0].u32);
+            return sv >= -8388608 && sv <= 8388607;
+        }
+        if (ins->type == nir_instr_type_alu) {
+            const nir_alu_instr *alu = nir_instr_as_alu(ins);
+            switch (alu->op) {
+                case nir_op_u2u32: {
+                    const uint32_t sb = alu->src[0].src.ssa ? alu->src[0].src.ssa->bit_size : 32u;
+                    return sb <= 22u;
+                }
+                case nir_op_i2i32: {
+                    const uint32_t sb = alu->src[0].src.ssa ? alu->src[0].src.ssa->bit_size : 32u;
+                    // Sign-extended <= 23-bit integer lies in [-4194304, 4194303].
+                    return sb > 0u && sb <= 23u;
+                }
+                case nir_op_ineg:
+                    return is_known_nonneg_u23(alu->src[0].src.ssa, depth + 1);
+                case nir_op_isub:
+                    return is_known_nonneg_u23(alu->src[0].src.ssa, depth + 1) &&
+                           is_known_nonneg_u23(alu->src[1].src.ssa, depth + 1);
+                case nir_op_bcsel:
+                    return is_known_signed_24bit_index(alu->src[1].src.ssa, depth + 1) &&
+                           is_known_signed_24bit_index(alu->src[2].src.ssa, depth + 1);
+                default:
+                    break;
+            }
+        }
+        return is_known_nonneg_u23(d, depth);
     };
 
     auto const_operand_ok_for_24bit = [](nir_def *d, bool &is_pow2_const) -> bool {
@@ -1670,12 +1756,14 @@ bool opt_lower_addr_imul_to_24bit(nir_shader *nir) {
                 }
                 if (pow2_0 || pow2_1) continue;
 
-                bool wgid0 = false, wgs0 = false, lid0 = false;
-                bool wgid1 = false, wgs1 = false, lid1 = false;
-                is_grid_or_local_id(s0, wgid0, wgs0, lid0);
-                is_grid_or_local_id(s1, wgid1, wgs1, lid1);
+                bool wgid0 = false, wgs0 = false;
+                bool wgid1 = false, wgs1 = false;
+                is_grid_or_local_id(s0, wgid0, wgs0);
+                is_grid_or_local_id(s1, wgid1, wgs1);
 
-                if ((wgid0 && wgs1) || (wgid1 && wgs0) || lid0 || lid1) {
+                // Fast path: only workgroup_id * workgroup_size are provably small unsigned
+                // (< 2^24). local_invocation_id is never fast-pathed without range checks.
+                if ((wgid0 && wgs1) || (wgid1 && wgs0)) {
                     alu->op = nir_op_umul24;
                     impl_changed = true;
                     any_progress = true;
@@ -1698,9 +1786,13 @@ bool opt_lower_addr_imul_to_24bit(nir_shader *nir) {
                         is_known_nonneg_24bit_index(s1, 0)) {
                         alu->op = nir_op_umul24;
                         ++cnt_umul24;
-                    } else {
+                    } else if (is_known_signed_24bit_index(s0, 0) &&
+                               is_known_signed_24bit_index(s1, 0)) {
                         alu->op = nir_op_imul24;
                         ++cnt_imul24;
+                    } else {
+                        // Both operands not proven within range: keep exact 32-bit imul.
+                        continue;
                     }
                     impl_changed = true;
                     any_progress = true;
@@ -2087,7 +2179,9 @@ void narrow_readonly_buffer_bindings(nir_shader *nir, LoweredReflectionMeta &met
 void promote_const_offset_ro_ssbo_to_ubo(nir_shader *nir, LoweredReflectionMeta &meta) {
     static const bool s_enable = []() {
         const char *e = std::getenv("NM_AIR_PROMOTE_RO_SSBO_TO_UBO");
-        return !e || !e[0] || e[0] != '0';
+        // Default OFF: const device buffers only guarantee 4B VA alignment, whereas
+        // hardware UBO (ldc) requires 16B VA alignment (opt in via =1 explicitly).
+        return e && e[0] == '1';
     }();
     if (!s_enable || !nir || nir->info.stage != MESA_SHADER_COMPUTE) return;
 

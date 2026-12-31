@@ -93,7 +93,12 @@
         [t a830PrepareGpuReadOnCommandBuffer:_cmdBuf];
         if ((t->_usage & MTLTextureUsageShaderWrite) != 0) {
             [t a830NoteGpuWriteOnCommandBuffer:_cmdBuf];
+            _csTexWriteMask |= (1u << index);
+        } else {
+            _csTexWriteMask &= ~(1u << index);
         }
+    } else {
+        _csTexWriteMask &= ~(1u << index);
     }
     [_cmdBuf retainResourceIfNeeded:texture];
 }
@@ -135,7 +140,10 @@
 - (void)a830DispatchGroupsX:(uint32_t)gx Y:(uint32_t)gy Z:(uint32_t)gz
                      localX:(uint32_t)lx Y:(uint32_t)ly Z:(uint32_t)lz
                       lastX:(uint32_t)llx Y:(uint32_t)lly Z:(uint32_t)llz
-               indirectIova:(uint64_t)indirectIova {
+               indirectIova:(uint64_t)indirectIova
+                     gridX:(uint32_t)gridX
+                     gridY:(uint32_t)gridY
+                     gridZ:(uint32_t)gridZ {
     if (_ended || !_pipeline || !_ibSlice.valid()) return;
     _cmdBuf->_hasGpuBufferWrites = YES;
 
@@ -148,23 +156,44 @@
         a830::gen8::emitA830ComputeFlush(_writer);
     }
 
-    // Compute total SLM = static shared + dynamic setThreadgroupMemoryLength:atIndex: + imageblock
+    // Compute total SLM = static shared + dynamic setThreadgroupMemoryLength:atIndex: + imageblock.
+    // Dynamic [[threadgroup(N)]] slot order follows compiler's argument scan order
+    // (NM_AIR_BIND_BUFFER_THREADGROUP appearance order in _pipeline->_bindings), NOT index-sorted mask.
     uint32_t dynShared = 0u;
     uint32_t dynCount  = 0u;
     uint32_t dynOffsets[32]{};
+    uint32_t dynIndices[32]{};
     const uint32_t staticAligned = (_pipeline->_sharedBytes + 15u) & ~15u;
-    for (uint32_t i = 0u; i < 32u; ++i) {
-        if (_tgMemMask & (1u << i)) {
-            dynOffsets[dynCount++] = staticAligned + dynShared;
-            dynShared += _tgMemLengths[i];
+    auto pushDynTgSlot = [&](uint32_t idx) {
+        if (idx >= 32u || dynCount >= 32u) return;
+        for (uint32_t k = 0u; k < dynCount; ++k) {
+            if (dynIndices[k] == idx) return;
+        }
+        dynIndices[dynCount] = idx;
+        dynOffsets[dynCount] = staticAligned + dynShared;
+        ++dynCount;
+        dynShared += _tgMemLengths[idx];
+    };
+    for (const auto &b : _pipeline->_bindings) {
+        if (b.kind == NM_AIR_BIND_BUFFER_THREADGROUP) {
+            pushDynTgSlot(b.metal_index);
         }
     }
-    const uint32_t ibBase = (staticAligned + dynShared + 15u) & ~15u;
+    const uint64_t ibBase64 = (static_cast<uint64_t>(staticAligned) + dynShared + 15ULL) & ~15ULL;
     const uint32_t ibW = _imageblockSize[0] ? _imageblockSize[0] : (lx ? lx : 16u);
     const uint32_t ibH = _imageblockSize[1] ? _imageblockSize[1] : (ly ? ly : 16u);
     const uint32_t ibDataSz = _pipeline->_imageblockDataSize;
-    const uint32_t ibBytes = ibDataSz ? (((ibW * ibH * ibDataSz) + 15u) & ~15u) : 0u;
-    const uint32_t effSharedBytes = std::min<uint32_t>(ibBase + ibBytes, 32768u);
+    const uint64_t ibBytes64 = ibDataSz ? (((static_cast<uint64_t>(ibW) * ibH * ibDataSz) + 15ULL) & ~15ULL) : 0ULL;
+    if (ibBase64 > 32768ULL || ibBase64 + ibBytes64 > 32768ULL) {
+        a830LogDiag("[A830DirectMetal] CS SLM exceeds 32 KiB limit: ibBase=%llu ibBytes=%llu shader=%s",
+                    static_cast<unsigned long long>(ibBase64),
+                    static_cast<unsigned long long>(ibBytes64),
+                    _pipeline->_kernelName ? [_pipeline->_kernelName UTF8String] : "?");
+        return;
+    }
+    const uint32_t ibBase = static_cast<uint32_t>(ibBase64);
+    const uint32_t ibBytes = static_cast<uint32_t>(ibBytes64);
+    const uint32_t effSharedBytes = ibBase + ibBytes;
     const bool needVaTable = (dynCount >= 2u || ibDataSz > 0u || _pipeline->_usesVaTable);
 
     if (!_pipeEmitted || effSharedBytes != _emittedSharedBytes) {
@@ -194,15 +223,76 @@
         _emittedSharedBytes = effSharedBytes;
     }
 
+    bool indirectPreFlushed = false;
     // Upload ir3_driver_params_cs if the shader reads num_workgroups / local_group_size
     if (_pipeline->_csNumWorkgroupsConstId != a830::gen8::kInvalidRegId) {
-        const uint32_t dp[12] = {
-            gx, gy, gz, 3u,
-            0u, 0u, 0u, 64u,
-            lx, ly, lz, 6u,
-        };
-        a830::gen8::emitA830ComputePushConstants(
-            _writer, _pipeline->_csNumWorkgroupsConstId / 4u, dp, 12u);
+        const uint32_t dstVec4Off = _pipeline->_csNumWorkgroupsConstId / 4u;
+        if (indirectIova != 0ULL) {
+            void *slabRaw = nullptr;
+            const uint64_t slabIova = [_cmdBuf->_queue allocScratchSlab:64u
+                                                            outCpuPtr:&slabRaw
+                                                             zeroInit:YES
+                                                           forCmdBuf:_cmdBuf];
+            if (slabIova == 0ULL) {
+                a830LogDiag("[A830DirectMetal] CS indirect driver-param slab alloc failed iova=0x%llx", (unsigned long long)slabIova);
+                return;
+            }
+            // slab[0..11] = { 0,0,0, 3u, 0,0,0, 64u, lx,ly,lz, 6u } (dp[0..2] filled by GPU below).
+            const uint32_t initDp[12] = {
+                0u, 0u, 0u, 3u,
+                0u, 0u, 0u, 64u,
+                lx, ly, lz, 6u,
+            };
+            std::memcpy(slabRaw, initDp, sizeof(initDp));
+            __atomic_thread_fence(__ATOMIC_SEQ_CST);
+
+            // Ensure prior GPU writes to indirectIova and CPU tail writes are visible to CP ME (Mesa tu_cmd_buffer.cc:9768).
+            if (!_writer.reserve(3u)) return;
+            _writer.emitRaw(a830::pm4::pkt7Header(a830::pm4::kCpEventWrite7, 1u));
+            _writer.emitRaw(a830::gen8::kA8EvCacheClean);
+            _writer.emitWaitForIdle();
+
+            // Copy 3 dwords (threadgroupsPerGrid[0..2]) from indirectIova to slab[0..2] via CP_MEM_TO_MEM (0x73).
+            if (!_writer.reserve(18u)) return;
+            for (uint32_t wIdx = 0u; wIdx < 3u; ++wIdx) {
+                const uint64_t dstAddr = slabIova + static_cast<uint64_t>(wIdx) * 4ULL;
+                const uint64_t srcAddr = indirectIova + static_cast<uint64_t>(wIdx) * 4ULL;
+                _writer.emitRaw(a830::pm4::pkt7Header(0x73u, 5u));
+                _writer.emitRaw(0u);
+                _writer.emitRaw(static_cast<uint32_t>(dstAddr & 0xFFFFFFFFULL));
+                _writer.emitRaw(static_cast<uint32_t>(dstAddr >> 32));
+                _writer.emitRaw(static_cast<uint32_t>(srcAddr & 0xFFFFFFFFULL));
+                _writer.emitRaw(static_cast<uint32_t>(srcAddr >> 32));
+            }
+
+            // Mesa 3-step sync after indirect CP_MEM_TO_MEM (tu_cmd_buffer.cc:9780-9782):
+            // CP_WAIT_MEM_WRITES -> CACHE_INVALIDATE7 -> WFI (CP_MEM_TO_MEM implicitly performs CP_WAIT_FOR_ME).
+            if (!_writer.reserve(6u)) return;
+            _writer.emitRaw(a830::pm4::pkt7Header(0x12u, 0u)); // CP_WAIT_MEM_WRITES (0x12)
+            _writer.emitRaw(a830::pm4::pkt7Header(a830::pm4::kCpEventWrite7, 1u));
+            _writer.emitRaw(a830::gen8::kA8EvCacheInvalidate7);
+            _writer.emitWaitForIdle();
+
+            // Load 3 vec4 (12 dwords) from 16B-aligned slabIova into CS constant registers at dstVec4Off.
+            const uint32_t loadDw0 = (dstVec4Off & 0x3FFFu) |
+                                     (static_cast<uint32_t>(a830::gen8::kStConstants) << 14) |
+                                     (static_cast<uint32_t>(a830::gen8::kSsIndirect)  << 16) |
+                                     (static_cast<uint32_t>(a830::gen8::kSbCsShader)  << 18) |
+                                     (3u                                              << 22); // NUM_UNIT = 3 vec4s
+            _writer.emitRaw(a830::pm4::pkt7Header(a830::pm4::kCpLoadState6Frag, 3u));
+            _writer.emitRaw(loadDw0);
+            _writer.emitRaw(static_cast<uint32_t>(slabIova & 0xFFFFFFFFULL));
+            _writer.emitRaw(static_cast<uint32_t>(slabIova >> 32));
+            indirectPreFlushed = true;
+        } else {
+            const uint32_t dp[12] = {
+                gx, gy, gz, 3u,
+                gridX, gridY, gridZ, 64u, // air_to_nir.cpp:2215 uses base_group for [[threads_per_grid]]
+                lx, ly, lz, 6u,
+            };
+            a830::gen8::emitA830ComputePushConstants(
+                _writer, dstVec4Off, dp, 12u);
+        }
     }
 
     // Pack Adreno 830 Gen8 64B bindless descriptors for all active buffer/texture/sampler bindings!
@@ -343,8 +433,18 @@
         }
     }
 
+    if (_csTexWriteMask != 0u) {
+        uint32_t m = _csTexWriteMask;
+        while (m) {
+            const uint32_t i = static_cast<uint32_t>(__builtin_ctz(m));
+            m &= (m - 1u);
+            A830TextureBacking *bk = _csTextures[i]->_backing;
+            [_cmdBuf markDirtyRtIova:([bk isGpuRotated] ? bk->_physBo.iova : bk->_bo.iova) isDepth:NO];
+        }
+    }
+
     if (indirectIova != 0ULL) {
-        a830::gen8::emitA830ComputeDispatchIndirect(_writer, indirectIova, lx, ly, lz);
+        a830::gen8::emitA830ComputeDispatchIndirect(_writer, indirectIova, lx, ly, lz, indirectPreFlushed);
     } else {
         a830::gen8::emitA830ComputeDispatchNonUniform(_writer, gx, gy, gz, lx, ly, lz, llx, lly, llz);
     }
@@ -359,7 +459,7 @@
     const uint32_t lx = threadsPerThreadgroup.width  ? static_cast<uint32_t>(threadsPerThreadgroup.width)  : 1u;
     const uint32_t ly = threadsPerThreadgroup.height ? static_cast<uint32_t>(threadsPerThreadgroup.height) : 1u;
     const uint32_t lz = threadsPerThreadgroup.depth  ? static_cast<uint32_t>(threadsPerThreadgroup.depth)  : 1u;
-    [self a830DispatchGroupsX:gx Y:gy Z:gz localX:lx Y:ly Z:lz lastX:lx Y:ly Z:lz indirectIova:0ULL];
+    [self a830DispatchGroupsX:gx Y:gy Z:gz localX:lx Y:ly Z:lz lastX:lx Y:ly Z:lz indirectIova:0ULL gridX:0u gridY:0u gridZ:0u];
 }
 
 - (void)dispatchThreadgroupsWithIndirectBuffer:(id<MTLBuffer>)indirectBuffer
@@ -373,7 +473,7 @@
     const uint32_t lx = threadsPerThreadgroup.width  ? static_cast<uint32_t>(threadsPerThreadgroup.width)  : 1u;
     const uint32_t ly = threadsPerThreadgroup.height ? static_cast<uint32_t>(threadsPerThreadgroup.height) : 1u;
     const uint32_t lz = threadsPerThreadgroup.depth  ? static_cast<uint32_t>(threadsPerThreadgroup.depth)  : 1u;
-    [self a830DispatchGroupsX:1u Y:1u Z:1u localX:lx Y:ly Z:lz lastX:lx Y:ly Z:lz indirectIova:va];
+    [self a830DispatchGroupsX:1u Y:1u Z:1u localX:lx Y:ly Z:lz lastX:lx Y:ly Z:lz indirectIova:va gridX:0u gridY:0u gridZ:0u];
 }
 
 - (void)dispatchThreads:(MTLSize)threadsPerGrid
@@ -390,7 +490,7 @@
     const uint32_t llx = (tx % lx) ? (tx % lx) : lx;
     const uint32_t lly = (ty % ly) ? (ty % ly) : ly;
     const uint32_t llz = (tz % lz) ? (tz % lz) : lz;
-    [self a830DispatchGroupsX:gx Y:gy Z:gz localX:lx Y:ly Z:lz lastX:llx Y:lly Z:llz indirectIova:0ULL];
+    [self a830DispatchGroupsX:gx Y:gy Z:gz localX:lx Y:ly Z:lz lastX:llx Y:lly Z:llz indirectIova:0ULL gridX:tx gridY:ty gridZ:tz];
 }
 
 - (void)endEncoding {
