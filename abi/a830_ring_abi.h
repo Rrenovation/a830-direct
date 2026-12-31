@@ -107,6 +107,13 @@ enum A830StatScanoutFlags {
     A830_STAT_UBWC5_FORCE_LINEAR    = (1u << 0), /* DPU CPU fallback active: render swapchain linearly */
 };
 
+/* Authoritative kernel IOSurface memory layout modifier returned by A830_METHOD_IMPORT_IOSURFACE */
+enum A830SurfaceLayoutModifier {
+    A830_SURFACE_LAYOUT_LINEAR      = 0u, /* Standard linear pixel layout */
+    A830_SURFACE_LAYOUT_UBWC5       = 1u, /* SM8750 UBWC 5.0 compressed (active GPU/DPU layout) */
+    A830_SURFACE_LAYOUT_UBWC5_DEFER = 2u, /* UBWC 5.0 geometry bound, currently linear until GPU UBWC5 write */
+};
+
 /* =========================================================================
  * 2. Fixed-Size Control Plane Wire Records (Little-Endian ARM64)
  * ========================================================================= */
@@ -139,7 +146,7 @@ struct A830CreateContextReply {
     uint32_t submit_ring_token; /* clientMemoryForType token: R/W SubmitRing */
     uint32_t hw_ts_token;       /* clientMemoryForType token: RO hardware s->timestamps */
     uint32_t stat_page_token;   /* clientMemoryForType token: RO A830StatPage */
-    uint32_t reserved;
+    uint32_t memlimit_mb;       /* Authoritative XNU phys_footprint Jetsam limit in MiB (0 = uncapped) */
 };
 A830_STATIC_ASSERT(sizeof(struct A830CreateContextReply) == 32, "A830CreateContextReply wire size");
 
@@ -186,8 +193,12 @@ struct A830ImportIOSurfaceReply {
     uint32_t height;
     uint32_t row_bytes;
     uint32_t pixel_format;
+    uint32_t layout_modifier;   /* enum A830SurfaceLayoutModifier (authoritative kernel layout) */
+    uint32_t ubwc_pixel_offset; /* UBWC 5.0 pixel plane offset (0 if LINEAR) */
+    uint32_t ubwc_pixel_stride; /* UBWC 5.0 pixel plane stride (0 if LINEAR) */
+    uint32_t ubwc_meta_stride;  /* UBWC 5.0 metadata plane stride (0 if LINEAR) */
 };
-A830_STATIC_ASSERT(sizeof(struct A830ImportIOSurfaceReply) == 40, "A830ImportIOSurfaceReply wire size");
+A830_STATIC_ASSERT(sizeof(struct A830ImportIOSurfaceReply) == 56, "A830ImportIOSurfaceReply wire size");
 
 #define A830_BIND_UBWC5_DEFER_ACTIVE (1u << 16) /* Bind geometry with activeUbwc5=false until UBWC5 submit */
 

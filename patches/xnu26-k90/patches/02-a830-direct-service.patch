@@ -2,7 +2,7 @@ diff --git a/xnu/files/bsd/dev/adreno8/adreno8_context.c b/xnu/files/bsd/dev/adr
 index 4f17091..4c0aa35 100644
 --- a/xnu/files/bsd/dev/adreno8/adreno8_context.c
 +++ b/xnu/files/bsd/dev/adreno8/adreno8_context.c
-@@ -1116,3 +1116,123 @@ adreno8_context_rebind_for_recovery(void)
+@@ -1116,3 +1116,122 @@ adreno8_context_rebind_for_recovery(void)
  	}
  	return true;
  }
@@ -42,12 +42,11 @@ index 4f17091..4c0aa35 100644
 +		return;
 +	struct adreno8_context_slot *s = &context_slots[slot];
 +	if (s->state == CONTEXT_REGISTERED && context_health()) {
-+		/* Wait for any pending work on this slot, then release ownership while
++		/* Wait for any pending work on this slot only, then release ownership while
 +		 * keeping the HFI context registered for instant reuse (avoids GMU
-+		 * EcpUpdateCtxInfo fault when unregistering a zero-submit re-registered slot). */
++		 * EcpUpdateCtxInfo fault and avoids fatal whole-GPU idle wait while RB0 is live). */
 +		if (s->last)
 +			(void)context_wait_slot(slot, s->last);
-+		(void)adreno8_gpu_wait_idle("a830 slot release idle");
 +		s->in_use = false;
 +		s->owner_pid = 0;
 +		return;
@@ -158,7 +157,12 @@ diff --git a/xnu/files/bsd/dev/annibale/annibale_gpu_dispatch.c b/xnu/files/bsd/
 index 3d7deed..5ee179e 100644
 --- a/xnu/files/bsd/dev/annibale/annibale_gpu_dispatch.c
 +++ b/xnu/files/bsd/dev/annibale/annibale_gpu_dispatch.c
-@@ -14,6 +14,7 @@
+@@ -11,9 +11,12 @@
+ #include <sys/annibale_input.h>
+ #ifdef KERNEL
+ #include <sys/proc.h>
++#include <sys/proc_internal.h>
++#include <sys/kern_memorystatus.h>
  #endif
  
  extern bool AnnibaleGPUStart(void);
@@ -166,7 +170,7 @@ index 3d7deed..5ee179e 100644
  
  uint32_t gpu_va;
  uint32_t gpu_log;
-@@ -39,6 +40,15 @@ adreno8_step_service(void)
+@@ -39,6 +42,15 @@ adreno8_step_service(void)
  		adreno8_bo_stop();
  		return false;
  	}
@@ -182,6 +186,35 @@ index 3d7deed..5ee179e 100644
  	adreno8_memory_set_recover_armed(adreno8_gpu_recover_enabled);
  	if (adreno8_gpu8_ifpc) {
  		adreno8_gpu_oob_release();
+@@ -488,3 +500,28 @@ adreno8_gpu_clean_restart(void)
+ 	adreno8_say("adreno8: GPU clean restart completed; submissions resumed\n");
+ 	return true;
+ }
++
++#ifdef KERNEL
++uint32_t a830_k90_proc_memlimit_mb(void);
++
++uint32_t
++a830_k90_proc_memlimit_mb(void)
++{
++	proc_t p = current_proc();
++	if (p == NULL) {
++		return 0u;
++	}
++	int32_t lim = 0;
++	if (p->p_memstat_memlimit > 0) {
++		lim = p->p_memstat_memlimit;
++	}
++	if (p->p_memstat_memlimit_active > 0 && (lim == 0 || p->p_memstat_memlimit_active < lim)) {
++		lim = p->p_memstat_memlimit_active;
++	}
++	if (isSysProc(p) && p->p_memstat_memlimit_inactive > 0 &&
++	    (lim == 0 || p->p_memstat_memlimit_inactive < lim)) {
++		lim = p->p_memstat_memlimit_inactive;
++	}
++	return (lim > 0) ? (uint32_t)lim : 0u;
++}
++#endif
 diff --git a/xnu/files/iokit/Kernel/AnnibaleGPU.cpp b/xnu/files/iokit/Kernel/AnnibaleGPU.cpp
 index e77b2b8..62c3474 100644
 --- a/xnu/files/iokit/Kernel/AnnibaleGPU.cpp

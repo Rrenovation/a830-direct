@@ -572,6 +572,19 @@ public:
         return false;
     }
 
+    // Query authoritative layout for ANY bound surface (active UBWC5 or deferred LINEAR).
+    // Caller must hold writer lock (or single-threaded in host tests).
+    bool lookupAnyCopy(uint32_t iosurfaceId, Ubwc5SidecarEntry *out) const {
+        if (iosurfaceId == 0u || !out) return false;
+        for (uint32_t i = 0; i < kCapacity; ++i) {
+            if (entries_[i].inUse && entries_[i].iosurfaceId == iosurfaceId) {
+                *out = entries_[i];
+                return true;
+            }
+        }
+        return false;
+    }
+
     // Lock-free seqlock reader for the 120 Hz DPU flip hot path (zero mutexes, zero writes).
     // - Uses atomic uint64_t word loads (no C++ data-race UB on struct copy).
     // - Yields and bounds retries so a DPU realtime thread can never livelock.

@@ -326,6 +326,24 @@ nmv2_status_t nmv2_pm4_pack_tex_desc_a830(const nmv2_surface_desc_t *surf,
 nmv2_status_t nmv2_pm4_pack_samp_desc_a830(const nmv2_sampler_desc_t *samp,
                                             uint32_t out_dw[NMV2_A830_SAMP_DESC_DWORDS]);
 
+typedef enum nmv2_a6xx_rotation {
+    NMV2_A2D_ROTATE_0     = 0u,
+    NMV2_A2D_ROTATE_90    = 1u,
+    NMV2_A2D_ROTATE_180   = 2u,
+    NMV2_A2D_ROTATE_270   = 3u,
+    NMV2_A2D_ROTATE_HFLIP = 4u,
+    NMV2_A2D_ROTATE_VFLIP = 5u,
+} nmv2_a6xx_rotation_t;
+
+nmv2_status_t nmv2_pm4_emit_blit_2d_surfaces_rot(nmv2_pm4_stream_t *stream,
+                                                 const nmv2_surface_desc_t *src,
+                                                 const nmv2_rect_t *src_rect,
+                                                 const nmv2_surface_desc_t *dst,
+                                                 const nmv2_rect_t *dst_rect,
+                                                 bool linear_filter,
+                                                 bool emit_post_sync,
+                                                 nmv2_a6xx_rotation_t rotate);
+
 nmv2_status_t nmv2_pm4_emit_blit_2d_surfaces_ex(nmv2_pm4_stream_t *stream,
                                                 const nmv2_surface_desc_t *src,
                                                 const nmv2_rect_t *src_rect,

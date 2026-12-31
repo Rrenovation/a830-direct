@@ -407,13 +407,22 @@ public:
         slot->usedHuge2M = (mstats.l2BlocksMapped > 0ULL);
 
         *out = A830ImportIOSurfaceReply{};
-        out->bo_handle    = slot->handle;
-        out->gpu_iova     = va;
-        out->bytes        = bytes;
-        out->width        = surf.width;
-        out->height       = surf.height;
-        out->row_bytes    = surf.rowBytes;
-        out->pixel_format = surf.pixelFormat;
+        out->bo_handle       = slot->handle;
+        out->gpu_iova        = va;
+        out->bytes           = bytes;
+        out->width           = surf.width;
+        out->height          = surf.height;
+        out->row_bytes       = surf.rowBytes;
+        out->pixel_format    = surf.pixelFormat;
+        out->layout_modifier = A830_SURFACE_LAYOUT_LINEAR;
+        scanout::Ubwc5SidecarEntry se{};
+        if (scanoutSidecar_.lookupAnyCopy(req.iosurface_id, &se)) {
+            out->layout_modifier   = se.activeUbwc5 ? A830_SURFACE_LAYOUT_UBWC5
+                                                    : A830_SURFACE_LAYOUT_UBWC5_DEFER;
+            out->ubwc_pixel_offset = se.geom.pixelOffset;
+            out->ubwc_pixel_stride = se.geom.pixelStride;
+            out->ubwc_meta_stride  = se.geom.metaStride;
+        }
         return ServiceStatus::Ok;
     }
 

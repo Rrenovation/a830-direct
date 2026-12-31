@@ -403,11 +403,16 @@ for BIN in \
   "$OUT_DIR/a830-quartzcore-120hz-probe-arm64e" \
   "$OUT_DIR/a830-pixel-regression-arm64e"; do
   if [ "$BIN" = "$OUT_DIR/A830DirectMetal.bundle/A830DirectMetal" ]; then
+    chmod 0755 "$OUT_DIR/A830DirectMetal.bundle" "$BIN"
+    chmod 0644 "$OUT_DIR/A830DirectMetal.bundle/Info.plist"
     python3 "$SIGN" --cdhash --identifier "com.a830direct.metal" \
       --info-plist "$OUT_DIR/A830DirectMetal.bundle/Info.plist" "$BIN"
+    chmod 0755 "$BIN"
     python3 "$SIGN" --verify --info-plist "$OUT_DIR/A830DirectMetal.bundle/Info.plist" "$BIN"
   else
+    chmod 0755 "$BIN"
     python3 "$SIGN" --cdhash --identifier "$(basename "$BIN")" "$BIN"
+    chmod 0755 "$BIN"
     python3 "$SIGN" --verify "$BIN"
   fi
   file "$BIN"

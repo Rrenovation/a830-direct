@@ -4955,11 +4955,21 @@ static NmEmitStatus emit_records_core(const NmCommandBatchHeader &hdr,
                 ds.tiled = (dst_layout == NM_LAYOUT_TILED_6_3 || dst_layout == NM_LAYOUT_UBWC_4) ? 1u : 0u;
                 nmv2_rect_t sr{0u, 0u, w, h};
                 nmv2_rect_t dr{0u, 0u, w, h};
+                nmv2_a6xx_rotation_t rot = NMV2_A2D_ROTATE_0;
                 if (cmd.payload_bytes >= 32u && payload_base != nullptr) {
-                    uint32_t re[8]{};
-                    std::memcpy(re, payload_base + cmd.payload_offset, sizeof(re));
+                    uint32_t re[11]{};
+                    const size_t copy_n = (cmd.payload_bytes >= sizeof(re)) ? sizeof(re) : 32u;
+                    std::memcpy(re, payload_base + cmd.payload_offset, copy_n);
                     sr.x = re[0]; sr.y = re[1]; ss.width = re[2]; ss.height = re[3];
                     dr.x = re[4]; dr.y = re[5]; ds.width = re[6]; ds.height = re[7];
+                    if (cmd.payload_bytes >= sizeof(re)) {
+                        dr.width  = re[8];
+                        dr.height = re[9];
+                        if (re[10] > static_cast<uint32_t>(NMV2_A2D_ROTATE_VFLIP)) {
+                            return fail_at(NM_EMIT_ERR_INVALID_ARGUMENT, __FILE__, __LINE__, ci, cmd.opcode, "copy tex rot");
+                        }
+                        rot = static_cast<nmv2_a6xx_rotation_t>(re[10]);
+                    }
                 }
                 if (src_layout == NM_LAYOUT_UBWC_4 && !populate_surface_ubwc_fields(src_nm_fmt, src_layout, &ss)) {
                     return fail_at(NM_EMIT_ERR_UNSUPPORTED_FEATURE, __FILE__, __LINE__, ci, cmd.opcode, "copy tex src UBWC invalid");
@@ -4967,7 +4977,7 @@ static NmEmitStatus emit_records_core(const NmCommandBatchHeader &hdr,
                 if (dst_layout == NM_LAYOUT_UBWC_4 && !populate_surface_ubwc_fields(dst_nm_fmt, dst_layout, &ds)) {
                     return fail_at(NM_EMIT_ERR_UNSUPPORTED_FEATURE, __FILE__, __LINE__, ci, cmd.opcode, "copy tex dst UBWC invalid");
                 }
-                const nmv2_status_t st = nmv2_pm4_emit_blit_2d_surfaces(&ctx.stream, &ss, &sr, &ds, &dr, false);
+                const nmv2_status_t st = nmv2_pm4_emit_blit_2d_surfaces_rot(&ctx.stream, &ss, &sr, &ds, &dr, false, true, rot);
                 if (st != NMV2_OK) return fail_at(map_nmv2_status(st), __FILE__, __LINE__, ci, cmd.opcode, "copy_tex");
                 ctx.ccu_or_a2d_dirty = true;
                 ctx.a2d_uche_sync_needed = true;

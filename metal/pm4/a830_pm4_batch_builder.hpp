@@ -8,6 +8,7 @@
 // and straight into `A830DirectService`'s 0-syscall SPSC ring!
 #pragma once
 
+#include "a830_format_table.hpp"
 #include "native_metal/command_batch.h"
 #include "native_metal/resource_contract.h"
 #include "pm4_a830/descriptors_a830.h"
@@ -22,145 +23,9 @@
 namespace a830::pm4 {
 
 // Map Apple Metal MTLPixelFormat (numeric values from Metal/MTLPixelFormat.h)
-// to NmPixelFormat (incl. BGRA8, RGBA8, RGBA16F, Depth, and YCbCr 500..502).
-inline uint16_t mtlPixelFormatToNm(uint32_t mtlFmt) {
-    switch (mtlFmt) {
-    case 0:   return NM_FMT_NONE;
-    case 1:   return NM_FMT_A8_UNORM;
-    case 10:  return NM_FMT_R8_UNORM;
-    case 11:  return NM_FMT_R8_UNORM_SRGB;
-    case 12:  return NM_FMT_R8_SNORM;
-    case 13:  return NM_FMT_R8_UINT;
-    case 14:  return NM_FMT_R8_SINT;
-    case 20:  return NM_FMT_R16_UNORM;
-    case 22:  return NM_FMT_R16_SNORM;
-    case 23:  return NM_FMT_R16_UINT;
-    case 24:  return NM_FMT_R16_SINT;
-    case 25:  return NM_FMT_R16_FLOAT;
-    case 30:  return NM_FMT_RG8_UNORM;
-    case 31:  return NM_FMT_RG8_UNORM_SRGB;
-    case 32:  return NM_FMT_RG8_SNORM;
-    case 33:  return NM_FMT_RG8_UINT;
-    case 34:  return NM_FMT_RG8_SINT;
-    case 40:  return NM_FMT_B5G6R5_UNORM;
-    case 41:  return NM_FMT_A1BGR5_UNORM;
-    case 42:  return NM_FMT_ABGR4_UNORM;
-    case 43:  return NM_FMT_BGR5A1_UNORM;
-    case 53:  return NM_FMT_R32_UINT;
-    case 54:  return NM_FMT_R32_SINT;
-    case 55:  return NM_FMT_R32_FLOAT;
-    case 60:  return NM_FMT_RG16_UNORM;
-    case 62:  return NM_FMT_RG16_SNORM;
-    case 63:  return NM_FMT_RG16_UINT;
-    case 64:  return NM_FMT_RG16_SINT;
-    case 65:  return NM_FMT_RG16_FLOAT;
-    case 70:  return NM_FMT_RGBA8_UNORM;
-    case 71:  return NM_FMT_RGBA8_UNORM_SRGB;
-    case 72:  return NM_FMT_RGBA8_SNORM;
-    case 73:  return NM_FMT_RGBA8_UINT;
-    case 74:  return NM_FMT_RGBA8_SINT;
-    case 80:  return NM_FMT_BGRA8_UNORM;
-    case 81:  return NM_FMT_BGRA8_UNORM_SRGB;
-    case 90:  return NM_FMT_RGB10A2_UNORM;
-    case 91:  return NM_FMT_RGB10A2_UINT;
-    case 92:  return NM_FMT_RG11B10_FLOAT;
-    case 93:  return NM_FMT_RGB9E5_FLOAT;
-    case 94:  return NM_FMT_BGR10A2_UNORM;
-    case 103: return NM_FMT_RG32_UINT;
-    case 104: return NM_FMT_RG32_SINT;
-    case 105: return NM_FMT_RG32_FLOAT;
-    case 110: return NM_FMT_RGBA16_UNORM;
-    case 112: return NM_FMT_RGBA16_SNORM;
-    case 113: return NM_FMT_RGBA16_UINT;
-    case 114: return NM_FMT_RGBA16_SINT;
-    case 115: return NM_FMT_RGBA16_FLOAT;
-    case 123: return NM_FMT_RGBA32_UINT;
-    case 124: return NM_FMT_RGBA32_SINT;
-    case 125: return NM_FMT_RGBA32_FLOAT;
-    case 130: return NM_FMT_BC1_RGBA;
-    case 131: return NM_FMT_BC1_RGBA_SRGB;
-    case 132: return NM_FMT_BC2_RGBA;
-    case 133: return NM_FMT_BC2_RGBA_SRGB;
-    case 134: return NM_FMT_BC3_RGBA;
-    case 135: return NM_FMT_BC3_RGBA_SRGB;
-    case 140: return NM_FMT_BC4_R_UNORM;
-    case 141: return NM_FMT_BC4_R_SNORM;
-    case 142: return NM_FMT_BC5_RG_UNORM;
-    case 143: return NM_FMT_BC5_RG_SNORM;
-    case 150: return NM_FMT_BC6H_RGB_FLOAT;
-    case 151: return NM_FMT_BC6H_RGB_UFLOAT;
-    case 152: return NM_FMT_BC7_RGBA_UNORM;
-    case 153: return NM_FMT_BC7_RGBA_UNORM_SRGB;
-    case 170: return NM_FMT_EAC_R11_UNORM;
-    case 172: return NM_FMT_EAC_R11_SNORM;
-    case 174: return NM_FMT_EAC_RG11_UNORM;
-    case 176: return NM_FMT_EAC_RG11_SNORM;
-    case 178: return NM_FMT_EAC_RGBA8;
-    case 179: return NM_FMT_EAC_RGBA8_SRGB;
-    case 180: return NM_FMT_ETC2_RGB8;
-    case 181: return NM_FMT_ETC2_RGB8_SRGB;
-    case 182: return NM_FMT_ETC2_RGB8A1;
-    case 183: return NM_FMT_ETC2_RGB8A1_SRGB;
-    case 186: return NM_FMT_ASTC_4X4_SRGB;
-    case 187: return NM_FMT_ASTC_5X4_SRGB;
-    case 188: return NM_FMT_ASTC_5X5_SRGB;
-    case 189: return NM_FMT_ASTC_6X5_SRGB;
-    case 190: return NM_FMT_ASTC_6X6_SRGB;
-    case 192: return NM_FMT_ASTC_8X5_SRGB;
-    case 193: return NM_FMT_ASTC_8X6_SRGB;
-    case 194: return NM_FMT_ASTC_8X8_SRGB;
-    case 195: return NM_FMT_ASTC_10X5_SRGB;
-    case 196: return NM_FMT_ASTC_10X6_SRGB;
-    case 197: return NM_FMT_ASTC_10X8_SRGB;
-    case 198: return NM_FMT_ASTC_10X10_SRGB;
-    case 199: return NM_FMT_ASTC_12X10_SRGB;
-    case 200: return NM_FMT_ASTC_12X12_SRGB;
-    case 204: return NM_FMT_ASTC_4X4_LDR;
-    case 205: return NM_FMT_ASTC_5X4_LDR;
-    case 206: return NM_FMT_ASTC_5X5_LDR;
-    case 207: return NM_FMT_ASTC_6X5_LDR;
-    case 208: return NM_FMT_ASTC_6X6_LDR;
-    case 210: return NM_FMT_ASTC_8X5_LDR;
-    case 211: return NM_FMT_ASTC_8X6_LDR;
-    case 212: return NM_FMT_ASTC_8X8_LDR;
-    case 213: return NM_FMT_ASTC_10X5_LDR;
-    case 214: return NM_FMT_ASTC_10X6_LDR;
-    case 215: return NM_FMT_ASTC_10X8_LDR;
-    case 216: return NM_FMT_ASTC_10X10_LDR;
-    case 217: return NM_FMT_ASTC_12X10_LDR;
-    case 218: return NM_FMT_ASTC_12X12_LDR;
-    case 222: return NM_FMT_ASTC_4X4_HDR;
-    case 223: return NM_FMT_ASTC_5X4_HDR;
-    case 224: return NM_FMT_ASTC_5X5_HDR;
-    case 225: return NM_FMT_ASTC_6X5_HDR;
-    case 226: return NM_FMT_ASTC_6X6_HDR;
-    case 228: return NM_FMT_ASTC_8X5_HDR;
-    case 229: return NM_FMT_ASTC_8X6_HDR;
-    case 230: return NM_FMT_ASTC_8X8_HDR;
-    case 231: return NM_FMT_ASTC_10X5_HDR;
-    case 232: return NM_FMT_ASTC_10X6_HDR;
-    case 233: return NM_FMT_ASTC_10X8_HDR;
-    case 234: return NM_FMT_ASTC_10X10_HDR;
-    case 235: return NM_FMT_ASTC_12X10_HDR;
-    case 236: return NM_FMT_ASTC_12X12_HDR;
-    case 240: return NM_FMT_GBGR422;
-    case 241: return NM_FMT_BGRG422;
-    case 250: return NM_FMT_DEPTH16_UNORM;
-    case 252: return NM_FMT_DEPTH32_FLOAT;
-    case 253: return NM_FMT_STENCIL8;
-    case 255: return NM_FMT_DEPTH32_FLOAT_STENCIL8; // Depth24Unorm_Stencil8 -> D32S8
-    case 260: return NM_FMT_DEPTH32_FLOAT_STENCIL8;
-    case 261: return NM_FMT_STENCIL8; // X32_Stencil8
-    case 262: return NM_FMT_STENCIL8; // X24_Stencil8
-    case 500: return NM_FMT_YCBCR_420V;
-    case 501: return NM_FMT_YCBCR_420F;
-    case 502: return NM_FMT_YCBCR_P010;
-    case 552: return NM_FMT_RGBA16_FLOAT; // BGRA10_XR (64-bit)
-    case 553: return NM_FMT_RGBA16_FLOAT; // BGRA10_XR_sRGB (64-bit)
-    case 554: return NM_FMT_BGR10A2_UNORM; // BGR10_XR (32-bit)
-    case 555: return NM_FMT_BGR10A2_UNORM; // BGR10_XR_sRGB (32-bit)
-    default:  return NM_FMT_BGRA8_UNORM;
-    }
+// to NmPixelFormat via the single compile-time A830FormatDesc capability table.
+inline constexpr uint16_t mtlPixelFormatToNm(uint32_t mtlFmt) {
+    return lookupA830Format(mtlFmt).nmFormat;
 }
 
 inline uint32_t mtlPrimTypeToNm(uint32_t mtlPrim) {
@@ -725,6 +590,38 @@ public:
         rec.inline_args[0] = srcVa;
         rec.inline_args[1] = dstVa;
         rec.inline_args[2] = static_cast<uint64_t>(copyW) | (static_cast<uint64_t>(copyH) << 32u);
+        rec.inline_args[3] = static_cast<uint64_t>(srcStride) | (static_cast<uint64_t>(dstStride) << 32u);
+        rec.inline_args[4] = static_cast<uint64_t>(srcFmt) |
+                             (static_cast<uint64_t>(dstFmt) << 16u) |
+                             (static_cast<uint64_t>(srcLayout) << 32u) |
+                             (static_cast<uint64_t>(dstLayout) << 48u);
+        rec.payload_offset = appendPayload(rectExt, sizeof(rectExt));
+        rec.payload_bytes  = sizeof(rectExt);
+        commands_.push_back(rec);
+    }
+
+    // Generic hardware A2D 2D copy with rotation/flip (a6xx_rotation: 0=0, 1=90CW, 2=180, 3=270CW, 4=HFLIP, 5=VFLIP).
+    // Supports transposed source/dest rectangles (e.g. 2622x1206 <-> 1206x2622).
+    void blitCopyTextureRotated(uint64_t srcVa, uint64_t dstVa,
+                                uint32_t srcX, uint32_t srcY, uint32_t srcW, uint32_t srcH,
+                                uint32_t srcCopyW, uint32_t srcCopyH,
+                                uint32_t dstX, uint32_t dstY, uint32_t dstW, uint32_t dstH,
+                                uint32_t dstCopyW, uint32_t dstCopyH,
+                                uint32_t srcStride, uint32_t dstStride,
+                                uint16_t srcFmt, uint16_t dstFmt,
+                                uint16_t srcLayout, uint16_t dstLayout,
+                                uint32_t a2dRotate) {
+        const uint32_t rectExt[11] = {
+            srcX, srcY, srcW, srcH,
+            dstX, dstY, dstW, dstH,
+            dstCopyW, dstCopyH, a2dRotate
+        };
+        NmCommandRecord rec{};
+        rec.opcode         = NM_CMD_BLIT_COPY_TEXTURE;
+        rec.flags          = NM_CMD_FLAG_SAFE_SPLIT_POINT;
+        rec.inline_args[0] = srcVa;
+        rec.inline_args[1] = dstVa;
+        rec.inline_args[2] = static_cast<uint64_t>(srcCopyW) | (static_cast<uint64_t>(srcCopyH) << 32u);
         rec.inline_args[3] = static_cast<uint64_t>(srcStride) | (static_cast<uint64_t>(dstStride) << 32u);
         rec.inline_args[4] = static_cast<uint64_t>(srcFmt) |
                              (static_cast<uint64_t>(dstFmt) << 16u) |

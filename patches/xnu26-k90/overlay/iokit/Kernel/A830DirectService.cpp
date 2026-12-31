@@ -41,6 +41,9 @@ kern_return_t kernel_thread_start_priority(thread_continue_t continuation,
                                            integer_t priority,
                                            thread_t *new_thread);
 void thread_set_thread_name(thread_t th, const char *name);
+kern_return_t task_get_phys_footprint_limit(task_t task, int *limit_mb);
+kern_return_t task_get_diag_footprint_limit_internal(task_t task, uint64_t *new_limit_bytes, bool *threshold_enabled);
+uint32_t a830_k90_proc_memlimit_mb(void);
 bool A830DirectServiceStart(void);
 bool a830_dpu_can_flip_ubwc5(uint32_t iosurface_id,
                              uint32_t width,
@@ -291,6 +294,7 @@ static IOLock                                    *gColdLock = nullptr; // Cold-p
 static IOSimpleLock                              *gUbwc5SidecarLock = nullptr; // Non-preemptible writer spinlock for gUbwc5Sidecar seqlock (prevents fb_pri=92 reader livelock)
 static FeederSlot                                 gFeederSlots[kMaxFeederSlots]{};
 static uint32_t                                   gHwSlotRefCount[kMaxHwSlots]{};
+static pid_t                                      gRb0OwnerPid = 0;
 static uint32_t                                   gHwSlotLastHwTs[kMaxHwSlots]{};
 static uint32_t                                   gFeederGen = 1u;
 static a830::dispatch::SurfaceFenceTable          gSurfaceFences{};    // Owned exclusively by feeder thread
@@ -912,6 +916,42 @@ static void a830_sidecar_set_active_ubwc5(uint32_t sid, bool active) {
     IOSimpleLockUnlockEnableInterrupt(gUbwc5SidecarLock, st);
 }
 
+static void a830FillImportSurfaceLayout(uint32_t sid, A830ImportIOSurfaceReply *out) {
+    if (!out) return;
+    out->layout_modifier   = A830_SURFACE_LAYOUT_LINEAR;
+    out->ubwc_pixel_offset = 0u;
+    out->ubwc_pixel_stride = 0u;
+    out->ubwc_meta_stride  = 0u;
+    if (sid == 0u || !gUbwc5SidecarLock) return;
+    a830::scanout::Ubwc5SidecarEntry se{};
+    const IOInterruptState st = IOSimpleLockLockDisableInterrupt(gUbwc5SidecarLock);
+    const bool found = gUbwc5Sidecar.lookupAnyCopy(sid, &se);
+    IOSimpleLockUnlockEnableInterrupt(gUbwc5SidecarLock, st);
+    if (found) {
+        out->layout_modifier   = se.activeUbwc5 ? A830_SURFACE_LAYOUT_UBWC5
+                                                : A830_SURFACE_LAYOUT_UBWC5_DEFER;
+        out->ubwc_pixel_offset = se.geom.pixelOffset;
+        out->ubwc_pixel_stride = se.geom.pixelStride;
+        out->ubwc_meta_stride  = se.geom.metaStride;
+    }
+}
+
+static bool a830TaskHasCompositorEntitlement(task_t owningTask) {
+    if (owningTask == TASK_NULL) return false;
+    // Display render-server entitlements only (NOT general camera/app graphics-priority)
+    static const char * const kCompositorEnts[] = {
+        "com.apple.QuartzCore.secure-mode",
+        "com.apple.QuartzCore.displayable-surfaces",
+    };
+    for (size_t i = 0; i < sizeof(kCompositorEnts) / sizeof(kCompositorEnts[0]); ++i) {
+        OSObject *ent = IOUserClient::copyClientEntitlement(owningTask, kCompositorEnts[i]);
+        const bool ok = (ent == kOSBooleanTrue);
+        OSSafeReleaseNULL(ent);
+        if (ok) return true;
+    }
+    return false;
+}
+
 } // namespace
 
 // =========================================================================
@@ -1180,6 +1220,7 @@ void A830DirectUserClient::destroyContextLocked(uint32_t idx) {
     if (ctx.hw.slot < kMaxHwSlots && gHwSlotRefCount[ctx.hw.slot] > 0u) {
         gHwSlotRefCount[ctx.hw.slot]--;
         if (gHwSlotRefCount[ctx.hw.slot] == 0u) {
+            if (ctx.hw.slot == 0u) gRb0OwnerPid = 0;
             AnnibaleGPULock();
             a830_k90_slot_release(ctx.hw.slot);
             AnnibaleGPUUnlock();
@@ -1511,7 +1552,9 @@ IOReturn A830DirectUserClient::handleCreateContext(IOExternalMethodArguments *ar
     if (req->ring_slots != 0u && req->ring_slots != A830_SUBMIT_RING_SLOTS) {
         return kIOReturnBadArgument;
     }
-    const bool isCompositor = (req->flags & A830_CTX_PRIO_COMPOSITOR) != 0u;
+    const bool reqCompositor = (req->flags & A830_CTX_PRIO_COMPOSITOR) != 0u;
+    const bool entCompositor = a830TaskHasCompositorEntitlement(fTask);
+    bool isCompositor = reqCompositor || entCompositor;
 
     IOLockLock(gColdLock);
     uint32_t ctxIdx = kMaxClientContexts;
@@ -1540,9 +1583,18 @@ IOReturn A830DirectUserClient::handleCreateContext(IOExternalMethodArguments *ar
         return kIOReturnNoResources;
     }
 
+    // Single-owner RB0 enforcement: never share the preemptive compositor slot across PIDs
+    if (isCompositor && gHwSlotRefCount[0] > 0u && gRb0OwnerPid != fPid) {
+        isCompositor = false;
+    }
+
     a830_k90_slot_hw hw{};
     AnnibaleGPULock();
-    const bool acquired = a830_k90_slot_acquire(isCompositor, fPid, &hw);
+    bool acquired = a830_k90_slot_acquire(isCompositor, fPid, &hw);
+    if (!acquired && isCompositor) {
+        isCompositor = false;
+        acquired = a830_k90_slot_acquire(false, fPid, &hw);
+    }
     AnnibaleGPUUnlock();
     if (!acquired) {
         IOLockUnlock(gColdLock);
@@ -1606,6 +1658,7 @@ IOReturn A830DirectUserClient::handleCreateContext(IOExternalMethodArguments *ar
 
     if (gHwSlotRefCount[hw.slot] == 0u) {
         gHwSlotLastHwTs[hw.slot] = hw.last_hw_ts;
+        if (hw.slot == 0u) gRb0OwnerPid = fPid;
     }
     gHwSlotRefCount[hw.slot]++;
 
@@ -1632,6 +1685,27 @@ IOReturn A830DirectUserClient::handleCreateContext(IOExternalMethodArguments *ar
     ctx.hwTsMem    = hwTsMem;
     ctx.statMem    = statMem;
 
+    int limMb = -1;
+    uint32_t memlimitMb = 0u;
+    if (fTask != TASK_NULL && task_get_phys_footprint_limit(fTask, &limMb) == KERN_SUCCESS && limMb > 0) {
+        memlimitMb = static_cast<uint32_t>(limMb);
+    }
+    uint64_t diagBytes = 0ULL;
+    bool diagEnabled = false;
+    if (fTask != TASK_NULL &&
+        task_get_diag_footprint_limit_internal(fTask, &diagBytes, &diagEnabled) == KERN_SUCCESS &&
+        diagEnabled && diagBytes > 0ULL && diagBytes < (1ULL << 48)) {
+        const uint32_t diagMb = static_cast<uint32_t>(diagBytes >> 20);
+        if (diagMb > 0u && (memlimitMb == 0u || diagMb < memlimitMb)) {
+            memlimitMb = diagMb;
+        }
+    }
+
+    const uint32_t procLimMb = a830_k90_proc_memlimit_mb();
+    if (procLimMb > 0u && (memlimitMb == 0u || procLimMb < memlimitMb)) {
+        memlimitMb = procLimMb;
+    }
+
     auto *out = static_cast<A830CreateContextReply *>(args->structureOutput);
     *out = A830CreateContextReply{};
     out->ctx_handle        = ctx.handle;
@@ -1641,6 +1715,7 @@ IOReturn A830DirectUserClient::handleCreateContext(IOExternalMethodArguments *ar
     out->submit_ring_token = kTokenCtxBase + ctxIdx * kTokenCtxStride + 0u;
     out->hw_ts_token       = kTokenCtxBase + ctxIdx * kTokenCtxStride + 1u;
     out->stat_page_token   = kTokenCtxBase + ctxIdx * kTokenCtxStride + 2u;
+    out->memlimit_mb       = memlimitMb;
     args->structureOutputSize = sizeof(A830CreateContextReply);
 
     IOLockUnlock(gColdLock);
@@ -1834,6 +1909,7 @@ IOReturn A830DirectUserClient::handleImportIOSurface(IOExternalMethodArguments *
                 out->pixel_format = s->info.pixelFormat;
                 args->structureOutputSize = sizeof(A830ImportIOSurfaceReply);
                 IOLockUnlock(gColdLock);
+                a830FillImportSurfaceLayout(req->iosurface_id, out);
                 a830GarbageFlush(garbage);
                 MiniIOSurfaceDrop(s);
                 return kIOReturnSuccess;
@@ -1905,6 +1981,7 @@ IOReturn A830DirectUserClient::handleImportIOSurface(IOExternalMethodArguments *
     args->structureOutputSize = sizeof(A830ImportIOSurfaceReply);
 
     IOLockUnlock(gColdLock);
+    a830FillImportSurfaceLayout(req->iosurface_id, out);
     a830GarbageFlush(garbage);
     return kIOReturnSuccess;
 }

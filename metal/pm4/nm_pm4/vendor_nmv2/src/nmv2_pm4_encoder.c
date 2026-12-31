@@ -2580,13 +2580,15 @@ nmv2_status_t nmv2_pm4_emit_clear_2d(nmv2_pm4_stream_t *stream,
     return emit_clear_2d_raw(stream, surface, &finfo, rect, clear_dw);
 }
 
-nmv2_status_t nmv2_pm4_emit_blit_2d_surfaces_ex(nmv2_pm4_stream_t *stream,
-                                                const nmv2_surface_desc_t *src,
-                                                const nmv2_rect_t *src_rect,
-                                                const nmv2_surface_desc_t *dst,
-                                                const nmv2_rect_t *dst_rect,
-                                                bool linear_filter,
-                                                bool emit_post_sync) {
+nmv2_status_t nmv2_pm4_emit_blit_2d_surfaces_rot(nmv2_pm4_stream_t *stream,
+                                                 const nmv2_surface_desc_t *src,
+                                                 const nmv2_rect_t *src_rect,
+                                                 const nmv2_surface_desc_t *dst,
+                                                 const nmv2_rect_t *dst_rect,
+                                                 bool linear_filter,
+                                                 bool emit_post_sync,
+                                                 nmv2_a6xx_rotation_t rotate) {
+    if ((uint32_t)rotate > (uint32_t)NMV2_A2D_ROTATE_VFLIP) return NMV2_ERR_INVALID_ARG;
     nmv2_a830_format_info_t sinfo, dinfo;
     nmv2_status_t st = validate_surface(src, &sinfo);
     if (st != NMV2_OK || sinfo.is_depth) return NMV2_ERR_INVALID_ARG;
@@ -2637,8 +2639,10 @@ nmv2_status_t nmv2_pm4_emit_blit_2d_surfaces_ex(nmv2_pm4_stream_t *stream,
 
     /* Match Mesa fd6_blitter.cc / tu_clear_blit.cc: NEVER set A2D_BLT_CNTL.COPY (bit 30)
      * while TPL1_A2D_BLT_CNTL.RAW_COPY is 0 — doing so bypasses RB format packing and dumps
-     * raw R2D_FLOAT32 (e.g. 0x3f409dc1) into R16_UNORM / RG16_UNORM (P010) & 16F destinations! */
-    uint32_t blt_cntl = (((uint32_t)dinfo.fmt & 0xFFu) << 8) |
+     * raw R2D_FLOAT32 (e.g. 0x3f409dc1) into R16_UNORM / RG16_UNORM (P010) & 16F destinations!
+     * Bits [2:0] carry hardware a6xx_rotation (0/90/180/270/HFLIP/VFLIP) on both RB & GRAS. */
+    uint32_t blt_cntl = ((uint32_t)rotate & 0x7u) |
+                        (((uint32_t)dinfo.fmt & 0xFFu) << 8) |
                         (0xFu << 20) |
                         (((uint32_t)dinfo.r2d_ifmt & 0x7u) << 24);
     st = nmv2_pm4_emit_reg(stream, NMV2_REG_A6XX_RB_A2D_BLT_CNTL, blt_cntl);
@@ -2737,6 +2741,17 @@ nmv2_status_t nmv2_pm4_emit_blit_2d_surfaces_ex(nmv2_pm4_stream_t *stream,
     st = nmv2_pm4_emit_pkt7(stream, NMV2_CP_WAIT_MEM_WRITES, NULL, 0u);
     if (st != NMV2_OK) return st;
     return nmv2_pm4_emit_pkt7(stream, NMV2_CP_WAIT_FOR_IDLE, NULL, 0u);
+}
+
+nmv2_status_t nmv2_pm4_emit_blit_2d_surfaces_ex(nmv2_pm4_stream_t *stream,
+                                                const nmv2_surface_desc_t *src,
+                                                const nmv2_rect_t *src_rect,
+                                                const nmv2_surface_desc_t *dst,
+                                                const nmv2_rect_t *dst_rect,
+                                                bool linear_filter,
+                                                bool emit_post_sync) {
+    return nmv2_pm4_emit_blit_2d_surfaces_rot(stream, src, src_rect, dst, dst_rect,
+                                              linear_filter, emit_post_sync, NMV2_A2D_ROTATE_0);
 }
 
 nmv2_status_t nmv2_pm4_emit_blit_2d_surfaces(nmv2_pm4_stream_t *stream,

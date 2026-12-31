@@ -1124,6 +1124,194 @@ static void test_phase11_gmem_sds_subpass_slice_fence_and_12mb_tiling() {
     std::printf("  [PASS] test_phase11_gmem_sds_subpass_slice_fence_and_12mb_tiling (192x192 3-MRT+DS=1x1 tile, SUBPASS_SLICE_FENCE<SDS, post-tile IB1 DISABLE_ALL, VS-only POS_LOC=0)\n");
 }
 
+static void test_a2d_hardware_rotation_transposed() {
+    // Verify generic Adreno 830 A2D hardware rotation (RB_A2D_BLT_CNTL / GRAS_A2D_BLT_CNTL
+    // bits [2:0] = a6xx_rotation) for transposed 2622x1206 <-> 1206x2622 and 180-deg copies,
+    // plus rejection of out-of-range rotation enums.
+    auto checkRot = [](uint32_t sw, uint32_t sh, uint32_t sStr,
+                       uint32_t dw, uint32_t dh, uint32_t dStr,
+                       uint32_t rot, NmEmitStatus expectSt) {
+        a830::pm4::A830Pm4BatchBuilder b;
+        b.reset(1ULL, 900ULL, false);
+        b.blitCopyTextureRotated(0x10000000ULL, 0x20000000ULL,
+                                 0u, 0u, sw, sh, sw, sh,
+                                 0u, 0u, dw, dh, dw, dh,
+                                 sStr, dStr,
+                                 NM_FMT_BGRA8_UNORM, NM_FMT_BGRA8_UNORM,
+                                 NM_LAYOUT_LINEAR, NM_LAYOUT_LINEAR,
+                                 rot);
+        std::vector<uint8_t> bytes;
+        b.build(bytes, false);
+        NmPm4EmitConfig cfg{};
+        cfg.max_dwords_per_ib = 65536u; cfg.max_bo_refs_per_ib = 512u;
+        cfg.max_relocs_per_ib = 512u;   cfg.max_segments = 16u;
+        cfg.chip_id = NM_ADRENO830_CHIP_ID;
+        cfg.flags = NM_PM4_EMIT_FLAG_GMEM_IB2 | NM_PM4_EMIT_FLAG_NO_RELOC_TABLES;
+        NmPm4SegmentedResult res{};
+        const NmEmitStatus st = nm_pm4_a830_emit_batch_inprocess_borrowed(bytes.data(), bytes.size(), 1ULL, &cfg, &res);
+        CHECK(st == expectSt);
+        if (expectSt == NM_EMIT_OK) {
+            uint32_t gotRbBlt = 0xFFFFFFFFu, gotGrasBlt = 0xFFFFFFFFu;
+            uint32_t gotSrcXmax = 0u, gotSrcYmax = 0u, gotDstBr = 0u;
+            for (uint32_t i = 0u; i < res.word_count; ) {
+                const uint32_t hdr = res.words[i];
+                const uint32_t type = hdr >> 28u;
+                if (type == 4u) {
+                    const uint32_t n = hdr & 0x7Fu;
+                    const uint32_t reg = (hdr >> 8u) & 0x3FFFFu;
+                    for (uint32_t k = 0u; k < n; ++k) {
+                        const uint32_t r = reg + k;
+                        const uint32_t v = res.words[i + 1u + k];
+                        if (r == NMV2_REG_A6XX_RB_A2D_BLT_CNTL)      gotRbBlt = v;
+                        if (r == NMV2_REG_A8XX_GRAS_A2D_BLT_CNTL)    gotGrasBlt = v;
+                        if (r == NMV2_REG_A8XX_GRAS_A2D_SRC_XMIN + 1u) gotSrcXmax = v >> 8u;
+                        if (r == NMV2_REG_A8XX_GRAS_A2D_SRC_XMIN + 3u) gotSrcYmax = v >> 8u;
+                        if (r == NMV2_REG_A8XX_GRAS_A2D_SRC_XMIN + 5u) gotDstBr = v;
+                    }
+                    i += 1u + n;
+                } else {
+                    const uint32_t n = hdr & 0x7FFFu;
+                    i += 1u + n;
+                }
+            }
+            CHECK((gotRbBlt & 0x7u) == rot);
+            CHECK((gotGrasBlt & 0x7u) == rot);
+            CHECK((gotRbBlt & (1u << 30u)) == 0u); // COPY bit must remain 0
+            CHECK(gotSrcXmax == sw - 1u);
+            CHECK(gotSrcYmax == sh - 1u);
+            CHECK((gotDstBr & 0x3FFFu) == dw - 1u);
+            CHECK(((gotDstBr >> 16u) & 0x3FFFu) == dh - 1u);
+        }
+        nm_pm4_a830_release_borrowed();
+    };
+    // Landscape logical 2622x1206 -> physical portrait 1206x2622 (rotation=3 -> ROTATE_270)
+    checkRot(2622u, 1206u, 10496u, 1206u, 2622u, 4864u, 3u, NM_EMIT_OK);
+    // Physical portrait 1206x2622 -> landscape logical 2622x1206 (inverse -> ROTATE_90)
+    checkRot(1206u, 2622u, 4864u, 2622u, 1206u, 10496u, 1u, NM_EMIT_OK);
+    // 180-deg rotation (same dimensions)
+    checkRot(1206u, 2622u, 4864u, 1206u, 2622u, 4864u, 2u, NM_EMIT_OK);
+    // Invalid rotation enum must fail cleanly
+    checkRot(128u, 128u, 512u, 128u, 128u, 512u, 7u, NM_EMIT_ERR_INVALID_ARGUMENT);
+    std::printf("  [PASS] test_a2d_hardware_rotation_transposed (ROTATE_270/90/180 + invalid reject)\n");
+}
+
+static void test_format_table_and_backing_planner() {
+    using namespace a830::pm4;
+
+    // 1. Verify compile-time format capability table accuracy
+    const A830FormatDesc bgra8 = lookupA830Format(80u);
+    CHECK(bgra8.known && bgra8.nmFormat == NM_FMT_BGRA8_UNORM && bgra8.bpp == 4u);
+    CHECK(bgra8.linearRowAlign == 64u && bgra8.iboRowAlign == 64u);
+    CHECK((bgra8.caps & A830_FMT_CAP_SCANOUT_UBWC5) != 0u);
+
+    const A830FormatDesc rgba16f = lookupA830Format(115u);
+    CHECK(rgba16f.known && rgba16f.bpp == 8u && rgba16f.iboRowAlign == 128u);
+    CHECK((rgba16f.caps & A830_FMT_CAP_UBWC5) != 0u && (rgba16f.caps & A830_FMT_CAP_SCANOUT_UBWC5) == 0u);
+
+    const A830FormatDesc rgba32f = lookupA830Format(125u);
+    CHECK(rgba32f.known && rgba32f.bpp == 16u && rgba32f.iboRowAlign == 256u);
+
+    const A830FormatDesc d32s8 = lookupA830Format(260u);
+    CHECK(d32s8.known && d32s8.nmFormat == NM_FMT_DEPTH32_FLOAT_STENCIL8);
+    CHECK((d32s8.caps & (A830_FMT_CAP_TILED63 | A830_FMT_CAP_UBWC5)) == 0u);
+
+    const A830FormatDesc astc8x6 = lookupA830Format(211u);
+    CHECK(astc8x6.known && astc8x6.blockW == 8u && astc8x6.blockH == 6u && astc8x6.bpp == 16u);
+    CHECK((astc8x6.caps & A830_FMT_CAP_COMPRESSED) != 0u);
+
+    // 2. Portrait opaque swapchain IOSurface (fbOnly=1) -> producer UBWC5 bind (zero process-name check!)
+    {
+        A830TexturePlanInput in{};
+        in.mtlFormat = 80u; in.width = 1206u; in.height = 2622u;
+        in.usage = kMtlUsageShaderRead | kMtlUsageRenderTarget;
+        in.framebufferOnly = true;
+        in.hasIOSurface = true; in.surfaceBytesPerRow = 4864u;
+        in.deviceUbwc5ScanoutCapable = true;
+        const auto r = a830PlanTextureBacking(in);
+        CHECK(r.layout == A830PlannedLayout::Ubwc5 && r.wantBindKernelUbwc5 && !r.adoptKernelUbwc5);
+    }
+
+    // 3. CARenderServerSnapshot IOSurface (fbOnly=0, 1206x2622) -> Linear (never corrupts CPU/SpringBoard reader!)
+    {
+        A830TexturePlanInput in{};
+        in.mtlFormat = 80u; in.width = 1206u; in.height = 2622u;
+        in.usage = kMtlUsageShaderRead | kMtlUsageRenderTarget;
+        in.framebufferOnly = false;
+        in.hasIOSurface = true; in.surfaceBytesPerRow = 4864u;
+        in.deviceUbwc5ScanoutCapable = true;
+        const auto r = a830PlanTextureBacking(in);
+        CHECK(r.layout == A830PlannedLayout::Linear && !r.wantBindKernelUbwc5 && !r.adoptKernelUbwc5);
+    }
+
+    // 4. Cross-process consumer importing kernel-authoritative UBWC5 IOSurface (fbOnly=0, ShaderRead) -> adoptKernelUbwc5!
+    {
+        A830TexturePlanInput in{};
+        in.mtlFormat = 80u; in.width = 1206u; in.height = 2622u;
+        in.usage = kMtlUsageShaderRead;
+        in.framebufferOnly = false;
+        in.hasIOSurface = true; in.surfaceBytesPerRow = 4864u;
+        in.kernelLayoutModifier = A830_SURFACE_LAYOUT_UBWC5;
+        in.deviceUbwc5ScanoutCapable = true;
+        const auto r = a830PlanTextureBacking(in);
+        CHECK(r.layout == A830PlannedLayout::Ubwc5 && r.adoptKernelUbwc5 && !r.wantBindKernelUbwc5);
+    }
+
+    // 5. Landscape rotated IOSurface (Genshin 2622x1206 rot=3) -> GpuRotate adapter
+    {
+        A830TexturePlanInput in{};
+        in.mtlFormat = 80u; in.width = 2622u; in.height = 1206u;
+        in.rotation = 3u; in.framebufferOnly = true;
+        in.hasIOSurface = true; in.surfaceBytesPerRow = 4864u;
+        const auto r = a830PlanTextureBacking(in);
+        CHECK(r.adapter == A830PlannedAdapter::GpuRotate && r.plannedBpr == 10496u);
+    }
+
+    // 6. Misaligned bpr=4832 IOSurface & RGBA16F ShaderWrite bpr=192 -> CpuLinearStride adapter
+    {
+        A830TexturePlanInput in{};
+        in.mtlFormat = 80u; in.width = 1206u; in.height = 2622u;
+        in.usage = kMtlUsageShaderRead;
+        in.hasIOSurface = true; in.surfaceBytesPerRow = 4832u;
+        const auto r = a830PlanTextureBacking(in);
+        CHECK(r.adapter == A830PlannedAdapter::CpuLinearStride && r.reqRowAlign == 64u && r.plannedBpr == 4864u);
+
+        A830TexturePlanInput sw{};
+        sw.mtlFormat = 115u; sw.width = 24u; sw.height = 24u;
+        sw.usage = kMtlUsageShaderWrite;
+        sw.hasIOSurface = true; sw.surfaceBytesPerRow = 192u; // 64B-aligned, NOT 128B IBO-aligned!
+        const auto rs = a830PlanTextureBacking(sw);
+        CHECK(rs.adapter == A830PlannedAdapter::CpuLinearStride && rs.reqRowAlign == 128u && rs.plannedBpr == 256u);
+    }
+
+    // 7. Apple 2-plane RGB+A 543 (10-bit) -> CpuRgb2p RGBA16_UNORM with 128B row alignment
+    {
+        A830TexturePlanInput in{};
+        in.mtlFormat = 543u; in.width = 100u; in.height = 100u;
+        in.hasIOSurface = true; in.planeCount = 2u; in.plane = 0u;
+        const auto r = a830PlanTextureBacking(in);
+        CHECK(r.adapter == A830PlannedAdapter::CpuRgb2p && r.effectiveNmFormat == NM_FMT_RGBA16_UNORM && r.reqRowAlign == 128u);
+    }
+
+    // 8. Private RT -> Ubwc5, Private MSAA RT -> Tiled63, Private D32S8 -> Linear, Memoryless -> Memoryless
+    {
+        A830TexturePlanInput in{};
+        in.mtlFormat = 115u; in.width = 256u; in.height = 256u;
+        in.storageMode = kMtlStorageModePrivate; in.usage = kMtlUsageRenderTarget;
+        CHECK(a830PlanTextureBacking(in).layout == A830PlannedLayout::Ubwc5);
+
+        in.textureType = kMtlTexType2DMultisample; in.sampleCount = 4u;
+        CHECK(a830PlanTextureBacking(in).layout == A830PlannedLayout::Tiled63);
+
+        in.textureType = kMtlTexType2D; in.sampleCount = 1u; in.mtlFormat = 260u;
+        CHECK(a830PlanTextureBacking(in).layout == A830PlannedLayout::Linear);
+
+        in.storageMode = kMtlStorageModeMemoryless;
+        CHECK(a830PlanTextureBacking(in).layout == A830PlannedLayout::Memoryless);
+    }
+
+    std::printf("  [PASS] test_format_table_and_backing_planner (constexpr A830FormatDesc + pure layout planner)\n");
+}
+
 } // namespace
 
 int main() {
@@ -1135,6 +1323,8 @@ int main() {
     test_phase9_pso_sds_and_zero_copy_records();
     test_phase11_multi_surface_ring_and_16_pending_surfs();
     test_phase11_gmem_sds_subpass_slice_fence_and_12mb_tiling();
+    test_a2d_hardware_rotation_transposed();
+    test_format_table_and_backing_planner();
     std::printf("ALL PHASE 7/8/9/11 HOST GATES PASSED!\n");
     return 0;
 }
