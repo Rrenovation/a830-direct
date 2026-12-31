@@ -2634,15 +2634,13 @@ nmv2_status_t nmv2_pm4_emit_blit_2d_surfaces_ex(nmv2_pm4_stream_t *stream,
         (stile != NMV2_TILE6_LINEAR) ? NMV2_SWAP_WZYX : sinfo.swap;
     enum nmv2_a3xx_color_swap eff_dst_swap =
         (dtile != NMV2_TILE6_LINEAR) ? NMV2_SWAP_WZYX : dinfo.swap;
-    bool copy_fast = (!linear_filter && !sinfo.is_srgb && !dinfo.is_srgb &&
-                      !src_ubwc && !dst_ubwc &&
-                      sr.width == dr.width && sr.height == dr.height &&
-                      sinfo.fmt == dinfo.fmt && eff_src_swap == eff_dst_swap);
 
+    /* Match Mesa fd6_blitter.cc / tu_clear_blit.cc: NEVER set A2D_BLT_CNTL.COPY (bit 30)
+     * while TPL1_A2D_BLT_CNTL.RAW_COPY is 0 — doing so bypasses RB format packing and dumps
+     * raw R2D_FLOAT32 (e.g. 0x3f409dc1) into R16_UNORM / RG16_UNORM (P010) & 16F destinations! */
     uint32_t blt_cntl = (((uint32_t)dinfo.fmt & 0xFFu) << 8) |
                         (0xFu << 20) |
-                        (((uint32_t)dinfo.r2d_ifmt & 0x7u) << 24) |
-                        (copy_fast ? (1u << 30) : 0u);
+                        (((uint32_t)dinfo.r2d_ifmt & 0x7u) << 24);
     st = nmv2_pm4_emit_reg(stream, NMV2_REG_A6XX_RB_A2D_BLT_CNTL, blt_cntl);
     if (st != NMV2_OK) return st;
     st = nmv2_pm4_emit_reg(stream, NMV2_REG_A8XX_GRAS_A2D_BLT_CNTL, blt_cntl);

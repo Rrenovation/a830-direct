@@ -1123,6 +1123,7 @@ struct A830PendingEventSignal {
     BOOL                             _gpuCoherent;
     BOOL                             _ubwc5ScanoutCapable;
     BOOL                             _isCompositor;
+    BOOL                             _isLowMemDaemon;
     std::mutex                       _shadowLock;
     NSMapTable<NSNumber *, A830ShadowBacking *> *_shadowBackingTable;
     std::mutex                       _boPoolLock;
@@ -1902,6 +1903,7 @@ static bool a830FormatBlock(MTLPixelFormat format, uint32_t *outW, uint32_t *out
             _bo            = sb->_bo;
             [self a830SyncShadowFromIOSurface];
         } else {
+            uint64_t planeOff = 0ULL;
             if (planeCount == 2u && (fourcc == 0x34323076u /* '420v' */ ||
                                      fourcc == 0x34323066u /* '420f' */ ||
                                      fourcc == 0x78343230u /* 'x420' */ ||
@@ -1914,21 +1916,24 @@ static bool a830FormatBlock(MTLPixelFormat format, uint32_t *outW, uint32_t *out
                 _bytesPerRow       = IOSurfaceGetBytesPerRowOfPlane(surface, 0);
                 _plane1BytesPerRow = static_cast<uint32_t>(IOSurfaceGetBytesPerRowOfPlane(surface, 1));
                 IOSurfaceLock(surface, kIOSurfaceLockReadOnly, nullptr);
-                const auto p0 = reinterpret_cast<uintptr_t>(IOSurfaceGetBaseAddressOfPlane(surface, 0));
-                const auto p1 = reinterpret_cast<uintptr_t>(IOSurfaceGetBaseAddressOfPlane(surface, 1));
-                if (p1 > p0) _plane1Offset = static_cast<uint64_t>(p1 - p0);
+                const auto base = reinterpret_cast<uintptr_t>(IOSurfaceGetBaseAddress(surface));
+                const auto p0   = reinterpret_cast<uintptr_t>(IOSurfaceGetBaseAddressOfPlane(surface, 0));
+                const auto p1   = reinterpret_cast<uintptr_t>(IOSurfaceGetBaseAddressOfPlane(surface, 1));
+                if (p0 > base) planeOff = static_cast<uint64_t>(p0 - base);
+                if (p1 > p0)   _plane1Offset = static_cast<uint64_t>(p1 - p0);
                 IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, nullptr);
             } else {
                 _bytesPerRow = IOSurfaceGetBytesPerRowOfPlane(surface, plane);
                 if (_bytesPerRow == 0) _bytesPerRow = IOSurfaceGetBytesPerRow(surface);
-            }
-            uint64_t planeOff = 0ULL;
-            if (plane > 0u && planeCount > plane) {
-                IOSurfaceLock(surface, kIOSurfaceLockReadOnly, nullptr);
-                const auto p0 = reinterpret_cast<uintptr_t>(IOSurfaceGetBaseAddressOfPlane(surface, 0));
-                const auto pp = reinterpret_cast<uintptr_t>(IOSurfaceGetBaseAddressOfPlane(surface, plane));
-                if (pp > p0) planeOff = static_cast<uint64_t>(pp - p0);
-                IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, nullptr);
+                // Compute exact plane offset relative to IOSurfaceGetBaseAddress(surface)
+                // for ALL planes including plane 0 (which can carry a non-zero IOSurfacePlaneOffset).
+                if (planeCount > plane) {
+                    IOSurfaceLock(surface, kIOSurfaceLockReadOnly, nullptr);
+                    const auto base = reinterpret_cast<uintptr_t>(IOSurfaceGetBaseAddress(surface));
+                    const auto pp   = reinterpret_cast<uintptr_t>(IOSurfaceGetBaseAddressOfPlane(surface, plane));
+                    if (pp > base) planeOff = static_cast<uint64_t>(pp - base);
+                    IOSurfaceUnlock(surface, kIOSurfaceLockReadOnly, nullptr);
+                }
             }
             // Adreno 830 linear pitch alignment is 64 B for all pixel formats (128B/256B applies
             // only to TILE6_3 macrotiling, NOT linear). Route through a shared shadow BO only
@@ -8042,7 +8047,7 @@ static A830CompilePackHandles *a830GetPackHandles(void) {
     return sHandles;
 }
 
-static inline uint64_t a830AirIdleTeardownNs(void) {
+static inline uint64_t a830AirIdleTeardownNs(BOOL isLowMemDaemon) {
     const char *env = std::getenv("A830_AIR_COMPILER_IDLE_MS");
     if (env && env[0] != '\0') {
         char *endp = nullptr;
@@ -8051,7 +8056,7 @@ static inline uint64_t a830AirIdleTeardownNs(void) {
             return ms * 1000000ULL;
         }
     }
-    return 60000ULL * 1000000ULL; // 60s default idle reclaim
+    return isLowMemDaemon ? (5000ULL * 1000000ULL) : (60000ULL * 1000000ULL);
 }
 
 static void a830ArmAirPoolTeardown(A830DirectMetalDevice *dev, uint64_t delayNs) {
@@ -8063,7 +8068,8 @@ static void a830ArmAirPoolTeardown(A830DirectMetalDevice *dev, uint64_t delayNs)
         if (!strongDev || !strongDev->_airCompilerPoolReady) return;
         uint64_t rearmNs = 0ULL;
         const uint32_t destroyed = strongDev->_airCompilerPool.teardownIdle(
-            clock_gettime_nsec_np(CLOCK_UPTIME_RAW), a830AirIdleTeardownNs(), &rearmNs);
+            clock_gettime_nsec_np(CLOCK_UPTIME_RAW),
+            a830AirIdleTeardownNs(strongDev->_isLowMemDaemon), &rearmNs);
         if (destroyed > 0u) {
             malloc_zone_pressure_relief(nullptr, 0);
         }
@@ -8171,7 +8177,10 @@ static NmAirStatus a830CompileAirPooled(A830DirectMetalDevice *dev,
     bool needArmTeardown = false;
     dev->_airCompilerPool.release(lease, clock_gettime_nsec_np(CLOCK_UPTIME_RAW), &needArmTeardown);
     if (needArmTeardown) {
-        a830ArmAirPoolTeardown(dev, a830AirIdleTeardownNs());
+        a830ArmAirPoolTeardown(dev, a830AirIdleTeardownNs(dev->_isLowMemDaemon));
+    }
+    if (dev->_isLowMemDaemon && job.status != NM_AIR_OK) {
+        malloc_zone_pressure_relief(nullptr, 0);
     }
 
     if (job.status != NM_AIR_OK && haveKey &&
@@ -8267,7 +8276,13 @@ static NmAirStatus a830CompileAirPooled(A830DirectMetalDevice *dev,
     // Open A830DirectService once per device; create base BO context handle
     const char *progName = getprogname();
     const bool isCompositor = (progName != nullptr && std::strcmp(progName, "backboardd") == 0);
-    _isCompositor = isCompositor ? YES : NO;
+    const bool isLowMemDaemon = (progName != nullptr &&
+        (std::strcmp(progName, "cameracaptured") == 0 ||
+         std::strcmp(progName, "mediaserverd") == 0 ||
+         std::strcmp(progName, "videocodecd") == 0 ||
+         std::strcmp(progName, "deferredmediad") == 0));
+    _isCompositor   = isCompositor ? YES : NO;
+    _isLowMemDaemon = isLowMemDaemon ? YES : NO;
     kern_return_t lastKr = KERN_SUCCESS;
     if (io.loaded()) {
         io_service_t svc = io.getService(0, io.matching("A830DirectService"));
@@ -8307,10 +8322,14 @@ static NmAirStatus a830CompileAirPooled(A830DirectMetalDevice *dev,
         return nil;
     }
 
-    // Initialize lock-striped 4-worker Gen8 AIR compiler pool (lazy slot creation, 60s idle reclaim)
+    // Initialize lock-striped Gen8 AIR compiler pool (lazy slot creation, idle reclaim)
     // + Seatbelt-sandbox-safe zero-mmap flock MetalPackStore (reused verbatim from Snapdragon-Hackintosh).
-    const uint32_t poolWorkers = x1e_air_pool::AirCompilerPool<NmAirCompiler>::parseWorkerCount(
-        std::getenv("A830_AIR_COMPILER_WORKERS"));
+    // Jetsam-tight media daemons (e.g. cameracaptured 152 MB limit) default to 1 compiler worker
+    // unless overridden by A830_AIR_COMPILER_WORKERS to avoid 4x 16 MiB stack + Mesa arena spikes.
+    const char *workersEnv = std::getenv("A830_AIR_COMPILER_WORKERS");
+    const uint32_t poolWorkers = (workersEnv && workersEnv[0] != '\0')
+        ? x1e_air_pool::AirCompilerPool<NmAirCompiler>::parseWorkerCount(workersEnv)
+        : (isLowMemDaemon ? 1u : x1e_air_pool::AirCompilerPool<NmAirCompiler>::kDefaultWorkers);
     _airCompilerPoolReady = _airCompilerPool.init(poolWorkers, &a830AirPoolCreateCb, &a830AirPoolDestroyCb, nullptr) ? YES : NO;
     A830CompilePackHandles *ph = a830GetPackHandles();
     if (ph && !ph->writablePackDir.empty()) {
@@ -8417,15 +8436,17 @@ static inline uint32_t a830PoolKeyFlags(uint32_t flags) {
                   ctxHandle:(uint32_t)ctxHandle {
     if (bo.handle == 0ULL) return;
     static constexpr uint64_t kMaxSingleBoBytes = 32ULL << 20;  // 32 MiB (covers 1206x2622 RGBA16F)
-    const uint64_t maxPoolBytes = _isCompositor ? (256ULL << 20) : (96ULL << 20);
-    static constexpr size_t   kMaxPoolEntries   = 384u;
+    const uint64_t maxPoolBytes = _isCompositor ? (256ULL << 20)
+                                : (_isLowMemDaemon ? (8ULL << 20) : (64ULL << 20));
+    const size_t   maxPoolEntries = _isLowMemDaemon ? 32u : 384u;
     if (conn == _boConn && ctxHandle == _boCtxHandle &&
-        bo.sizeBytes > 0ULL && bo.sizeBytes <= kMaxSingleBoBytes) {
+        bo.sizeBytes > 0ULL && bo.sizeBytes <= kMaxSingleBoBytes &&
+        bo.sizeBytes <= maxPoolBytes) {
         std::vector<A830BoAllocation> evict;
         {
             std::lock_guard<std::mutex> g(_boPoolLock);
             while ((!_boPool.empty()) &&
-                   (_boPool.size() >= kMaxPoolEntries || _boPoolBytes + bo.sizeBytes > maxPoolBytes)) {
+                   (_boPool.size() >= maxPoolEntries || _boPoolBytes + bo.sizeBytes > maxPoolBytes)) {
                 A830BoAllocation old = _boPool.front();
                 _boPool.erase(_boPool.begin());
                 _boPoolBytes = (_boPoolBytes >= old.sizeBytes) ? (_boPoolBytes - old.sizeBytes) : 0ULL;
@@ -8451,7 +8472,6 @@ static inline uint32_t a830PoolKeyFlags(uint32_t flags) {
     if (outCached) *outCached = NO;
     if (!surface || !outBo) return NO;
     static constexpr uint64_t kMaxCacheSingleBytes = 32ULL << 20; // 32 MiB
-    static constexpr size_t   kMaxIdleEntries      = 32u;
     const uint32_t sid = IOSurfaceGetID(surface);
     const uint64_t allocSz = static_cast<uint64_t>(IOSurfaceGetAllocSize(surface));
     if (conn != _boConn || ctxHandle != _boCtxHandle || sid == 0u || allocSz == 0ULL || allocSz > kMaxCacheSingleBytes) {
@@ -8500,12 +8520,15 @@ static inline uint32_t a830PoolKeyFlags(uint32_t flags) {
         _iosurfCache.push_back(entry);
         *outBo = imported;
         if (outCached) *outCached = YES;
-        // Evict oldest idle NON-scanout entries beyond kMaxIdleEntries.
-        // Active swapchain UBWC5 entries stay pinned (capped at 8 idle) and NEVER trigger
-        // synchronous kernel sidecar unbind — MiniIOSurface::free() unbinds safely after DPU!
+        // Evict oldest idle NON-scanout entries beyond count OR byte budget so Jetsam-tight
+        // media daemons (e.g. cameracaptured 152 MB limit) never pin hundreds of MiB of camera frames.
+        const size_t   maxIdleEntries = _isLowMemDaemon ? 4u : 32u;
+        const uint64_t maxIdleBytes   = _isCompositor ? (128ULL << 20)
+                                      : (_isLowMemDaemon ? (12ULL << 20) : (48ULL << 20));
         static constexpr size_t kMaxIdlePinnedUbwc5 = 8u;
         for (;;) {
             size_t idleCnt = 0u;
+            uint64_t idleBytes = 0ULL;
             size_t oldestIdx = SIZE_MAX;
             uint64_t oldestSeq = UINT64_MAX;
             size_t pinnedIdleCnt = 0u;
@@ -8521,6 +8544,7 @@ static inline uint32_t a830PoolKeyFlags(uint32_t flags) {
                         }
                     } else {
                         idleCnt++;
+                        idleBytes += _iosurfCache[i].allocSize;
                         if (_iosurfCache[i].lastUseSeq < oldestSeq) {
                             oldestSeq = _iosurfCache[i].lastUseSeq;
                             oldestIdx = i;
@@ -8528,7 +8552,7 @@ static inline uint32_t a830PoolKeyFlags(uint32_t flags) {
                     }
                 }
             }
-            if (idleCnt > kMaxIdleEntries && oldestIdx != SIZE_MAX) {
+            if ((idleCnt > maxIdleEntries || idleBytes > maxIdleBytes) && oldestIdx != SIZE_MAX) {
                 evicted.push_back(_iosurfCache[oldestIdx]);
                 _iosurfCache.erase(_iosurfCache.begin() + static_cast<ptrdiff_t>(oldestIdx));
             } else if (pinnedIdleCnt > kMaxIdlePinnedUbwc5 && oldestPinnedIdx != SIZE_MAX) {
@@ -8599,7 +8623,9 @@ finish_evict:
 
 - (void)a830ReleaseIOSurfaceBo:(uint32_t)surfId handle:(uint64_t)boHandle {
     if (surfId == 0u || boHandle == 0ULL) return;
-    static constexpr size_t kMaxIdleEntries     = 24u;
+    const size_t   maxIdleEntries = _isLowMemDaemon ? 4u : 24u;
+    const uint64_t maxIdleBytes   = _isCompositor ? (128ULL << 20)
+                                  : (_isLowMemDaemon ? (12ULL << 20) : (48ULL << 20));
     static constexpr size_t kMaxIdlePinnedUbwc5 = 8u;
     std::vector<A830CachedIOSurfaceEntry> evicted;
     {
@@ -8613,6 +8639,7 @@ finish_evict:
         }
         for (;;) {
             size_t idleCnt = 0u;
+            uint64_t idleBytes = 0ULL;
             size_t oldestIdx = SIZE_MAX;
             uint64_t oldestSeq = UINT64_MAX;
             size_t pinnedIdleCnt = 0u;
@@ -8628,6 +8655,7 @@ finish_evict:
                         }
                     } else {
                         idleCnt++;
+                        idleBytes += _iosurfCache[i].allocSize;
                         if (_iosurfCache[i].lastUseSeq < oldestSeq) {
                             oldestSeq = _iosurfCache[i].lastUseSeq;
                             oldestIdx = i;
@@ -8635,7 +8663,7 @@ finish_evict:
                     }
                 }
             }
-            if (idleCnt > kMaxIdleEntries && oldestIdx != SIZE_MAX) {
+            if ((idleCnt > maxIdleEntries || idleBytes > maxIdleBytes) && oldestIdx != SIZE_MAX) {
                 evicted.push_back(_iosurfCache[oldestIdx]);
                 _iosurfCache.erase(_iosurfCache.begin() + static_cast<ptrdiff_t>(oldestIdx));
             } else if (pinnedIdleCnt > kMaxIdlePinnedUbwc5 && oldestPinnedIdx != SIZE_MAX) {
