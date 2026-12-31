@@ -372,3 +372,88 @@ index 706ba12..d42e600 100644
  	if (s->memory == NULL) {
  		IOLog("MiniIOSurface: no memory for %u bytes (%u surfaces, %llu MB in use)\n", alloc, gSurfaceCount,
  		    gSurfaceBytes >> 20);
+diff --git a/xnu/files/iokit/Kernel/MiniFramebufferSnapshot.inc b/xnu/files/iokit/Kernel/MiniFramebufferSnapshot.inc
+index 24cc12d..b54d8f2 100644
+--- a/xnu/files/iokit/Kernel/MiniFramebufferSnapshot.inc
++++ b/xnu/files/iokit/Kernel/MiniFramebufferSnapshot.inc
+@@ -43,6 +43,12 @@ fb_snapshot_resolve_locked(IOMobileFramebuffer *owner, struct fb_snapshot_source
+ 		return false;
+ 	}
+ 
++#ifndef FB_DIRECT_HOST_TEST
++	if (gA830Ubwc5Active) {
++		return false; /* Active scanout is UBWC 5.0 compressed; use fb_scanout_info + GPU A2D readback. */
++	}
++#endif
++
+ 	const uint8_t *base = NULL;
+ 	uint32_t w = 0, h = 0, stride = 0, fmt = FLIP_FOURCC_BGRA;
+ 	uint64_t avail = 0;
+@@ -183,3 +189,67 @@ fb_snapshot_sysctl SYSCTL_HANDLER_ARGS
+ SYSCTL_PROC(_kern_annibale, OID_AUTO, fb_snapshot, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED,
+     NULL, 0, fb_snapshot_sysctl, "",
+     "Root-only transient snapshot of active scanout framebuffer (24 B K90F header + raw pixels)");
++
++#define FB_SCANOUT_INFO_MAGIC   0x4930394bu /* 'K90I' LE */
++
++struct fb_scanout_info {
++	uint32_t magic;
++	uint32_t sid;
++	uint32_t width;
++	uint32_t height;
++	uint32_t stride;
++	uint32_t format;      /* FLIP_FOURCC_BGRA ('BGRA') or FLIP_FOURCC_L10R ('l10r') */
++	uint32_t ubwc5_active;
++	uint32_t under_sid;
++};
++
++static int
++fb_scanout_info_sysctl SYSCTL_HANDLER_ARGS
++{
++#pragma unused(oidp, arg1, arg2)
++	if (proc_suser(current_proc()) != 0) {
++		return EPERM;
++	}
++	IOMobileFramebuffer *owner = gFBInstance;
++	if (owner == NULL) {
++		return ENODEV;
++	}
++
++	struct fb_scanout_info info;
++	memset(&info, 0, sizeof(info));
++	info.magic = FB_SCANOUT_INFO_MAGIC;
++
++	IOLockLock(owner->fLock);
++#ifndef FB_DIRECT_HOST_TEST
++	const bool ubwc5 = gA830Ubwc5Active;
++#else
++	const bool ubwc5 = false;
++#endif
++	info.ubwc5_active = ubwc5 ? 1u : 0u;
++	if (fbd.under.surface != NULL) {
++		info.under_sid = fbd.under.surface->sid;
++	}
++	if (fbd_active() && fbd.current != NULL) {
++		MiniIOSurface *s = fbd.current;
++		info.sid = s->sid;
++		info.width = (uint32_t)s->info.width;
++		info.height = (uint32_t)s->info.height;
++		info.stride = (uint32_t)s->info.bytesPerRow;
++		info.format = (s->info.pixelFormat == FLIP_FOURCC_L10R) ? FLIP_FOURCC_L10R : FLIP_FOURCC_BGRA;
++	} else {
++		struct fb_snapshot_source src;
++		if (fb_snapshot_resolve_locked(owner, &src)) {
++			info.width = src.width;
++			info.height = src.height;
++			info.stride = src.stride;
++			info.format = src.format;
++		}
++	}
++	IOLockUnlock(owner->fLock);
++
++	return SYSCTL_OUT(req, &info, sizeof(info));
++}
++
++SYSCTL_PROC(_kern_annibale, OID_AUTO, fb_scanout_info, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED,
++    NULL, 0, fb_scanout_info_sysctl, "",
++    "Root-only active scanout IOSurface ID, geometry, and UBWC 5.0 state (32 B K90I struct)");

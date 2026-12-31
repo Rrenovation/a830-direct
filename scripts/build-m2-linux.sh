@@ -387,6 +387,16 @@ cp metal/bundle/Info.plist "$OUT_DIR/A830DirectMetal.bundle/Info.plist"
   -framework Foundation -framework CoreFoundation -framework Metal -framework IOSurface \
   -o "$OUT_DIR/a830-pixel-regression-arm64e"
 
+# 7) Buttonless Remote USB Live Scanout Screenshot Tool (UBWC5 GPU A2D + Linear fb_snapshot, arm64e)
+"$IOS_CXX" "${IOS_BASE_FLAGS[@]}" \
+  -x objective-c++ -fobjc-arc -std=c++20 -O2 -Wall -Wextra -Werror \
+  -c bench/a830_screenshot_ios.mm -o "$OUT_DIR/a830_screenshot_ios.o"
+"$IOS_CXX" "${IOS_LINK_FLAGS[@]}" \
+  -fobjc-arc \
+  "$OUT_DIR/a830_screenshot_ios.o" \
+  -framework Foundation -framework CoreFoundation -framework Metal -framework IOSurface -lz \
+  -o "$OUT_DIR/a830-screenshot-arm64e"
+
 rm -f "$OUT_DIR"/*.o
 
 echo "==> [4/5] Applying 4 KiB ad-hoc Mach-O code signatures & GPU-002 hard gates..."
@@ -401,7 +411,8 @@ for BIN in \
   "$OUT_DIR/A830DirectMetal.bundle/A830DirectMetal" \
   "$OUT_DIR/a830-metal-bundle-probe-arm64e" \
   "$OUT_DIR/a830-quartzcore-120hz-probe-arm64e" \
-  "$OUT_DIR/a830-pixel-regression-arm64e"; do
+  "$OUT_DIR/a830-pixel-regression-arm64e" \
+  "$OUT_DIR/a830-screenshot-arm64e"; do
   if [ "$BIN" = "$OUT_DIR/A830DirectMetal.bundle/A830DirectMetal" ]; then
     chmod 0755 "$OUT_DIR/A830DirectMetal.bundle" "$BIN"
     chmod 0644 "$OUT_DIR/A830DirectMetal.bundle/Info.plist"
