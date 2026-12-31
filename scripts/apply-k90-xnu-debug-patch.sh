@@ -54,6 +54,7 @@ PATCHES=(
 
 KERNEL_HEADERS=(
   "$ROOT/abi/a830_ring_abi.h"
+  "$ROOT/abi/a830_surface_layout.h"
   "$ROOT/metal/pm4/pm4_a830.hpp"
   "$ROOT/metal/pm4/a830_gen8_regs.hpp"
   "$ROOT/kernel/smmu/a830_smmu_regs.hpp"

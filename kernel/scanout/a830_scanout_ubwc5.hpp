@@ -149,22 +149,22 @@ enum class ValidateError : uint32_t {
 };
 
 struct Ubwc5ValidatedGeometry {
-    ValidateError     error       = ValidateError::InvalidDimensions;
-    pm4::Ubwc5Format  format      = pm4::Ubwc5Format::Bgra8Unorm;
-    pm4::Ubwc5Layout  expected{};
-    uint32_t          width       = 0u;
-    uint32_t          height      = 0u;
-    uint32_t          metaOffset  = 0u;
-    uint32_t          metaStride  = 0u;
-    uint32_t          pixelOffset = 0u;
-    uint32_t          pixelStride = 0u;
-    uint32_t          dpuIova     = 0u;
-    uint64_t          totalBytes  = 0ULL;
+    ValidateError       error       = ValidateError::InvalidDimensions;
+    pm4::Ubwc5Format    format      = pm4::Ubwc5Format::Bgra8Unorm;
+    a830_surface_layout expected{};
+    uint32_t            width       = 0u;
+    uint32_t            height      = 0u;
+    uint32_t            metaOffset  = 0u;
+    uint32_t            metaStride  = 0u;
+    uint32_t            pixelOffset = 0u;
+    uint32_t            pixelStride = 0u;
+    uint32_t            dpuIova     = 0u;
+    uint64_t            totalBytes  = 0ULL;
 
     bool ok() const { return error == ValidateError::Ok; }
 };
 
-inline Ubwc5ValidatedGeometry validateUbwc5ScanoutReq(const A830BindScanoutUbwc5Req &req,
+inline Ubwc5ValidatedGeometry validateUbwc5ScanoutReq(const A830BindUbwc5Req &req,
                                                       uint64_t boBytes,
                                                       uint32_t dpuIova) {
     Ubwc5ValidatedGeometry out{};
@@ -175,20 +175,20 @@ inline Ubwc5ValidatedGeometry validateUbwc5ScanoutReq(const A830BindScanoutUbwc5
     const pm4::Ubwc5Format fmt = (req.format == 0u)
                                      ? pm4::Ubwc5Format::Bgra8Unorm
                                      : pm4::Ubwc5Format::Rgba10A2;
-    const pm4::Ubwc5Layout lay = pm4::computeA830Ubwc5Layout(req.width, req.height, fmt);
+    const a830_surface_layout lay = pm4::computeA830Ubwc5Layout(req.width, req.height, fmt);
     if (!lay.valid) {
         out.error = ValidateError::InvalidDimensions;
         return out;
     }
-    if ((req.pixel_offset & 0xFFFu) != 0u || req.pixel_offset < lay.metaSize) {
+    if ((req.pixel_offset & 0xFFFu) != 0u || req.pixel_offset < lay.ubwc_layer_size) {
         out.error = ValidateError::BadPixelOffset;
         return out;
     }
-    if ((req.pixel_stride & 0xFFu) != 0u || req.pixel_stride < lay.pixelStride) {
+    if ((req.pixel_stride & 0xFFu) != 0u || req.pixel_stride < lay.pitch) {
         out.error = ValidateError::BadPixelStride;
         return out;
     }
-    if ((req.meta_stride & 0x3Fu) != 0u || req.meta_stride < lay.metaStride) {
+    if ((req.meta_stride & 0x3Fu) != 0u || req.meta_stride < lay.ubwc_pitch) {
         out.error = ValidateError::BadMetaStride;
         return out;
     }
@@ -417,7 +417,7 @@ inline DualPipeUbwc5Plan planDualPipeUbwc5Scanout(const Ubwc5ValidatedGeometry &
 
 // =========================================================================
 // 5. Fixed-Capacity Sidecar Table (IOSurface ID -> Validated UBWC 5.0 Plan)
-//    Zero heap allocation; used by A830_METHOD_BIND_SCANOUT_UBWC5 & flip path.
+//    Zero heap allocation; used by A830_METHOD_BIND_UBWC5 & flip path.
 // =========================================================================
 struct Ubwc5SidecarEntry {
     bool                   inUse        = false;
@@ -450,7 +450,7 @@ public:
         bool ok() const { return error == ValidateError::Ok; }
     };
 
-    static PreparedBind prepareBind(const A830BindScanoutUbwc5Req &req,
+    static PreparedBind prepareBind(const A830BindUbwc5Req &req,
                                     uint64_t boBytes,
                                     uint32_t dpuIova,
                                     uint32_t bootSrcFormat,
@@ -535,7 +535,7 @@ public:
     }
 
     // Bind (or update) a validated UBWC 5.0 scanout surface and precompute its K90 dual-pipe plan.
-    ValidateError bind(const A830BindScanoutUbwc5Req &req,
+    ValidateError bind(const A830BindUbwc5Req &req,
                        uint64_t boBytes,
                        uint32_t dpuIova,
                        uint32_t bootSrcFormat,

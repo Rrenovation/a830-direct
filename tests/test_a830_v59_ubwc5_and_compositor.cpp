@@ -13,6 +13,8 @@
 //        hot-CCU RB->TPL1 barriers on genuine RTT producer->consumer edges.
 
 #include "../abi/a830_ring_abi.h"
+#include "../abi/a830_surface_layout.h"
+#include "pm4_a830.hpp"
 #include "a830_gen8_regs.hpp"
 #include "a830_pm4_batch_builder.hpp"
 #include "pm4_a830/descriptors_a830.h"
@@ -818,7 +820,7 @@ static void test_phase11_multi_surface_ring_and_16_pending_surfs() {
     A830SubmitSlot inSlot{};
     inSlot.ib1_iova          = 0x180000000ULL;
     inSlot.ib1_dwords        = 64u;
-    inSlot.flags             = A830_SUBMIT_HAS_WAIT_SURFACE | A830_SUBMIT_WAIT_ALL_READS | A830_SUBMIT_UBWC5_SCANOUT;
+    inSlot.flags             = A830_SUBMIT_HAS_WAIT_SURFACE | A830_SUBMIT_WAIT_ALL_READS | A830_SUBMIT_UBWC5_WRITE;
     inSlot.fence_seq         = 2001ULL;
     inSlot.wait_surface_id   = 501u;
     inSlot.target_surface_id = 901ULL;
@@ -834,7 +836,7 @@ static void test_phase11_multi_surface_ring_and_16_pending_surfs() {
     CHECK(a830_ring_pop_ex(&ring, &outSlot, &outSurfs));
     CHECK(outSlot.fence_seq == 2001ULL);
     CHECK((outSlot.flags & A830_SUBMIT_WAIT_ALL_READS) != 0u);
-    CHECK((outSlot.flags & A830_SUBMIT_UBWC5_SCANOUT) != 0u);
+    CHECK((outSlot.flags & A830_SUBMIT_UBWC5_WRITE) != 0u);
     CHECK(outSurfs.wait_count == A830_SLOT_MAX_WAIT_SURFS);
     CHECK(outSurfs.write_count == A830_SLOT_MAX_WRITE_SURFS);
     for (uint32_t i = 0u; i < A830_SLOT_MAX_WAIT_SURFS; ++i)  CHECK(outSurfs.wait_sids[i]  == 501u + i);
@@ -1222,52 +1224,72 @@ static void test_format_table_and_backing_planner() {
     CHECK((astc8x6.caps & A830_FMT_CAP_COMPRESSED) != 0u);
 
     // 2. Model B full-system transparent UBWC 5.0:
-    //    Any kernel-qualified IOSurface (A830_SURFACE_CAP_UBWC5 from MiniIOSurface::ubwc5Eligible)
-    //    with framebufferOnly=1 promotes to UBWC 5.0 regardless of process role; unqualified
-    //    (e.g. wrapped/child) IOSurfaces stay Linear.
+    //    Any kernel-qualified IOSurface (A830_MOD_CAP_UBWC5) with framebufferOnly=1 starts LINEAR
+    //    when kernel is LINEAR and marks `ubwcEligible=true` (zero-copy UBWC5 on full Clear);
+    //    unqualified IOSurfaces stay non-eligible LINEAR.
     {
         A830TexturePlanInput in{};
         in.mtlFormat = 80u; in.width = 1206u; in.height = 2622u;
         in.usage = kMtlUsageShaderRead | kMtlUsageRenderTarget;
         in.framebufferOnly = true;
         in.hasIOSurface = true; in.surfaceBytesPerRow = 4864u;
-        in.deviceUbwc5ScanoutCapable = true;
-        in.kernelLayoutModifier = A830_SURFACE_LAYOUT_LINEAR | A830_SURFACE_CAP_UBWC5;
+        in.deviceUbwc5Capable = true;
+        in.kernelLayoutModifier = A830_MOD_LINEAR | A830_MOD_CAP_UBWC5;
         in.kernelSurfaceUbwc5Capable = true;
         const auto rQualified = a830PlanTextureBacking(in);
-        CHECK(rQualified.layout == A830PlannedLayout::Ubwc5 &&
-              rQualified.wantBindKernelUbwc5 && !rQualified.adoptKernelUbwc5);
+        CHECK(rQualified.tileMode == A830_TILE_LINEAR && !rQualified.ubwc &&
+              rQualified.ubwcEligible && !rQualified.requireLinearImport);
 
-        in.kernelLayoutModifier = A830_SURFACE_LAYOUT_LINEAR;
+        in.kernelLayoutModifier = A830_MOD_LINEAR;
         in.kernelSurfaceUbwc5Capable = false;
         const auto rUnqualified = a830PlanTextureBacking(in);
-        CHECK(rUnqualified.layout == A830PlannedLayout::Linear &&
-              !rUnqualified.wantBindKernelUbwc5 && !rUnqualified.adoptKernelUbwc5);
+        CHECK(rUnqualified.tileMode == A830_TILE_LINEAR && !rUnqualified.ubwc &&
+              !rUnqualified.ubwcEligible && !rUnqualified.requireLinearImport);
     }
 
-    // 3. CARenderServerSnapshot IOSurface (fbOnly=0, 1206x2622) -> Linear (never corrupts CPU/SpringBoard reader!)
+    // 3. CARenderServerSnapshot IOSurface (fbOnly=0, 1206x2622) -> Linear, not ubwcEligible
     {
         A830TexturePlanInput in{};
         in.mtlFormat = 80u; in.width = 1206u; in.height = 2622u;
         in.usage = kMtlUsageShaderRead | kMtlUsageRenderTarget;
         in.framebufferOnly = false;
         in.hasIOSurface = true; in.surfaceBytesPerRow = 4864u;
-        in.deviceUbwc5ScanoutCapable = true;
+        in.deviceUbwc5Capable = true;
         const auto r = a830PlanTextureBacking(in);
-        CHECK(r.layout == A830PlannedLayout::Linear && !r.wantBindKernelUbwc5 && !r.adoptKernelUbwc5);
+        CHECK(r.tileMode == A830_TILE_LINEAR && !r.ubwc && !r.ubwcEligible);
     }
 
-    // 4. Cross-process consumer importing kernel-authoritative UBWC5 IOSurface (with CAP bit set!) -> adoptKernelUbwc5!
+    // 4. Cross-process consumer importing kernel-authoritative UBWC5 IOSurface -> adopts UBWC5!
+    //    Whereas usage==0 (Unknown), ShaderWrite, or sub-dim view MUST request REQUIRE_LINEAR!
     {
         A830TexturePlanInput in{};
         in.mtlFormat = 80u; in.width = 1206u; in.height = 2622u;
         in.usage = kMtlUsageShaderRead;
         in.framebufferOnly = false;
         in.hasIOSurface = true; in.surfaceBytesPerRow = 4864u;
-        in.kernelLayoutModifier = A830_SURFACE_LAYOUT_UBWC5 | A830_SURFACE_CAP_UBWC5;
-        in.deviceUbwc5ScanoutCapable = true;
+        in.kernelLayoutModifier = A830_MOD_UBWC5 | A830_MOD_CAP_UBWC5;
+        in.deviceUbwc5Capable = true;
         const auto r = a830PlanTextureBacking(in);
-        CHECK(r.layout == A830PlannedLayout::Ubwc5 && r.adoptKernelUbwc5 && !r.wantBindKernelUbwc5);
+        CHECK(r.tileMode == A830_TILE_6_3 && r.ubwc && !r.requireLinearImport);
+
+        // usage == 0 (MTLTextureUsageUnknown) MUST require kernel linear decompression!
+        A830TexturePlanInput unk = in;
+        unk.usage = 0u;
+        const auto rUnk = a830PlanTextureBacking(unk);
+        CHECK(rUnk.tileMode == A830_TILE_LINEAR && !rUnk.ubwc && rUnk.requireLinearImport);
+
+        // ShaderWrite MUST require kernel linear decompression!
+        A830TexturePlanInput sw = in;
+        sw.usage = kMtlUsageShaderRead | kMtlUsageShaderWrite;
+        const auto rSw = a830PlanTextureBacking(sw);
+        CHECK(rSw.tileMode == A830_TILE_LINEAR && !rSw.ubwc && rSw.requireLinearImport);
+
+        // Sub-dimension IOSurface view (480x512 of physical 1206x2622) MUST require linear!
+        A830TexturePlanInput sub = in;
+        sub.physWidth = 1206u; sub.physHeight = 2622u;
+        sub.width = 480u; sub.height = 512u;
+        const auto rSub = a830PlanTextureBacking(sub);
+        CHECK(rSub.tileMode == A830_TILE_LINEAR && !rSub.ubwc && rSub.requireLinearImport);
     }
 
     // 5. Landscape rotated IOSurface (Genshin 2622x1206 rot=3) -> GpuRotate adapter
@@ -1306,21 +1328,25 @@ static void test_format_table_and_backing_planner() {
         CHECK(r.adapter == A830PlannedAdapter::CpuRgb2p && r.effectiveNmFormat == NM_FMT_RGBA16_UNORM && r.reqRowAlign == 128u);
     }
 
-    // 8. Private RT -> Ubwc5, Private MSAA RT -> Tiled63, Private D32S8 -> Linear, Memoryless -> Memoryless
+    // 8. Private RT -> TILE6_3+UBWC, Private MSAA RT -> TILE6_3, Private D32S8 -> LINEAR, Memoryless -> memoryless
     {
         A830TexturePlanInput in{};
         in.mtlFormat = 115u; in.width = 256u; in.height = 256u;
         in.storageMode = kMtlStorageModePrivate; in.usage = kMtlUsageRenderTarget;
-        CHECK(a830PlanTextureBacking(in).layout == A830PlannedLayout::Ubwc5);
+        const auto rUbwc = a830PlanTextureBacking(in);
+        CHECK(rUbwc.tileMode == A830_TILE_6_3 && rUbwc.ubwc && !rUbwc.memoryless);
 
         in.textureType = kMtlTexType2DMultisample; in.sampleCount = 4u;
-        CHECK(a830PlanTextureBacking(in).layout == A830PlannedLayout::Tiled63);
+        const auto rTiled = a830PlanTextureBacking(in);
+        CHECK(rTiled.tileMode == A830_TILE_6_3 && !rTiled.ubwc && !rTiled.memoryless);
 
         in.textureType = kMtlTexType2D; in.sampleCount = 1u; in.mtlFormat = 260u;
-        CHECK(a830PlanTextureBacking(in).layout == A830PlannedLayout::Linear);
+        const auto rLin = a830PlanTextureBacking(in);
+        CHECK(rLin.tileMode == A830_TILE_LINEAR && !rLin.ubwc && !rLin.memoryless);
 
         in.storageMode = kMtlStorageModeMemoryless;
-        CHECK(a830PlanTextureBacking(in).layout == A830PlannedLayout::Memoryless);
+        const auto rMem = a830PlanTextureBacking(in);
+        CHECK(rMem.memoryless && rMem.tileMode == A830_TILE_LINEAR && !rMem.ubwc);
     }
 
     // 9. Biplanar YCbCr IOSurface -> GPU compute YCbCr-to-RGB pipeline planner & ITU color matrices
@@ -1810,6 +1836,272 @@ static void test_p1_p2_sysmem_wfi_ubwc_b2t_and_lrz_state_machine() {
     std::printf("  [PASS] test_p1_p2_sysmem_wfi_ubwc_b2t_and_lrz_state_machine (SYSMEM WFI + UBWC5 b2t row-sync + LRZ DIR/EQUAL)\n");
 }
 
+static void test_ubwc5_single_source_per_sid_mask_and_gmem_edge_resolve() {
+    // 1. Single-source UBWC5 layout header parity across C11 core, C++17 kernel pm4_a830.hpp,
+    //    and userspace nm_a830_compute_ubwc4_layout (descriptors_a830.cpp).
+    struct DimCase { uint32_t w; uint32_t h; };
+    const DimCase dims[] = {
+        { 64u, 64u }, { 100u, 77u }, { 130u, 70u }, { 390u, 844u },
+        { 1152u, 2512u }, { 1156u, 2510u }, { 1206u, 2622u },
+        { 1920u, 1080u }, { 4096u, 4096u },
+    };
+    struct FmtCase { uint32_t cpp; bool hasKernelEnum; a830::pm4::Ubwc5Format kfmt; uint32_t nmfmt; };
+    const FmtCase fmts[] = {
+        { 4u,  true,  a830::pm4::Ubwc5Format::Bgra8Unorm,  NM_FMT_BGRA8_UNORM },
+        { 4u,  true,  a830::pm4::Ubwc5Format::Rgba10A2,    NM_FMT_RGB10A2_UNORM },
+        { 8u,  true,  a830::pm4::Ubwc5Format::Rgba16Float, NM_FMT_RGBA16_FLOAT },
+        { 16u, false, a830::pm4::Ubwc5Format::Bgra8Unorm,  NM_FMT_RGBA32_FLOAT },
+    };
+    for (const auto &d : dims) {
+        for (const auto &f : fmts) {
+            a830_surface_layout core{};
+            CHECK(a830_compute_ubwc5_layout(d.w, d.h, f.cpp, &core));
+            CHECK(core.valid && core.tile_mode == A830_TILE_6_3 && core.ubwc);
+            if (f.hasKernelEnum) {
+                const auto klay = a830::pm4::computeA830Ubwc5Layout(d.w, d.h, f.kfmt);
+                CHECK(klay.valid && klay.tile_mode == A830_TILE_6_3 && klay.ubwc);
+                CHECK(klay.ubwc_offset     == core.ubwc_offset);
+                CHECK(klay.ubwc_pitch      == core.ubwc_pitch);
+                CHECK(klay.ubwc_layer_size == core.ubwc_layer_size);
+                CHECK(klay.pixel_offset    == core.pixel_offset);
+                CHECK(klay.pitch           == core.pitch);
+                CHECK(klay.layer_size      == core.layer_size);
+                CHECK(klay.total_size      == core.total_size);
+            }
+            NmA830Ubwc4Layout nmlay{};
+            CHECK(nm_a830_compute_ubwc4_layout(d.w, d.h, f.nmfmt, 1u, 1u, 1u, &nmlay) == NM_EMIT_OK);
+
+            CHECK(nmlay.flag_pitch           == core.ubwc_pitch);
+            CHECK(nmlay.flag_layer_size      == core.ubwc_layer_size);
+            CHECK(nmlay.pixel_offset         == core.pixel_offset);
+            CHECK(nmlay.pixel_pitch          == core.pitch);
+            CHECK(nmlay.pixel_height_aligned == core.height_aligned);
+            CHECK(nmlay.pixel_layer_size     == core.layer_size);
+            CHECK(nmlay.total_bo_bytes       == core.total_size);
+        }
+    }
+    a830_surface_layout bad{};
+    CHECK(!a830_compute_ubwc5_layout(0u, 64u, 4u, &bad) && !bad.valid);
+    CHECK(!a830_compute_ubwc5_layout(64u, 0u, 4u, &bad) && !bad.valid);
+    CHECK(!a830_compute_ubwc5_layout(16385u, 64u, 4u, &bad) && !bad.valid);
+    CHECK(!a830_compute_ubwc5_layout(64u, 64u, 2u, &bad) && !bad.valid);
+    CHECK(!a830_compute_ubwc5_layout(64u, 64u, 12u, &bad) && !bad.valid);
+
+    // 2. Per-surface UBWC5/LINEAR layout masks round-trip through A830SubmitRing without clobbering
+    {
+        std::vector<uint8_t> ringBuf(sizeof(A830SubmitRing), 0u);
+        auto *ring = reinterpret_cast<A830SubmitRing *>(ringBuf.data());
+        a830_ring_init(ring);
+
+        A830SubmitSlot inSlot{};
+        inSlot.ib1_iova          = 0x20000000ULL;
+        inSlot.ib1_dwords        = 32u;
+        inSlot.flags             = A830_SUBMIT_NOTIFY_IRQ;
+        inSlot.fence_seq         = 77ULL;
+        inSlot.target_surface_id = 31ULL;
+
+        A830SlotSurfaces inSurfs{};
+        inSurfs.write_count       = 3u;
+        inSurfs.write_sids[0]     = 31u; // UBWC5
+        inSurfs.write_sids[1]     = 32u; // LINEAR
+        inSurfs.write_sids[2]     = 35u; // UBWC5
+        inSurfs.write_ubwc5_mask  = (1u << 0u) | (1u << 2u);
+        inSurfs.write_linear_mask = (1u << 1u);
+        inSurfs.wait_count        = 1u;
+        inSurfs.wait_sids[0]      = 19u;
+
+        CHECK(a830_ring_push_ex(ring, &inSlot, &inSurfs));
+        A830SubmitSlot outSlot{};
+        A830SlotSurfaces outSurfs{};
+        CHECK(a830_ring_pop_ex(ring, &outSlot, &outSurfs));
+        CHECK(outSurfs.write_count == 3u);
+        CHECK(outSurfs.write_sids[0] == 31u && outSurfs.write_sids[1] == 32u && outSurfs.write_sids[2] == 35u);
+        CHECK(outSurfs.write_ubwc5_mask == ((1u << 0u) | (1u << 2u)));
+        CHECK(outSurfs.write_linear_mask == (1u << 1u));
+        CHECK(outSurfs.wait_count == 1u && outSurfs.wait_sids[0] == 19u);
+    }
+
+    // 3. Unaligned-edge UBWC5 GMEM STORE (130x70 & 1156x2510) + MSAA 4x->1x UBWC5 resolve
+    //    must use pure 16x4-aligned RB_RESOLVE (0 CP_BLIT), never mixing RB_RESOLVE + A2D CP_BLIT.
+    //    Meanwhile, unaligned LINEAR GMEM fallback via emit_gmem_store_cp_blit_a830 must emit
+    //    CCU_CLEAN_COLOR + CCU_INVALIDATE_COLOR + WFI.
+    auto runGmemCase = [&](uint32_t w, uint32_t h, bool ubwc, bool msaaResolve) {
+        NmA830Ubwc4Layout uLay{};
+        if (ubwc) {
+            CHECK(nm_a830_compute_ubwc4_layout(w, h, NM_FMT_BGRA8_UNORM, 1u, 1u, 1u, &uLay) == NM_EMIT_OK);
+        }
+        const uint32_t linPitch = ((w * 4u) + 63u) & ~63u;
+        auto pipe = makeDummyPipe();
+        pipe.pl.sample_count = msaaResolve ? 4u : 1u;
+
+        a830::pm4::A830Pm4BatchBuilder b;
+        b.reset(1ULL, 1300ULL, true);
+        NmRenderPassBeginPayload rp{};
+        rp.color_count        = 1u;
+        rp.render_width       = w;
+        rp.render_height      = h;
+        rp.sample_count       = msaaResolve ? 4u : 1u;
+        rp.render_mode        = NM_RENDER_MODE_GMEM;
+        if (msaaResolve) {
+            rp.colors[0].va           = 0ULL; // memoryless MSAA color in GMEM
+            rp.colors[0].size_bytes   = 0ULL;
+            rp.colors[0].width        = w;
+            rp.colors[0].height       = h;
+            rp.colors[0].stride_bytes = linPitch;
+            rp.colors[0].pixel_format = NM_FMT_BGRA8_UNORM;
+            rp.colors[0].layout       = NM_LAYOUT_LINEAR;
+            rp.colors[0].load_action  = NM_LOAD_ACTION_CLEAR;
+            rp.colors[0].store_action = NM_STORE_ACTION_MULTISAMPLE_RESOLVE;
+            rp.colors[0].sample_count = 4u;
+            rp.colors[0].flags        = NM_ATT_FLAG_HAS_RESOLVE_TARGET | NM_ATT_FLAG_MEMORYLESS;
+            NmRenderPassAttachmentDesc resolveAtt{};
+            resolveAtt.va           = 0x1B0000000ULL;
+            resolveAtt.size_bytes   = ubwc ? uLay.total_bo_bytes : static_cast<uint64_t>(linPitch) * h;
+            resolveAtt.width        = w;
+            resolveAtt.height       = h;
+            resolveAtt.stride_bytes = ubwc ? uLay.pixel_pitch : linPitch;
+            resolveAtt.pixel_format = NM_FMT_BGRA8_UNORM;
+            resolveAtt.layout       = ubwc ? NM_LAYOUT_UBWC_4 : NM_LAYOUT_LINEAR;
+            resolveAtt.sample_count = 1u;
+            b.beginRenderPass(rp, &resolveAtt, 1u);
+        } else {
+            rp.colors[0].va           = 0x1B0000000ULL;
+            rp.colors[0].size_bytes   = ubwc ? uLay.total_bo_bytes : static_cast<uint64_t>(linPitch) * h;
+            rp.colors[0].width        = w;
+            rp.colors[0].height       = h;
+            rp.colors[0].stride_bytes = ubwc ? uLay.pixel_pitch : linPitch;
+            rp.colors[0].pixel_format = NM_FMT_BGRA8_UNORM;
+            rp.colors[0].layout       = ubwc ? NM_LAYOUT_UBWC_4 : NM_LAYOUT_LINEAR;
+            rp.colors[0].load_action  = NM_LOAD_ACTION_CLEAR;
+            rp.colors[0].store_action = NM_STORE_ACTION_STORE;
+            rp.colors[0].sample_count = 1u;
+            b.beginRenderPass(rp);
+        }
+        b.bindRenderPipeline(pipe);
+        b.drawPrimitives(NM_PRIM_TRIANGLE_LIST, 0u, 3u, 1u, 0u);
+        b.drawPrimitives(NM_PRIM_TRIANGLE_LIST, 0u, 3u, 1u, 0u);
+        b.endRenderPass();
+
+        std::vector<uint8_t> bytes;
+        b.build(bytes, false);
+        NmPm4EmitConfig cfg{};
+        cfg.max_dwords_per_ib = 65536u; cfg.max_bo_refs_per_ib = 256u;
+        cfg.max_relocs_per_ib = 256u;   cfg.max_segments = 4u;
+        cfg.chip_id = NM_ADRENO830_CHIP_ID;
+        cfg.flags = NM_PM4_EMIT_FLAG_NO_RELOC_TABLES;
+        NmPm4SegmentedResult res{};
+        CHECK(nm_pm4_a830_emit_batch_inprocess_borrowed(bytes.data(), bytes.size(), 1ULL, &cfg, &res) == NM_EMIT_OK);
+
+        uint32_t cpBlitCnt = 0u, rbResolveStoreCnt = 0u;
+        uint32_t ccuCleanColorAfterBlit = 0u, ccuInvColorAfterBlit = 0u;
+        uint32_t i = 0u;
+        while (i < res.word_count) {
+            const uint32_t hdr = res.words[i];
+            const uint32_t type = hdr >> 28u;
+            if (type == 4u) {
+                const uint32_t cnt = hdr & 0x7Fu;
+                const uint32_t reg = (hdr >> 8u) & 0x3FFFFu;
+                for (uint32_t k = 0u; k < cnt && (i + 1u + k) < res.word_count; ++k) {
+                    if (reg + k == NMV2_REG_A6XX_RB_RESOLVE_SYSTEM_BUFFER_INFO) {
+                        rbResolveStoreCnt++;
+                    }
+                }
+                i += 1u + cnt;
+            } else if (type == 7u) {
+                const uint32_t cnt = hdr & 0x3FFFu;
+                const uint32_t op  = (hdr >> 16u) & 0x7Fu;
+                if (op == NMV2_CP_BLIT) cpBlitCnt++;
+                if (op == NMV2_CP_EVENT_WRITE7 && cnt >= 1u && cpBlitCnt > 0u) {
+                    const uint32_t ev = res.words[i + 1u] & 0xFFu;
+                    if (ev == NMV2_EV_CCU_CLEAN_COLOR)      ccuCleanColorAfterBlit++;
+                    if (ev == NMV2_EV_CCU_INVALIDATE_COLOR) ccuInvColorAfterBlit++;
+                }
+                i += 1u + cnt;
+            } else {
+                ++i;
+            }
+        }
+        nm_pm4_a830_release_borrowed();
+
+        if (ubwc) {
+            CHECK(cpBlitCnt == 0u);
+            CHECK(rbResolveStoreCnt >= 1u);
+        } else {
+            CHECK(cpBlitCnt >= 1u);
+            CHECK(ccuCleanColorAfterBlit >= 1u);
+            CHECK(ccuInvColorAfterBlit >= 1u);
+        }
+    };
+
+    runGmemCase(130u, 70u, true, false);
+    runGmemCase(1156u, 2510u, true, false);
+    runGmemCase(130u, 70u, true, true);
+    runGmemCase(130u, 70u, false, false);
+
+    std::printf("  [PASS] test_ubwc5_single_source_per_sid_mask_and_gmem_edge_resolve (single-source layout parity, per-SID mask ring, unaligned UBWC5 pure RB_RESOLVE, linear CP_BLIT CCU inv)\n");
+}
+
+static void test_p1_shared_event_gpu_wait_reg_mem_and_mem_write() {
+    a830::pm4::A830Pm4BatchBuilder b;
+    b.reset(1ULL, 1400ULL, false);
+    const uint64_t kEvIova = 0x1C0001040ULL;
+    b.waitFence(kEvIova, 7ULL);
+    b.signalFence(kEvIova, 8ULL);
+
+    std::vector<uint8_t> bytes;
+    b.build(bytes, false);
+    NmPm4EmitConfig cfg{};
+    cfg.max_dwords_per_ib = 65536u; cfg.max_bo_refs_per_ib = 256u;
+    cfg.max_relocs_per_ib = 256u;   cfg.max_segments = 4u;
+    cfg.chip_id = NM_ADRENO830_CHIP_ID;
+    cfg.flags = NM_PM4_EMIT_FLAG_NO_RELOC_TABLES;
+    NmPm4SegmentedResult res{};
+    CHECK(nm_pm4_a830_emit_batch_inprocess_borrowed(bytes.data(), bytes.size(), 1ULL, &cfg, &res) == NM_EMIT_OK);
+
+    bool sawWait = false, sawSig = false, sawWmwAfterSig = false;
+    uint32_t waitPos = 0u, sigPos = 0u;
+    uint32_t i = 0u;
+    while (i < res.word_count) {
+        const uint32_t hdr = res.words[i];
+        const uint32_t type = hdr >> 28u;
+        if (type == 4u) {
+            i += 1u + (hdr & 0x7Fu);
+        } else if (type == 7u) {
+            const uint32_t cnt = hdr & 0x3FFFu;
+            const uint32_t op  = (hdr >> 16u) & 0x7Fu;
+            if (op == NMV2_CP_WAIT_REG_MEM && cnt == 6u) {
+                CHECK(res.words[i + 1u] == (5u | (1u << 4u))); // WRITE_GE | POLL_MEMORY
+                const uint64_t addr = static_cast<uint64_t>(res.words[i + 2u]) |
+                                      (static_cast<uint64_t>(res.words[i + 3u]) << 32u);
+                CHECK(addr == kEvIova);
+                CHECK(res.words[i + 4u] == 7u);
+                CHECK(res.words[i + 5u] == 0xFFFFFFFFu);
+                CHECK(res.words[i + 6u] == 20u);
+                sawWait = true;
+                waitPos = i;
+            } else if (op == NMV2_CP_MEM_WRITE && cnt == 4u) {
+                const uint64_t addr = static_cast<uint64_t>(res.words[i + 1u]) |
+                                      (static_cast<uint64_t>(res.words[i + 2u]) << 32u);
+                const uint64_t val  = static_cast<uint64_t>(res.words[i + 3u]) |
+                                      (static_cast<uint64_t>(res.words[i + 4u]) << 32u);
+                CHECK(addr == kEvIova);
+                CHECK(val == 8ULL);
+                sawSig = true;
+                sigPos = i;
+            } else if (op == NMV2_CP_WAIT_MEM_WRITES && sawSig) {
+                sawWmwAfterSig = true;
+            }
+            i += 1u + cnt;
+        } else {
+            ++i;
+        }
+    }
+    nm_pm4_a830_release_borrowed();
+    CHECK(sawWait && sawSig && sawWmwAfterSig);
+    CHECK(waitPos < sigPos);
+    std::printf("  [PASS] test_p1_shared_event_gpu_wait_reg_mem_and_mem_write (CP_WAIT_REG_MEM WRITE_GE|POLL_MEMORY + CP_MEM_WRITE + WMW)\n");
+}
+
 } // namespace
 
 int main() {
@@ -1824,6 +2116,8 @@ int main() {
     test_a2d_hardware_rotation_transposed();
     test_format_table_and_backing_planner();
     test_p1_p2_sysmem_wfi_ubwc_b2t_and_lrz_state_machine();
+    test_ubwc5_single_source_per_sid_mask_and_gmem_edge_resolve();
+    test_p1_shared_event_gpu_wait_reg_mem_and_mem_write();
     std::printf("ALL PHASE 7/8/9/11 HOST GATES PASSED!\n");
     return 0;
 }

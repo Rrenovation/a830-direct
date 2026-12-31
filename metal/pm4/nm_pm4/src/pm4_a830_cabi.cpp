@@ -5464,12 +5464,29 @@ static NmEmitStatus emit_records_core(const NmCommandBatchHeader &hdr,
             case NM_CMD_SIGNAL_FENCE:
             case NM_CMD_WAIT_FENCE:
             case NM_CMD_PRESENT_SCANOUT: {
-                if (ensure_room_or_split(ctx, 32u, 1u) != NM_EMIT_OK) {
+                if (ensure_room_or_split(ctx, 40u, 1u) != NM_EMIT_OK) {
                     return fail_at(NM_EMIT_ERR_OUT_OF_CAPACITY, __FILE__, __LINE__, ci, cmd.opcode, "fence/present budget");
                 }
                 ctx.cur_seg_flags |= NM_IB_SEG_HAS_POST_BARRIER;
                 ctx.in_compute_mode = false;
                 ctx.a2d_uche_sync_needed = false;
+                if (cmd.opcode == NM_CMD_WAIT_FENCE && cmd.inline_args[0] != 0ULL) {
+                    /* Gen8 A830v2 / Mesa 26.3.3 tu_event.cc parity:
+                     * GPU CP hardware-gates on coherent 64-bit event counter via
+                     * CP_WAIT_REG_MEM (0x3C): FUNCTION=WRITE_GE(5) | POLL=POLL_MEMORY(1<<4). */
+                    const uint64_t ev_va  = cmd.inline_args[0];
+                    const uint64_t ev_val = cmd.inline_args[1];
+                    const uint32_t wrm[6] = {
+                        5u | (1u << 4u), /* WRITE_GE (unsigned >=) | POLL_MEMORY */
+                        static_cast<uint32_t>(ev_va & 0xFFFFFFFFULL),
+                        static_cast<uint32_t>(ev_va >> 32u),
+                        static_cast<uint32_t>(ev_val & 0xFFFFFFFFULL),
+                        0xFFFFFFFFu,     /* MASK */
+                        20u,             /* DELAY_LOOP_CYCLES (tu_event.cc:175) */
+                    };
+                    const nmv2_status_t wst = nmv2_pm4_emit_pkt7(&ctx.stream, NMV2_CP_WAIT_REG_MEM, wrm, 6u);
+                    if (wst != NMV2_OK) return fail_at(map_nmv2_status(wst), __FILE__, __LINE__, ci, cmd.opcode, "wait_reg_mem");
+                }
                 const nmv2_status_t st = nmv2_pm4_emit_gmem_sysmem_barrier(
                     &ctx.stream, false, true, true, true);
                 if (st != NMV2_OK) return fail_at(map_nmv2_status(st), __FILE__, __LINE__, ci, cmd.opcode, "fence/present");

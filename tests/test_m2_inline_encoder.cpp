@@ -208,7 +208,7 @@ static void test_inline_compute_and_full_roundtrip() {
 
     // 2. Commit while KMD is POLLING -> ZERO syscalls!
     CommitResult c1 = queue.commit(cpass.ib1Iova, cpass.ib1Dwords, 0ULL, 0u,
-                                   A830_SUBMIT_UBWC5_SCANOUT, 0u, 0ULL, 99ULL, 1000ULL);
+                                   A830_SUBMIT_UBWC5_WRITE, 0u, 0ULL, 99ULL, 1000ULL);
     CHECK(c1.ok && !c1.rangDoorbell && c1.fenceSeq == 1ULL);
     CHECK(doorbellCalls == 0u);
     CHECK(queue.deferRelease(c1.fenceSeq, 0xCAFE0001ULL));

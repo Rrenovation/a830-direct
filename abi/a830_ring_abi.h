@@ -17,6 +17,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <stdbool.h>
+#include "a830_surface_layout.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -50,7 +51,7 @@ enum A830ControlMethod {
     A830_METHOD_BO_ALLOC            = 4,
     A830_METHOD_BO_FREE             = 5,
     A830_METHOD_IMPORT_IOSURFACE    = 6,
-    A830_METHOD_BIND_SCANOUT_UBWC5  = 7,
+    A830_METHOD_BIND_UBWC5          = 7,
     A830_METHOD_RING_DOORBELL       = 8, /* Only called if stat->kmd_state == SLEEPING */
     A830_METHOD_IMPORT_USERPTR      = 9, /* Zero-copy caller page pin (requires gpu_coherent=1) */
 };
@@ -60,7 +61,7 @@ enum A830CapFlags {
     A830_CAP_SPLIT_TTBR1            = (1u << 0), /* Global FW/TS in TTBR1, per-process TTBR0 */
     A830_CAP_HUGE_2M_PAGES          = (1u << 1), /* 2 MiB L2 block page promotion */
     A830_CAP_LLCC_OUTER_WB          = (1u << 2), /* MAIR idx3 0xF4 (SCID 9) active */
-    A830_CAP_UBWC5_SCANOUT          = (1u << 3), /* DPU UBWC 5.0 zero-copy scanout */
+    A830_CAP_UBWC5                  = (1u << 3), /* SM8750 UBWC 5.0 GPU + DPU zero-copy scanout */
     A830_CAP_HWSCHED_PREEMPT        = (1u << 4), /* RB0 (compositor) preempts RB1 (apps) */
     A830_CAP_HW_TIMESTAMPS_MAP      = (1u << 5), /* Direct RO map of HWSCHED s->timestamps */
     A830_CAP_GPU_COHERENT           = (1u << 6), /* SMMU I/O coherency (gpu_coherent=1): 0-copy userptr + 0 cache flush */
@@ -81,18 +82,17 @@ enum A830BoFlags {
     A830_BO_UBWC5                   = (1u << 3), /* UBWC 5.0 compressed image buffer */
     A830_BO_CPU_MAP                 = (1u << 4), /* Return cpu_map_token for immediate mapping */
     A830_BO_ALLOW_2M                = (1u << 5), /* Request 2 MiB VA/PA alignment when >= 2 MiB */
+    A830_IMPORT_REQUIRE_LINEAR      = (1u << 6), /* IMPORT_IOSURFACE: decompress active UBWC5 -> LINEAR in kernel */
 };
 
 /* Submit slot flags */
 enum A830SubmitFlags {
     A830_SUBMIT_NONE                = 0u,
     A830_SUBMIT_NOTIFY_IRQ          = (1u << 0), /* Request GMU completion interrupt */
-    A830_SUBMIT_UBWC5_SCANOUT       = (1u << 1), /* Targets a UBWC 5.0 compressed IOSurface (scanout or app) */
-    A830_SUBMIT_UBWC5_WRITE         = (1u << 1), /* Unified alias: GPU wrote UBWC 5.0 layout to target IOSurface */
+    A830_SUBMIT_UBWC5_WRITE         = (1u << 1), /* GPU wrote UBWC 5.0 layout to target IOSurface */
     A830_SUBMIT_HAS_WAIT_SURFACE    = (1u << 2), /* Respect wait_surface_id / slot_surfs wait_sids[] */
     A830_SUBMIT_WAIT_ALL_READS      = (1u << 3), /* >8 read IOSurfaces: wait for any other slot's pending surface write */
-    A830_SUBMIT_LINEAR_SCANOUT      = (1u << 4), /* Explicitly marks target IOSurface as LINEAR on this submit */
-    A830_SUBMIT_LINEAR_WRITE        = (1u << 4), /* Unified alias: GPU wrote LINEAR layout to target IOSurface */
+    A830_SUBMIT_LINEAR_WRITE        = (1u << 4), /* GPU wrote LINEAR layout to target IOSurface */
 };
 
 /* KMD active/sleep state exposed in RO A830StatPage */
@@ -102,30 +102,6 @@ enum A830KmdState {
     A830_KMD_RECOVERING             = 2u, /* GX/GMU reset in progress */
     A830_KMD_FAULTED                = 3u, /* Context isolated or GPU dead */
 };
-
-/* Dynamic display/scanout status bits exposed in RO A830StatPage::scanout_flags */
-enum A830StatScanoutFlags {
-    A830_STAT_SCANOUT_NONE          = 0u,
-    A830_STAT_UBWC5_FORCE_LINEAR    = (1u << 0), /* DPU CPU fallback active: render swapchain linearly */
-};
-
-/* Authoritative kernel IOSurface memory layout modifier returned by A830_METHOD_IMPORT_IOSURFACE.
- * Low 16 bits encode the active layout; high bits carry kernel-issued surface capability flags. */
-enum A830SurfaceLayoutModifier {
-    A830_SURFACE_LAYOUT_LINEAR      = 0u,          /* Standard linear pixel layout */
-    A830_SURFACE_LAYOUT_UBWC5       = 1u,          /* SM8750 UBWC 5.0 compressed (active GPU/DPU layout) */
-    A830_SURFACE_LAYOUT_UBWC5_DEFER = 2u,          /* UBWC 5.0 geometry bound, currently linear until GPU UBWC5 write */
-    A830_SURFACE_LAYOUT_MASK        = 0xFFFFu,     /* Mask for active layout kind */
-    A830_SURFACE_CAP_UBWC5          = (1u << 16),  /* Kernel MiniIOSurface objectively eligible for UBWC 5.0 */
-};
-
-static inline uint32_t a830_surface_layout_kind(uint32_t modifier) {
-    return modifier & A830_SURFACE_LAYOUT_MASK;
-}
-
-static inline bool a830_surface_cap_ubwc5(uint32_t modifier) {
-    return (modifier & A830_SURFACE_CAP_UBWC5) != 0u;
-}
 
 /* =========================================================================
  * 2. Fixed-Size Control Plane Wire Records (Little-Endian ARM64)
@@ -194,7 +170,7 @@ struct A830BoFreeReq {
 struct A830ImportIOSurfaceReq {
     uint32_t ctx_handle;
     uint32_t iosurface_id;
-    uint32_t flags;             /* A830_BO_READ_ONLY | A830_BO_UBWC5 */
+    uint32_t flags;             /* A830_BO_READ_ONLY | A830_IMPORT_REQUIRE_LINEAR */
     uint32_t reserved;
 };
 
@@ -206,16 +182,14 @@ struct A830ImportIOSurfaceReply {
     uint32_t height;
     uint32_t row_bytes;
     uint32_t pixel_format;
-    uint32_t layout_modifier;   /* enum A830SurfaceLayoutModifier (authoritative kernel layout) */
+    uint32_t layout_modifier;   /* enum a830_format_modifier (authoritative kernel layout + caps) */
     uint32_t ubwc_pixel_offset; /* UBWC 5.0 pixel plane offset (0 if LINEAR) */
     uint32_t ubwc_pixel_stride; /* UBWC 5.0 pixel plane stride (0 if LINEAR) */
     uint32_t ubwc_meta_stride;  /* UBWC 5.0 metadata plane stride (0 if LINEAR) */
 };
 A830_STATIC_ASSERT(sizeof(struct A830ImportIOSurfaceReply) == 56, "A830ImportIOSurfaceReply wire size");
 
-#define A830_BIND_UBWC5_DEFER_ACTIVE (1u << 16) /* Bind geometry with activeUbwc5=false until UBWC5 submit */
-
-struct A830BindScanoutUbwc5Req {
+struct A830BindUbwc5Req {
     uint32_t ctx_handle;
     uint32_t iosurface_id;
     uint64_t bo_handle;
@@ -224,7 +198,7 @@ struct A830BindScanoutUbwc5Req {
     uint32_t pixel_offset;      /* Offset to UBWC 5.0 pixel plane (4 KiB aligned) */
     uint32_t pixel_stride;      /* Byte stride of pixel plane */
     uint32_t meta_stride;       /* Byte stride of UBWC 5.0 metadata plane */
-    uint32_t format;            /* [15:0]: 0 = BGRA8, 1 = RGBA10A2; bit 16 = A830_BIND_UBWC5_DEFER_ACTIVE */
+    uint32_t format;            /* 0 = BGRA8, 1 = BGR10A2/l10r */
 };
 
 struct A830DoorbellReq {
@@ -310,7 +284,8 @@ struct A830SlotSurfaces {
     uint32_t write_count;
     uint32_t wait_sids[A830_SLOT_MAX_WAIT_SURFS];
     uint32_t write_sids[A830_SLOT_MAX_WRITE_SURFS];
-    uint32_t _pad[2];
+    uint32_t write_ubwc5_mask;  /* bit i: write_sids[i] written as UBWC 5.0 (0 => slot flags) */
+    uint32_t write_linear_mask; /* bit i: write_sids[i] explicitly written as LINEAR */
 };
 A830_STATIC_ASSERT(sizeof(struct A830SlotSurfaces) == 64, "A830SlotSurfaces must be 64 bytes");
 
@@ -358,7 +333,7 @@ struct A830StatPage {
     uint32_t fault_count;       /* Per-context fault counter */
     uint64_t last_sop_sub_us;   /* Latest measured submit->SOP latency in us */
     uint64_t scheduled_fence;   /* Highest 64-bit fence published to HWSCHED + surf->drawn stamped */
-    uint32_t scanout_flags;     /* enum A830StatScanoutFlags (zero-syscall DPU fallback hint) */
+    uint32_t _reserved_flags;   /* Reserved (was scanout_flags; removed with FORCE_LINEAR) */
     uint32_t layout_epoch;      /* Monotonic cross-process IOSurface layout epoch (0-syscall cache coherency) */
 };
 A830_STATIC_ASSERT(sizeof(struct A830StatPage) == 64, "A830StatPage must be 64 bytes");

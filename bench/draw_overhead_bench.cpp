@@ -151,7 +151,7 @@ int main() {
         }
         EncodedRenderPass out = enc.endEncoding();
         CommitResult cr = queue.commit(out.ib1Iova, out.ib1Dwords, out.ib2Iova, out.ib2Dwords,
-                                       A830_SUBMIT_UBWC5_SCANOUT, 0u, 0ULL, 1ULL, 0ULL);
+                                       A830_SUBMIT_UBWC5_WRITE, 0u, 0ULL, 1ULL, 0ULL);
         if (!cr.ok) {
             fprintf(stderr, "commit failed at pass %u\n", p);
             return 1;

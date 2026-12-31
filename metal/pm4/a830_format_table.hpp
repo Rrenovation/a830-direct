@@ -369,17 +369,10 @@ constexpr void a830ComputeYuvColorMatrix(uint32_t ituMatrixCode,
 }
 
 // =========================================================================
-// 2. Pure Data-Driven Texture Backing & Storage Layout Planner
-//    Replaces scattered if/else layout & format heuristics across texture
-//    creation with one deterministic, host-tested decision function.
+// 2. Pure Data-Driven Texture Backing & Hardware Layout Planner
+//    Outputs directly in Adreno 830's two orthogonal hardware fields
+//    (`tileMode`: A830_TILE_LINEAR / A830_TILE_6_3, `ubwc`: bool).
 // =========================================================================
-enum class A830PlannedLayout : uint8_t {
-    Memoryless = 0u,
-    Linear     = 1u,
-    Tiled63    = 2u,
-    Ubwc5      = 3u,
-};
-
 enum class A830PlannedAdapter : uint8_t {
     None            = 0u,
     CpuLinearStride = 1u, // Generic 1-plane TPL1 64B row/offset alignment adapter
@@ -418,6 +411,8 @@ struct A830TexturePlanInput {
 
     // IOSurface fields (ignored when hasIOSurface == false)
     bool     hasIOSurface              = false;
+    uint32_t physWidth                 = 0u; // Physical IOSurface width (0 => equals width)
+    uint32_t physHeight                = 0u; // Physical IOSurface height (0 => equals height)
     uint32_t plane                     = 0u;
     uint32_t planeCount                = 0u;
     uint32_t fourcc                    = 0u;
@@ -425,29 +420,30 @@ struct A830TexturePlanInput {
     uint32_t plane1BytesPerRow         = 0u;
     uint64_t planeOffset               = 0ULL;
     uint64_t plane1Offset              = 0ULL;
-    uint32_t kernelLayoutModifier      = A830_SURFACE_LAYOUT_LINEAR;
+    uint32_t kernelLayoutModifier      = A830_MOD_LINEAR;
 
     // Hardware/runtime capability gates (NO process names or context-role heuristics!)
-    bool     deviceUbwc5ScanoutCapable = false;
-    bool     kernelSurfaceUbwc5Capable = false; // Issued objectively by MiniIOSurface (A830_SURFACE_CAP_UBWC5)
-    bool     forceLinearScanout        = false;
-    bool     forceScanoutUbwc5Env      = false;
+    bool     deviceUbwc5Capable        = false;
+    bool     kernelSurfaceUbwc5Capable = false; // Issued objectively by MiniIOSurface (A830_MOD_CAP_UBWC5)
+    bool     forceUbwc5Env             = false;
     bool     disableTiled63Env         = false;
     bool     disableUbwc5Env           = false;
-    bool     disableScanoutUbwc5Env    = false;
+    bool     disableIOSurfaceUbwc5Env  = false;
 };
 
 struct A830TexturePlanResult {
     uint16_t           effectiveNmFormat    = NM_FMT_NONE;
-    A830PlannedLayout  layout               = A830PlannedLayout::Linear;
+    uint32_t           tileMode             = A830_TILE_LINEAR; // enum a830_tile_mode
+    bool               ubwc                 = false;
+    bool               memoryless           = false;
     A830PlannedAdapter adapter              = A830PlannedAdapter::None;
     uint32_t           reqRowAlign          = 64u;
     uint32_t           plannedBpr           = 0u;
     uint32_t           plannedPlane1Bpr     = 0u;
     uint64_t           plannedPlane1Offset  = 0ULL;
     uint8_t            outBpp               = 4u;
-    bool               wantBindKernelUbwc5  = false; // Producer registers UBWC5 in kernel
-    bool               adoptKernelUbwc5     = false; // Consumer adopts kernel's active UBWC5
+    bool               requireLinearImport  = false; // Pass A830_IMPORT_REQUIRE_LINEAR to kernel IMPORT_IOSURFACE
+    bool               ubwcEligible         = false; // IOSurface can zero-copy write UBWC5 on full Clear/overwrite
     bool               isCombinedYuv        = false;
 };
 
@@ -466,9 +462,11 @@ constexpr A830TexturePlanResult a830PlanTextureBacking(const A830TexturePlanInpu
     const uint32_t rowBlocks = (in.width + fmt.blockW - 1u) / fmt.blockW;
     const uint32_t defaultPrivateBpr = ((rowBlocks * fmt.bpp) + 255u) & ~255u;
 
-    // 1. Memoryless render target (GMEM-only, zero DRAM backing)
+    // 1. Memoryless render target (GMEM-only, zero DRAM backing -> bo.iova == 0)
     if (!in.hasIOSurface && in.storageMode == kMtlStorageModeMemoryless) {
-        res.layout     = A830PlannedLayout::Memoryless;
+        res.memoryless = true;
+        res.tileMode   = A830_TILE_LINEAR;
+        res.ubwc       = false;
         res.adapter    = A830PlannedAdapter::None;
         res.plannedBpr = defaultPrivateBpr;
         return res;
@@ -478,9 +476,9 @@ constexpr A830TexturePlanResult a830PlanTextureBacking(const A830TexturePlanInpu
     if (in.hasIOSurface) {
         // 2a. Rotated swapchain / IOSurface -> hardware A2D rotated adapter
         if (in.rotation >= 1u && in.rotation <= 3u) {
-            res.layout     = A830PlannedLayout::Linear;
-            res.adapter    = A830PlannedAdapter::GpuRotate;
-            res.plannedBpr = ((in.width * fmt.bpp) + 63u) & ~63u;
+            res.requireLinearImport = true;
+            res.adapter             = A830PlannedAdapter::GpuRotate;
+            res.plannedBpr          = ((in.width * fmt.bpp) + 63u) & ~63u;
             return res;
         }
 
@@ -489,20 +487,16 @@ constexpr A830TexturePlanResult a830PlanTextureBacking(const A830TexturePlanInpu
             (fmt.caps & (A830_FMT_CAP_RGB2P_8 | A830_FMT_CAP_RGB2P_10)) != 0u) {
             const bool is10Bit = (fmt.caps & A830_FMT_CAP_RGB2P_10) != 0u;
             const uint32_t align = is10Bit ? 128u : 64u;
-            res.effectiveNmFormat = is10Bit ? NM_FMT_RGBA16_UNORM : NM_FMT_BGRA8_UNORM;
-            res.outBpp            = is10Bit ? 8u : 4u;
-            res.layout            = A830PlannedLayout::Linear;
-            res.adapter           = A830PlannedAdapter::CpuRgb2p;
-            res.reqRowAlign       = align;
-            res.plannedBpr        = ((in.width * res.outBpp) + align - 1u) & ~(align - 1u);
+            res.effectiveNmFormat   = is10Bit ? NM_FMT_RGBA16_UNORM : NM_FMT_BGRA8_UNORM;
+            res.outBpp              = is10Bit ? 8u : 4u;
+            res.requireLinearImport = true;
+            res.adapter             = A830PlannedAdapter::CpuRgb2p;
+            res.reqRowAlign         = align;
+            res.plannedBpr          = ((in.width * res.outBpp) + align - 1u) & ~(align - 1u);
             return res;
         }
 
         // 2c. Combined biplanar YCbCr (NV12/P010 plane 0 carrying Y+UV).
-        //     Adreno 830 TPL1 FMT6_NV12/P010 does NOT apply a hardware YCbCr->RGB matrix
-        //     (raw Y,Cb,Cr output) and requires 64B plane alignment; route ALL combined
-        //     biplanar YCbCr surfaces through the zero-CPU-copy GPU compute converter
-        //     to 64B/128B-aligned linear BGRA8_UNORM (8-bit) or RGBA16_UNORM (10-bit).
         const A830YuvFourccDesc yuv = a830LookupYuvFourcc(in.fourcc);
         const bool isYuvCandidate =
             (in.planeCount == 2u && in.plane == 0u && yuv.nmFormat != NM_FMT_NONE &&
@@ -513,7 +507,7 @@ constexpr A830TexturePlanResult a830PlanTextureBacking(const A830TexturePlanInpu
             res.effectiveNmFormat   = yuv.is10Bit ? NM_FMT_RGBA16_UNORM : NM_FMT_BGRA8_UNORM;
             res.outBpp              = outBpp;
             res.isCombinedYuv       = true;
-            res.layout              = A830PlannedLayout::Linear;
+            res.requireLinearImport = true;
             res.adapter             = A830PlannedAdapter::GpuYuvToRgb;
             res.reqRowAlign         = align;
             res.plannedBpr          = ((in.width * outBpp) + (align - 1u)) & ~(align - 1u);
@@ -522,31 +516,38 @@ constexpr A830TexturePlanResult a830PlanTextureBacking(const A830TexturePlanInpu
             return res;
         }
 
-        // 2d. Kernel authoritative UBWC 5.0 modifier (cross-process GPU consumer/producer!)
-        //     If the kernel already owns an active UBWC 5.0 layout on this IOSurface and
-        //     the caller is accessing plane 0 without ShaderWrite, adopt it directly
-        //     (regardless of process name!).
+        const bool dimsMatchPhys = (in.physWidth == 0u || in.width == in.physWidth) &&
+                                   (in.physHeight == 0u || in.height == in.physHeight);
         const bool singlePlane2d = (in.plane == 0u && in.planeCount <= 1u &&
                                     in.planeOffset == 0ULL &&
                                     in.textureType == kMtlTexType2D &&
                                     in.sampleCount == 1u &&
                                     in.mipLevels == 1u &&
-                                    in.arrayLength == 1u);
-        const bool ubwc5Enabled = !in.disableScanoutUbwc5Env && !in.disableUbwc5Env &&
-                                  !in.disableTiled63Env && in.deviceUbwc5ScanoutCapable;
-        const bool fmtScanoutUbwc5 = (fmt.caps & A830_FMT_CAP_SCANOUT_UBWC5) != 0u;
-        const bool noShaderWrite = ((in.usage & kMtlUsageShaderWrite) == 0u);
+                                    in.arrayLength == 1u &&
+                                    dimsMatchPhys);
+        const bool ubwc5Enabled  = !in.disableIOSurfaceUbwc5Env && !in.disableUbwc5Env &&
+                                   !in.disableTiled63Env && in.deviceUbwc5Capable;
+        const bool fmtUbwc5      = (fmt.caps & A830_FMT_CAP_SCANOUT_UBWC5) != 0u;
+        // Metal usage==0 (MTLTextureUsageUnknown) permits ShaderWrite/incompatible views later -> LINEAR!
+        const bool allowUbwcUsage = (in.usage != 0u) && ((in.usage & kMtlUsageShaderWrite) == 0u);
+        const bool canUseUbwc5    = singlePlane2d && ubwc5Enabled && fmtUbwc5 && allowUbwcUsage;
 
-        const uint32_t layoutKind = a830_surface_layout_kind(in.kernelLayoutModifier);
+        const bool kernelIsUbwc5  = a830_mod_is_ubwc5(in.kernelLayoutModifier);
         const bool surfaceCapUbwc5 =
-            in.kernelSurfaceUbwc5Capable || a830_surface_cap_ubwc5(in.kernelLayoutModifier);
+            in.kernelSurfaceUbwc5Capable || a830_mod_cap_ubwc5(in.kernelLayoutModifier);
 
-        if (singlePlane2d && ubwc5Enabled && fmtScanoutUbwc5 && noShaderWrite &&
-            layoutKind == A830_SURFACE_LAYOUT_UBWC5 && !in.forceLinearScanout) {
-            res.layout           = A830PlannedLayout::Ubwc5;
-            res.adapter          = A830PlannedAdapter::None;
-            res.adoptKernelUbwc5 = true;
-            res.plannedBpr       = in.surfaceBytesPerRow;
+        if (!canUseUbwc5) {
+            res.requireLinearImport = true;
+        }
+
+        // 2d. Kernel authoritative UBWC 5.0 modifier (cross-process GPU consumer/producer):
+        //     adopt directly when caller usage/geometry is UBWC5-compatible.
+        if (canUseUbwc5 && kernelIsUbwc5) {
+            res.tileMode     = A830_TILE_6_3;
+            res.ubwc         = true;
+            res.ubwcEligible = surfaceCapUbwc5 || in.forceUbwc5Env;
+            res.adapter      = A830PlannedAdapter::None;
+            res.plannedBpr   = in.surfaceBytesPerRow;
             return res;
         }
 
@@ -554,41 +555,36 @@ constexpr A830TexturePlanResult a830PlanTextureBacking(const A830TexturePlanInpu
         const bool misalignedBpr = (in.surfaceBytesPerRow & (res.reqRowAlign - 1u)) != 0u;
         const bool misalignedOff = (in.planeOffset & 63ULL) != 0ULL;
         if (in.plane1Offset == 0ULL && (misalignedBpr || misalignedOff)) {
-            res.layout     = A830PlannedLayout::Linear;
-            res.adapter    = A830PlannedAdapter::CpuLinearStride;
-            res.plannedBpr = (in.surfaceBytesPerRow + res.reqRowAlign - 1u) & ~(res.reqRowAlign - 1u);
+            res.requireLinearImport = true;
+            res.adapter             = A830PlannedAdapter::CpuLinearStride;
+            res.plannedBpr          = (in.surfaceBytesPerRow + res.reqRowAlign - 1u) & ~(res.reqRowAlign - 1u);
             return res;
         }
 
-        // 2f. Model B full-system transparent UBWC 5.0 promotion:
-        //     Any kernel-qualified IOSurface (MiniIOSurface::ubwc5Eligible -> A830_SURFACE_CAP_UBWC5)
-        //     rendered as an opaque framebufferOnly render target promotes to UBWC 5.0 so GPU->GPU
-        //     compositing hits SM8750's 5.5 MiB LLCC (SCID 9). CPU IOSurfaceLock transparently
-        //     triggers hardware A2D UBWC5->Linear decompression and bumps A830StatPage::layout_epoch.
+        // 2f. Model B transparent UBWC 5.0 eligibility:
+        //     Currently LINEAR in kernel; eligible opaque render targets promote zero-copy
+        //     to UBWC 5.0 on full-surface Clear/overwrite without any double-copy repack.
         const bool isRt = ((in.usage & kMtlUsageRenderTarget) != 0u);
-        if (singlePlane2d && ubwc5Enabled && fmtScanoutUbwc5 && isRt && noShaderWrite &&
-            (surfaceCapUbwc5 || in.forceScanoutUbwc5Env) &&
-            (in.framebufferOnly || in.forceScanoutUbwc5Env)) {
-            res.layout              = in.forceLinearScanout ? A830PlannedLayout::Linear
-                                                            : A830PlannedLayout::Ubwc5;
-            res.adapter             = A830PlannedAdapter::None;
-            res.wantBindKernelUbwc5 = true;
-            res.plannedBpr          = in.surfaceBytesPerRow;
-            return res;
+        if (canUseUbwc5 && isRt &&
+            (surfaceCapUbwc5 || in.forceUbwc5Env) &&
+            (in.framebufferOnly || in.forceUbwc5Env)) {
+            res.ubwcEligible = true;
         }
 
-        res.layout     = A830PlannedLayout::Linear;
+        res.tileMode   = A830_TILE_LINEAR;
+        res.ubwc       = false;
         res.adapter    = A830PlannedAdapter::None;
         res.plannedBpr = in.surfaceBytesPerRow;
         return res;
     }
 
-    // 3. Private / Shared non-IOSurface texture
+    // 3. Private / Shared non-IOSurface texture (fixed once at creation time!)
+    const bool allowUbwcUsage = (in.usage != 0u) && ((in.usage & kMtlUsageShaderWrite) == 0u);
     const bool isPrivate2d = (in.storageMode == kMtlStorageModePrivate) &&
                              (in.mipLevels == 1u) &&
                              (in.width >= 32u && in.height >= 32u) &&
                              ((in.usage & kMtlUsageRenderTarget) != 0u) &&
-                             ((in.usage & kMtlUsageShaderWrite) == 0u);
+                             allowUbwcUsage;
 
     if (!in.disableUbwc5Env && !in.disableTiled63Env &&
         isPrivate2d &&
@@ -597,7 +593,8 @@ constexpr A830TexturePlanResult a830PlanTextureBacking(const A830TexturePlanInpu
         in.arrayLength == 1u &&
         in.allowGpuOptimizedContents &&
         (fmt.caps & A830_FMT_CAP_UBWC5) != 0u) {
-        res.layout     = A830PlannedLayout::Ubwc5;
+        res.tileMode   = A830_TILE_6_3;
+        res.ubwc       = true;
         res.plannedBpr = defaultPrivateBpr;
         return res;
     }
@@ -606,12 +603,14 @@ constexpr A830TexturePlanResult a830PlanTextureBacking(const A830TexturePlanInpu
         isPrivate2d &&
         (in.textureType == kMtlTexType2D || in.textureType == kMtlTexType2DMultisample) &&
         (fmt.caps & A830_FMT_CAP_TILED63) != 0u) {
-        res.layout     = A830PlannedLayout::Tiled63;
+        res.tileMode   = A830_TILE_6_3;
+        res.ubwc       = false;
         res.plannedBpr = defaultPrivateBpr;
         return res;
     }
 
-    res.layout     = A830PlannedLayout::Linear;
+    res.tileMode   = A830_TILE_LINEAR;
+    res.ubwc       = false;
     res.plannedBpr = defaultPrivateBpr;
     return res;
 }

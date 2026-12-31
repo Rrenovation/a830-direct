@@ -7,6 +7,7 @@
  *   - TILE6_LINEAR scanout + uncompressed macrotiled TILE6_3 (ubwc = false)
  */
 
+#include "a830_surface_layout.h"
 #include "pm4_a830/descriptors_a830.h"
 #include "pm4_a830/layout_a830.h"
 #include "pm4_a830/pm4_a830_regs_ext.h"
@@ -512,64 +513,32 @@ NmEmitStatus nm_a830_compute_ubwc4_layout(uint32_t width, uint32_t height,
         fm.is_bc || fm.is_ycbcr_2plane || fm.is_depth || fm.is_r8g8) {
         return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
     }
-    uint32_t bw = 0u, bh = 0u;
-    if (fm.cpp == 4u) {
-        bw = 16u; bh = 4u;
-    } else if (fm.cpp == 8u) {
-        bw = 8u; bh = 4u;
-    } else if (fm.cpp == 16u) {
-        bw = 4u; bh = 4u;
-    } else {
+    if (fm.cpp != 4u && fm.cpp != 8u && fm.cpp != 16u) {
         return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
     }
 
-    const uint32_t pitchalign_rel = ctz_u32(fm.cpp); /* 2->256B, 3->512B, 4->1024B */
-    const uint32_t pitch_align_bytes = 1u << (pitchalign_rel + 6u);
-    const uint64_t pixel_pitch_64 = align_up_u64(static_cast<uint64_t>(width) * fm.cpp, pitch_align_bytes);
-    if (pixel_pitch_64 > 0x3FFFC0ULL) {
-        return NM_EMIT_ERR_BOUNDS_OVERFLOW;
-    }
-    const uint32_t pixel_pitch = static_cast<uint32_t>(pixel_pitch_64);
-    const uint32_t pixel_h_aligned = align_up_u32(height, 16u);
-    const uint64_t pixel_layer_64 = align_up_u64(
-        static_cast<uint64_t>(pixel_pitch) * pixel_h_aligned,
-        NM_A740_UBWC_BASE_ALIGN);
-    if (pixel_layer_64 > UINT32_MAX) {
+    a830_surface_layout core{};
+    if (!a830_compute_ubwc5_layout(width, height, fm.cpp, &core) || !core.valid) {
         return NM_EMIT_ERR_BOUNDS_OVERFLOW;
     }
 
-    const uint32_t blocks_w = ceil_div_u32(width, bw);
-    const uint32_t blocks_h = ceil_div_u32(height, bh);
-    const uint32_t flag_pitch = align_up_u32(blocks_w, NM_A740_UBWC_FLAG_PITCH_ALIGN);
-    const uint32_t flag_h_aligned = align_up_u32(blocks_h, NM_A740_UBWC_FLAG_HEIGHT_ALIGN);
-    if ((flag_pitch >> 6u) > 0xFFu) {
-        return NM_EMIT_ERR_BOUNDS_OVERFLOW;
-    }
-    const uint64_t flag_layer_64 = align_up_u64(
-        static_cast<uint64_t>(flag_pitch) * flag_h_aligned,
-        NM_A740_UBWC_FLAG_PLANE_ALIGN);
-    if (flag_layer_64 > UINT32_MAX || ((flag_layer_64 >> 7u) > 0x3FFFFULL)) {
-        return NM_EMIT_ERR_BOUNDS_OVERFLOW;
-    }
-
-    const uint32_t flag_layer = static_cast<uint32_t>(flag_layer_64);
-    const uint32_t pixel_layer = static_cast<uint32_t>(pixel_layer_64);
-    out_layout->block_width = bw;
-    out_layout->block_height = bh;
-    out_layout->cpp = fm.cpp;
-    out_layout->pitchalign_rel = pitchalign_rel;
-    out_layout->pixel_pitch = pixel_pitch;
-    out_layout->pixel_height_aligned = pixel_h_aligned;
-    out_layout->pixel_layer_size = pixel_layer;
-    out_layout->pixel_offset = flag_layer_64;
-    out_layout->flag_pitch = flag_pitch;
-    out_layout->flag_height_aligned = flag_h_aligned;
-    out_layout->flag_layer_size = flag_layer;
-    out_layout->flag_total_bytes = flag_layer_64;
-    out_layout->flag_logw = log2_ceil_u32(blocks_w);
-    out_layout->flag_logh = log2_ceil_u32(blocks_h);
-    out_layout->flag_pitch_reg_val = nmv2_a6xx_flag_buffer_pitch(flag_pitch, flag_layer);
-    out_layout->total_bo_bytes = flag_layer_64 + pixel_layer_64;
+    out_layout->block_width = core.block_width;
+    out_layout->block_height = core.block_height;
+    out_layout->cpp = core.cpp;
+    out_layout->pitchalign_rel = core.pitch_align_rel;
+    out_layout->pixel_pitch = core.pitch;
+    out_layout->pixel_height_aligned = core.height_aligned;
+    out_layout->pixel_layer_size = core.layer_size;
+    out_layout->pixel_offset = core.pixel_offset;
+    out_layout->flag_pitch = core.ubwc_pitch;
+    out_layout->flag_height_aligned = a830_layout_align_up_u32(
+        core.blocks_h, A830_UBWC5_FLAG_HEIGHT_ALIGN);
+    out_layout->flag_layer_size = core.ubwc_layer_size;
+    out_layout->flag_total_bytes = core.ubwc_layer_size;
+    out_layout->flag_logw = log2_ceil_u32(core.blocks_w);
+    out_layout->flag_logh = log2_ceil_u32(core.blocks_h);
+    out_layout->flag_pitch_reg_val = nmv2_a6xx_flag_buffer_pitch(core.ubwc_pitch, core.ubwc_layer_size);
+    out_layout->total_bo_bytes = core.total_size;
     return NM_EMIT_OK;
 }
 

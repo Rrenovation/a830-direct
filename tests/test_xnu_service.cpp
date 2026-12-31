@@ -156,7 +156,7 @@ int main() {
     CHECK(caps.chip_id == A830_CHIP_ID_A830V2);
     CHECK(caps.gmem_bytes == A830_GMEM_BYTES);
     CHECK((caps.cap_flags & (A830_CAP_SPLIT_TTBR1 | A830_CAP_HUGE_2M_PAGES |
-                             A830_CAP_LLCC_OUTER_WB | A830_CAP_UBWC5_SCANOUT)) != 0u);
+                             A830_CAP_LLCC_OUTER_WB | A830_CAP_UBWC5)) != 0u);
 
     // 2. A830_METHOD_CREATE_CONTEXT (RB0 Compositor)
     A830CreateContextReq creq{};
@@ -179,15 +179,15 @@ int main() {
     CHECK((brep.mapping_flags & 1u) != 0u); // Mapped as 2 MiB L2 Block!
     CHECK(brep.cpu_map_token != 0u);
 
-    // 4. A830_METHOD_IMPORT_IOSURFACE + A830_METHOD_BIND_SCANOUT_UBWC5 (K90 1206x2622)
-    const Ubwc5Layout k90Lay = computeA830Ubwc5Layout(kK90LogicalW, kK90LogicalH, Ubwc5Format::Bgra8Unorm);
+    // 4. A830_METHOD_IMPORT_IOSURFACE + A830_METHOD_BIND_UBWC5 (K90 1206x2622)
+    const a830_surface_layout k90Lay = computeA830Ubwc5Layout(kK90LogicalW, kK90LogicalH, Ubwc5Format::Bgra8Unorm);
     const uint32_t kSurfaceId = 777u;
     hostMem.surfaces[kSurfaceId] = ImportedSurfaceInfo{
         0x200000000ULL,
-        k90Lay.totalBytes,
+        k90Lay.total_size,
         kK90LogicalW,
         kK90LogicalH,
-        k90Lay.pixelStride,
+        k90Lay.pitch,
         0x42475241u, /* 'BGRA' */
         0x84000000u
     };
@@ -198,42 +198,49 @@ int main() {
     A830ImportIOSurfaceReq ireq{};
     ireq.ctx_handle   = crep.ctx_handle;
     ireq.iosurface_id = kSurfaceId;
-    ireq.flags        = A830_BO_UBWC5;
+    ireq.flags        = 0u;
     A830ImportIOSurfaceReply irep{};
     CHECK(svc.importIOSurface(ireq, &irep) == ServiceStatus::Ok);
     CHECK(irep.width == 1206u && irep.height == 2622u);
-    CHECK(a830_surface_layout_kind(irep.layout_modifier) == A830_SURFACE_LAYOUT_LINEAR);
-    CHECK(a830_surface_cap_ubwc5(irep.layout_modifier));
+    CHECK(a830_mod_kind(irep.layout_modifier) == A830_MOD_LINEAR);
+    CHECK(a830_mod_cap_ubwc5(irep.layout_modifier));
     CHECK(irep.ubwc_pixel_offset == 0u && irep.ubwc_pixel_stride == 0u && irep.ubwc_meta_stride == 0u);
 
-    A830BindScanoutUbwc5Req sreq{};
+    A830BindUbwc5Req sreq{};
     sreq.ctx_handle   = crep.ctx_handle;
     sreq.iosurface_id = kSurfaceId;
     sreq.bo_handle    = irep.bo_handle;
     sreq.width        = kK90LogicalW;
     sreq.height       = kK90LogicalH;
-    sreq.pixel_offset = k90Lay.pixelOffset;
-    sreq.pixel_stride = k90Lay.pixelStride;
-    sreq.meta_stride  = k90Lay.metaStride;
+    sreq.pixel_offset = k90Lay.pixel_offset;
+    sreq.pixel_stride = k90Lay.pitch;
+    sreq.meta_stride  = k90Lay.ubwc_pitch;
     sreq.format       = 0u;
-    CHECK(svc.bindScanoutUbwc5(sreq) == ServiceStatus::Ok);
+    CHECK(svc.bindUbwc5(sreq) == ServiceStatus::Ok);
     CHECK(hostMem.slots[0].stat.layout_epoch == epoch0 + 1u);
 
-    // Cross-process consumer importing the bound IOSurface must receive authoritative UBWC5 layout_modifier!
+    // Cross-process consumer importing the bound IOSurface must receive authoritative UBWC5 modifier!
     A830ImportIOSurfaceReply irep2{};
     CHECK(svc.importIOSurface(ireq, &irep2) == ServiceStatus::Ok);
-    CHECK(a830_surface_layout_kind(irep2.layout_modifier) == A830_SURFACE_LAYOUT_UBWC5);
-    CHECK(a830_surface_cap_ubwc5(irep2.layout_modifier));
-    CHECK(irep2.ubwc_pixel_offset == k90Lay.pixelOffset);
-    CHECK(irep2.ubwc_pixel_stride == k90Lay.pixelStride);
-    CHECK(irep2.ubwc_meta_stride  == k90Lay.metaStride);
+    CHECK(a830_mod_is_ubwc5(irep2.layout_modifier));
+    CHECK(a830_mod_cap_ubwc5(irep2.layout_modifier));
+    CHECK(irep2.ubwc_pixel_offset == k90Lay.pixel_offset);
+    CHECK(irep2.ubwc_pixel_stride == k90Lay.pitch);
+    CHECK(irep2.ubwc_meta_stride  == k90Lay.ubwc_pitch);
 
-    // Simulate CPU-lock decompress -> layout_epoch increments & surface reverts to non-active UBWC5!
+    // Importing with A830_IMPORT_REQUIRE_LINEAR must decompress in kernel and return A830_MOD_LINEAR!
+    const uint32_t epochBeforeLin = hostMem.slots[0].stat.layout_epoch;
+    A830ImportIOSurfaceReq ireqLin = ireq;
+    ireqLin.flags = A830_IMPORT_REQUIRE_LINEAR;
+    A830ImportIOSurfaceReply irepLin{};
+    CHECK(svc.importIOSurface(ireqLin, &irepLin) == ServiceStatus::Ok);
+    CHECK(!a830_mod_is_ubwc5(irepLin.layout_modifier));
+    CHECK(hostMem.slots[0].stat.layout_epoch == epochBeforeLin + 1u);
+
+    // Re-activate UBWC5 for scanout flip test
     const uint32_t epoch1 = hostMem.slots[0].stat.layout_epoch;
-    CHECK(svc.setSurfaceUbwc5Active(kSurfaceId, false));
-    CHECK(hostMem.slots[0].stat.layout_epoch == epoch1 + 1u);
     CHECK(svc.setSurfaceUbwc5Active(kSurfaceId, true));
-    CHECK(hostMem.slots[0].stat.layout_epoch == epoch1 + 2u);
+    CHECK(hostMem.slots[0].stat.layout_epoch == epoch1 + 1u);
 
     // 5. Full userspace InlineRenderEncoder -> zero-syscall SPSC submit -> KMD drain -> DPU flip!
     static uint32_t ibCpu[4096];
@@ -246,7 +253,7 @@ int main() {
     rcfg.gmem.height          = kK90LogicalH;
     rcfg.gmem.colorBytesPerPx = 4u;
     rcfg.colorTargetIova      = irep.gpu_iova;
-    rcfg.colorTargetStride    = k90Lay.pixelStride;
+    rcfg.colorTargetStride    = k90Lay.pitch;
     rcfg.colorTargetUbwc5     = true;
     rcfg.storeColor           = true;
 
@@ -265,7 +272,7 @@ int main() {
                            });
 
     CommitResult cr = queue.commit(pass.ib1Iova, pass.ib1Dwords, pass.ib2Iova, pass.ib2Dwords,
-                                   A830_SUBMIT_UBWC5_SCANOUT, 0u, 0ULL, kSurfaceId, 1000ULL);
+                                   A830_SUBMIT_UBWC5_WRITE, 0u, 0ULL, kSurfaceId, 1000ULL);
     CHECK(cr.ok && !cr.rangDoorbell && doorbellsCalled == 0u);
 
     const auto dr = svc.drainOnce(10000ULL);

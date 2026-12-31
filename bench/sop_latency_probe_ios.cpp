@@ -250,7 +250,7 @@ int main(int argc, char **argv) {
            caps.cap_flags,
            (caps.cap_flags & A830_CAP_LLCC_OUTER_WB) ? 1u : 0u,
            (caps.cap_flags & A830_CAP_SPLIT_TTBR1) ? 1u : 0u,
-           (caps.cap_flags & A830_CAP_UBWC5_SCANOUT) ? 1u : 0u,
+           (caps.cap_flags & A830_CAP_UBWC5) ? 1u : 0u,
            (caps.cap_flags & A830_CAP_HWSCHED_PREEMPT) ? 1u : 0u,
            (caps.cap_flags & A830_CAP_HW_TIMESTAMPS_MAP) ? 1u : 0u);
     printf("  va=[0x%llx, 0x%llx) ring_slots=%u\n",

@@ -807,6 +807,26 @@ public:
         commands_.push_back(rec);
     }
 
+    void signalFence(uint64_t eventIova, uint64_t value) {
+        NmCommandRecord rec{};
+        rec.opcode         = NM_CMD_SIGNAL_FENCE;
+        rec.flags          = NM_CMD_FLAG_SAFE_SPLIT_POINT;
+        rec.pass_id        = passId_;
+        rec.inline_args[0] = eventIova;
+        rec.inline_args[1] = value;
+        commands_.push_back(rec);
+    }
+
+    void waitFence(uint64_t eventIova, uint64_t value) {
+        NmCommandRecord rec{};
+        rec.opcode         = NM_CMD_WAIT_FENCE;
+        rec.flags          = NM_CMD_FLAG_SAFE_SPLIT_POINT;
+        rec.pass_id        = passId_;
+        rec.inline_args[0] = eventIova;
+        rec.inline_args[1] = value;
+        commands_.push_back(rec);
+    }
+
     // Serialize into flat NmCommandBatch bytes (ready for nm_pm4_a830_emit_batch_inprocess_borrowed).
     void build(std::vector<uint8_t> &outBytes, bool computeCrc = false) const {
         const uint32_t hdrBytes = static_cast<uint32_t>(sizeof(NmCommandBatchHeader));

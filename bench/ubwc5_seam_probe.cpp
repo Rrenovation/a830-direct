@@ -22,17 +22,17 @@ int main(int argc, char **argv) {
         }
     }
 
-    const Ubwc5Layout lay = computeA830Ubwc5Layout(kK90LogicalW, kK90LogicalH, Ubwc5Format::Bgra8Unorm);
-    A830BindScanoutUbwc5Req req{};
+    const a830_surface_layout lay = computeA830Ubwc5Layout(kK90LogicalW, kK90LogicalH, Ubwc5Format::Bgra8Unorm);
+    A830BindUbwc5Req req{};
     req.iosurface_id = 1u;
     req.width        = kK90LogicalW;
     req.height       = kK90LogicalH;
-    req.pixel_offset = lay.pixelOffset;
-    req.pixel_stride = lay.pixelStride;
-    req.meta_stride  = lay.metaStride;
+    req.pixel_offset = lay.pixel_offset;
+    req.pixel_stride = lay.pitch;
+    req.meta_stride  = lay.ubwc_pitch;
     req.format       = 0u;
 
-    const auto geom = validateUbwc5ScanoutReq(req, lay.totalBytes, 0x80000000u);
+    const auto geom = validateUbwc5ScanoutReq(req, lay.total_size, 0x80000000u);
     const auto plan = planDualPipeUbwc5Scanout(geom, kK90PanelW0, kK90PanelW1, kK90PanelH,
                                                0x000236FFu, 0u, 0u);
     const auto img  = generateK90SeamProbeImage(kK90LogicalW, kK90LogicalH, plan.splitX);
@@ -41,8 +41,8 @@ int main(int argc, char **argv) {
     printf("K90 UBWC 5.0 Dual-Pipe Seam Probe (%ux%u -> %u+%ux%u, split_x=%u)\n",
            kK90LogicalW, kK90LogicalH, kK90PanelW0, kK90PanelW1, kK90PanelH, plan.splitX);
     printf("  UBWC5 layout : meta=%uB (stride=%u), pixOff=%uB (stride=%u), total=%.2f MiB\n",
-           lay.metaSize, lay.metaStride, lay.pixelOffset, lay.pixelStride,
-           static_cast<double>(lay.totalBytes) / (1024.0 * 1024.0));
+           lay.ubwc_layer_size, lay.ubwc_pitch, lay.pixel_offset, lay.pitch,
+           static_cast<double>(lay.total_size) / (1024.0 * 1024.0));
     printf("  VIG0/VIG1    : tileStart=(%u, %u), VIG1 leftSkip=%u, seamCols=(%u|%u), gradJump=%u -> %s\n",
            rep.vig0FetchStartTileX, rep.vig1FetchStartTileX, rep.vig1LeftCropPx,
            rep.vig0LastLogicalX, rep.vig1FirstLogicalX, rep.maxGradientJumpAcross,

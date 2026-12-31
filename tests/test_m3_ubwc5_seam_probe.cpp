@@ -23,17 +23,17 @@ using namespace a830::probe;
 int main() {
     printf("Running M3 K90 UBWC 5.0 x=603 Seam Probe tests...\n");
 
-    const Ubwc5Layout lay = computeA830Ubwc5Layout(kK90LogicalW, kK90LogicalH, Ubwc5Format::Bgra8Unorm);
-    A830BindScanoutUbwc5Req req{};
+    const a830_surface_layout lay = computeA830Ubwc5Layout(kK90LogicalW, kK90LogicalH, Ubwc5Format::Bgra8Unorm);
+    A830BindUbwc5Req req{};
     req.iosurface_id = 1u;
     req.width        = kK90LogicalW;
     req.height       = kK90LogicalH;
-    req.pixel_offset = lay.pixelOffset;
-    req.pixel_stride = lay.pixelStride;
-    req.meta_stride  = lay.metaStride;
+    req.pixel_offset = lay.pixel_offset;
+    req.pixel_stride = lay.pitch;
+    req.meta_stride  = lay.ubwc_pitch;
     req.format       = 0u;
 
-    const auto geom = validateUbwc5ScanoutReq(req, lay.totalBytes, 0x80000000u);
+    const auto geom = validateUbwc5ScanoutReq(req, lay.total_size, 0x80000000u);
     CHECK(geom.ok());
     const auto plan = planDualPipeUbwc5Scanout(geom, kK90PanelW0, kK90PanelW1, kK90PanelH,
                                                0x000236FFu, 0u, 0u);

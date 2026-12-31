@@ -212,7 +212,7 @@ static uint32_t encodeA830A2dToUbwc5(uint32_t *dst,
                                      uint64_t srcLinearIova,
                                      uint32_t srcLinearPitch,
                                      uint64_t dstBaseIova,
-                                     const a830::pm4::Ubwc5Layout &lay,
+                                     const a830_surface_layout &lay,
                                      uint32_t width,
                                      uint32_t height,
                                      uint32_t solidB,
@@ -278,19 +278,19 @@ static uint32_t encodeA830A2dToUbwc5(uint32_t *dst,
         *p++ = (srcLinearPitch << 3);
     }
 
-    // 5. Destination: UBWC 5.0 BGRA8 (TILE6_3 + FLAGS=1, pixel plane at base+pixelOffset, flag plane at base)
-    const uint64_t dstPixelIova = dstBaseIova + lay.pixelOffset;
-    const uint64_t dstFlagIova  = dstBaseIova + lay.metaOffset;
+    // 5. Destination: UBWC 5.0 BGRA8 (TILE6_3 + FLAGS=1, pixel plane at base+pixel_offset, flag plane at base)
+    const uint64_t dstPixelIova = dstBaseIova + lay.pixel_offset;
+    const uint64_t dstFlagIova  = dstBaseIova + lay.ubwc_offset;
     *p++ = pkt4Header(0x8c17u /* RB_A2D_DEST_BUFFER_INFO..PITCH */, 4u);
     *p++ = 0x30u | (3u << 8) /* TILE6_3 */ | (0u << 10) /* WZYX */ | (1u << 12) /* FLAGS */;
     *p++ = static_cast<uint32_t>(dstPixelIova & 0xFFFFFFFFULL);
     *p++ = static_cast<uint32_t>(dstPixelIova >> 32);
-    *p++ = (lay.pixelStride >> 6);
+    *p++ = (lay.pitch >> 6);
 
     *p++ = pkt4Header(0x8c20u /* RB_A2D_DEST_FLAG_BUFFER_BASE..PITCH */, 3u);
     *p++ = static_cast<uint32_t>(dstFlagIova & 0xFFFFFFFFULL);
     *p++ = static_cast<uint32_t>(dstFlagIova >> 32);
-    *p++ = (lay.metaStride >> 6) | ((lay.metaSize >> 7) << 11);
+    *p++ = (lay.ubwc_pitch >> 6) | ((lay.ubwc_layer_size >> 7) << 11);
 
     // 6. Coordinates
     if (!solidClear) {
@@ -487,8 +487,8 @@ int main(int argc, char **argv) {
     printf("A830Direct Stage 4 UBWC 5.0 DPU 12.0 Scanout Probe\n");
     printf("  geometry: %ux%u -> K90 578+578x2510 (split_x=603, 603%%16=11)\n", kW, kH);
     printf("  UBWC5   : meta=%uB (stride=%u) pixOff=%uB (stride=%u) total=%lluB (surfAlloc=%uB)\n",
-           lay.metaSize, lay.metaStride, lay.pixelOffset, lay.pixelStride,
-           static_cast<unsigned long long>(lay.totalBytes), kSurfAlloc);
+           lay.ubwc_layer_size, lay.ubwc_pitch, lay.pixel_offset, lay.pitch,
+           static_cast<unsigned long long>(lay.total_size), kSurfAlloc);
 
     // 1. Open IOMobileFramebuffer
     mach_port_t fbSvc = io.getService(0u, io.matching("IOMobileFramebuffer"));
@@ -533,7 +533,7 @@ int main(int argc, char **argv) {
         if (io.callStruct(a830Conn, A830_METHOD_QUERY_CAPS, nullptr, 0u, &caps, &capsSz) == KERN_SUCCESS) {
             printf("  a830    : chip=0x%08x caps=0x%08x (ubwc5=%u split_ttbr=%u llcc=%u)\n",
                    caps.chip_id, caps.cap_flags,
-                   (caps.cap_flags & A830_CAP_UBWC5_SCANOUT) ? 1u : 0u,
+                   (caps.cap_flags & A830_CAP_UBWC5) ? 1u : 0u,
                    (caps.cap_flags & A830_CAP_SPLIT_TTBR1) ? 1u : 0u,
                    (caps.cap_flags & A830_CAP_LLCC_OUTER_WB) ? 1u : 0u);
         }
@@ -563,9 +563,9 @@ int main(int argc, char **argv) {
     const size_t actualAlloc = surfApi.getSize(surf);
     const size_t actualBpr = surfApi.getBpr(surf);
     printf("  surface : sid=%u alloc=%zuB bpr=%zuB\n", sid, actualAlloc, actualBpr);
-    if (actualAlloc < lay.totalBytes) {
-        fprintf(stderr, "ERROR: IOSurface alloc (%zu) < UBWC5 totalBytes (%llu)\n",
-                actualAlloc, static_cast<unsigned long long>(lay.totalBytes));
+    if (actualAlloc < lay.total_size) {
+        fprintf(stderr, "ERROR: IOSurface alloc (%zu) < UBWC5 total_size (%llu)\n",
+                actualAlloc, static_cast<unsigned long long>(lay.total_size));
         CFRelease(surf);
         if (a830Conn) io.close(a830Conn);
         io.close(fbConn);
@@ -585,16 +585,16 @@ int main(int argc, char **argv) {
     } else if (opt.mode == ProbeMode::Clear) {
         surfApi.lock(surf, 0u, nullptr);
         auto *base = static_cast<uint8_t *>(surfApi.getBase(surf));
-        memset(base, 0, lay.totalBytes);
+        memset(base, 0, lay.total_size);
         // Fill UBWC 5.0 UNORM fast-clear checkerboard:
         //   0x01 = all-black fast-clear tile, 0x0d = all-white fast-clear tile (16x4 pixels/tile)
         //   Make 128x128px macro-checkerboard + white vertical band across tile 37 (x=592..607, straddling x=603!)
-        const uint32_t metaRows = lay.metaSize / lay.metaStride;
+        const uint32_t metaRows = lay.ubwc_layer_size / lay.ubwc_pitch;
         for (uint32_t ty = 0; ty < metaRows; ++ty) {
             for (uint32_t tx = 0; tx < 76u; ++tx) {
                 uint8_t flag = (((tx / 8u) ^ (ty / 32u)) & 1u) ? 0x0du : 0x01u;
                 if (tx == 37u) flag = (ty & 16u) ? 0x0du : 0x01u; // straddles x=603!
-                base[static_cast<size_t>(ty) * lay.metaStride + tx] = flag;
+                base[static_cast<size_t>(ty) * lay.ubwc_pitch + tx] = flag;
             }
         }
         cpuWriteBarrierWc();
@@ -691,7 +691,7 @@ int main(int argc, char **argv) {
 
         // Zero destination IOSurface before GPU A2D write so we prove GPU wrote every byte
         surfApi.lock(surf, 0u, nullptr);
-        memset(surfApi.getBase(surf), 0, lay.totalBytes);
+        memset(surfApi.getBase(surf), 0, lay.total_size);
         cpuWriteBarrierWc();
         surfApi.unlock(surf, 0u, nullptr);
 
@@ -721,17 +721,17 @@ int main(int argc, char **argv) {
         surfApi.lock(surf, 1u /* read-only */, nullptr);
         const auto *meta = static_cast<const uint8_t *>(surfApi.getBase(surf));
         uint32_t nonZeroMeta = 0u, nonZeroPix = 0u;
-        for (uint32_t i = 0; i < lay.metaSize; ++i) if (meta[i] != 0u) nonZeroMeta++;
-        const uint8_t *pix = meta + lay.pixelOffset;
-        for (uint32_t i = 0; i < lay.pixelSize; i += 64u) if (pix[i] != 0u) nonZeroPix++;
-        printf("  gpu-meta: nonZeroMeta=%u/%u  sampledNonZeroPix=%u\n", nonZeroMeta, lay.metaSize, nonZeroPix);
+        for (uint32_t i = 0; i < lay.ubwc_layer_size; ++i) if (meta[i] != 0u) nonZeroMeta++;
+        const uint8_t *pix = meta + lay.pixel_offset;
+        for (uint32_t i = 0; i < lay.layer_size; i += 64u) if (pix[i] != 0u) nonZeroPix++;
+        printf("  gpu-meta: nonZeroMeta=%u/%u  sampledNonZeroPix=%u\n", nonZeroMeta, lay.ubwc_layer_size, nonZeroPix);
         printf("  gpu-meta row0 tiles[34..41] (x=544..671, tile37=592..607): ");
         for (uint32_t tx = 34u; tx <= 41u; ++tx) {
             printf("%02x ", meta[tx]);
         }
         printf("\n  gpu-meta row256 tiles[34..41]: ");
         for (uint32_t tx = 34u; tx <= 41u; ++tx) {
-            printf("%02x ", meta[256u * lay.metaStride + tx]);
+            printf("%02x ", meta[256u * lay.ubwc_pitch + tx]);
         }
         printf("\n");
         surfApi.unlock(surf, 1u, nullptr);
@@ -767,19 +767,19 @@ int main(int argc, char **argv) {
 
     // 5. Bind UBWC 5.0 Sidecar (unless --mode linear)
     if (opt.mode != ProbeMode::Linear) {
-        A830BindScanoutUbwc5Req breq{};
+        A830BindUbwc5Req breq{};
         breq.ctx_handle   = 0u;
         breq.iosurface_id = sid;
         breq.bo_handle    = 0ULL;
         breq.width        = kW;
         breq.height       = kH;
-        breq.pixel_offset = lay.pixelOffset;
-        breq.pixel_stride = lay.pixelStride;
-        breq.meta_stride  = lay.metaStride;
+        breq.pixel_offset = lay.pixel_offset;
+        breq.pixel_stride = lay.pitch;
+        breq.meta_stride  = lay.ubwc_pitch;
         breq.format       = 0u; // BGRA8
-        kr = io.callStruct(a830Conn, A830_METHOD_BIND_SCANOUT_UBWC5, &breq, sizeof(breq), nullptr, nullptr);
+        kr = io.callStruct(a830Conn, A830_METHOD_BIND_UBWC5, &breq, sizeof(breq), nullptr, nullptr);
         if (kr != KERN_SUCCESS) {
-            fprintf(stderr, "ERROR: A830_METHOD_BIND_SCANOUT_UBWC5 failed: 0x%08x\n", kr);
+            fprintf(stderr, "ERROR: A830_METHOD_BIND_UBWC5 failed: 0x%08x\n", kr);
             CFRelease(surf);
             io.close(a830Conn);
             io.close(fbConn);
@@ -809,11 +809,11 @@ int main(int argc, char **argv) {
 
     // 7. Unbind UBWC5 sidecar so SpringBoard cleanly resumes linear scanout
     if (opt.mode != ProbeMode::Linear && opt.unbindExit) {
-        A830BindScanoutUbwc5Req ureq{};
+        A830BindUbwc5Req ureq{};
         ureq.iosurface_id = sid;
         ureq.width = 0u;
         ureq.height = 0u;
-        (void)io.callStruct(a830Conn, A830_METHOD_BIND_SCANOUT_UBWC5, &ureq, sizeof(ureq), nullptr, nullptr);
+        (void)io.callStruct(a830Conn, A830_METHOD_BIND_UBWC5, &ureq, sizeof(ureq), nullptr, nullptr);
         printf("  sidecar : unbound sid=%u\n", sid);
     }
 

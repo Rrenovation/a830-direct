@@ -237,17 +237,17 @@ static void test_dpu_ubwc5_dual_pipe_flip() {
     MockSm8750Mmio mmio;
     Sm8750DpuUbwc5Hw<MockSm8750Mmio> dpuHw(mmio);
 
-    const Ubwc5Layout lay = computeA830Ubwc5Layout(kK90LogicalW, kK90LogicalH, Ubwc5Format::Bgra8Unorm);
-    A830BindScanoutUbwc5Req req{};
+    const a830_surface_layout lay = computeA830Ubwc5Layout(kK90LogicalW, kK90LogicalH, Ubwc5Format::Bgra8Unorm);
+    A830BindUbwc5Req req{};
     req.iosurface_id = 1u;
     req.width        = kK90LogicalW;
     req.height       = kK90LogicalH;
-    req.pixel_offset = lay.pixelOffset;
-    req.pixel_stride = lay.pixelStride;
-    req.meta_stride  = lay.metaStride;
+    req.pixel_offset = lay.pixel_offset;
+    req.pixel_stride = lay.pitch;
+    req.meta_stride  = lay.ubwc_pitch;
     req.format       = 0u;
 
-    const auto geom = validateUbwc5ScanoutReq(req, lay.totalBytes, 0x82000000u);
+    const auto geom = validateUbwc5ScanoutReq(req, lay.total_size, 0x82000000u);
     CHECK(geom.ok());
     const auto plan = planDualPipeUbwc5Scanout(geom, kK90PanelW0, kK90PanelW1, kK90PanelH,
                                                0x000236FFu, 0u, 0u);
@@ -258,8 +258,8 @@ static void test_dpu_ubwc5_dual_pipe_flip() {
     // Verify VIG0 and VIG1 received identical base SRC0_ADDR & SRC2_ADDR and VIG1 has x=603 + SPLIT_ORDER
     const uint32_t v0 = kMdpOffset + kVig0Base;
     const uint32_t v1 = kMdpOffset + kVig1Base;
-    CHECK(mmio.read32(MmioRegion::Mdss, v0 + sspp::kSrc0Addr) == 0x82000000u + lay.pixelOffset);
-    CHECK(mmio.read32(MmioRegion::Mdss, v1 + sspp::kSrc0Addr) == 0x82000000u + lay.pixelOffset);
+    CHECK(mmio.read32(MmioRegion::Mdss, v0 + sspp::kSrc0Addr) == 0x82000000u + lay.pixel_offset);
+    CHECK(mmio.read32(MmioRegion::Mdss, v1 + sspp::kSrc0Addr) == 0x82000000u + lay.pixel_offset);
     CHECK(mmio.read32(MmioRegion::Mdss, v0 + sspp::kSrc2Addr) == 0x82000000u);
     CHECK(mmio.read32(MmioRegion::Mdss, v1 + sspp::kSrc2Addr) == 0x82000000u);
     CHECK(mmio.read32(MmioRegion::Mdss, v1 + sspp::kSrcXy) == 603u);
@@ -281,7 +281,7 @@ static void test_dpu_ubwc5_dual_pipe_flip() {
 
     // Steady-state UBWC5->UBWC5 fastAddrOnly flip must write ONLY SRC0/SRC2 on VIG0/1 + CTL_FLUSH (5 writes),
     // never touching non-double-buffered MDSS top / SSPP_UBWC_STATIC_CTRL / SSPP_FETCH_CONFIG / QSEED3 mid-scanout!
-    const auto geom2 = validateUbwc5ScanoutReq(req, lay.totalBytes, 0x84000000u);
+    const auto geom2 = validateUbwc5ScanoutReq(req, lay.total_size, 0x84000000u);
     CHECK(geom2.ok());
     const auto plan2 = planDualPipeUbwc5Scanout(geom2, kK90PanelW0, kK90PanelW1, kK90PanelH,
                                                 0x000236FFu, 0u, 0u);
@@ -289,8 +289,8 @@ static void test_dpu_ubwc5_dual_pipe_flip() {
     const size_t logBeforeFast = mmio.writes.size();
     CHECK(dpuHw.programDualPipeFlip(plan2, 0u, /*fastAddrOnly=*/true, /*writeStaticRegs=*/false));
     CHECK(mmio.writes.size() - logBeforeFast == 5u);
-    CHECK(mmio.read32(MmioRegion::Mdss, v0 + sspp::kSrc0Addr) == 0x84000000u + lay.pixelOffset);
-    CHECK(mmio.read32(MmioRegion::Mdss, v1 + sspp::kSrc0Addr) == 0x84000000u + lay.pixelOffset);
+    CHECK(mmio.read32(MmioRegion::Mdss, v0 + sspp::kSrc0Addr) == 0x84000000u + lay.pixel_offset);
+    CHECK(mmio.read32(MmioRegion::Mdss, v1 + sspp::kSrc0Addr) == 0x84000000u + lay.pixel_offset);
     CHECK(mmio.read32(MmioRegion::Mdss, v0 + sspp::kSrc2Addr) == 0x84000000u);
     CHECK(mmio.read32(MmioRegion::Mdss, v1 + sspp::kSrc2Addr) == 0x84000000u);
     for (size_t wi = logBeforeFast; wi < mmio.writes.size(); ++wi) {

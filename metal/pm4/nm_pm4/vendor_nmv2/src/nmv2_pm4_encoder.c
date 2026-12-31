@@ -3281,6 +3281,9 @@ static nmv2_status_t emit_gmem_store_cp_blit_a830(nmv2_pm4_stream_t *stream,
         st = emit_event7(stream, NMV2_EV_CCU_CLEAN_COLOR);
         if (st != NMV2_OK) return st;
         b6_on_ccu_clean(stream);
+        st = emit_event7(stream, NMV2_EV_CCU_INVALIDATE_COLOR);
+        if (st != NMV2_OK) return st;
+        b6_on_ccu_inv(stream);
         st = nmv2_pm4_emit_pkt7(stream, NMV2_CP_WAIT_FOR_IDLE, NULL, 0u);
         if (st != NMV2_OK) return st;
         b6_on_wfi(stream);
@@ -5038,7 +5041,20 @@ static nmv2_status_t emit_rp_end_internal(nmv2_pm4_stream_t *stream,
                     st = validate_surface(csurf, &finfo);
                     if (st != NMV2_OK) return st;
                     const bool surf_padded_16x4 = nmv2_surf_can_align_16x4(csurf, finfo.bpp, al_x2, al_y2);
-                    if ((is_unaligned_16x4 || !surf_padded_16x4) && csurf->sample_count <= 1u && eff_samples <= 1u) {
+                    /* Mesa 26.3.3 tu_clear_blit.cc:6125 parity: tiled/UBWC5 surfaces are always
+                     * 16x16-padded in DRAM, so full-edge tiles (rx1+1==width / ry1+1==height)
+                     * resolve cleanly via aligned RB_RESOLVE across ALL tiles without mixing
+                     * RB_RESOLVE (interior tiles) and Color-CCU A2D CP_BLIT (right/bottom edge). */
+                    const bool tiled_edge_fits_pad =
+                        (csurf->tiled != 0u || csurf->ubwc != 0u) &&
+                        ((rx0 & 15u) == 0u) && ((ry0 & 3u) == 0u) &&
+                        ((((rx1 + 1u) & 15u) == 0u) || ((rx1 + 1u) == csurf->width)) &&
+                        ((((ry1 + 1u) & 3u) == 0u) || ((ry1 + 1u) == csurf->height)) &&
+                        surf_padded_16x4;
+                    const bool need_cp_blit =
+                        ((is_unaligned_16x4 && !tiled_edge_fits_pad) || !surf_padded_16x4) &&
+                        csurf->sample_count <= 1u && eff_samples <= 1u;
+                    if (need_cp_blit) {
                         st = emit_gmem_store_cp_blit_a830(stream, csurf, &finfo,
                                                           plan->color_gmem_offset[i], plan->tile_w,
                                                           plan->color_gmem_cpp[i], gmsaa, wx, wy,
@@ -5066,20 +5082,30 @@ static nmv2_status_t emit_rp_end_internal(nmv2_pm4_stream_t *stream,
                     nmv2_a830_format_info_t rinfo;
                     st = validate_surface(&desc->color_resolve[i], &rinfo);
                     if (st != NMV2_OK) return st;
-                    const bool use_cp_blit = is_unaligned_16x4 ||
-                                             !nmv2_a830_blit_can_resolve(desc->color_resolve[i].format);
+                    const nmv2_surface_desc_t *rsurf = &desc->color_resolve[i];
+                    const bool r_padded_16x4 = nmv2_surf_can_align_16x4(rsurf, rinfo.bpp, al_x2, al_y2);
+                    const bool r_tiled_edge_fits_pad =
+                        (rsurf->tiled != 0u || rsurf->ubwc != 0u) &&
+                        ((rx0 & 15u) == 0u) && ((ry0 & 3u) == 0u) &&
+                        ((((rx1 + 1u) & 15u) == 0u) || ((rx1 + 1u) == rsurf->width)) &&
+                        ((((ry1 + 1u) & 3u) == 0u) || ((ry1 + 1u) == rsurf->height)) &&
+                        r_padded_16x4;
+                    const bool use_cp_blit = (is_unaligned_16x4 && !r_tiled_edge_fits_pad) ||
+                                             !nmv2_a830_blit_can_resolve(rsurf->format);
                     if (use_cp_blit) {
-                        st = emit_gmem_store_cp_blit_a830(stream, &desc->color_resolve[i], &rinfo,
+                        st = emit_gmem_store_cp_blit_a830(stream, rsurf, &rinfo,
                                                           plan->color_gmem_offset[i], plan->tile_w,
                                                           plan->color_gmem_cpp[i], gmsaa, wx, wy,
                                                           rx0, ry0, rx1, ry1);
                         if (st != NMV2_OK) return st;
                         resolved_any = true;
                     } else {
+                        const bool use_al = is_unaligned_16x4 && r_tiled_edge_fits_pad;
                         st = emit_rb_resolve_attachment(stream, NMV2_BLIT_EVENT_STORE,
-                                                        &desc->color_resolve[i], &rinfo,
+                                                        rsurf, &rinfo,
                                                         plan->color_gmem_offset[i], gmsaa,
-                                                        rx0, ry0, rx1, ry1,
+                                                        use_al ? al_x1 : rx0, use_al ? al_y1 : ry0,
+                                                        use_al ? al_x2 : rx1, use_al ? al_y2 : ry1,
                                                         false, 0xFu, i, NULL);
                         if (st != NMV2_OK) return st;
                         resolved_any = true;

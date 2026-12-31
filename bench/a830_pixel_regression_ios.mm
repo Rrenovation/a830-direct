@@ -1152,6 +1152,284 @@ int main() {
             report("27_compute_imageblock_slm_and_slice_write", ok);
         }
 
+        // 28: Unaligned-dimension (130x70) UBWC 5.0 GMEM store (framebuffer-fetch + MSAA 4x->1x resolve)
+        //     Verifies right/bottom unaligned edge tiles resolve cleanly via aligned RB_RESOLVE
+        //     without mixed RB_RESOLVE / Color-CCU A2D CP_BLIT corruption.
+        {
+            const NSUInteger uw = 130, uh = 70;
+            id<MTLTexture> ubwcRt = makeTex2D(dev, uw, uh, MTLPixelFormatBGRA8Unorm, MTLStorageModePrivate,
+                                              MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
+            MTLTextureDescriptor *msaaDesc = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                                width:uw height:uh mipmapped:NO];
+            msaaDesc.textureType = MTLTextureType2DMultisample;
+            msaaDesc.sampleCount = 4;
+            msaaDesc.storageMode = MTLStorageModeMemoryless;
+            msaaDesc.usage = MTLTextureUsageRenderTarget;
+            id<MTLTexture> msaaTex = [dev newTextureWithDescriptor:msaaDesc];
+            id<MTLTexture> ubwcMsaaDst = makeTex2D(dev, uw, uh, MTLPixelFormatBGRA8Unorm, MTLStorageModePrivate,
+                                                   MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
+            id<MTLTexture> readA = makeTex2D(dev, uw, uh, MTLPixelFormatBGRA8Unorm, MTLStorageModeShared,
+                                             MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
+            id<MTLTexture> readB = makeTex2D(dev, uw, uh, MTLPixelFormatBGRA8Unorm, MTLStorageModeShared,
+                                             MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
+            MTLRenderPipelineDescriptor *msaaPd = [MTLRenderPipelineDescriptor new];
+            msaaPd.vertexFunction = [lib newFunctionWithName:@"v_quad"];
+            msaaPd.fragmentFunction = [lib newFunctionWithName:@"f_solid"];
+            msaaPd.colorAttachments[0].pixelFormat = MTLPixelFormatBGRA8Unorm;
+            msaaPd.rasterSampleCount = 4;
+            NSError *mErr = nil;
+            id<MTLRenderPipelineState> psoMsaaSolid = [dev newRenderPipelineStateWithDescriptor:msaaPd error:&mErr];
+
+            bool ok = (ubwcRt && msaaTex && ubwcMsaaDst && readA && readB && psoFb1 && psoFb2 && psoMsaaSolid && psoTex);
+            if (ok) {
+                id<MTLCommandBuffer> cb = [q commandBuffer];
+                // Pass A: GMEM framebuffer-fetch into 130x70 Private UBWC5 RT -> (0.70, 0.60, 0.50, 1.0)
+                {
+                    MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+                    rp.colorAttachments[0].texture = ubwcRt;
+                    rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+                    rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+                    rp.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
+                    id<MTLRenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor:rp];
+                    [re setRenderPipelineState:psoFb1];
+                    [re drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+                    [re setRenderPipelineState:psoFb2];
+                    [re drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+                    [re endEncoding];
+                }
+                // Pass B: MSAA 4x -> 1x resolve into 130x70 Private UBWC5 RT -> (0.30, 0.80, 0.40, 1.0)
+                {
+                    MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+                    rp.colorAttachments[0].texture = msaaTex;
+                    rp.colorAttachments[0].resolveTexture = ubwcMsaaDst;
+                    rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+                    rp.colorAttachments[0].storeAction = MTLStoreActionMultisampleResolve;
+                    rp.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
+                    id<MTLRenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor:rp];
+                    const float cMsaa[4] = { 0.30f, 0.80f, 0.40f, 1.0f };
+                    [re setRenderPipelineState:psoMsaaSolid];
+                    [re setFragmentBytes:cMsaa length:sizeof(cMsaa) atIndex:0];
+                    [re drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+                    [re endEncoding];
+                }
+                // Sample both UBWC5 targets via TPL1 into Shared linear textures
+                auto sampleToShared = [&](id<MTLTexture> src, id<MTLTexture> dst) {
+                    MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+                    rp.colorAttachments[0].texture = dst;
+                    rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+                    rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+                    id<MTLRenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor:rp];
+                    [re setRenderPipelineState:psoTex];
+                    [re setFragmentTexture:src atIndex:0];
+                    [re setFragmentSamplerState:nearSamp atIndex:0];
+                    [re drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+                    [re endEncoding];
+                };
+                sampleToShared(ubwcRt, readA);
+                sampleToShared(ubwcMsaaDst, readB);
+                [cb commit];
+                [cb waitUntilCompleted];
+
+                std::vector<uint8_t> pxA(uw * uh * 4, 0), pxB(uw * uh * 4, 0);
+                [readA getBytes:pxA.data() bytesPerRow:uw * 4 fromRegion:MTLRegionMake2D(0, 0, uw, uh) mipmapLevel:0];
+                [readB getBytes:pxB.data() bytesPerRow:uw * 4 fromRegion:MTLRegionMake2D(0, 0, uw, uh) mipmapLevel:0];
+
+                const bool okA = checkBgraPx(pxA, uw, 64, 32, 179, 153, 128, 255, 4) &&
+                                 checkBgraPx(pxA, uw, 129, 32, 179, 153, 128, 255, 4) &&
+                                 checkBgraPx(pxA, uw, 64, 69, 179, 153, 128, 255, 4) &&
+                                 checkBgraPx(pxA, uw, 129, 69, 179, 153, 128, 255, 4);
+                const bool okB = checkBgraPx(pxB, uw, 64, 32, 77, 204, 102, 255, 4) &&
+                                 checkBgraPx(pxB, uw, 129, 32, 77, 204, 102, 255, 4) &&
+                                 checkBgraPx(pxB, uw, 64, 69, 77, 204, 102, 255, 4) &&
+                                 checkBgraPx(pxB, uw, 129, 69, 77, 204, 102, 255, 4);
+                ok = okA && okB;
+                if (!ok) {
+                    const size_t ic = (69 * uw + 129) * 4;
+                    std::fprintf(stderr, "    unaligned UBWC5 okA=%d okB=%d cornerA=(%u,%u,%u) cornerB=(%u,%u,%u)\n",
+                                 okA ? 1 : 0, okB ? 1 : 0,
+                                 pxA[ic+2], pxA[ic+1], pxA[ic+0],
+                                 pxB[ic+2], pxB[ic+1], pxB[ic+0]);
+                }
+            }
+            report("28_ubwc5_unaligned_gmem_edge_and_msaa_resolve", ok);
+        }
+
+        // 29: Owned 130x70 BGRA8 IOSurface UBWC5 write -> CPU IOSurfaceLock per-SID A2D decompress
+        //     -> second GPU render (LINEAR->UBWC5 re-promotion) -> second CPU IOSurfaceLock verify
+        {
+            const NSUInteger sw = 130, sh = 70, bpr = 1024;
+            NSDictionary *props = @{
+                (id)kIOSurfaceWidth: @(sw),
+                (id)kIOSurfaceHeight: @(sh),
+                (id)kIOSurfaceBytesPerElement: @4,
+                (id)kIOSurfaceBytesPerRow: @(bpr),
+                (id)kIOSurfacePixelFormat: @((uint32_t)'BGRA')
+            };
+            IOSurfaceRef surf = IOSurfaceCreate((__bridge CFDictionaryRef)props);
+            MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                          width:sw height:sh mipmapped:NO];
+            td.storageMode = MTLStorageModeShared;
+            td.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+            id<MTLTexture> surfTex = surf ? [dev newTextureWithDescriptor:td iosurface:surf plane:0] : nil;
+
+            auto checkSurfCpu = [&](uint8_t expR, uint8_t expG, uint8_t expB) -> bool {
+                IOSurfaceLock(surf, kIOSurfaceLockReadOnly, nullptr);
+                const uint8_t *base = reinterpret_cast<const uint8_t *>(IOSurfaceGetBaseAddress(surf));
+                const size_t stride = IOSurfaceGetBytesPerRow(surf);
+                auto pxOk = [&](size_t x, size_t y) -> bool {
+                    const uint8_t *p = base + y * stride + x * 4;
+                    return std::abs(int(p[2]) - int(expR)) <= 4 &&
+                           std::abs(int(p[1]) - int(expG)) <= 4 &&
+                           std::abs(int(p[0]) - int(expB)) <= 4 &&
+                           std::abs(int(p[3]) - 255) <= 4;
+                };
+                const bool res = (base != nullptr) &&
+                                 pxOk(0, 0) && pxOk(64, 32) && pxOk(129, 32) && pxOk(64, 69) && pxOk(129, 69);
+                if (!res && base != nullptr) {
+                    const uint8_t *p0 = base + 32 * stride + 64 * 4;
+                    const uint8_t *pe = base + 69 * stride + 129 * 4;
+                    std::fprintf(stderr, "    IOSurf CPU readback exp=(%u,%u,%u) mid=(%u,%u,%u,%u) edge=(%u,%u,%u,%u)\n",
+                                 expR, expG, expB, p0[2], p0[1], p0[0], p0[3], pe[2], pe[1], pe[0], pe[3]);
+                }
+                IOSurfaceUnlock(surf, kIOSurfaceLockReadOnly, nullptr);
+                return res;
+            };
+
+            bool ok = (surf != nullptr && surfTex != nil && psoSolid != nil);
+            if (ok) {
+                // Round 1: Render crimson (0.85, 0.20, 0.35, 1.0) -> CPU lock triggers kernel A2D decompress
+                {
+                    id<MTLCommandBuffer> cb = [q commandBuffer];
+                    MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+                    rp.colorAttachments[0].texture = surfTex;
+                    rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+                    rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+                    rp.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
+                    id<MTLRenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor:rp];
+                    const float c1[4] = { 0.85f, 0.20f, 0.35f, 1.0f };
+                    [re setRenderPipelineState:psoSolid];
+                    [re setFragmentBytes:c1 length:sizeof(c1) atIndex:0];
+                    [re drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+                    [re endEncoding];
+                    [cb commit];
+                    [cb waitUntilCompleted];
+                }
+                const bool ok1 = checkSurfCpu(217, 51, 89);
+
+                // Round 2: Render teal (0.10, 0.75, 0.90, 1.0) on same pooled texture -> CPU lock again
+                {
+                    id<MTLCommandBuffer> cb = [q commandBuffer];
+                    MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+                    rp.colorAttachments[0].texture = surfTex;
+                    rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+                    rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+                    rp.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
+                    id<MTLRenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor:rp];
+                    const float c2[4] = { 0.10f, 0.75f, 0.90f, 1.0f };
+                    [re setRenderPipelineState:psoSolid];
+                    [re setFragmentBytes:c2 length:sizeof(c2) atIndex:0];
+                    [re drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+                    [re endEncoding];
+                    [cb commit];
+                    [cb waitUntilCompleted];
+                }
+                const bool ok2 = checkSurfCpu(26, 191, 230);
+                ok = ok1 && ok2;
+            }
+            if (surf) CFRelease(surf);
+            report("29_ubwc5_iosurface_cpu_decompress_and_reconcile", ok);
+        }
+
+        // 30: P1#2 Cross-queue MTLSharedEvent GPU CP_WAIT_REG_MEM / CP_MEM_WRITE + non-blocking out-of-order commit
+        {
+            id<MTLCommandQueue> q2 = [dev newCommandQueue];
+            id<MTLSharedEvent> ev = [dev newSharedEvent];
+            id<MTLTexture> prodTex = makeTex2D(dev, 64, 64, MTLPixelFormatBGRA8Unorm, MTLStorageModePrivate,
+                                               MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
+            id<MTLTexture> consTex = makeTex2D(dev, 64, 64, MTLPixelFormatBGRA8Unorm, MTLStorageModeShared,
+                                               MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
+            bool ok = (q2 && ev && prodTex && consTex && psoSolid && psoTex);
+            if (ok) {
+                // Round A: In-order cross-queue GPU hardware gating (q signals 1 -> q2 waits 1 via CP_WAIT_REG_MEM)
+                id<MTLCommandBuffer> cb1 = [q commandBuffer];
+                {
+                    MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+                    rp.colorAttachments[0].texture = prodTex;
+                    rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+                    rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+                    id<MTLRenderCommandEncoder> re = [cb1 renderCommandEncoderWithDescriptor:rp];
+                    const float cGold[4] = { 0.90f, 0.70f, 0.15f, 1.0f };
+                    [re setRenderPipelineState:psoSolid];
+                    [re setFragmentBytes:cGold length:sizeof(cGold) atIndex:0];
+                    [re drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+                    [re endEncoding];
+                }
+                [cb1 encodeSignalEvent:ev value:1];
+                [cb1 commit];
+
+                id<MTLCommandBuffer> cb2 = [q2 commandBuffer];
+                [cb2 encodeWaitForEvent:ev value:1];
+                {
+                    MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+                    rp.colorAttachments[0].texture = consTex;
+                    rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+                    rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+                    id<MTLRenderCommandEncoder> re = [cb2 renderCommandEncoderWithDescriptor:rp];
+                    [re setRenderPipelineState:psoTex];
+                    [re setFragmentTexture:prodTex atIndex:0];
+                    [re setFragmentSamplerState:nearSamp atIndex:0];
+                    [re drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+                    [re endEncoding];
+                }
+                [cb2 commit];
+                [cb2 waitUntilCompleted];
+                std::vector<uint8_t> pxA(64 * 64 * 4, 0);
+                [consTex getBytes:pxA.data() bytesPerRow:64 * 4 fromRegion:MTLRegionMake2D(0, 0, 64, 64) mipmapLevel:0];
+                const bool okA = checkBgraPx(pxA, 64, 32, 32, 230, 179, 38, 255, 4) &&
+                                 (ev.signaledValue >= 1);
+
+                // Round B: Out-of-order commit (consumer commits wait(2) BEFORE producer commits signal(2))
+                id<MTLCommandBuffer> cb4 = [q2 commandBuffer];
+                [cb4 encodeWaitForEvent:ev value:2];
+                {
+                    MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+                    rp.colorAttachments[0].texture = consTex;
+                    rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+                    rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+                    id<MTLRenderCommandEncoder> re = [cb4 renderCommandEncoderWithDescriptor:rp];
+                    [re setRenderPipelineState:psoTex];
+                    [re setFragmentTexture:prodTex atIndex:0];
+                    [re setFragmentSamplerState:nearSamp atIndex:0];
+                    [re drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+                    [re endEncoding];
+                }
+                [cb4 commit]; // Must NOT block caller!
+
+                id<MTLCommandBuffer> cb3 = [q commandBuffer];
+                {
+                    MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+                    rp.colorAttachments[0].texture = prodTex;
+                    rp.colorAttachments[0].loadAction = MTLLoadActionClear;
+                    rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+                    id<MTLRenderCommandEncoder> re = [cb3 renderCommandEncoderWithDescriptor:rp];
+                    const float cViolet[4] = { 0.55f, 0.25f, 0.85f, 1.0f };
+                    [re setRenderPipelineState:psoSolid];
+                    [re setFragmentBytes:cViolet length:sizeof(cViolet) atIndex:0];
+                    [re drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:6];
+                    [re endEncoding];
+                }
+                [cb3 encodeSignalEvent:ev value:2];
+                [cb3 commit];
+                [cb4 waitUntilCompleted];
+                std::vector<uint8_t> pxB(64 * 64 * 4, 0);
+                [consTex getBytes:pxB.data() bytesPerRow:64 * 4 fromRegion:MTLRegionMake2D(0, 0, 64, 64) mipmapLevel:0];
+                const bool okB = checkBgraPx(pxB, 64, 32, 32, 140, 64, 217, 255, 4) &&
+                                 (ev.signaledValue >= 2);
+                ok = okA && okB;
+            }
+            report("30_shared_event_gpu_wait_reg_mem_and_ooo_commit", ok);
+        }
+
         std::printf("[a830-pixel-regression] SUMMARY: %d/%d PASSED (%d FAILED)\n",
                     passed, passed + failed, failed);
         return (failed == 0) ? 0 : 1;

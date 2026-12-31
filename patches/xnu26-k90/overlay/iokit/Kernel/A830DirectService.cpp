@@ -67,7 +67,6 @@ void a830_dpu_restore_linear_after_ubwc5(void);
 void a830_dpu_quiesce_ubwc5(void);
 uint32_t a830_ubwc5_scanout_backing_bytes(uint32_t width, uint32_t height, uint32_t format);
 void a830_ubwc5_unbind_surface(uint32_t iosurface_id);
-void a830_ubwc5_note_cpu_fallback(uint64_t duration_ns);
 bool a830_ubwc5_decompress_surface(MiniIOSurface *surface);
 
 /* Existing K90 GPU / BO / SMMU C exports (bsd/dev/annibale/annibale_gpu_dispatch.c) */
@@ -267,10 +266,15 @@ struct A830SurfCacheTracker {
 };
 
 struct InflightPair {
-    uint32_t hwTs        = 0u;
-    uint32_t ringReadIdx = 0u;
-    uint64_t fenceSeq    = 0ULL;
-    bool     active      = false;
+    uint32_t hwTs         = 0u;
+    uint32_t ringReadIdx  = 0u;
+    uint64_t fenceSeq     = 0ULL;
+    uint32_t writeSids[A830_SLOT_MAX_WRITE_SURFS]{};
+    uint32_t readSids[A830_SLOT_MAX_WAIT_SURFS]{};
+    uint8_t  writeCount   = 0u;
+    uint8_t  readCount    = 0u;
+    bool     waitAllReads = false;
+    bool     active       = false;
 };
 
 struct FeederSlot {
@@ -309,8 +313,7 @@ static uint32_t                                   gDoorbellPending = 0u;
 static uint32_t                                   gFeederStarted = 0u;
 static uint64_t                                   gAdaptivePollNs = 5000000ULL; // 5 ms active zero-syscall window (tuned on K90 silicon: 100% 0-syscall, P99 < 50 us)
 static uint32_t                                   gBootCapMask =
-    A830_CAP_LLCC_OUTER_WB | A830_CAP_SPLIT_TTBR1 | A830_CAP_UBWC5_SCANOUT;
-static uint64_t                                   gUbwc5CpuFallbackUntilNs = 0ULL;
+    A830_CAP_LLCC_OUTER_WB | A830_CAP_SPLIT_TTBR1 | A830_CAP_UBWC5;
 
 // Single-owner kernel hardware A2D UBWC5->Linear decompress channel (executed on a830_feeder_thread
 // so GMU RSCC/bus wake and gSurfaceFences cross-slot ordering stay strictly single-owner).
@@ -404,11 +407,6 @@ static bool a830UnmapMemoryFromGpu(uint64_t iova, uint64_t size) {
     return ok;
 }
 
-static inline uint32_t a830CurrentScanoutFlags(uint64_t curNs) {
-    const uint64_t untilNs = __atomic_load_n(&gUbwc5CpuFallbackUntilNs, __ATOMIC_ACQUIRE);
-    return (untilNs != 0ULL && curNs < untilNs) ? A830_STAT_UBWC5_FORCE_LINEAR : A830_STAT_SCANOUT_NONE;
-}
-
 static void wakeFeederThread() {
     __atomic_store_n(&gDoorbellPending, 1u, __ATOMIC_RELEASE);
     thread_wakeup(reinterpret_cast<event_t>(&gDoorbellEvent));
@@ -447,12 +445,10 @@ static bool anyFeederInflight() {
 }
 
 static void broadcastFeederState(uint32_t state) {
-    const uint32_t sflags = a830CurrentScanoutFlags(nowNs());
-    const uint32_t epoch  = __atomic_load_n(&gSurfaceLayoutEpoch, __ATOMIC_ACQUIRE);
+    const uint32_t epoch = __atomic_load_n(&gSurfaceLayoutEpoch, __ATOMIC_ACQUIRE);
     for (uint32_t i = 0; i < kMaxFeederSlots; ++i) {
         if (__atomic_load_n(&gFeederSlots[i].active, __ATOMIC_ACQUIRE) == 0u) continue;
         if (gFeederSlots[i].statPage) {
-            __atomic_store_n(&gFeederSlots[i].statPage->scanout_flags, sflags, __ATOMIC_RELEASE);
             __atomic_store_n(&gFeederSlots[i].statPage->layout_epoch, epoch, __ATOMIC_RELEASE);
             __atomic_store_n(&gFeederSlots[i].statPage->kmd_state, state, __ATOMIC_RELEASE);
         }
@@ -516,11 +512,11 @@ static bool retireFeederSlot(FeederSlot &st, uint64_t curNs, uint64_t aoTs, uint
         __atomic_store_n(&st.statPage->gpu_ao_ts, aoTs, __ATOMIC_RELAXED);
     }
     __atomic_store_n(&st.statPage->gpu_freq_mhz, freqMhz, __ATOMIC_RELAXED);
-    __atomic_store_n(&st.statPage->scanout_flags, a830CurrentScanoutFlags(curNs), __ATOMIC_RELEASE);
     return retired;
 }
 
 static void a830_sidecar_set_active_ubwc5(uint32_t sid, bool active);
+static void a830_sidecar_activate_panel_ubwc5(MiniIOSurface *surf);
 
 static void a830_mark_surface_drawn(uint32_t sid,
                                     uint32_t k90Slot,
@@ -536,15 +532,36 @@ static void a830_mark_surface_drawn(uint32_t sid,
     __atomic_store_n(&surf->drawn, drawnFence, __ATOMIC_RELEASE);
     surf->drawnSince = mach_absolute_time();
     if (markUbwc5 || markLinear) {
-        const bool wantUbwc5 = markUbwc5 && !markLinear &&
-                               surf->ubwc5Eligible != 0u &&
-                               surf->ubwc5PixelOffset != 0u;
-        const uint8_t targetLayout = wantUbwc5 ? A830_SURFACE_LAYOUT_UBWC5
-                                               : A830_SURFACE_LAYOUT_LINEAR;
+        bool wantUbwc5 = markUbwc5 && !markLinear && (surf->ubwc5Eligible != 0u);
+        if (wantUbwc5 && surf->ubwc5PixelOffset == 0u) {
+            a830_surface_layout lay{};
+            uint64_t capBytes = surf->info.allocSize;
+            if (surf->memory) {
+                const uint64_t cap = surf->memory->getCapacity();
+                if (cap > PAGE_SIZE && (cap - PAGE_SIZE) > capBytes) {
+                    capBytes = cap - PAGE_SIZE;
+                }
+            }
+            if (a830_compute_ubwc5_layout(surf->info.width, surf->info.height, 4u, &lay) &&
+                lay.valid && capBytes >= lay.total_size) {
+                surf->ubwc5PixelOffset = lay.pixel_offset;
+                surf->ubwc5PixelStride = lay.pitch;
+                surf->ubwc5MetaStride  = lay.ubwc_pitch;
+                surf->ubwc5MetaSize    = lay.ubwc_layer_size;
+                surf->ubwc5TotalBytes  = static_cast<uint32_t>(lay.total_size);
+            } else {
+                wantUbwc5 = false;
+            }
+        }
+        const uint8_t targetLayout = wantUbwc5 ? A830_MOD_UBWC5 : A830_MOD_LINEAR;
         const uint8_t prevLayout = __atomic_load_n(&surf->ubwc5Layout, __ATOMIC_ACQUIRE);
+        if (wantUbwc5) {
+            a830_sidecar_activate_panel_ubwc5(surf);
+        } else {
+            a830_sidecar_set_active_ubwc5(sid, false);
+        }
         if (prevLayout != targetLayout) {
             __atomic_store_n(&surf->ubwc5Layout, targetLayout, __ATOMIC_RELEASE);
-            a830_sidecar_set_active_ubwc5(sid, wantUbwc5);
             a830BumpLayoutEpoch();
         }
     }
@@ -681,7 +698,56 @@ static bool isCrossSlotHazard(const A830SubmitSlot &s,
 
 static void a830_sidecar_set_active_ubwc5(uint32_t sid, bool active);
 
-static void drainFeederSlot(uint32_t slotIdx, uint32_t &doorbellMask, uint32_t &submitted, uint32_t &deferred) {
+static bool slotSubmissionTouchesSid(const A830SubmitSlot &s,
+                                     const A830SlotSurfaces &surfs,
+                                     uint32_t sid) {
+    if (sid == 0u) return false;
+    if ((s.flags & A830_SUBMIT_WAIT_ALL_READS) != 0u) return true;
+    if (surfs.write_count > 0u) {
+        const uint32_t wn = (surfs.write_count <= A830_SLOT_MAX_WRITE_SURFS)
+                                ? surfs.write_count : A830_SLOT_MAX_WRITE_SURFS;
+        for (uint32_t i = 0u; i < wn; ++i) {
+            if (surfs.write_sids[i] == sid) return true;
+        }
+    } else if (s.target_surface_id == static_cast<uint64_t>(sid)) {
+        return true;
+    }
+    if (surfs.wait_count > 0u) {
+        const uint32_t rn = (surfs.wait_count <= A830_SLOT_MAX_WAIT_SURFS)
+                                ? surfs.wait_count : A830_SLOT_MAX_WAIT_SURFS;
+        for (uint32_t i = 0u; i < rn; ++i) {
+            if (surfs.wait_sids[i] == sid) return true;
+        }
+    } else if ((s.flags & A830_SUBMIT_HAS_WAIT_SURFACE) != 0u && s.wait_surface_id == sid) {
+        return true;
+    }
+    return false;
+}
+
+static bool isSurfaceInflightOnAnySlot(uint32_t sid) {
+    if (sid == 0u) return false;
+    for (uint32_t i = 0u; i < kMaxFeederSlots; ++i) {
+        if (__atomic_load_n(&gFeederSlots[i].active, __ATOMIC_ACQUIRE) == 0u) continue;
+        for (uint32_t k = 0u; k < 16u; ++k) {
+            const InflightPair &rec = gFeederSlots[i].inflight[k];
+            if (!rec.active) continue;
+            if (rec.waitAllReads) return true;
+            for (uint8_t wi = 0u; wi < rec.writeCount; ++wi) {
+                if (rec.writeSids[wi] == sid) return true;
+            }
+            for (uint8_t ri = 0u; ri < rec.readCount; ++ri) {
+                if (rec.readSids[ri] == sid) return true;
+            }
+        }
+    }
+    return false;
+}
+
+static void drainFeederSlot(uint32_t slotIdx,
+                            uint32_t &doorbellMask,
+                            uint32_t &submitted,
+                            uint32_t &deferred,
+                            uint32_t blockedSid) {
     FeederSlot &st = gFeederSlots[slotIdx];
     if (__atomic_load_n(&st.active, __ATOMIC_ACQUIRE) == 0u || !st.submitRing || !st.hwTs || !st.statPage) {
         return;
@@ -726,7 +792,8 @@ static void drainFeederSlot(uint32_t slotIdx, uint32_t &doorbellMask, uint32_t &
             }
         }
 
-        if (isCrossSlotHazard(s, surfs, slotIdx)) {
+        if ((blockedSid != 0u && slotSubmissionTouchesSid(s, surfs, blockedSid)) ||
+            isCrossSlotHazard(s, surfs, slotIdx)) {
             st.stashed      = s;
             st.stashedSurfs = surfs;
             st.hasStashed   = true;
@@ -764,27 +831,56 @@ static void drainFeederSlot(uint32_t slotIdx, uint32_t &doorbellMask, uint32_t &
             st.busySinceNs = nowNs();
         }
         InflightPair &rec = st.inflight[hwTs & 15u];
-        rec.hwTs        = hwTs;
-        rec.ringReadIdx = curReadIdx;
-        rec.fenceSeq    = s.fence_seq;
-        rec.active      = true;
+        rec.hwTs         = hwTs;
+        rec.ringReadIdx  = curReadIdx;
+        rec.fenceSeq     = s.fence_seq;
+        rec.writeCount   = 0u;
+        rec.readCount    = 0u;
+        rec.waitAllReads = (s.flags & A830_SUBMIT_WAIT_ALL_READS) != 0u;
+        if (surfs.write_count > 0u) {
+            const uint32_t wn = (surfs.write_count <= A830_SLOT_MAX_WRITE_SURFS)
+                                    ? surfs.write_count : A830_SLOT_MAX_WRITE_SURFS;
+            for (uint32_t wi = 0u; wi < wn; ++wi) {
+                if (surfs.write_sids[wi] != 0u) {
+                    rec.writeSids[rec.writeCount++] = surfs.write_sids[wi];
+                }
+            }
+        } else if (s.target_surface_id != 0ULL) {
+            rec.writeSids[rec.writeCount++] = static_cast<uint32_t>(s.target_surface_id);
+        }
+        if (surfs.wait_count > 0u) {
+            const uint32_t rn = (surfs.wait_count <= A830_SLOT_MAX_WAIT_SURFS)
+                                    ? surfs.wait_count : A830_SLOT_MAX_WAIT_SURFS;
+            for (uint32_t ri = 0u; ri < rn; ++ri) {
+                if (surfs.wait_sids[ri] != 0u) {
+                    rec.readSids[rec.readCount++] = surfs.wait_sids[ri];
+                }
+            }
+        } else if ((s.flags & A830_SUBMIT_HAS_WAIT_SURFACE) != 0u && s.wait_surface_id != 0u) {
+            rec.readSids[rec.readCount++] = s.wait_surface_id;
+        }
+        rec.active       = true;
 
         __atomic_store_n(&st.submitRing->hdr.hw_submitted_ts, hwTs, __ATOMIC_RELEASE);
-        const bool markUbwc5  = (s.flags & A830_SUBMIT_UBWC5_WRITE) != 0u;
-        const bool markLinear = (s.flags & A830_SUBMIT_LINEAR_WRITE) != 0u;
+        const bool slotMarkUbwc5  = (s.flags & A830_SUBMIT_UBWC5_WRITE) != 0u;
+        const bool slotMarkLinear = (s.flags & A830_SUBMIT_LINEAR_WRITE) != 0u;
+        const bool hasPerSurfMask = (surfs.write_ubwc5_mask != 0u || surfs.write_linear_mask != 0u);
         if (surfs.write_count > 0u) {
             const uint32_t wn = (surfs.write_count <= A830_SLOT_MAX_WRITE_SURFS)
                                     ? surfs.write_count : A830_SLOT_MAX_WRITE_SURFS;
             for (uint32_t wi = 0u; wi < wn; ++wi) {
                 const uint32_t wsid = surfs.write_sids[wi];
                 if (wsid == 0u) continue;
+                const uint32_t bit = (1u << wi);
+                const bool markUbwc5  = hasPerSurfMask ? ((surfs.write_ubwc5_mask & bit) != 0u) : slotMarkUbwc5;
+                const bool markLinear = hasPerSurfMask ? ((surfs.write_linear_mask & bit) != 0u) : slotMarkLinear;
                 gSurfaceFences.recordWrite(static_cast<uint64_t>(wsid), slotIdx, hwTs, s.fence_seq);
                 a830_mark_surface_drawn(wsid, hwSlot, hwTs, markUbwc5, markLinear);
             }
         } else if (s.target_surface_id != 0ULL) {
             const uint32_t wsid = static_cast<uint32_t>(s.target_surface_id);
             gSurfaceFences.recordWrite(s.target_surface_id, slotIdx, hwTs, s.fence_seq);
-            a830_mark_surface_drawn(wsid, hwSlot, hwTs, markUbwc5, markLinear);
+            a830_mark_surface_drawn(wsid, hwSlot, hwTs, slotMarkUbwc5, slotMarkLinear);
         }
         if (s.fence_seq > st.pendingScheduledFence) {
             st.pendingScheduledFence = s.fence_seq;
@@ -938,53 +1034,58 @@ static void a830_feeder_thread(void *, wait_result_t) {
         uint32_t deferred     = 0u;
 
         const uint32_t kBlitStateNow = __atomic_load_n(&gKernelBlitReq.state, __ATOMIC_ACQUIRE);
-        const bool kernelBlitExclusive = (kBlitStateNow == kKernelBlitPending || kBlitStateNow == kKernelBlitSubmitted);
+        const bool kernelBlitActive = (kBlitStateNow == kKernelBlitPending ||
+                                       kBlitStateNow == kKernelBlitSubmitted ||
+                                       kBlitStateNow == kKernelBlitDone);
+        const uint32_t blockedSid = kernelBlitActive ? gKernelBlitReq.targetSid : 0u;
 
         if (anyWork && !holdDrainForDcvs) {
-            if (kernelBlitExclusive) {
-                // Cold-path exclusive window (~0.3 ms on CPU IOSurfaceLock of active UBWC5 surface):
-                // wait for all in-flight user GPU reads/writes to retire before in-place A2D
-                // UBWC5->Linear overwrite so no concurrent reader (e.g. backboardd) sees torn data.
-                if (kBlitStateNow == kKernelBlitPending && gKernelBlitHwReady) {
-                    if (anyFeederInflight()) {
-                        deferred++;
-                    } else {
-                        const uint64_t iova = gKernelBlitReq.ibIova;
-                        const uint32_t dwords = gKernelBlitReq.ibDwords;
-                        uint32_t dbBit = 0u;
-                        const uint32_t hwTs = a830_k90_slot_publish_nodb(
-                            gKernelBlitHw.slot, &iova, &dwords, 1u, /*notify_irq=*/true, &dbBit);
-                        if (hwTs != 0u) {
-                            gHwSlotLastHwTs[gKernelBlitHw.slot] = hwTs;
-                            gKernelBlitReq.hwTs = hwTs;
-                            __atomic_store_n(&gKernelBlitReq.state, kKernelBlitSubmitted, __ATOMIC_RELEASE);
-                            doorbellMask |= dbBit;
-                            submitted++;
-                        } else {
-                            deferred++;
-                        }
-                    }
-                } else {
+            // Per-SID precision kernel A2D UBWC5->Linear decompress:
+            // Only wait for in-flight work touching `blockedSid` (never pause unrelated RB0/RB1
+            // frames such as 120Hz backboardd compositing while another process locks an IOSurface).
+            if (kBlitStateNow == kKernelBlitPending && gKernelBlitHwReady) {
+                const auto *kbTsPtr = reinterpret_cast<volatile A830HwTimestamps *>(gKernelBlitHw.timestamp_view);
+                const uint32_t kbEop = kbTsPtr ? __atomic_load_n(&kbTsPtr->eop_ts, __ATOMIC_ACQUIRE) : 0u;
+                const bool kbSlotReady = (kbTsPtr != nullptr) &&
+                    (k90InflightCount(gHwSlotLastHwTs[gKernelBlitHw.slot], kbEop) < kMaxInflight);
+                if (!kbSlotReady || isSurfaceInflightOnAnySlot(blockedSid)) {
                     deferred++;
-                }
-            } else {
-                // Strict priority: compositor (RB0) virtual slots drained first
-                for (uint32_t i = 0u; i < kMaxFeederSlots; ++i) {
-                    if (__atomic_load_n(&gFeederSlots[i].active, __ATOMIC_ACQUIRE) != 0u &&
-                        gFeederSlots[i].isCompositor) {
-                        drainFeederSlot(i, doorbellMask, submitted, deferred);
+                } else {
+                    const uint64_t iova = gKernelBlitReq.ibIova;
+                    const uint32_t dwords = gKernelBlitReq.ibDwords;
+                    uint32_t dbBit = 0u;
+                    const uint32_t hwTs = a830_k90_slot_publish_nodb(
+                        gKernelBlitHw.slot, &iova, &dwords, 1u, /*notify_irq=*/true, &dbBit);
+                    if (hwTs != 0u) {
+                        gHwSlotLastHwTs[gKernelBlitHw.slot] = hwTs;
+                        gKernelBlitReq.hwTs = hwTs;
+                        __atomic_store_n(&gKernelBlitReq.state, kKernelBlitSubmitted, __ATOMIC_RELEASE);
+                        doorbellMask |= dbBit;
+                        submitted++;
+                    } else {
+                        deferred++;
                     }
                 }
-                // Round-robin all non-compositor (RB1) virtual slots
-                for (uint32_t step = 0u; step < kMaxFeederSlots; ++step) {
-                    const uint32_t idx = (rrCursor + step) % kMaxFeederSlots;
-                    if (__atomic_load_n(&gFeederSlots[idx].active, __ATOMIC_ACQUIRE) != 0u &&
-                        !gFeederSlots[idx].isCompositor) {
-                        drainFeederSlot(idx, doorbellMask, submitted, deferred);
-                    }
-                }
-                rrCursor = (rrCursor + 1u) % kMaxFeederSlots;
+            } else if (kBlitStateNow == kKernelBlitSubmitted) {
+                deferred++;
             }
+
+            // Strict priority: compositor (RB0) virtual slots drained first (unrelated SIDs never stall!)
+            for (uint32_t i = 0u; i < kMaxFeederSlots; ++i) {
+                if (__atomic_load_n(&gFeederSlots[i].active, __ATOMIC_ACQUIRE) != 0u &&
+                    gFeederSlots[i].isCompositor) {
+                    drainFeederSlot(i, doorbellMask, submitted, deferred, blockedSid);
+                }
+            }
+            // Round-robin all non-compositor (RB1) virtual slots
+            for (uint32_t step = 0u; step < kMaxFeederSlots; ++step) {
+                const uint32_t idx = (rrCursor + step) % kMaxFeederSlots;
+                if (__atomic_load_n(&gFeederSlots[idx].active, __ATOMIC_ACQUIRE) != 0u &&
+                    !gFeederSlots[idx].isCompositor) {
+                    drainFeederSlot(idx, doorbellMask, submitted, deferred, blockedSid);
+                }
+            }
+            rrCursor = (rrCursor + 1u) % kMaxFeederSlots;
         }
 
         if (doorbellMask != 0u) {
@@ -1111,18 +1212,56 @@ static void a830_sidecar_set_active_ubwc5(uint32_t sid, bool active) {
     IOSimpleLockUnlockEnableInterrupt(gUbwc5SidecarLock, st);
 }
 
+static void a830_sidecar_activate_panel_ubwc5(MiniIOSurface *surf) {
+    if (!surf || surf->sid == 0u || !gUbwc5SidecarLock) return;
+    if (surf->info.width != a830::scanout::kK90LogicalW ||
+        surf->info.height != a830::scanout::kK90LogicalH ||
+        surf->ubwc5PixelOffset == 0u) {
+        return;
+    }
+    {
+        const IOInterruptState st = IOSimpleLockLockDisableInterrupt(gUbwc5SidecarLock);
+        const bool updated = gUbwc5Sidecar.setSurfaceUbwc5Active(surf->sid, true);
+        IOSimpleLockUnlockEnableInterrupt(gUbwc5SidecarLock, st);
+        if (updated) return;
+    }
+    uint64_t boBytes = surf->info.allocSize;
+    if (surf->memory) {
+        const uint64_t cap = surf->memory->getCapacity();
+        if (cap > PAGE_SIZE && (cap - PAGE_SIZE) > boBytes) {
+            boBytes = cap - PAGE_SIZE;
+        }
+    }
+    A830BindUbwc5Req req{};
+    req.iosurface_id = surf->sid;
+    req.width        = surf->info.width;
+    req.height       = surf->info.height;
+    req.pixel_offset = surf->ubwc5PixelOffset;
+    req.pixel_stride = surf->ubwc5PixelStride;
+    req.meta_stride  = surf->ubwc5MetaStride;
+    req.format       = surf->ubwc5Format;
+    const auto prep = a830::scanout::ScanoutUbwc5SidecarTable::prepareBind(
+        req, boBytes, a830::scanout::kDpuIovaBase,
+        0x000237FFu, 0x80000000u, 0x80000000u, true);
+    if (prep.ok()) {
+        const IOInterruptState st = IOSimpleLockLockDisableInterrupt(gUbwc5SidecarLock);
+        (void)gUbwc5Sidecar.commitPreparedBind(prep);
+        IOSimpleLockUnlockEnableInterrupt(gUbwc5SidecarLock, st);
+    }
+}
+
 static void a830FillImportSurfaceLayout(MiniIOSurface *s, A830ImportIOSurfaceReply *out) {
     if (!out) return;
-    out->layout_modifier   = A830_SURFACE_LAYOUT_LINEAR;
+    out->layout_modifier   = A830_MOD_LINEAR;
     out->ubwc_pixel_offset = 0u;
     out->ubwc_pixel_stride = 0u;
     out->ubwc_meta_stride  = 0u;
     if (!s) return;
     const uint32_t layoutKind =
-        static_cast<uint32_t>(__atomic_load_n(&s->ubwc5Layout, __ATOMIC_ACQUIRE)) & A830_SURFACE_LAYOUT_MASK;
-    const uint32_t capBits = (s->ubwc5Eligible != 0u) ? A830_SURFACE_CAP_UBWC5 : 0u;
+        static_cast<uint32_t>(__atomic_load_n(&s->ubwc5Layout, __ATOMIC_ACQUIRE)) & A830_MOD_MASK;
+    const uint32_t capBits = (s->ubwc5Eligible != 0u) ? A830_MOD_CAP_UBWC5 : 0u;
     out->layout_modifier   = layoutKind | capBits;
-    if (layoutKind != A830_SURFACE_LAYOUT_LINEAR && s->ubwc5PixelOffset != 0u) {
+    if (layoutKind == A830_MOD_UBWC5 && s->ubwc5PixelOffset != 0u) {
         out->ubwc_pixel_offset = s->ubwc5PixelOffset;
         out->ubwc_pixel_stride = s->ubwc5PixelStride;
         out->ubwc_meta_stride  = s->ubwc5MetaStride;
@@ -1305,7 +1444,7 @@ private:
     IOReturn handleBoFree(IOExternalMethodArguments *args);
     IOReturn handleImportIOSurface(IOExternalMethodArguments *args);
     IOReturn handleImportUserptr(IOExternalMethodArguments *args);
-    IOReturn handleBindScanoutUbwc5(IOExternalMethodArguments *args);
+    IOReturn handleBindUbwc5(IOExternalMethodArguments *args);
     IOReturn handleRingDoorbell(IOExternalMethodArguments *args);
 
     void destroyContextLocked(uint32_t idx);
@@ -1814,7 +1953,7 @@ IOReturn A830DirectUserClient::handleCreateContext(IOExternalMethodArguments *ar
     stat->fault_count     = 0u;
     stat->last_sop_sub_us = 0ULL;
     stat->scheduled_fence = 0ULL;
-    stat->scanout_flags   = a830CurrentScanoutFlags(nowNs());
+    stat->_reserved_flags = 0u;
     stat->layout_epoch    = __atomic_load_n(&gSurfaceLayoutEpoch, __ATOMIC_ACQUIRE);
 
     if (gHwSlotRefCount[hw.slot] == 0u) {
@@ -2029,6 +2168,13 @@ IOReturn A830DirectUserClient::handleImportIOSurface(IOExternalMethodArguments *
         MiniIOSurfaceDrop(s);
         return kIOReturnUnsupported;
     }
+    if ((req->flags & A830_IMPORT_REQUIRE_LINEAR) != 0u &&
+        __atomic_load_n(&s->ubwc5Layout, __ATOMIC_ACQUIRE) == A830_MOD_UBWC5) {
+        if (!a830_ubwc5_decompress_surface(s)) {
+            MiniIOSurfaceDrop(s);
+            return kIOReturnBusy;
+        }
+    }
 
     uint64_t size = round_page_64(s->info.allocSize);
     if (s->backing == nullptr && s->memory != nullptr) {
@@ -2241,20 +2387,20 @@ IOReturn A830DirectUserClient::handleImportUserptr(IOExternalMethodArguments *ar
     return kIOReturnSuccess;
 }
 
-IOReturn A830DirectUserClient::handleBindScanoutUbwc5(IOExternalMethodArguments *args) {
-    if (!args->structureInput || args->structureInputSize != sizeof(A830BindScanoutUbwc5Req) || !gUbwc5SidecarLock) {
+IOReturn A830DirectUserClient::handleBindUbwc5(IOExternalMethodArguments *args) {
+    if (!args->structureInput || args->structureInputSize != sizeof(A830BindUbwc5Req) || !gUbwc5SidecarLock) {
         return kIOReturnBadArgument;
     }
-    const auto *req = static_cast<const A830BindScanoutUbwc5Req *>(args->structureInput);
+    const auto *req = static_cast<const A830BindUbwc5Req *>(args->structureInput);
     if (req->width == 0u && req->height == 0u) {
         if (MiniIOSurface *s = MiniIOSurfaceCopy(req->iosurface_id)) {
-            const uint8_t prev = __atomic_exchange_n(&s->ubwc5Layout, A830_SURFACE_LAYOUT_LINEAR, __ATOMIC_ACQ_REL);
+            const uint8_t prev = __atomic_exchange_n(&s->ubwc5Layout, A830_MOD_LINEAR, __ATOMIC_ACQ_REL);
             s->ubwc5PixelOffset = 0u;
             s->ubwc5PixelStride = 0u;
             s->ubwc5MetaStride  = 0u;
             s->ubwc5MetaSize    = 0u;
             MiniIOSurfaceDrop(s);
-            if (prev != A830_SURFACE_LAYOUT_LINEAR) {
+            if (prev != A830_MOD_LINEAR) {
                 a830BumpLayoutEpoch();
             }
         }
@@ -2262,11 +2408,6 @@ IOReturn A830DirectUserClient::handleBindScanoutUbwc5(IOExternalMethodArguments 
         gUbwc5Sidecar.unbindBySurface(req->iosurface_id);
         IOSimpleLockUnlockEnableInterrupt(gUbwc5SidecarLock, st);
         return kIOReturnSuccess;
-    }
-    if (a830CurrentScanoutFlags(nowNs()) & A830_STAT_UBWC5_FORCE_LINEAR) {
-        // Do NOT tear down an existing sidecar entry while DPU may still display it;
-        // just reject new UBWC5 binds while CPU fallback is active.
-        return kIOReturnBusy;
     }
     MiniIOSurface *s = MiniIOSurfaceCopy(req->iosurface_id);
     if (!s) {
@@ -2285,28 +2426,21 @@ IOReturn A830DirectUserClient::handleBindScanoutUbwc5(IOExternalMethodArguments 
         }
     }
 
-    const bool deferActive = (req->format & A830_BIND_UBWC5_DEFER_ACTIVE) != 0u;
-    A830BindScanoutUbwc5Req cleanReq = *req;
+    A830BindUbwc5Req cleanReq = *req;
     cleanReq.format &= 0xFFFFu;
 
     const auto prep = a830::scanout::ScanoutUbwc5SidecarTable::prepareBind(
         cleanReq, boBytes, a830::scanout::kDpuIovaBase,
-        0x000237FFu, 0x80000000u, 0x80000000u,
-        !deferActive);
+        0x000237FFu, 0x80000000u, 0x80000000u, true);
     a830::scanout::ValidateError err = prep.error;
     if (prep.ok()) {
-        // Single source of truth: store validated UBWC 5.0 geometry directly on MiniIOSurface (O(1), unbounded).
         s->ubwc5Format      = static_cast<uint8_t>(cleanReq.format & 0xFFu);
         s->ubwc5PixelOffset = prep.geom.pixelOffset;
         s->ubwc5PixelStride = prep.geom.pixelStride;
         s->ubwc5MetaStride  = prep.geom.metaStride;
         s->ubwc5MetaSize    = prep.geom.pixelOffset;
         s->ubwc5TotalBytes  = static_cast<uint32_t>(prep.geom.totalBytes);
-        const uint8_t newLayout = deferActive ? A830_SURFACE_LAYOUT_UBWC5_DEFER
-                                              : A830_SURFACE_LAYOUT_UBWC5;
-        const uint8_t prevLayout = __atomic_exchange_n(&s->ubwc5Layout, newLayout, __ATOMIC_ACQ_REL);
-        // Only register full-panel scanout geometry in DPU 12.0's 64-slot seqlock sidecar table
-        // so non-scanout app windows/widgets never evict active display swapchain plans.
+        const uint8_t prevLayout = __atomic_exchange_n(&s->ubwc5Layout, A830_MOD_UBWC5, __ATOMIC_ACQ_REL);
         const bool isPanelScanout = (cleanReq.width == a830::scanout::kK90LogicalW &&
                                      cleanReq.height == a830::scanout::kK90LogicalH);
         if (isPanelScanout) {
@@ -2314,14 +2448,13 @@ IOReturn A830DirectUserClient::handleBindScanoutUbwc5(IOExternalMethodArguments 
             err = gUbwc5Sidecar.commitPreparedBind(prep);
             IOSimpleLockUnlockEnableInterrupt(gUbwc5SidecarLock, st);
         }
-        if (err == a830::scanout::ValidateError::Ok && prevLayout != newLayout) {
+        if (err == a830::scanout::ValidateError::Ok && prevLayout != A830_MOD_UBWC5) {
             a830BumpLayoutEpoch();
         }
     }
     MiniIOSurfaceDrop(s);
-    IOLog("a830: ubwc5 bind sid=%u %ux%u fmt=%u defer=%u pixOff=%u pixStride=%u metaStride=%u boBytes=%llu -> err=%u\n",
+    IOLog("a830: ubwc5 bind sid=%u %ux%u fmt=%u pixOff=%u pixStride=%u metaStride=%u boBytes=%llu -> err=%u\n",
           cleanReq.iosurface_id, cleanReq.width, cleanReq.height, cleanReq.format,
-          deferActive ? 1u : 0u,
           cleanReq.pixel_offset, cleanReq.pixel_stride, cleanReq.meta_stride,
           static_cast<unsigned long long>(boBytes), static_cast<uint32_t>(err));
     return (err == a830::scanout::ValidateError::Ok) ? kIOReturnSuccess : kIOReturnBadArgument;
@@ -2348,7 +2481,7 @@ IOReturn A830DirectUserClient::externalMethod(uint32_t selector,
     case A830_METHOD_BO_ALLOC:           return handleBoAlloc(args);
     case A830_METHOD_BO_FREE:            return handleBoFree(args);
     case A830_METHOD_IMPORT_IOSURFACE:   return handleImportIOSurface(args);
-    case A830_METHOD_BIND_SCANOUT_UBWC5: return handleBindScanoutUbwc5(args);
+    case A830_METHOD_BIND_UBWC5:         return handleBindUbwc5(args);
     case A830_METHOD_RING_DOORBELL:      return handleRingDoorbell(args);
     case A830_METHOD_IMPORT_USERPTR:     return handleImportUserptr(args);
     default:                             return kIOReturnUnsupported;
@@ -2385,7 +2518,7 @@ extern "C" bool A830DirectServiceStart(void) {
     argVal = 1u;
     (void)PE_parse_boot_argn("a830_ubwc5", &argVal, sizeof(argVal));
     if (argVal != 0u) {
-        gBootCapMask |= A830_CAP_UBWC5_SCANOUT;
+        gBootCapMask |= A830_CAP_UBWC5;
     }
     uint32_t pollUs = 0u;
     if (PE_parse_boot_argn("a830_poll_us", &pollUs, sizeof(pollUs)) && pollUs >= 50u && pollUs <= 50000u) {
@@ -2522,7 +2655,7 @@ extern "C" bool a830_dpu_try_flip_ubwc5(uint32_t iosurface_id,
 }
 
 extern "C" uint32_t a830_ubwc5_scanout_backing_bytes(uint32_t width, uint32_t height, uint32_t format) {
-    if ((gBootCapMask & A830_CAP_UBWC5_SCANOUT) == 0u || width < 64u || height < 64u) {
+    if ((gBootCapMask & A830_CAP_UBWC5) == 0u || width < 64u || height < 64u) {
         return 0u;
     }
     a830::pm4::Ubwc5Format fmt;
@@ -2534,10 +2667,10 @@ extern "C" uint32_t a830_ubwc5_scanout_backing_bytes(uint32_t width, uint32_t he
         return 0u;
     }
     const auto lay = a830::pm4::computeA830Ubwc5Layout(width, height, fmt);
-    if (!lay.valid || lay.totalBytes == 0u || lay.totalBytes > (15u << 20)) {
+    if (!lay.valid || lay.total_size == 0ULL || lay.total_size > (15ULL << 20)) {
         return 0u;
     }
-    return lay.totalBytes;
+    return static_cast<uint32_t>(lay.total_size);
 }
 
 extern "C" void a830_ubwc5_unbind_surface(uint32_t iosurface_id) {
@@ -2612,11 +2745,14 @@ static bool a830EnsureKernelBlitResourcesLocked(uint64_t needScratchBytes) {
 // reader/writer locks an active UBWC 5.0 IOSurface. Single-IB1 dual-A2D via kernel scratch BO,
 // submitted strictly through a830_feeder_thread (single-owner GMU power & surface fence safe).
 extern "C" bool a830_ubwc5_decompress_surface(MiniIOSurface *s) {
-    if (!s || !gServiceStarted || !gKernelBlitLock || !annibale_gpu_accepting()) {
-        return false;
-    }
-    if (__atomic_load_n(&s->ubwc5Layout, __ATOMIC_ACQUIRE) != A830_SURFACE_LAYOUT_UBWC5) {
+    if (!s) {
         return true;
+    }
+    if (__atomic_load_n(&s->ubwc5Layout, __ATOMIC_ACQUIRE) != A830_MOD_UBWC5) {
+        return true;
+    }
+    if (!gServiceStarted || !gKernelBlitLock || !annibale_gpu_accepting()) {
+        return false;
     }
 
     const uint64_t t0 = nowNs();
@@ -2624,7 +2760,7 @@ extern "C" bool a830_ubwc5_decompress_surface(MiniIOSurface *s) {
     (void)a830_surface_wait_pending(s->sid, 250u);
 
     IOLockLock(gKernelBlitLock);
-    if (__atomic_load_n(&s->ubwc5Layout, __ATOMIC_ACQUIRE) != A830_SURFACE_LAYOUT_UBWC5) {
+    if (__atomic_load_n(&s->ubwc5Layout, __ATOMIC_ACQUIRE) != A830_MOD_UBWC5) {
         IOLockUnlock(gKernelBlitLock);
         return true;
     }
@@ -2646,7 +2782,7 @@ extern "C" bool a830_ubwc5_decompress_surface(MiniIOSurface *s) {
     const uint64_t capBytes = (s->memory->getCapacity() > PAGE_SIZE)
                                   ? (s->memory->getCapacity() - PAGE_SIZE) : 0ULL;
     const uint64_t surfBytes = round_page_64(capBytes);
-    if (!lay.valid || capBytes < lay.totalBytes || capBytes < linBytes || surfBytes > (16ULL << 20)) {
+    if (!lay.valid || capBytes < lay.total_size || capBytes < linBytes || surfBytes > (16ULL << 20)) {
         IOLockUnlock(gKernelBlitLock);
         return false;
     }
@@ -2696,9 +2832,8 @@ extern "C" bool a830_ubwc5_decompress_surface(MiniIOSurface *s) {
                 thread_block(THREAD_CONTINUE_NULL);
             }
         }
-        // Only reset request state if retired (if timed out, leave submitted state intact)
-        if (ok) {
-            __atomic_store_n(&gKernelBlitReq.state, kKernelBlitIdle, __ATOMIC_RELEASE);
+        if (!ok && __atomic_load_n(&gKernelBlitReq.state, __ATOMIC_ACQUIRE) == kKernelBlitDone) {
+            ok = true;
         }
     }
 
@@ -2708,9 +2843,14 @@ extern "C" bool a830_ubwc5_decompress_surface(MiniIOSurface *s) {
             annibale_gpu_to_memory(s->kpixels, linBytes);
             annibale_gpu_to_memory(nullptr, 0ULL);
         }
-        __atomic_store_n(&s->ubwc5Layout, A830_SURFACE_LAYOUT_LINEAR, __ATOMIC_RELEASE);
+        // Flip authoritative layout & bump layout_epoch BEFORE releasing blockedSid
+        // so deferred user submissions immediately observe LINEAR + new epoch.
+        __atomic_store_n(&s->ubwc5Layout, A830_MOD_LINEAR, __ATOMIC_RELEASE);
         a830_sidecar_set_active_ubwc5(s->sid, false);
         a830BumpLayoutEpoch();
+        gKernelBlitReq.targetSid = 0u;
+        __atomic_store_n(&gKernelBlitReq.state, kKernelBlitIdle, __ATOMIC_RELEASE);
+        wakeFeederThread();
         const uint64_t cnt = ++gKernelDecompressCount;
         if (cnt <= 16u || (cnt & 63u) == 0u) {
             const uint64_t us = (nowNs() - t0) / 1000ULL;
@@ -2719,8 +2859,14 @@ extern "C" bool a830_ubwc5_decompress_surface(MiniIOSurface *s) {
                   static_cast<unsigned long long>(us), static_cast<unsigned long long>(cnt));
         }
     } else {
-        if (!encoded) {
+        uint32_t expectedPending = kKernelBlitPending;
+        if (!encoded ||
+            __atomic_compare_exchange_n(&gKernelBlitReq.state, &expectedPending,
+                                        kKernelBlitIdle, false,
+                                        __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            gKernelBlitReq.targetSid = 0u;
             (void)a830UnmapMemoryFromGpu(surfIova, surfBytes);
+            wakeFeederThread();
         }
         IOLog("a830: ubwc5 A2D decompress FAILED sid=%u %ux%u state=%u\n",
               s->sid, w, h, __atomic_load_n(&gKernelBlitReq.state, __ATOMIC_ACQUIRE));
@@ -2728,28 +2874,6 @@ extern "C" bool a830_ubwc5_decompress_surface(MiniIOSurface *s) {
 
     IOLockUnlock(gKernelBlitLock);
     return ok;
-}
-
-extern "C" void a830_ubwc5_note_cpu_fallback(uint64_t duration_ns) {
-    const uint64_t cur = nowNs();
-    const uint64_t until = cur + (duration_ns ? duration_ns : 2000000000ULL);
-    const uint64_t prev = __atomic_load_n(&gUbwc5CpuFallbackUntilNs, __ATOMIC_ACQUIRE);
-    if (until > prev) {
-        __atomic_store_n(&gUbwc5CpuFallbackUntilNs, until, __ATOMIC_RELEASE);
-    }
-    for (uint32_t i = 0; i < kMaxFeederSlots; ++i) {
-        if (__atomic_load_n(&gFeederSlots[i].active, __ATOMIC_ACQUIRE) == 0u) continue;
-        if (gFeederSlots[i].statPage) {
-            __atomic_store_n(&gFeederSlots[i].statPage->scanout_flags,
-                             A830_STAT_UBWC5_FORCE_LINEAR, __ATOMIC_RELEASE);
-        }
-    }
-    static uint32_t sFallbackLogs = 0u;
-    if (sFallbackLogs < 16u) {
-        ++sFallbackLogs;
-        IOLog("a830: ubwc5 cpu-fallback #%u -> signaling linear scanout for %llu ms\n",
-              sFallbackLogs, static_cast<unsigned long long>((until - cur) / 1000000ULL));
-    }
 }
 
 extern "C" void a830_dpu_restore_linear_after_ubwc5(void) {

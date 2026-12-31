@@ -155,6 +155,7 @@ build_nm_pm4_archive() {
     need_rebuild=1
   else
     for src in \
+      "$REPO_ROOT/abi/a830_surface_layout.h" \
       "$NM_PM4_DIR/vendor_nmv2/include/nmv2_contract.h" \
       "$NM_PM4_DIR/vendor_nmv2/include/nmv2_a830_regs.h" \
       "$NM_PM4_DIR/vendor_nmv2/src/nmv2_pm4_encoder.c" \
@@ -176,7 +177,7 @@ build_nm_pm4_archive() {
   local c_flags=("${extra_flags[@]}" -std=c11 -O3 -fPIC -DNDEBUG -Wall -Wextra -Wno-unused-parameter
     -I"$NM_PM4_DIR/vendor_nmv2/include" -I"$NM_PM4_DIR/stage_c/include")
   local cxx_flags=("${extra_flags[@]}" -std=c++20 -O3 -fPIC -DNDEBUG -Wall -Wextra -Wno-unused-parameter
-    -I"$NM_PM4_DIR/schema/include" -I"$NM_PM4_DIR/include" -I"$NM_PM4_DIR/include/pm4_a830_compat"
+    -I"$REPO_ROOT/abi" -I"$NM_PM4_DIR/schema/include" -I"$NM_PM4_DIR/include" -I"$NM_PM4_DIR/include/pm4_a830_compat"
     -I"$NM_PM4_DIR/vendor_nmv2/include" -I"$NM_PM4_DIR/stage_c/include")
 
   local pids=()
@@ -222,7 +223,7 @@ if [ "$SKIP_HOST" = 0 ]; then
     -Icompiler/mesa-ir3 $HOST_CFLAGS \
     -c compiler/mesa-ir3/a830_ir3_mesa_bridge.c -o "$OUT_DIR/a830_ir3_mesa_bridge_host.o"
   clang++ -std=c++20 -O2 -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare -Wno-missing-field-initializers -Wno-c99-designator -Wno-reorder-init-list -Wno-gnu-anonymous-struct -Wno-nested-anon-types -Werror \
-    -Imetal/pm4 -Icompiler/pso-baker -Icompiler/mesa-ir3 -Icompiler/air2nir $HOST_CFLAGS \
+    -Iabi -Imetal/pm4 -Icompiler/pso-baker -Icompiler/mesa-ir3 -Icompiler/air2nir $HOST_CFLAGS \
     -c compiler/air2nir/a830_air_to_nir.cpp -o "$OUT_DIR/a830_air_to_nir_host.o"
   clang -std=c11 -O2 -Wall -Wextra -Werror \
     -Icompiler/mesa-ir3 \
@@ -231,14 +232,14 @@ if [ "$SKIP_HOST" = 0 ]; then
     -Icompiler/mesa-ir3 -Icompiler/air2nir \
     -c compiler/air2nir/a830_air_compile_tool.c -o "$OUT_DIR/a830_air_compile_tool_host.o"
   clang++ -std=c++20 -O2 -Wall -Wextra -Werror \
-    -Imetal/pm4 -I"$NM_AIR_DIR/include" -I"$NM_AIR_DIR/gen8/include" \
+    -Iabi -Imetal/pm4 -I"$NM_AIR_DIR/include" -I"$NM_AIR_DIR/gen8/include" \
     -c tests/test_phase2_nm_air_gen8.cpp -o "$OUT_DIR/test_phase2_nm_air_gen8_host.o"
   clang++ -std=c++20 -O2 -Wall -Wextra -Werror \
-    -Imetal/pm4 -I"$NM_AIR_DIR/include" \
+    -Iabi -Imetal/pm4 -I"$NM_AIR_DIR/include" \
     -I"$NM_PM4_DIR/schema/include" -I"$NM_PM4_DIR/include" -I"$NM_PM4_DIR/include/pm4_a830_compat" \
     -c tests/test_phase3_pm4_a830.cpp -o "$OUT_DIR/test_phase3_pm4_a830_host.o"
   clang++ -std=c++20 -O2 -Wall -Wextra -Werror \
-    -Imetal/pm4 -I"$NM_AIR_DIR/include" \
+    -Iabi -Imetal/pm4 -I"$NM_AIR_DIR/include" \
     -I"$NM_PM4_DIR/schema/include" -I"$NM_PM4_DIR/include" -I"$NM_PM4_DIR/include/pm4_a830_compat" \
     -I"$NM_PM4_DIR/vendor_nmv2/include" \
     -c tests/test_a830_v59_ubwc5_and_compositor.cpp -o "$OUT_DIR/test_a830_v59_ubwc5_and_compositor_host.o"
@@ -301,7 +302,7 @@ build_nm_pm4_archive ios "$IOS_CC" "$IOS_CXX" llvm-ar \
   -c compiler/mesa-ir3/a830_ir3_mesa_bridge.c -o "$OUT_DIR/a830_ir3_mesa_bridge_ios.o"
 "$IOS_CXX" "${IOS_BASE_FLAGS[@]}" \
   -std=c++20 -O2 -fPIC -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare -Wno-missing-field-initializers -Wno-c99-designator -Wno-reorder-init-list -Wno-gnu-anonymous-struct -Wno-nested-anon-types -Werror \
-  -Imetal/pm4 -Icompiler/pso-baker -Icompiler/mesa-ir3 -Icompiler/air2nir $IOS_CFLAGS \
+  -Iabi -Imetal/pm4 -Icompiler/pso-baker -Icompiler/mesa-ir3 -Icompiler/air2nir $IOS_CFLAGS \
   -c compiler/air2nir/a830_air_to_nir.cpp -o "$OUT_DIR/a830_air_to_nir_ios.o"
 
 # 1) Standalone static ir3 smoke tool (arm64e)

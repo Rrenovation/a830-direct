@@ -123,9 +123,9 @@ inline IOReturn dispatchExternalMethod(ServiceT &svc,
             *static_cast<const A830ImportIOSurfaceReq *>(inBuf),
             static_cast<A830ImportIOSurfaceReply *>(outBuf)));
 
-    case A830_METHOD_BIND_SCANOUT_UBWC5:
-        if (!inBuf || inLen != sizeof(A830BindScanoutUbwc5Req)) return kIOReturnBadArgument;
-        return toIOReturn(svc.bindScanoutUbwc5(*static_cast<const A830BindScanoutUbwc5Req *>(inBuf)));
+    case A830_METHOD_BIND_UBWC5:
+        if (!inBuf || inLen != sizeof(A830BindUbwc5Req)) return kIOReturnBadArgument;
+        return toIOReturn(svc.bindUbwc5(*static_cast<const A830BindUbwc5Req *>(inBuf)));
 
     case A830_METHOD_RING_DOORBELL:
         if (!inBuf || inLen != sizeof(A830DoorbellReq)) return kIOReturnBadArgument;

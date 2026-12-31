@@ -6,7 +6,7 @@ index 0000000..1111111 100644
  	uint32_t                        purgeable;
  	bool                            traced;         /* made by a program of boot-arg surftrace_of: its ports are said too */
  	uint32_t                        probeCount[4];  /* probe events emitted per kind (MiniIOSurfaceProbe) */
-+	uint8_t                         ubwc5Layout;    /* Authoritative A830_SURFACE_LAYOUT_{LINEAR,UBWC5,UBWC5_DEFER} (atomic) */
++	uint8_t                         ubwc5Layout;    /* Authoritative A830_MOD_LINEAR(0) / A830_MOD_UBWC5(1) (atomic) */
 +	uint8_t                         ubwc5Eligible;  /* 1 if owned single-plane BGRA/l10r backed for UBWC 5.0 */
 +	uint8_t                         ubwc5Format;    /* 0 = BGRA8, 1 = BGR10A2/l10r */
 +	uint8_t                         ubwc5Reserved;

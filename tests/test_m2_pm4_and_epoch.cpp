@@ -123,17 +123,17 @@ static void test_gmem_12m_bin_planner() {
 static void test_ubwc5_layout_and_pso_errata() {
     // K90 native 1206x2622 BGRA8 UBWC 5.0
     const auto lay = computeA830Ubwc5Layout(1206u, 2622u, Ubwc5Format::Bgra8Unorm);
-    assert(lay.valid);
-    assert(lay.metaOffset == 0u);
-    assert((lay.metaStride % 64u) == 0u);
-    assert((lay.pixelOffset % 4096u) == 0u);
-    assert((lay.pixelStride % 256u) == 0u);
-    assert(lay.pixelStride >= 1206u * 4u);
-    assert(lay.totalBytes == static_cast<uint64_t>(lay.metaSize) + lay.pixelSize);
+    assert(lay.valid && lay.tile_mode == A830_TILE_6_3 && lay.ubwc);
+    assert(lay.ubwc_offset == 0u);
+    assert((lay.ubwc_pitch % 64u) == 0u);
+    assert((lay.pixel_offset % 4096u) == 0u);
+    assert((lay.pitch % 256u) == 0u);
+    assert(lay.pitch >= 1206u * 4u);
+    assert(lay.total_size == static_cast<uint64_t>(lay.ubwc_layer_size) + lay.layer_size);
 
     // RGBA16F (8 bpp)
     const auto hdr = computeA830Ubwc5Layout(1920u, 1080u, Ubwc5Format::Rgba16Float);
-    assert(hdr.valid && hdr.pixelStride >= 1920u * 8u && (hdr.pixelOffset % 4096u) == 0u);
+    assert(hdr.valid && hdr.pitch >= 1920u * 8u && (hdr.pixel_offset % 4096u) == 0u);
 
     // Invalid dims rejected
     assert(!computeA830Ubwc5Layout(0u, 100u, Ubwc5Format::Bgra8Unorm).valid);
@@ -151,8 +151,8 @@ static void test_ubwc5_layout_and_pso_errata() {
     assert(validateA830PsoHeader(badPso));
 
     std::printf("[PASS] test_ubwc5_layout_and_pso_errata (K90 UBWC5: meta=%uB pixOff=%uB pixStr=%uB total=%.2f MiB)\n",
-                lay.metaSize, lay.pixelOffset, lay.pixelStride,
-                static_cast<double>(lay.totalBytes) / (1024.0 * 1024.0));
+                lay.ubwc_layer_size, lay.pixel_offset, lay.pitch,
+                static_cast<double>(lay.total_size) / (1024.0 * 1024.0));
 }
 
 static void test_epoch_reclaim_pool() {

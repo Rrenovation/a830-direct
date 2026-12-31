@@ -19,7 +19,7 @@ index b6f83eb..ee5f494 100644
 +    uint32_t frames_before, uint32_t frames_after, uint32_t dpu_fsr, uint64_t fault_iova);
 +extern "C" void a830_dpu_restore_linear_after_ubwc5(void);
 +extern "C" void a830_dpu_quiesce_ubwc5(void);
-+extern "C" void a830_ubwc5_note_cpu_fallback(uint64_t duration_ns);
++extern "C" bool a830_ubwc5_decompress_surface(MiniIOSurface * surface);
  #endif
  #define FBD_SEL_DMA(n)          (0x00u | (n))
  #define FBD_CTL_DMA_FETCH_BIT(n) (1u << (n))
@@ -288,7 +288,7 @@ diff --git a/xnu/files/iokit/Kernel/MiniIOMobileFramebuffer.cpp b/xnu/files/ioki
 index 80d4c71..814765c 100644
 --- a/xnu/files/iokit/Kernel/MiniIOMobileFramebuffer.cpp
 +++ b/xnu/files/iokit/Kernel/MiniIOMobileFramebuffer.cpp
-@@ -921,12 +921,31 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
+@@ -921,12 +921,30 @@ IOMobileFramebuffer::show(const uint8_t * swap, MiniIOSurface ** surfaces)
  		recorded = fbd.current;
  		drew_panel = true;
  	} else {
@@ -299,18 +299,17 @@ index 80d4c71..814765c 100644
 -		frameInfoHold(swap_id);
 -		flip_present(swap_id);
 +#ifndef FB_DIRECT_HOST_TEST
-+		bool hasUbwc5CpuSurface = false;
++		bool ubwc5CpuBlocked = false;
 +		if (gA830Ubwc5 != 0) {
 +			for (unsigned li = 0; li < SWAP_LAYERS; li++) {
 +				MiniIOSurface * ls = surfaces[li];
-+				if (ls != NULL && a830_dpu_can_flip_ubwc5(ls->sid, ls->info.width, ls->info.height)) {
-+					hasUbwc5CpuSurface = true;
++				if (ls != NULL && !a830_ubwc5_decompress_surface(ls)) {
++					ubwc5CpuBlocked = true;
 +					break;
 +				}
 +			}
 +		}
-+		if (hasUbwc5CpuSurface) {
-+			a830_ubwc5_note_cpu_fallback(2000000000ULL);
++		if (ubwc5CpuBlocked) {
 +			layers = 0;
 +			drew_panel = false;
 +		} else

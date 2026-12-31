@@ -130,7 +130,7 @@ public:
         out->cap_flags      = A830_CAP_SPLIT_TTBR1 |
                               A830_CAP_HUGE_2M_PAGES |
                               A830_CAP_LLCC_OUTER_WB |
-                              A830_CAP_UBWC5_SCANOUT |
+                              A830_CAP_UBWC5 |
                               A830_CAP_HWSCHED_PREEMPT |
                               A830_CAP_HW_TIMESTAMPS_MAP;
         out->ring_slots     = A830_SUBMIT_RING_SLOTS;
@@ -417,7 +417,7 @@ public:
         out->height          = surf.height;
         out->row_bytes       = surf.rowBytes;
         out->pixel_format    = surf.pixelFormat;
-        out->layout_modifier = A830_SURFACE_LAYOUT_LINEAR;
+        out->layout_modifier = A830_MOD_LINEAR;
         const bool isUbwcFmt = (surf.pixelFormat == 0x42475241u /* 'BGRA' */ ||
                                 surf.pixelFormat == 0x6C313072u /* 'l10r' */);
         if (isUbwcFmt && surf.width >= 64u && surf.height >= 64u && (surf.rowBytes & 63u) == 0u) {
@@ -425,15 +425,18 @@ public:
                                  ? pm4::Ubwc5Format::Rgba10A2
                                  : pm4::Ubwc5Format::Bgra8Unorm;
             const auto lay = pm4::computeA830Ubwc5Layout(surf.width, surf.height, fmt);
-            if (lay.valid && bytes >= lay.totalBytes) {
-                out->layout_modifier |= A830_SURFACE_CAP_UBWC5;
+            if (lay.valid && bytes >= lay.total_size) {
+                out->layout_modifier |= A830_MOD_CAP_UBWC5;
+            }
+        }
+        if ((req.flags & A830_IMPORT_REQUIRE_LINEAR) != 0u) {
+            if (scanoutSidecar_.setSurfaceUbwc5Active(req.iosurface_id, false)) {
+                bumpLayoutEpoch_();
             }
         }
         scanout::Ubwc5SidecarEntry se{};
-        if (scanoutSidecar_.lookupAnyCopy(req.iosurface_id, &se)) {
-            const uint32_t kind = se.activeUbwc5 ? A830_SURFACE_LAYOUT_UBWC5
-                                                 : A830_SURFACE_LAYOUT_UBWC5_DEFER;
-            out->layout_modifier   = (out->layout_modifier & ~A830_SURFACE_LAYOUT_MASK) | kind;
+        if (scanoutSidecar_.lookupCopy(req.iosurface_id, &se)) {
+            out->layout_modifier   = (out->layout_modifier & ~A830_MOD_MASK) | A830_MOD_UBWC5;
             out->ubwc_pixel_offset = se.geom.pixelOffset;
             out->ubwc_pixel_stride = se.geom.pixelStride;
             out->ubwc_meta_stride  = se.geom.metaStride;
@@ -442,9 +445,9 @@ public:
     }
 
     // ---------------------------------------------------------------------
-    // Selector 7: A830_METHOD_BIND_SCANOUT_UBWC5
+    // Selector 7: A830_METHOD_BIND_UBWC5
     // ---------------------------------------------------------------------
-    ServiceStatus bindScanoutUbwc5(const A830BindScanoutUbwc5Req &req) {
+    ServiceStatus bindUbwc5(const A830BindUbwc5Req &req) {
         ContextRecord *ctx = findCtx(req.ctx_handle);
         if (!ctx) return ServiceStatus::NotFound;
         if (req.width == 0u && req.height == 0u) {
@@ -456,12 +459,11 @@ public:
         const BoRecord *bo = ctx->findBo(req.bo_handle);
         if (!bo) return ServiceStatus::NotFound;
 
-        const bool deferActive = (req.format & A830_BIND_UBWC5_DEFER_ACTIVE) != 0u;
-        A830BindScanoutUbwc5Req cleanReq = req;
+        A830BindUbwc5Req cleanReq = req;
         cleanReq.format &= 0xFFFFu;
         const auto err = scanoutSidecar_.bind(
             cleanReq, bo->bytes, bo->dpuIova,
-            bootDpuSrcFormat_, bootDpuOpMode0_, bootDpuOpMode1_, !deferActive);
+            bootDpuSrcFormat_, bootDpuOpMode0_, bootDpuOpMode1_, true);
         if (err == scanout::ValidateError::Ok) {
             bumpLayoutEpoch_();
         }

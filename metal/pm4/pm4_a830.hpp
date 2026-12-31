@@ -14,6 +14,8 @@
 //       * SM8750 UBWC 5.0 (min-access-length=32, highest-bank-bit=16)
 #pragma once
 
+#include "a830_surface_layout.h"
+
 #include <stdint.h>
 #include <stddef.h>
 #include <stdbool.h>
@@ -431,7 +433,7 @@ inline GmemBinPlan planA830GmemBins(const GmemPassDesc &desc) {
 }
 
 // =========================================================================
-// 6. SM8750 UBWC 5.0 Surface Layout Calculator (BGRA8 / RGBA10A2 / RGBA16F)
+// 6. SM8750 UBWC 5.0 Surface Layout Helper (thin wrapper over a830_surface_layout)
 // =========================================================================
 enum class Ubwc5Format : uint32_t {
     Bgra8Unorm   = 0u, // 4 bpp, 16x4 block
@@ -439,61 +441,10 @@ enum class Ubwc5Format : uint32_t {
     Rgba16Float  = 2u, // 8 bpp, 8x4 block
 };
 
-struct Ubwc5Layout {
-    bool     valid       = false;
-    uint32_t width       = 0u;
-    uint32_t height      = 0u;
-    uint32_t metaOffset  = 0u;
-    uint32_t metaStride  = 0u;
-    uint32_t metaSize    = 0u;
-    uint32_t pixelOffset = 0u; // 4 KiB aligned
-    uint32_t pixelStride = 0u; // 256B aligned macrotile stride
-    uint32_t pixelSize   = 0u;
-    uint64_t totalBytes  = 0ULL;
-};
-
-inline Ubwc5Layout computeA830Ubwc5Layout(uint32_t width, uint32_t height, Ubwc5Format fmt) {
-    Ubwc5Layout out{};
-    if (width == 0u || height == 0u || width > 16384u || height > 16384u) {
-        return out;
-    }
-    uint32_t bpp = 4u;
-    uint32_t blockW = 16u;
-    uint32_t blockH = 4u;
-    uint32_t tileAlignW = 64u;
-    uint32_t tileAlignH = 16u;
-
-    if (fmt == Ubwc5Format::Rgba16Float) {
-        bpp = 8u;
-        blockW = 8u;
-        blockH = 4u;
-        tileAlignW = 32u;
-        tileAlignH = 16u;
-    }
-
-    const uint32_t alignedW = alignUp32(width, tileAlignW);
-    const uint32_t alignedH = alignUp32(height, tileAlignH);
-
-    // 1 metadata byte per UBWC block; meta stride aligned to 64B, meta height to 16 rows
-    const uint32_t blocksX  = (alignedW + blockW - 1u) / blockW;
-    const uint32_t blocksY  = (alignedH + blockH - 1u) / blockH;
-    const uint32_t metaStr  = alignUp32(blocksX, 64u);
-    const uint32_t metaRows = alignUp32(blocksY, 16u);
-    const uint32_t metaSz   = alignUp32(metaStr * metaRows, 4096u);
-
-    const uint32_t pixStr   = alignUp32(alignedW * bpp, 256u);
-    const uint32_t pixSz    = alignUp32(pixStr * alignedH, 4096u);
-
-    out.valid       = true;
-    out.width       = width;
-    out.height      = height;
-    out.metaOffset  = 0u;
-    out.metaStride  = metaStr;
-    out.metaSize    = metaSz;
-    out.pixelOffset = metaSz;
-    out.pixelStride = pixStr;
-    out.pixelSize   = pixSz;
-    out.totalBytes  = static_cast<uint64_t>(metaSz) + static_cast<uint64_t>(pixSz);
+inline a830_surface_layout computeA830Ubwc5Layout(uint32_t width, uint32_t height, Ubwc5Format fmt) {
+    a830_surface_layout out{};
+    const uint32_t cpp = (fmt == Ubwc5Format::Rgba16Float) ? 8u : 4u;
+    (void)a830_compute_ubwc5_layout(width, height, cpp, &out);
     return out;
 }
 

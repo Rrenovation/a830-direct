@@ -19,29 +19,29 @@
 using namespace a830::pm4;
 using namespace a830::scanout;
 
-static A830BindScanoutUbwc5Req makeK90Req(uint32_t sid, uint64_t boHandle, uint32_t fmt) {
-    const Ubwc5Layout lay = computeA830Ubwc5Layout(
+static A830BindUbwc5Req makeK90Req(uint32_t sid, uint64_t boHandle, uint32_t fmt) {
+    const a830_surface_layout lay = computeA830Ubwc5Layout(
         kK90LogicalW, kK90LogicalH,
         fmt == 0u ? Ubwc5Format::Bgra8Unorm : Ubwc5Format::Rgba10A2);
-    A830BindScanoutUbwc5Req r{};
+    A830BindUbwc5Req r{};
     r.ctx_handle   = 1u;
     r.iosurface_id = sid;
     r.bo_handle    = boHandle;
     r.width        = kK90LogicalW;
     r.height       = kK90LogicalH;
-    r.pixel_offset = lay.pixelOffset;
-    r.pixel_stride = lay.pixelStride;
-    r.meta_stride  = lay.metaStride;
+    r.pixel_offset = lay.pixel_offset;
+    r.pixel_stride = lay.pitch;
+    r.meta_stride  = lay.ubwc_pitch;
     r.format       = fmt;
     return r;
 }
 
 static void test_ubwc5_validator_boundaries() {
-    const Ubwc5Layout lay = computeA830Ubwc5Layout(kK90LogicalW, kK90LogicalH, Ubwc5Format::Bgra8Unorm);
-    const A830BindScanoutUbwc5Req good = makeK90Req(100u, 0x10ULL, 0u);
+    const a830_surface_layout lay = computeA830Ubwc5Layout(kK90LogicalW, kK90LogicalH, Ubwc5Format::Bgra8Unorm);
+    const A830BindUbwc5Req good = makeK90Req(100u, 0x10ULL, 0u);
 
     // Valid K90 BGRA8 request
-    auto g = validateUbwc5ScanoutReq(good, lay.totalBytes, 0x80000000u);
+    auto g = validateUbwc5ScanoutReq(good, lay.total_size, 0x80000000u);
     CHECK(g.ok());
     CHECK(g.pixelOffset == 86016u);
     CHECK(g.pixelStride == 4864u);
@@ -50,39 +50,39 @@ static void test_ubwc5_validator_boundaries() {
     // Reject unsupported format
     auto badFmt = good;
     badFmt.format = 2u;
-    CHECK(validateUbwc5ScanoutReq(badFmt, lay.totalBytes, 0x80000000u).error == ValidateError::UnsupportedFormat);
+    CHECK(validateUbwc5ScanoutReq(badFmt, lay.total_size, 0x80000000u).error == ValidateError::UnsupportedFormat);
 
     // Reject unaligned / undersized pixel_offset
     auto badOff = good;
-    badOff.pixel_offset = lay.pixelOffset - 4096u;
-    CHECK(validateUbwc5ScanoutReq(badOff, lay.totalBytes, 0x80000000u).error == ValidateError::BadPixelOffset);
-    badOff.pixel_offset = lay.pixelOffset + 256u;
-    CHECK(validateUbwc5ScanoutReq(badOff, lay.totalBytes, 0x80000000u).error == ValidateError::BadPixelOffset);
+    badOff.pixel_offset = lay.pixel_offset - 4096u;
+    CHECK(validateUbwc5ScanoutReq(badOff, lay.total_size, 0x80000000u).error == ValidateError::BadPixelOffset);
+    badOff.pixel_offset = lay.pixel_offset + 256u;
+    CHECK(validateUbwc5ScanoutReq(badOff, lay.total_size, 0x80000000u).error == ValidateError::BadPixelOffset);
 
     // Reject unaligned pixel_stride & meta_stride
     auto badPixStr = good;
-    badPixStr.pixel_stride = lay.pixelStride + 64u;
-    CHECK(validateUbwc5ScanoutReq(badPixStr, lay.totalBytes, 0x80000000u).error == ValidateError::BadPixelStride);
+    badPixStr.pixel_stride = lay.pitch + 64u;
+    CHECK(validateUbwc5ScanoutReq(badPixStr, lay.total_size, 0x80000000u).error == ValidateError::BadPixelStride);
     auto badMetaStr = good;
-    badMetaStr.meta_stride = lay.metaStride + 16u;
-    CHECK(validateUbwc5ScanoutReq(badMetaStr, lay.totalBytes, 0x80000000u).error == ValidateError::BadMetaStride);
+    badMetaStr.meta_stride = lay.ubwc_pitch + 16u;
+    CHECK(validateUbwc5ScanoutReq(badMetaStr, lay.total_size, 0x80000000u).error == ValidateError::BadMetaStride);
 
     // Reject undersized BO
-    CHECK(validateUbwc5ScanoutReq(good, lay.totalBytes - 4096u, 0x80000000u).error == ValidateError::BufferTooSmall);
+    CHECK(validateUbwc5ScanoutReq(good, lay.total_size - 4096u, 0x80000000u).error == ValidateError::BufferTooSmall);
 
     // Reject unaligned or out-of-window DPU IOVA
-    CHECK(validateUbwc5ScanoutReq(good, lay.totalBytes, 0x80000080u).error == ValidateError::BadDpuIova);
-    CHECK(validateUbwc5ScanoutReq(good, lay.totalBytes, 0x70000000u).error == ValidateError::BadDpuIova);
-    CHECK(validateUbwc5ScanoutReq(good, lay.totalBytes, 0xBFE00000u).error == ValidateError::BadDpuIova);
+    CHECK(validateUbwc5ScanoutReq(good, lay.total_size, 0x80000080u).error == ValidateError::BadDpuIova);
+    CHECK(validateUbwc5ScanoutReq(good, lay.total_size, 0x70000000u).error == ValidateError::BadDpuIova);
+    CHECK(validateUbwc5ScanoutReq(good, lay.total_size, 0xBFE00000u).error == ValidateError::BadDpuIova);
 
     printf("  [PASS] test_ubwc5_validator_boundaries\n");
 }
 
 static void test_k90_dual_pipe_x603_seam_plan() {
-    const Ubwc5Layout lay = computeA830Ubwc5Layout(kK90LogicalW, kK90LogicalH, Ubwc5Format::Bgra8Unorm);
-    const A830BindScanoutUbwc5Req req = makeK90Req(200u, 0x20ULL, 0u);
+    const a830_surface_layout lay = computeA830Ubwc5Layout(kK90LogicalW, kK90LogicalH, Ubwc5Format::Bgra8Unorm);
+    const A830BindUbwc5Req req = makeK90Req(200u, 0x20ULL, 0u);
     const uint32_t dpuIova = 0x81000000u;
-    const auto geom = validateUbwc5ScanoutReq(req, lay.totalBytes, dpuIova);
+    const auto geom = validateUbwc5ScanoutReq(req, lay.total_size, dpuIova);
     CHECK(geom.ok());
 
     const uint32_t bootFmt = 0x000236FFu; // Example BGRA8888 boot SSPP_SRC_FORMAT
@@ -116,8 +116,8 @@ static void test_k90_dual_pipe_x603_seam_plan() {
     CHECK(p1.scaleEnable && p1.initPhaseX == 0u);
 
     // CRITICAL UBWC 5.0 RULE: BOTH pipes MUST share identical base pixel & meta IOVAs!
-    CHECK(p0.regSrc0Addr == dpuIova + lay.pixelOffset);
-    CHECK(p1.regSrc0Addr == dpuIova + lay.pixelOffset);
+    CHECK(p0.regSrc0Addr == dpuIova + lay.pixel_offset);
+    CHECK(p1.regSrc0Addr == dpuIova + lay.pixel_offset);
     CHECK(p0.regSrc2Addr == dpuIova);
     CHECK(p1.regSrc2Addr == dpuIova);
     CHECK(p0.regYStride0 == 4864u && p1.regYStride0 == 4864u);
@@ -134,7 +134,7 @@ static void test_k90_dual_pipe_x603_seam_plan() {
 
     // Verify 10-bit BGR10A2 ('l10r') sets DX_BIT and UBWC 5.0 DX static ctrl (BIT(30) only)
     const auto req10 = makeK90Req(201u, 0x21ULL, 1u);
-    const auto geom10 = validateUbwc5ScanoutReq(req10, lay.totalBytes, dpuIova);
+    const auto geom10 = validateUbwc5ScanoutReq(req10, lay.total_size, dpuIova);
     const auto plan10 = planDualPipeUbwc5Scanout(
         geom10, kK90PanelW0, kK90PanelW1, kK90PanelH, bootFmt, 0u, 0u);
     CHECK(plan10.valid && (plan10.pipe[0].regSrcFormat & sspp::kFmtDxBit) != 0u);
@@ -145,13 +145,13 @@ static void test_k90_dual_pipe_x603_seam_plan() {
 }
 
 static void test_sidecar_table_and_lru() {
-    const Ubwc5Layout lay = computeA830Ubwc5Layout(kK90LogicalW, kK90LogicalH, Ubwc5Format::Bgra8Unorm);
+    const a830_surface_layout lay = computeA830Ubwc5Layout(kK90LogicalW, kK90LogicalH, Ubwc5Format::Bgra8Unorm);
     ScanoutUbwc5SidecarTable tab;
 
     // Bind 64 surfaces to fill table completely
     for (uint32_t i = 1u; i <= ScanoutUbwc5SidecarTable::kCapacity; ++i) {
         const auto req = makeK90Req(i, 0x1000ULL + i, 0u);
-        CHECK(tab.bind(req, lay.totalBytes, 0x80000000u, 0x000236FFu, 0u, 0u) == ValidateError::Ok);
+        CHECK(tab.bind(req, lay.total_size, 0x80000000u, 0x000236FFu, 0u, 0u) == ValidateError::Ok);
     }
     CHECK(tab.activeCount() == 64u);
 
@@ -161,7 +161,7 @@ static void test_sidecar_table_and_lru() {
 
     // Inserting surface 65 must evict surface 2 (LRU), keeping surface 1
     const auto req65 = makeK90Req(65u, 0x1041ULL, 0u);
-    CHECK(tab.bind(req65, lay.totalBytes, 0x82000000u, 0x000236FFu, 0u, 0u) == ValidateError::Ok);
+    CHECK(tab.bind(req65, lay.total_size, 0x82000000u, 0x000236FFu, 0u, 0u) == ValidateError::Ok);
     CHECK(tab.lookup(2u) == nullptr);
     CHECK(tab.lookup(1u) != nullptr);
     CHECK(tab.lookup(65u) != nullptr);
@@ -171,9 +171,9 @@ static void test_sidecar_table_and_lru() {
     CHECK(tab.lookup(65u) == nullptr);
     CHECK(tab.activeCount() == 63u);
 
-    // Test deferred-active bind + lock-safe lookupCopy + atomic UBWC5<->Linear transitions
+    // Test lock-safe lookupCopy + atomic UBWC5<->Linear transitions
     const auto req99 = makeK90Req(99u, 0x2099ULL, 0u);
-    CHECK(tab.bind(req99, lay.totalBytes, 0x83000000u, 0x000236FFu, 0u, 0u, /*initiallyActive=*/false) == ValidateError::Ok);
+    CHECK(tab.bind(req99, lay.total_size, 0x83000000u, 0x000236FFu, 0u, 0u, /*initiallyActive=*/false) == ValidateError::Ok);
     Ubwc5SidecarEntry snap{};
     CHECK(!tab.lookupCopy(99u, &snap)); // inactive until GPU submits UBWC5 frame
     CHECK(tab.setSurfaceUbwc5Active(99u, true));
@@ -195,13 +195,13 @@ static void test_sidecar_table_and_lru() {
     CHECK(!contended);
     CHECK(lfSnap.iosurfaceId == 99u && lfSnap.activeUbwc5 && lfSnap.inUse);
     CHECK(lfSnap.geom.width == kK90LogicalW && lfSnap.geom.height == kK90LogicalH);
-    CHECK(lfSnap.geom.pixelOffset == lay.pixelOffset && lfSnap.geom.pixelStride == lay.pixelStride);
+    CHECK(lfSnap.geom.pixelOffset == lay.pixel_offset && lfSnap.geom.pixelStride == lay.pitch);
     CHECK(lfSnap.k90Plan.valid && lfSnap.k90Plan.splitX == 603u);
 
     // Verify prepareBind + commitPreparedBind path
     const auto req101 = makeK90Req(101u, 0x2101ULL, 1u);
     const auto prep = ScanoutUbwc5SidecarTable::prepareBind(
-        req101, lay.totalBytes, 0x84000000u, 0x000236FFu, 0u, 0u, /*initiallyActive=*/true);
+        req101, lay.total_size, 0x84000000u, 0x000236FFu, 0u, 0u, /*initiallyActive=*/true);
     CHECK(prep.ok());
     CHECK(tab.commitPreparedBind(prep) == ValidateError::Ok);
     CHECK(tab.lookupCopyLockFree(101u, &lfSnap, 64u, &contended));
@@ -218,16 +218,16 @@ static void test_sidecar_table_and_lru() {
     CHECK(tab.lookupCopyLockFree(99u, &lfSnap, /*maxRetries=*/8u, &contended));
     CHECK(!contended && lfSnap.iosurfaceId == 99u);
 
-    printf("  [PASS] test_sidecar_table_and_lru (+ deferred-active, lock-free seqlock, bounded retry)\n");
+    printf("  [PASS] test_sidecar_table_and_lru (+ lock-free seqlock, bounded retry)\n");
 }
 
 static void test_seqlock_concurrent_stress() {
-    const Ubwc5Layout lay = computeA830Ubwc5Layout(kK90LogicalW, kK90LogicalH, Ubwc5Format::Bgra8Unorm);
+    const a830_surface_layout lay = computeA830Ubwc5Layout(kK90LogicalW, kK90LogicalH, Ubwc5Format::Bgra8Unorm);
     ScanoutUbwc5SidecarTable tab;
     const auto reqA = makeK90Req(777u, 0x7770ULL, 0u);
     const auto reqB = makeK90Req(888u, 0x8880ULL, 1u);
-    CHECK(tab.bind(reqA, lay.totalBytes, 0x81000000u, 0x000236FFu, 0u, 0u, true) == ValidateError::Ok);
-    CHECK(tab.bind(reqB, lay.totalBytes, 0x82000000u, 0x000236FFu, 0u, 0u, true) == ValidateError::Ok);
+    CHECK(tab.bind(reqA, lay.total_size, 0x81000000u, 0x000236FFu, 0u, 0u, true) == ValidateError::Ok);
+    CHECK(tab.bind(reqB, lay.total_size, 0x82000000u, 0x000236FFu, 0u, 0u, true) == ValidateError::Ok);
 
     std::atomic<bool> stop{false};
     std::atomic<uint64_t> goodReads{0};
@@ -242,8 +242,8 @@ static void test_seqlock_concurrent_stress() {
                     // Validate zero torn reads across all fields
                     CHECK(snap.inUse && snap.activeUbwc5 && snap.iosurfaceId == sid);
                     CHECK(snap.geom.width == kK90LogicalW && snap.geom.height == kK90LogicalH);
-                    CHECK(snap.geom.pixelOffset == lay.pixelOffset);
-                    CHECK(snap.geom.pixelStride == lay.pixelStride);
+                    CHECK(snap.geom.pixelOffset == lay.pixel_offset);
+                    CHECK(snap.geom.pixelStride == lay.pitch);
                     CHECK(snap.k90Plan.valid && snap.k90Plan.splitX == 603u);
                     const bool expect10 = (sid == 888u);
                     CHECK(snap.k90Plan.pipe[0].is10BitDx == expect10);
@@ -264,7 +264,7 @@ static void test_seqlock_concurrent_stress() {
         const uint32_t dpuIova = 0x81000000u + ((iter & 0xFu) << 16);
         const auto req = makeK90Req(sid, 0x7000ULL + sid, fmt);
         const auto prep = ScanoutUbwc5SidecarTable::prepareBind(
-            req, lay.totalBytes, dpuIova, 0x000236FFu, 0u, 0u, (iter % 3u) != 0u);
+            req, lay.total_size, dpuIova, 0x000236FFu, 0u, 0u, (iter % 3u) != 0u);
         CHECK(tab.commitPreparedBind(prep) == ValidateError::Ok);
         tab.setSurfaceUbwc5Active(sid, true);
     }

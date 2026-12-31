@@ -525,10 +525,10 @@ inline bool emitA830A2dLinearToUbwc5(pm4::Pm4Writer &w,
                                      uint64_t srcLinearIova,
                                      uint32_t srcLinearPitch,
                                      uint64_t dstUbwcBaseIova,
-                                     const pm4::Ubwc5Layout &lay,
+                                     const a830_surface_layout &lay,
                                      uint32_t width,
                                      uint32_t height) {
-    if (!lay.valid || srcLinearIova == 0ULL || dstUbwcBaseIova == 0ULL ||
+    if (!lay.valid || !lay.ubwc || srcLinearIova == 0ULL || dstUbwcBaseIova == 0ULL ||
         width == 0u || height == 0u || srcLinearPitch == 0u) {
         return false;
     }
@@ -568,20 +568,20 @@ inline bool emitA830A2dLinearToUbwc5(pm4::Pm4Writer &w,
     w.emitRegs(0xb2c0u /* TPL1_A2D_SRC_TEXTURE_INFO..PITCH */, srcRegs, 5u);
 
     // 5. Destination: UBWC 5.0 BGRA8 (TILE6_3 + FLAGS=1)
-    const uint64_t dstPixIova  = dstUbwcBaseIova + lay.pixelOffset;
-    const uint64_t dstFlagIova = dstUbwcBaseIova + lay.metaOffset;
+    const uint64_t dstPixIova  = dstUbwcBaseIova + lay.pixel_offset;
+    const uint64_t dstFlagIova = dstUbwcBaseIova + lay.ubwc_offset;
     const uint32_t dstRegs[4] = {
         0x30u | (3u << 8) | (0u << 10) | (1u << 12),
         static_cast<uint32_t>(dstPixIova & 0xFFFFFFFFULL),
         static_cast<uint32_t>(dstPixIova >> 32),
-        lay.pixelStride >> 6,
+        lay.pitch >> 6,
     };
     w.emitRegs(0x8c17u /* RB_A2D_DEST_BUFFER_INFO..PITCH */, dstRegs, 4u);
 
     const uint32_t flagRegs[3] = {
         static_cast<uint32_t>(dstFlagIova & 0xFFFFFFFFULL),
         static_cast<uint32_t>(dstFlagIova >> 32),
-        (lay.metaStride >> 6) | ((lay.metaSize >> 7) << 11),
+        (lay.ubwc_pitch >> 6) | ((lay.ubwc_layer_size >> 7) << 11),
     };
     w.emitRegs(0x8c20u /* RB_A2D_DEST_FLAG_BUFFER_BASE..PITCH */, flagRegs, 3u);
 
@@ -615,13 +615,13 @@ inline bool emitA830A2dLinearToUbwc5(pm4::Pm4Writer &w,
 //     CACHE_CLEAN + CACHE_INVALIDATE7 + WMW + WFI) ensures DRAM/LLCC visibility for CPU.
 inline bool emitA830A2dUbwc5ToLinear(pm4::Pm4Writer &w,
                                      uint64_t srcUbwcBaseIova,
-                                     const pm4::Ubwc5Layout &lay,
+                                     const a830_surface_layout &lay,
                                      uint64_t dstLinearIova,
                                      uint32_t dstLinearPitch,
                                      uint32_t width,
                                      uint32_t height,
                                      pm4::Ubwc5Format fmt = pm4::Ubwc5Format::Bgra8Unorm) {
-    if (!lay.valid || srcUbwcBaseIova == 0ULL || dstLinearIova == 0ULL ||
+    if (!lay.valid || !lay.ubwc || srcUbwcBaseIova == 0ULL || dstLinearIova == 0ULL ||
         width == 0u || height == 0u || dstLinearPitch == 0u ||
         (dstLinearPitch & 63u) != 0u || (srcUbwcBaseIova & 4095ULL) != 0ULL ||
         (dstLinearIova & 63ULL) != 0ULL) {
@@ -667,21 +667,21 @@ inline bool emitA830A2dUbwc5ToLinear(pm4::Pm4Writer &w,
     w.emitReg(0xa9bfu /* SP_A2D_OUTPUT_INFO */, spIsF16 | (dstHwFmt << 3) | (0xFu << 12));
 
     // 4. Source: UBWC 5.0 (TILE6_3=3, SWAP=WZYX=0, FLAGS=1)
-    const uint64_t srcPixIova  = srcUbwcBaseIova + lay.pixelOffset;
-    const uint64_t srcFlagIova = srcUbwcBaseIova + lay.metaOffset;
+    const uint64_t srcPixIova  = srcUbwcBaseIova + lay.pixel_offset;
+    const uint64_t srcFlagIova = srcUbwcBaseIova + lay.ubwc_offset;
     const uint32_t srcRegs[5] = {
         srcHwFmt | (3u << 8) | (0u << 10) | (1u << 12) | (1u << 20) | (1u << 22),
         (width & 0x7FFFu) | ((height & 0x7FFFu) << 15),
         static_cast<uint32_t>(srcPixIova & 0xFFFFFFFFULL),
         static_cast<uint32_t>(srcPixIova >> 32),
-        ((lay.pixelStride >> 6) & 0xFFFFu) << 9,
+        ((lay.pitch >> 6) & 0xFFFFu) << 9,
     };
     w.emitRegs(0xb2c0u /* TPL1_A2D_SRC_TEXTURE_INFO..PITCH */, srcRegs, 5u);
 
     const uint32_t srcFlagRegs[3] = {
         static_cast<uint32_t>(srcFlagIova & 0xFFFFFFFFULL),
         static_cast<uint32_t>(srcFlagIova >> 32),
-        (lay.metaStride >> 6) & 0xFFu,
+        (lay.ubwc_pitch >> 6) & 0xFFu,
     };
     w.emitRegs(0xb2cau /* TPL1_A2D_SRC_TEXTURE_FLAG_BASE..PITCH */, srcFlagRegs, 3u);
 
@@ -799,7 +799,7 @@ inline bool emitA830A2dLinearToLinear(pm4::Pm4Writer &w,
 inline bool emitA830A2dUbwc5DecompressInPlace(pm4::Pm4Writer &w,
                                               uint64_t surfIova,
                                               uint32_t linearPitch,
-                                              const pm4::Ubwc5Layout &lay,
+                                              const a830_surface_layout &lay,
                                               uint64_t scratchIova,
                                               uint32_t width,
                                               uint32_t height,

@@ -32,6 +32,7 @@ clang++ -std=c++20 -Wall -Wextra -Werror -O2 -fsanitize=address,undefined \
 
 echo "==> [4/16] C++20 M2 Gen8 PM4 + GMEM + UBWC5 + Epoch suite (ASan + UBSan)"
 clang++ -std=c++20 -Wall -Wextra -Werror -O2 -fsanitize=address,undefined \
+  -I"$ROOT/abi" \
   -I"$ROOT/metal/pm4" \
   -I"$ROOT/metal/runtime" \
   "$ROOT/tests/test_m2_pm4_and_epoch.cpp" \
@@ -51,6 +52,7 @@ clang++ -std=c++20 -Wall -Wextra -Werror -O2 -fsanitize=address,undefined \
 
 echo "==> [6/16] C++20 M2 Sandbox-Safe PSO Baker Cache suite (ASan + UBSan)"
 clang++ -std=c++20 -Wall -Wextra -Werror -O2 -fsanitize=address,undefined -pthread \
+  -I"$ROOT/abi" \
   -I"$ROOT/metal/pm4" \
   -I"$ROOT/compiler/pso-baker" \
   "$ROOT/tests/test_m2_pso_baker.cpp" \
@@ -59,6 +61,7 @@ clang++ -std=c++20 -Wall -Wextra -Werror -O2 -fsanitize=address,undefined -pthre
 
 echo "==> [7/16] C++20 M2 Zero-libLLVM AIR Frontend + Baker Bridge suite (ASan + UBSan)"
 clang++ -std=c++20 -Wall -Wextra -Werror -O2 -fsanitize=address,undefined -pthread \
+  -I"$ROOT/abi" \
   -I"$ROOT/metal/pm4" \
   -I"$ROOT/compiler/pso-baker" \
   -I"$ROOT/compiler/air2nir" \
@@ -68,6 +71,7 @@ clang++ -std=c++20 -Wall -Wextra -Werror -O2 -fsanitize=address,undefined -pthre
 
 echo "==> [8/16] C++20 M2 Pure Static Mesa ir3 Backend Interface suite (ASan + UBSan)"
 clang++ -std=c++20 -Wall -Wextra -Werror -O2 -fsanitize=address,undefined -pthread \
+  -I"$ROOT/abi" \
   -I"$ROOT/metal/pm4" \
   -I"$ROOT/compiler/pso-baker" \
   -I"$ROOT/compiler/air2nir" \
@@ -184,6 +188,7 @@ clang++ -std=gnu++17 -fno-exceptions -fno-rtti -Wall -Wextra -Werror -O2 \
 
 echo "==> [16/18] C++20 M2 Full Zero-libLLVM AIR Bitcode + Gen8 A830v2 PM4 suite (ASan + UBSan)"
 clang++ -std=c++20 -Wall -Wextra -Werror -O2 -fsanitize=address,undefined \
+  -I"$ROOT/abi" \
   -I"$ROOT/metal/pm4" \
   -I"$ROOT/compiler/pso-baker" \
   -I"$ROOT/compiler/air2nir" \
@@ -193,6 +198,7 @@ clang++ -std=c++20 -Wall -Wextra -Werror -O2 -fsanitize=address,undefined \
 
 echo "==> [17/19] C++20 A830 Linear Mipmap fdl_pitch Hardware Contract suite (ASan + UBSan)"
 clang++ -std=c++20 -Wall -Wextra -Werror -O2 -fsanitize=address,undefined \
+  -I"$ROOT/abi" \
   -I"$ROOT/metal/pm4/nm_pm4/include" \
   -I"$ROOT/metal/pm4/nm_pm4/schema/include" \
   -I"$ROOT/metal/pm4/nm_pm4/vendor_nmv2/include" \
@@ -211,7 +217,7 @@ clang -std=c11 -O2 -fsanitize=address,undefined -DNDEBUG -Wall -Wextra -Wno-unus
   -I"$ROOT/metal/pm4/nm_pm4/stage_c/include" \
   -c "$ROOT/metal/pm4/nm_pm4/vendor_nmv2/src/nmv2_owned_tex_pool.c" -o "$OUT/nmv2_owned_tex_pool_asan.o"
 clang++ -std=c++20 -O2 -fsanitize=address,undefined -DNM_V2_HOST_TEST=1 -Wall -Wextra -Wno-unused-parameter -Werror \
-  -I"$ROOT/metal/pm4" -I"$ROOT/compiler/air2nir/nm_air/include" \
+  -I"$ROOT/abi" -I"$ROOT/metal/pm4" -I"$ROOT/compiler/air2nir/nm_air/include" \
   -I"$ROOT/metal/pm4/nm_pm4/schema/include" -I"$ROOT/metal/pm4/nm_pm4/include" \
   -I"$ROOT/metal/pm4/nm_pm4/include/pm4_a830_compat" \
   -I"$ROOT/metal/pm4/nm_pm4/vendor_nmv2/include" -I"$ROOT/metal/pm4/nm_pm4/stage_c/include" \
