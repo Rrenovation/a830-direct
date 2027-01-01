@@ -31,7 +31,7 @@ bool a830_early_preamble_disabled() {
     return sDisabled;
 }
 
-constexpr const char *kRevisionPrefix = "air-to-nir-v37-a740noep-a750r3-up84-a830w3";
+constexpr const char *kRevisionPrefix = "air-to-nir-v38-a740noep-a750r3-up84-a830w3";
 constexpr const char *kRevisionMesaSuffix = "+mesa-26.3.3-a830direct";
 
 char *dup_string(const std::string &s, size_t *out_len = nullptr) {

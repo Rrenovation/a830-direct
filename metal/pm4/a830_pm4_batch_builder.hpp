@@ -479,10 +479,11 @@ public:
         commands_.push_back(rec);
     }
 
-    void setGraphicsBindless(uint32_t slot, uint64_t descTableIova) {
+    void setGraphicsBindless(uint32_t slot, uint64_t descTableIova, bool hasUcheWrite = false) {
         NmCommandRecord rec{};
         rec.opcode         = NM_CMD_SET_GRAPHICS_BINDLESS;
-        rec.flags          = inPass_ ? NM_CMD_FLAG_IN_UNSPLITTABLE_PASS : 0u;
+        rec.flags          = (inPass_ ? NM_CMD_FLAG_IN_UNSPLITTABLE_PASS : 0u) |
+                             (hasUcheWrite ? NM_CMD_FLAG_REQUIRES_CACHE_FLUSH : 0u);
         rec.pass_id        = passId_;
         rec.inline_args[0] = slot;
         rec.inline_args[1] = descTableIova;

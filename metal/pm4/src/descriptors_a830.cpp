@@ -343,6 +343,15 @@ static enum nmv2_a6xx_tex_aniso map_aniso_a830(uint32_t max_aniso) {
     return NMV2_TEX_ANISO_1;
 }
 
+static bool map_tex_filter_a830(uint32_t filter, bool use_aniso, enum nmv2_a6xx_tex_filter *out) {
+    switch (filter) {
+        case NM_A740_FILTER_NEAREST: *out = NMV2_TEX_NEAREST; return true;
+        case NM_A740_FILTER_LINEAR:  *out = use_aniso ? NMV2_TEX_ANISO : NMV2_TEX_LINEAR; return true;
+        case NM_A740_FILTER_CUBIC:   *out = NMV2_TEX_CUBIC; return true;
+        default:                     return false;
+    }
+}
+
 static enum nmv2_adreno_compare_func map_compare_a830(uint32_t fn) {
     switch (fn) {
         case NM_COMPARE_NEVER:         return NMV2_FUNC_NEVER;
@@ -1015,12 +1024,13 @@ NmEmitStatus nm_a830_pack_sampler_descriptor(const NmA830SamplerDescParams *para
     }
     std::memset(out_dwords, 0, sizeof(uint32_t) * 16u);
     const bool use_aniso = (params->max_anisotropy > 1u && !params->unnormalized_coords);
-    const enum nmv2_a6xx_tex_filter mag = use_aniso
-        ? NMV2_TEX_ANISO
-        : ((params->mag_filter == NM_A740_FILTER_LINEAR) ? NMV2_TEX_LINEAR : NMV2_TEX_NEAREST);
-    const enum nmv2_a6xx_tex_filter min = use_aniso
-        ? NMV2_TEX_ANISO
-        : ((params->min_filter == NM_A740_FILTER_LINEAR) ? NMV2_TEX_LINEAR : NMV2_TEX_NEAREST);
+    enum nmv2_a6xx_tex_filter mag = NMV2_TEX_NEAREST;
+    enum nmv2_a6xx_tex_filter min = NMV2_TEX_NEAREST;
+    if (!map_tex_filter_a830(params->mag_filter, use_aniso, &mag) ||
+        !map_tex_filter_a830(params->min_filter, use_aniso, &min)) {
+        return NM_EMIT_ERR_INVALID_ARGUMENT;
+    }
+    const bool aniso_active = (mag == NMV2_TEX_ANISO || min == NMV2_TEX_ANISO);
     const uint32_t mip_linear = (params->mip_filter == NM_A740_MIP_LINEAR) ? 1u : 0u;
     const uint32_t mip_dis = (params->mip_filter == NM_A740_MIP_NONE) ? 1u : 0u;
     const enum nmv2_a6xx_fast_border_color fbc =
@@ -1050,7 +1060,7 @@ NmEmitStatus nm_a830_pack_sampler_descriptor(const NmA830SamplerDescParams *para
         map_addr_mode_a830(params->addr_t),
         map_addr_mode_a830(params->addr_r),
         lod_bias,
-        use_aniso ? map_aniso_a830(params->max_anisotropy) : NMV2_TEX_ANISO_1);
+        aniso_active ? map_aniso_a830(params->max_anisotropy) : NMV2_TEX_ANISO_1);
     out_dwords[1] = nmv2_a8xx_tex_samp_1(
         lod_max, lod_min,
         NMV2_REDUCTION_MODE_AVERAGE,

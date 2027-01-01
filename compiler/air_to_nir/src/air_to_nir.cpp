@@ -1560,8 +1560,14 @@ private:
             return make_tex_bindless_handle(p);
         }
         uint64_t lod_const = 0;
-        if (!lod || (eval_const_u64(lod, lod_const) && lod_const == 0u)) {
+        const bool lod_is_const = (lod != nullptr) && eval_const_u64(lod, lod_const);
+        if (!lod || (lod_is_const && lod_const == 0u)) {
             return make_tex_bindless_handle(p);
+        }
+        if (lod_is_const && lod_const >= 16u) {
+            fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,
+                 "constant lod >= 16 for image write exceeds per-mip descriptor table (slots 232..247)");
+            return nullptr;
         }
         if (opts_.bindless && p.kind == PtrKind::Texture && p.metal_index < 128u) {
             if (mip_write_tex_index_ < 0) {
@@ -1584,6 +1590,41 @@ private:
             return make_bindless_handle_dynamic(3u, make_clamped_tier2_slot(p, kTier2MaxSmpSlots));
         }
         return make_bindless_handle(stage_desc_set(), p.desc_slot);
+    }
+
+    nir_def *emit_tex_query(const PointerRef &tex_ptr,
+                            uint32_t eff_tex_dim,
+                            bool is_array,
+                            nir_texop op,
+                            nir_def *lod,
+                            uint32_t &out_res_comps) {
+        const enum glsl_sampler_dim raw_dim = tex_dim_to_glsl(eff_tex_dim);
+        const enum glsl_sampler_dim dim =
+            (opts_.single_sample && raw_dim == GLSL_SAMPLER_DIM_MS)
+                ? GLSL_SAMPLER_DIM_2D
+                : raw_dim;
+        const bool has_lod = (op == nir_texop_txs);
+        const unsigned nsrcs = (opts_.bindless ? 1u : 0u) + (has_lod ? 1u : 0u);
+        nir_tex_instr *tex = nir_tex_instr_create(b_.shader, nsrcs);
+        tex->op = op;
+        tex->sampler_dim = dim;
+        tex->is_array = is_array;
+        tex->dest_type = nir_type_uint32;
+        out_res_comps = nir_tex_instr_dest_size(tex);
+        unsigned si = 0;
+        if (opts_.bindless) {
+            tex->src[si++] = nir_tex_src_for_ssa(
+                nir_tex_src_texture_handle, make_tex_bindless_handle(tex_ptr));
+        } else {
+            tex->texture_index = tex_ptr.metal_index;
+        }
+        if (has_lod) {
+            tex->src[si++] = nir_tex_src_for_ssa(
+                nir_tex_src_lod, lod ? lod : nir_imm_int(&b_, 0));
+        }
+        nir_def_init(&tex->instr, &tex->def, out_res_comps, 32);
+        nir_builder_instr_insert(&b_, &tex->instr);
+        return &tex->def;
     }
 
     static void parse_tex_dim_from_intrinsic(const std::string &name, uint32_t &dim, bool &is_array) {
@@ -5040,16 +5081,12 @@ private:
             } else if (starts_with(name, "air.get_num_samples_")) {
                 op = nir_texop_texture_samples;
             }
-            const bool has_lod = (op == nir_texop_txs);
-            const unsigned nsrcs = (opts_.bindless ? 1u : 0u) + (has_lod ? 1u : 0u);
-            nir_tex_instr *tex = nir_tex_instr_create(b_.shader, nsrcs);
-            tex->op = op;
-            tex->sampler_dim = (opts_.single_sample && dim == GLSL_SAMPLER_DIM_MS)
-                                   ? GLSL_SAMPLER_DIM_2D
-                                   : dim;
-            tex->is_array = is_array;
-            tex->dest_type = nir_type_uint32;
-            const uint32_t res_comps = nir_tex_instr_dest_size(tex);
+            const bool takes_lod_arg = (dim != GLSL_SAMPLER_DIM_MS && dim != GLSL_SAMPLER_DIM_BUF);
+            nir_def *lod = (op == nir_texop_txs && takes_lod_arg && args.size() >= 2 && args[1].ssa)
+                               ? as_u32(args[1].ssa)
+                               : nir_imm_int(&b_, 0);
+            uint32_t res_comps = 0u;
+            nir_def *qdef = emit_tex_query(tex_ptr, eff_tex_dim, is_array, op, lod, res_comps);
             uint32_t comp = 0;
             if (starts_with(name, "air.get_height_")) {
                 comp = 1;
@@ -5058,22 +5095,7 @@ private:
             } else if (starts_with(name, "air.get_array_size_")) {
                 comp = (res_comps > 0) ? (res_comps - 1u) : 0u;
             }
-            unsigned si = 0;
-            if (opts_.bindless) {
-                tex->src[si++] = nir_tex_src_for_ssa(nir_tex_src_texture_handle, make_tex_bindless_handle(tex_ptr));
-            } else {
-                tex->texture_index = tex_ptr.metal_index;
-            }
-            if (has_lod) {
-                const bool takes_lod_arg = (dim != GLSL_SAMPLER_DIM_MS && dim != GLSL_SAMPLER_DIM_BUF);
-                nir_def *lod = (takes_lod_arg && args.size() >= 2 && args[1].ssa)
-                                   ? as_u32(args[1].ssa)
-                                   : nir_imm_int(&b_, 0);
-                tex->src[si++] = nir_tex_src_for_ssa(nir_tex_src_lod, lod);
-            }
-            nir_def_init(&tex->instr, &tex->def, res_comps, 32);
-            nir_builder_instr_insert(&b_, &tex->instr);
-            nir_def *val = (res_comps > 1) ? nir_channel(&b_, &tex->def, std::min(comp, res_comps - 1)) : &tex->def;
+            nir_def *val = (res_comps > 1) ? nir_channel(&b_, qdef, std::min(comp, res_comps - 1)) : qdef;
             out.type_id = inst.type_id;
             out.ssa = cast_sysval_to_type(val, inst.type_id);
             return true;
@@ -6026,14 +6048,35 @@ private:
             return true;
         }
         if (starts_with(name, "air.is_null_texture_")) {
-            // B1-P0.4: Check null_tex_cond BEFORE recursing into Selected leaves so 3-way texture
-            // PHIs (T0, T1, null) properly report true when null!
             auto eval_tex_is_null = [&](auto &self, const PointerRef &tp) -> nir_def * {
-                if (tp.null_tex_cond) return tp.null_tex_cond;
-                if (tp.kind == PtrKind::Selected && tp.sel_cond && tp.sel_true && tp.sel_false) {
-                    return nir_bcsel(&b_, tp.sel_cond, self(self, *tp.sel_true), self(self, *tp.sel_false));
+                bool const_null = false;
+                const bool has_const_null = tp.null_tex_cond && eval_const_bool(tp.null_tex_cond, const_null);
+                if (has_const_null && const_null) {
+                    return nir_imm_true(&b_);
                 }
-                return nir_imm_bool(&b_, tp.is_null_tex || tp.kind == PtrKind::Invalid || tp.kind == PtrKind::PredicatedOff);
+                nir_def *leaf = nullptr;
+                if (tp.kind == PtrKind::Selected && tp.sel_cond && tp.sel_true && tp.sel_false) {
+                    leaf = nir_bcsel(&b_, tp.sel_cond, self(self, *tp.sel_true), self(self, *tp.sel_false));
+                } else if (tp.is_null_tex || tp.kind == PtrKind::Invalid || tp.kind == PtrKind::PredicatedOff) {
+                    return nir_imm_true(&b_);
+                } else {
+                    // Runtime texture leaf: query LOD 0 width == 0 via nir_txs (pairs with
+                    // NUM_ELEMENTS=0 null descriptor in descriptors_a830.cpp).
+                    uint32_t eff_tex_dim = tp.tex_dim;
+                    bool is_array = tp.tex_array;
+                    if (tp.kind == PtrKind::GlobalAddr) {
+                        parse_tex_dim_from_intrinsic(name, eff_tex_dim, is_array);
+                    }
+                    uint32_t res_comps = 0u;
+                    nir_def *qdef = emit_tex_query(tp, eff_tex_dim, is_array, nir_texop_txs,
+                                                   nir_imm_int(&b_, 0), res_comps);
+                    nir_def *w = (res_comps > 1u) ? nir_channel(&b_, qdef, 0) : qdef;
+                    leaf = nir_ieq_imm(&b_, w, 0);
+                }
+                if (tp.null_tex_cond && !has_const_null) {
+                    return nir_ior(&b_, tp.null_tex_cond, leaf);
+                }
+                return leaf;
             };
             if (!args.empty() && args[0].is_ptr) {
                 out.ssa = eval_tex_is_null(eval_tex_is_null, args[0].ptr);

@@ -6,7 +6,7 @@
 #include "air_to_nir/air_cache_cabi.h"
 #include "air_to_nir_gen8_errata.h"
 
-static inline void a830BakeInlineSamplerDesc(const NmAirInlineSamplerInfo &is, uint32_t outDesc[16]) {
+static inline bool a830BakeInlineSamplerDesc(const NmAirInlineSamplerInfo &is, uint32_t outDesc[16]) {
     auto mapAirAddr = [](uint32_t a) -> uint32_t {
         switch (a) {
         case 0u: return NM_A740_ADDR_CLAMP_TO_BORDER; // AIR clamp_to_zero
@@ -45,7 +45,38 @@ static inline void a830BakeInlineSamplerDesc(const NmAirInlineSamplerInfo &is, u
     sp.border_color        = anyZeroBorder ? NM_A740_BORDER_TRANSPARENT_BLACK : is.border_color;
     sp.lod_min_clamp       = is.lod_min;
     sp.lod_max_clamp       = is.lod_max;
-    (void)nm_a830_pack_sampler_descriptor(&sp, outDesc);
+    const NmEmitStatus pst = nm_a830_pack_sampler_descriptor(&sp, outDesc);
+    if (pst != NM_EMIT_OK) {
+        a830LogDiagOnce("[A830DirectMetal] inline sampler pack FAIL-FAST slot=%u set=%u min=%u mag=%u mip=%u st=%d",
+                        is.desc_slot, is.desc_set, is.min_filter, is.mag_filter, is.mip_filter,
+                        static_cast<int>(pst));
+        return false;
+    }
+    return true;
+}
+
+static inline bool a830ValidateTexMipTableBindings(const NmAirBinding *bindings,
+                                                   uint32_t count,
+                                                   uint32_t expectedDescSet,
+                                                   const char *stageTag,
+                                                   const char *fnName,
+                                                   NSError **error) {
+    for (uint32_t i = 0u; i < count; ++i) {
+        const NmAirBinding &b = bindings[i];
+        if (b.kind != NM_AIR_BIND_TEX_MIP_TABLE) continue;
+        if (b.metal_index >= 32u || b.desc_slot != 232u || b.buffer_size != 16u ||
+            b.desc_set != expectedDescSet) {
+            a830LogDiagOnce("[A830DirectMetal] %s FAIL-FAST invalid tex_mip_table fn=%s metal=%u set=%u(exp=%u) slot=%u sz=%u",
+                            stageTag, fnName, b.metal_index, b.desc_set, expectedDescSet,
+                            b.desc_slot, b.buffer_size);
+            if (error) {
+                *error = [NSError errorWithDomain:@"A830DirectMetal" code:3
+                                         userInfo:@{NSLocalizedDescriptionKey: @"Invalid NM_AIR_BIND_TEX_MIP_TABLE reflection metadata"}];
+            }
+            return false;
+        }
+    }
+    return true;
 }
 
 static constexpr const char *kA830SharedRootPackDir = "/private/var/db/a830-air-cache/pack";
@@ -596,7 +627,7 @@ static NSArray *a830BuildReflectionBindings(const NmAirReflection &r) {
             req.bitcode_size  = bc.length;
         }
         req.function_name       = csEntryName.empty() ? nullptr : csEntryName.c_str();
-        req.flags               = NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS;
+        req.flags               = NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS | NM_AIR_FLAG_TEX_MIP_TABLE;
         req.func_constants      = csFcs;
         req.func_constant_count = csFcCount;
         a830PopulateLinkedAndStitched(linkedFunctions, computeFunction, linkedStore, req);
@@ -716,6 +747,11 @@ static NSArray *a830BuildReflectionBindings(const NmAirReflection &r) {
     pso->_imageblockDataSize = 0u;
     pso->_usesVaTable = NO;
     if (r.bindings && r.binding_count > 0u) {
+        if (!a830ValidateTexMipTableBindings(r.bindings, r.binding_count, 0u, "CS",
+                                             csPubName.empty() ? "(null)" : csPubName.c_str(), error)) {
+            nm_air_shader_free(&compiled);
+            return nil;
+        }
         pso->_bindings.assign(r.bindings, r.bindings + r.binding_count);
         for (const auto &b : pso->_bindings) {
             if (b.kind == NM_AIR_BIND_IMAGEBLOCK) {
@@ -729,14 +765,26 @@ static NSArray *a830BuildReflectionBindings(const NmAirReflection &r) {
                 pso->_bufSlotMask |= (1u << b.metal_index);
                 if (b.metal_index + 1u > pso->_maxBufSlot) pso->_maxBufSlot = b.metal_index + 1u;
             }
-            if (b.desc_set == 0u && b.desc_slot > pso->_maxDescSlot) {
-                pso->_maxDescSlot = b.desc_slot;
+            if (b.desc_set == 0u) {
+                const uint32_t lastSlot = (b.kind == NM_AIR_BIND_TEX_MIP_TABLE)
+                    ? (b.desc_slot + b.buffer_size - 1u)
+                    : b.desc_slot;
+                if (lastSlot > pso->_maxDescSlot) pso->_maxDescSlot = lastSlot;
             }
         }
     }
     if (r.inline_samplers && r.inline_sampler_count > 0u) {
         pso->_inlineSamplers.assign(r.inline_samplers, r.inline_samplers + r.inline_sampler_count);
         for (const auto &is : pso->_inlineSamplers) {
+            uint32_t tmpDesc[16];
+            if (!a830BakeInlineSamplerDesc(is, tmpDesc)) {
+                nm_air_shader_free(&compiled);
+                if (error) {
+                    *error = [NSError errorWithDomain:@"A830DirectMetal" code:3
+                                             userInfo:@{NSLocalizedDescriptionKey: @"Failed to pack inline sampler descriptor"}];
+                }
+                return nil;
+            }
             if (is.desc_set == 0u && is.desc_slot > pso->_maxDescSlot) {
                 pso->_maxDescSlot = is.desc_slot;
             }
@@ -927,7 +975,7 @@ static NSArray *a830BuildReflectionBindings(const NmAirReflection &r) {
             vsReq.bitcode_bytes       = reinterpret_cast<const uint8_t *>(vsBc.bytes);
             vsReq.bitcode_size        = vsBc.length;
             vsReq.function_name       = vsEntryName.empty() ? nullptr : vsEntryName.c_str();
-            vsReq.flags               = NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS | msaaCompileFlags;
+            vsReq.flags               = NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS | NM_AIR_FLAG_TEX_MIP_TABLE | msaaCompileFlags;
             vsReq.func_constants      = vsFcs;
             vsReq.func_constant_count = vsFcCount;
             id vsLinked = [desc respondsToSelector:@selector(vertexLinkedFunctions)] ? desc.vertexLinkedFunctions : nil;
@@ -937,7 +985,7 @@ static NSArray *a830BuildReflectionBindings(const NmAirReflection &r) {
             fsReq.bitcode_bytes       = reinterpret_cast<const uint8_t *>(fsBc.bytes);
             fsReq.bitcode_size        = fsBc.length;
             fsReq.function_name       = fsEntryName.empty() ? nullptr : fsEntryName.c_str();
-            fsReq.flags               = NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS | NM_AIR_FLAG_FS_DESC_SET_1 | msaaCompileFlags;
+            fsReq.flags               = NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS | NM_AIR_FLAG_FS_DESC_SET_1 | NM_AIR_FLAG_TEX_MIP_TABLE | msaaCompileFlags;
             fsReq.func_constants      = fsFcs;
             fsReq.func_constant_count = fsFcCount;
             id fsLinked = [desc respondsToSelector:@selector(fragmentLinkedFunctions)] ? desc.fragmentLinkedFunctions : nil;
@@ -1051,6 +1099,21 @@ static NSArray *a830BuildReflectionBindings(const NmAirReflection &r) {
     pso->_vsName     = vsFn.name;
     pso->_fsName     = fsFn.name;
 
+    if (hasVs && vsShader.reflection.bindings && vsShader.reflection.binding_count > 0u &&
+        !a830ValidateTexMipTableBindings(vsShader.reflection.bindings, vsShader.reflection.binding_count, 0u,
+                                         "VS", vsFn.name ? [vsFn.name UTF8String] : "(null)", error)) {
+        nm_air_shader_free(&vsShader);
+        nm_air_shader_free(&fsShader);
+        return nil;
+    }
+    if (hasFs && fsShader.reflection.bindings && fsShader.reflection.binding_count > 0u &&
+        !a830ValidateTexMipTableBindings(fsShader.reflection.bindings, fsShader.reflection.binding_count, 1u,
+                                         "FS", fsFn.name ? [fsFn.name UTF8String] : "(null)", error)) {
+        nm_air_shader_free(&vsShader);
+        nm_air_shader_free(&fsShader);
+        return nil;
+    }
+
     if (_boConn && _boCtxHandle) {
         if (hasVs && a830AllocBo(_boConn, _boCtxHandle, vsShader.ir3_byte_count, A830_BO_CPU_MAP, pso->_vsBo)) {
             std::memcpy(pso->_vsBo.cpuPtr, vsShader.ir3_bytes, vsShader.ir3_byte_count);
@@ -1068,7 +1131,10 @@ static NSArray *a830BuildReflectionBindings(const NmAirReflection &r) {
                 for (const auto &b : pso->_vsBindings) {
                     if (b.kind == NM_AIR_BIND_FRAMEBUFFER_FETCH || b.desc_set != 0u) continue;
                     pso->_vsHasBindless = YES;
-                    if (b.desc_slot > pso->_vsMaxDescSlot) pso->_vsMaxDescSlot = b.desc_slot;
+                    const uint32_t lastSlot = (b.kind == NM_AIR_BIND_TEX_MIP_TABLE)
+                        ? (b.desc_slot + b.buffer_size - 1u)
+                        : b.desc_slot;
+                    if (lastSlot > pso->_vsMaxDescSlot) pso->_vsMaxDescSlot = lastSlot;
                 }
             }
             if (vr.inline_samplers && vr.inline_sampler_count > 0u) {
@@ -1079,7 +1145,15 @@ static NSArray *a830BuildReflectionBindings(const NmAirReflection &r) {
                     if (is.desc_slot > pso->_vsMaxDescSlot) pso->_vsMaxDescSlot = is.desc_slot;
                     A830PrebakedInlineSampler ps{};
                     ps.descSlot = is.desc_slot;
-                    a830BakeInlineSamplerDesc(is, ps.hwDesc);
+                    if (!a830BakeInlineSamplerDesc(is, ps.hwDesc)) {
+                        nm_air_shader_free(&vsShader);
+                        nm_air_shader_free(&fsShader);
+                        if (error) {
+                            *error = [NSError errorWithDomain:@"A830DirectMetal" code:3
+                                                     userInfo:@{NSLocalizedDescriptionKey: @"Failed to pack inline sampler descriptor"}];
+                        }
+                        return nil;
+                    }
                     pso->_vsPrebakedSamplers.push_back(ps);
                 }
             }
@@ -1142,7 +1216,10 @@ static NSArray *a830BuildReflectionBindings(const NmAirReflection &r) {
                 for (const auto &b : pso->_fsBindings) {
                     if (b.kind == NM_AIR_BIND_FRAMEBUFFER_FETCH || b.desc_set != 1u) continue;
                     pso->_fsHasBindless = YES;
-                    if (b.desc_slot > pso->_fsMaxDescSlot) pso->_fsMaxDescSlot = b.desc_slot;
+                    const uint32_t lastSlot = (b.kind == NM_AIR_BIND_TEX_MIP_TABLE)
+                        ? (b.desc_slot + b.buffer_size - 1u)
+                        : b.desc_slot;
+                    if (lastSlot > pso->_fsMaxDescSlot) pso->_fsMaxDescSlot = lastSlot;
                 }
             }
             if (fr.inline_samplers && fr.inline_sampler_count > 0u) {
@@ -1153,7 +1230,15 @@ static NSArray *a830BuildReflectionBindings(const NmAirReflection &r) {
                     if (is.desc_slot > pso->_fsMaxDescSlot) pso->_fsMaxDescSlot = is.desc_slot;
                     A830PrebakedInlineSampler ps{};
                     ps.descSlot = is.desc_slot;
-                    a830BakeInlineSamplerDesc(is, ps.hwDesc);
+                    if (!a830BakeInlineSamplerDesc(is, ps.hwDesc)) {
+                        nm_air_shader_free(&vsShader);
+                        nm_air_shader_free(&fsShader);
+                        if (error) {
+                            *error = [NSError errorWithDomain:@"A830DirectMetal" code:3
+                                                     userInfo:@{NSLocalizedDescriptionKey: @"Failed to pack inline sampler descriptor"}];
+                        }
+                        return nil;
+                    }
                     pso->_fsPrebakedSamplers.push_back(ps);
                 }
             }

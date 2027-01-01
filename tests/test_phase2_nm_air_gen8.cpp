@@ -29,6 +29,7 @@ void test_gen8_compiler_create() {
     assert(nm_air_compiler_has_mesa_backend(c) == 1);
     const char *rev = nm_air_compiler_revision();
     assert(rev != nullptr && rev[0] != '\0');
+    assert(std::strstr(rev, "air-to-nir-v38-") != nullptr);
     nm_air_compiler_destroy(c);
 
     // Unsupported chip id must be rejected cleanly
@@ -399,19 +400,28 @@ struct CompiledProbe {
     std::string nir;
     std::string disasm;
     std::vector<NmAirBinding> bindings;
+    std::vector<uint8_t> bitcode;
 };
 
-CompiledProbe compile_ll_probe(NmAirCompiler *c, const std::string &ll, const char *fn, uint32_t extra_flags = 0u) {
+CompiledProbe compile_ll_probe(NmAirCompiler *c,
+                               const std::string &ll,
+                               const char *fn,
+                               uint32_t extra_flags = 0u,
+                               const NmAirFuncConstValue *fcs = nullptr,
+                               uint32_t fc_count = 0u) {
     std::vector<uint8_t> bc;
     assert(assembleLlToBc(ll, bc));
     NmAirCompileRequest req{};
-    req.bitcode_bytes = bc.data();
-    req.bitcode_size  = bc.size();
-    req.function_name = fn;
-    req.flags         = NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS |
-                        NM_AIR_FLAG_CAPTURE_NIR | NM_AIR_FLAG_CAPTURE_DISASM | extra_flags;
+    req.bitcode_bytes       = bc.data();
+    req.bitcode_size        = bc.size();
+    req.function_name       = fn;
+    req.func_constants      = fcs;
+    req.func_constant_count = fc_count;
+    req.flags               = NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS |
+                              NM_AIR_FLAG_CAPTURE_NIR | NM_AIR_FLAG_CAPTURE_DISASM | extra_flags;
     NmAirCompiledShader out{};
     CompiledProbe res;
+    res.bitcode = std::move(bc);
     res.status = nm_air_compile(c, &req, &out);
     if (out.nir_utf8) res.nir.assign(out.nir_utf8, out.nir_bytes);
     if (out.disasm_utf8) res.disasm.assign(out.disasm_utf8, out.disasm_bytes);
@@ -421,6 +431,23 @@ CompiledProbe compile_ll_probe(NmAirCompiler *c, const std::string &ll, const ch
     }
     nm_air_shader_free(&out);
     return res;
+}
+
+std::string to_lower_ascii(std::string s) {
+    for (char &ch : s) {
+        if (ch >= 'A' && ch <= 'Z') ch = static_cast<char>(ch - 'A' + 'a');
+    }
+    return s;
+}
+
+size_t count_substr(const std::string &haystack, const std::string &needle) {
+    size_t count = 0u;
+    size_t pos = 0u;
+    while ((pos = haystack.find(needle, pos)) != std::string::npos) {
+        ++count;
+        pos += needle.size();
+    }
+    return count;
 }
 
 void run_fresh_process_with_env(const char *self_argv0, const char *child_flag,
@@ -714,6 +741,462 @@ void test_v59_and_deriv_compiler_invariants(const char *self_argv0) {
     std::printf("  [PASS] test_v59_and_deriv_compiler_invariants (imul24 bounds, guarded load_global kept, UBO promote opt-in, native dsx/dsy)\n");
 }
 
+void test_stib_nonzero_lod_mip_table() {
+    NmAirCompiler *c = nullptr;
+    assert(nm_air_compiler_create(NM_AIR_CHIP_ADRENO_830, &c) == NM_AIR_OK);
+
+    auto make_const_lod_ll = [](uint32_t lod_val) {
+        return std::string(R"LL(
+target datalayout = "e-p:64:64:64-i32:32:32-f32:32:32-n8:16:32"
+target triple = "air64-apple-ios18.0.0"
+
+declare void @air.write_texture_2d.v4f32(ptr addrspace(1), <2 x i32>, <4 x float>, i32)
+define void @k_stib(ptr addrspace(1) %dst, <3 x i32> %tidArg) {
+entry:
+  %x = extractelement <3 x i32> %tidArg, i32 0
+  %y = extractelement <3 x i32> %tidArg, i32 1
+  %c0 = insertelement <2 x i32> undef, i32 %x, i32 0
+  %coord = insertelement <2 x i32> %c0, i32 %y, i32 1
+  call void @air.write_texture_2d.v4f32(ptr addrspace(1) %dst, <2 x i32> %coord, <4 x float> <float 1.0, float 0.5, float 0.25, float 1.0>, i32 )LL") +
+               std::to_string(lod_val) + R"LL()
+  ret void
+}
+!air.kernel = !{!0}
+!0 = !{ptr @k_stib, !1, !2}
+!1 = !{}
+!2 = !{!3, !4}
+!3 = !{i32 0, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.write", !"air.arg_type_name", !"texture2d<float, access::write>", !"air.arg_name", !"dst"}
+!4 = !{i32 1, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint3", !"air.arg_name", !"tid"}
+)LL";
+    };
+
+    auto find_mip_table = [](const std::vector<NmAirBinding> &bindings, NmAirBinding *out_b) -> bool {
+        for (const auto &b : bindings) {
+            if (b.kind == NM_AIR_BIND_TEX_MIP_TABLE) {
+                if (out_b) *out_b = b;
+                return true;
+            }
+        }
+        return false;
+    };
+
+    // Constant LOD 0: original descriptor (slot 32), NO mip-table binding
+    const CompiledProbe p0 = compile_ll_probe(c, make_const_lod_ll(0u), "k_stib", NM_AIR_FLAG_TEX_MIP_TABLE);
+    assert(p0.status == NM_AIR_OK);
+    assert(!find_mip_table(p0.bindings, nullptr));
+    assert(p0.nir.find("bindless_resource_ir3") != std::string::npos);
+    assert(p0.nir.find("32") != std::string::npos);
+    assert(p0.nir.find("232") == std::string::npos && p0.nir.find("233") == std::string::npos);
+
+    // Constant LOD 1: kind=11 reflection (slot=232, size=16), STIB redirected to slot 233
+    NmAirBinding mb{};
+    const CompiledProbe p1 = compile_ll_probe(c, make_const_lod_ll(1u), "k_stib", NM_AIR_FLAG_TEX_MIP_TABLE);
+    assert(p1.status == NM_AIR_OK);
+    assert(find_mip_table(p1.bindings, &mb));
+    assert(mb.kind == NM_AIR_BIND_TEX_MIP_TABLE);
+    assert(mb.metal_index == 0u);
+    assert(mb.desc_slot == 232u);
+    assert(mb.buffer_size == 16u);
+    assert(p1.nir.find("233") != std::string::npos || p1.nir.find("0xe9") != std::string::npos);
+    assert(to_lower_ascii(p1.disasm).find("stib") != std::string::npos);
+
+    // Constant LOD 15: last valid slot 247 (232 + 15)
+    const CompiledProbe p15 = compile_ll_probe(c, make_const_lod_ll(15u), "k_stib", NM_AIR_FLAG_TEX_MIP_TABLE);
+    assert(p15.status == NM_AIR_OK);
+    assert(find_mip_table(p15.bindings, &mb));
+    assert(mb.desc_slot == 232u && mb.buffer_size == 16u);
+    assert(p15.nir.find("247") != std::string::npos || p15.nir.find("0xf7") != std::string::npos);
+
+    // Constant LOD 16: Fail-Fast (exceeds 232..247)
+    const CompiledProbe p16 = compile_ll_probe(c, make_const_lod_ll(16u), "k_stib", NM_AIR_FLAG_TEX_MIP_TABLE);
+    assert(p16.status == NM_AIR_ERR_UNSUPPORTED_INTRINSIC);
+
+    // Dynamic LOD: clamped to umin(lod, 15) + 232, emits kind=11 binding
+    const std::string dyn_ll = R"LL(
+target datalayout = "e-p:64:64:64-i32:32:32-f32:32:32-n8:16:32"
+target triple = "air64-apple-ios18.0.0"
+
+declare void @air.write_texture_2d.v4f32(ptr addrspace(1), <2 x i32>, <4 x float>, i32)
+define void @k_stib_dyn(ptr addrspace(1) %dst, ptr addrspace(1) %params, <3 x i32> %tidArg) {
+entry:
+  %lod = load i32, ptr addrspace(1) %params, align 4
+  %x = extractelement <3 x i32> %tidArg, i32 0
+  %y = extractelement <3 x i32> %tidArg, i32 1
+  %c0 = insertelement <2 x i32> undef, i32 %x, i32 0
+  %coord = insertelement <2 x i32> %c0, i32 %y, i32 1
+  call void @air.write_texture_2d.v4f32(ptr addrspace(1) %dst, <2 x i32> %coord, <4 x float> <float 1.0, float 0.0, float 0.0, float 1.0>, i32 %lod)
+  ret void
+}
+!air.kernel = !{!0}
+!0 = !{ptr @k_stib_dyn, !1, !2}
+!1 = !{}
+!2 = !{!3, !4, !5}
+!3 = !{i32 0, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.write", !"air.arg_type_name", !"texture2d<float, access::write>", !"air.arg_name", !"dst"}
+!4 = !{i32 1, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 1, !"air.buffer_size", i32 16, !"air.arg_type_name", !"uint*", !"air.arg_name", !"params"}
+!5 = !{i32 2, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint3", !"air.arg_name", !"tid"}
+)LL";
+    const CompiledProbe pdyn = compile_ll_probe(c, dyn_ll, "k_stib_dyn", NM_AIR_FLAG_TEX_MIP_TABLE);
+    assert(pdyn.status == NM_AIR_OK);
+    assert(find_mip_table(pdyn.bindings, &mb));
+    assert(mb.kind == NM_AIR_BIND_TEX_MIP_TABLE && mb.metal_index == 0u &&
+           mb.desc_slot == 232u && mb.buffer_size == 16u);
+    assert(pdyn.nir.find("umin") != std::string::npos);
+    assert(pdyn.nir.find("232") != std::string::npos || pdyn.nir.find("0xe8") != std::string::npos);
+    assert(to_lower_ascii(pdyn.disasm).find("stib") != std::string::npos);
+
+    // Same texture writing two non-zero LODs (1 & 2) -> OK, single kind=11 binding
+    const std::string same_tex_ll = R"LL(
+target datalayout = "e-p:64:64:64-i32:32:32-f32:32:32-n8:16:32"
+target triple = "air64-apple-ios18.0.0"
+
+declare void @air.write_texture_2d.v4f32(ptr addrspace(1), <2 x i32>, <4 x float>, i32)
+define void @k_stib_same(ptr addrspace(1) %dst, <3 x i32> %tidArg) {
+entry:
+  %x = extractelement <3 x i32> %tidArg, i32 0
+  %y = extractelement <3 x i32> %tidArg, i32 1
+  %c0 = insertelement <2 x i32> undef, i32 %x, i32 0
+  %coord = insertelement <2 x i32> %c0, i32 %y, i32 1
+  call void @air.write_texture_2d.v4f32(ptr addrspace(1) %dst, <2 x i32> %coord, <4 x float> <float 1.0, float 0.0, float 0.0, float 1.0>, i32 1)
+  call void @air.write_texture_2d.v4f32(ptr addrspace(1) %dst, <2 x i32> %coord, <4 x float> <float 0.0, float 1.0, float 0.0, float 1.0>, i32 2)
+  ret void
+}
+!air.kernel = !{!0}
+!0 = !{ptr @k_stib_same, !1, !2}
+!1 = !{}
+!2 = !{!3, !4}
+!3 = !{i32 0, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.write", !"air.arg_type_name", !"texture2d<float, access::write>", !"air.arg_name", !"dst"}
+!4 = !{i32 1, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint3", !"air.arg_name", !"tid"}
+)LL";
+    const CompiledProbe psame = compile_ll_probe(c, same_tex_ll, "k_stib_same", NM_AIR_FLAG_TEX_MIP_TABLE);
+    assert(psame.status == NM_AIR_OK);
+    assert(find_mip_table(psame.bindings, &mb));
+    assert(mb.metal_index == 0u && mb.desc_slot == 232u && mb.buffer_size == 16u);
+
+    // First texture non-zero LOD (1), second texture constant LOD 0 -> OK
+    const std::string mixed_zero_ll = R"LL(
+target datalayout = "e-p:64:64:64-i32:32:32-f32:32:32-n8:16:32"
+target triple = "air64-apple-ios18.0.0"
+
+declare void @air.write_texture_2d.v4f32(ptr addrspace(1), <2 x i32>, <4 x float>, i32)
+define void @k_stib_mix0(ptr addrspace(1) %t0, ptr addrspace(1) %t1, <3 x i32> %tidArg) {
+entry:
+  %x = extractelement <3 x i32> %tidArg, i32 0
+  %y = extractelement <3 x i32> %tidArg, i32 1
+  %c0 = insertelement <2 x i32> undef, i32 %x, i32 0
+  %coord = insertelement <2 x i32> %c0, i32 %y, i32 1
+  call void @air.write_texture_2d.v4f32(ptr addrspace(1) %t0, <2 x i32> %coord, <4 x float> <float 1.0, float 0.0, float 0.0, float 1.0>, i32 1)
+  call void @air.write_texture_2d.v4f32(ptr addrspace(1) %t1, <2 x i32> %coord, <4 x float> <float 0.0, float 1.0, float 0.0, float 1.0>, i32 0)
+  ret void
+}
+!air.kernel = !{!0}
+!0 = !{ptr @k_stib_mix0, !1, !2}
+!1 = !{}
+!2 = !{!3, !4, !5}
+!3 = !{i32 0, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.write", !"air.arg_type_name", !"texture2d<float, access::write>", !"air.arg_name", !"t0"}
+!4 = !{i32 1, !"air.texture", !"air.location_index", i32 1, i32 1, !"air.write", !"air.arg_type_name", !"texture2d<float, access::write>", !"air.arg_name", !"t1"}
+!5 = !{i32 2, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint3", !"air.arg_name", !"tid"}
+)LL";
+    const CompiledProbe pmix0 = compile_ll_probe(c, mixed_zero_ll, "k_stib_mix0", NM_AIR_FLAG_TEX_MIP_TABLE);
+    assert(pmix0.status == NM_AIR_OK);
+    assert(find_mip_table(pmix0.bindings, &mb) && mb.metal_index == 0u);
+
+    // Two distinct textures writing non-zero LOD -> Fail-Fast
+    const std::string two_tex_ll = R"LL(
+target datalayout = "e-p:64:64:64-i32:32:32-f32:32:32-n8:16:32"
+target triple = "air64-apple-ios18.0.0"
+
+declare void @air.write_texture_2d.v4f32(ptr addrspace(1), <2 x i32>, <4 x float>, i32)
+define void @k_stib_two(ptr addrspace(1) %t0, ptr addrspace(1) %t1, <3 x i32> %tidArg) {
+entry:
+  %x = extractelement <3 x i32> %tidArg, i32 0
+  %y = extractelement <3 x i32> %tidArg, i32 1
+  %c0 = insertelement <2 x i32> undef, i32 %x, i32 0
+  %coord = insertelement <2 x i32> %c0, i32 %y, i32 1
+  call void @air.write_texture_2d.v4f32(ptr addrspace(1) %t0, <2 x i32> %coord, <4 x float> <float 1.0, float 0.0, float 0.0, float 1.0>, i32 1)
+  call void @air.write_texture_2d.v4f32(ptr addrspace(1) %t1, <2 x i32> %coord, <4 x float> <float 0.0, float 1.0, float 0.0, float 1.0>, i32 2)
+  ret void
+}
+!air.kernel = !{!0}
+!0 = !{ptr @k_stib_two, !1, !2}
+!1 = !{}
+!2 = !{!3, !4, !5}
+!3 = !{i32 0, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.write", !"air.arg_type_name", !"texture2d<float, access::write>", !"air.arg_name", !"t0"}
+!4 = !{i32 1, !"air.texture", !"air.location_index", i32 1, i32 1, !"air.write", !"air.arg_type_name", !"texture2d<float, access::write>", !"air.arg_name", !"t1"}
+!5 = !{i32 2, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint3", !"air.arg_name", !"tid"}
+)LL";
+    const CompiledProbe ptwo = compile_ll_probe(c, two_tex_ll, "k_stib_two", NM_AIR_FLAG_TEX_MIP_TABLE);
+    assert(ptwo.status == NM_AIR_ERR_UNSUPPORTED_INTRINSIC);
+
+    // Flag toggle must produce distinct cache keys + kind=11 must round-trip intact through cache & blob
+    NmAirCompileRequest req_off{};
+    req_off.bitcode_bytes = pdyn.bitcode.data();
+    req_off.bitcode_size  = pdyn.bitcode.size();
+    req_off.function_name = "k_stib_dyn";
+    req_off.flags         = NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS;
+    NmAirCompileRequest req_on = req_off;
+    req_on.flags |= NM_AIR_FLAG_TEX_MIP_TABLE;
+
+    NmAirCacheKey key_off{}, key_on{};
+    assert(nm_air_cache_compute_key(NM_AIR_CHIP_ADRENO_830, &req_off, &key_off) == NM_AIR_OK);
+    assert(nm_air_cache_compute_key(NM_AIR_CHIP_ADRENO_830, &req_on, &key_on) == NM_AIR_OK);
+    assert(std::memcmp(key_off.bytes, key_on.bytes, 32u) != 0);
+
+    NmAirCompiledShader compiled{};
+    assert(nm_air_compile(c, &req_on, &compiled) == NM_AIR_OK);
+    char tmpl[] = "/tmp/a830_stib_cache_XXXXXX";
+    char *dir = mkdtemp(tmpl);
+    assert(dir != nullptr);
+    assert(nm_air_cache_store(dir, &key_on, &compiled) == NM_AIR_CACHE_STORED);
+    NmAirCompiledShader loaded{};
+    assert(nm_air_cache_load(dir, NM_AIR_CHIP_ADRENO_830, &key_on, &loaded) == NM_AIR_CACHE_HIT);
+    bool found_kind11 = false;
+    for (uint32_t i = 0; i < loaded.reflection.binding_count; ++i) {
+        const auto &b = loaded.reflection.bindings[i];
+        if (b.kind == NM_AIR_BIND_TEX_MIP_TABLE) {
+            assert(b.metal_index == 0u && b.desc_slot == 232u && b.buffer_size == 16u);
+            found_kind11 = true;
+        }
+    }
+    assert(found_kind11);
+    uint8_t *blob = nullptr;
+    size_t blob_sz = 0u;
+    assert(nm_air_cache_encode_blob(&key_on, &compiled, &blob, &blob_sz) == NM_AIR_CACHE_STORED);
+    NmAirCompiledShader blob_out{};
+    assert(nm_air_cache_decode_blob(blob, blob_sz, NM_AIR_CHIP_ADRENO_830, &key_on, &blob_out) == NM_AIR_CACHE_HIT);
+    bool found_blob_kind11 = false;
+    for (uint32_t i = 0; i < blob_out.reflection.binding_count; ++i) {
+        const auto &b = blob_out.reflection.bindings[i];
+        if (b.kind == NM_AIR_BIND_TEX_MIP_TABLE) {
+            assert(b.metal_index == 0u && b.desc_slot == 232u && b.buffer_size == 16u);
+            found_blob_kind11 = true;
+        }
+    }
+    assert(found_blob_kind11);
+    std::free(blob);
+    nm_air_shader_free(&blob_out);
+    nm_air_shader_free(&loaded);
+    nm_air_shader_free(&compiled);
+    const std::string rmCmd = std::string("rm -rf '") + dir + "'";
+    (void)std::system(rmCmd.c_str());
+
+    nm_air_compiler_destroy(c);
+    std::printf("  [PASS] test_stib_nonzero_lod_mip_table (LOD 0/1/15/16-fail/dyn, multi-tex fail, cache key & kind=11 round-trip)\n");
+}
+
+void test_is_null_texture_lowering() {
+    NmAirCompiler *c = nullptr;
+    assert(nm_air_compiler_create(NM_AIR_CHIP_ADRENO_830, &c) == NM_AIR_OK);
+
+    // 1. Static null folds to true with zero txs/getsize/getbuf instructions
+    const std::string static_null_ll = R"LL(
+target datalayout = "e-p:64:64:64-i32:32:32-f32:32:32-n8:16:32"
+target triple = "air64-apple-ios18.0.0"
+
+declare ptr addrspace(1) @air.get_null_texture_2d()
+declare i1 @air.is_null_texture_2d(ptr addrspace(1))
+define void @k_null_static(ptr addrspace(1) %outBuf) {
+entry:
+  %nt = call ptr addrspace(1) @air.get_null_texture_2d()
+  %z = call i1 @air.is_null_texture_2d(ptr addrspace(1) %nt)
+  %zi = zext i1 %z to i32
+  store i32 %zi, ptr addrspace(1) %outBuf, align 4
+  ret void
+}
+!air.kernel = !{!0}
+!0 = !{ptr @k_null_static, !1, !2}
+!1 = !{}
+!2 = !{!3}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_name", !"uint*", !"air.arg_name", !"outBuf"}
+)LL";
+    const CompiledProbe p_static = compile_ll_probe(c, static_null_ll, "k_null_static");
+    assert(p_static.status == NM_AIR_OK);
+    assert(p_static.nir.find("txs") == std::string::npos);
+    const std::string static_d = to_lower_ascii(p_static.disasm);
+    assert(static_d.find("getsize") == std::string::npos && static_d.find("getbuf") == std::string::npos);
+    assert(p_static.nir.find("0x00000001") != std::string::npos);
+
+    // 2. Runtime t0 & t1 (2D) emit GETSIZE and preserve runtime branch; buffer emits GETBUF
+    const std::string rt_ll = R"LL(
+target datalayout = "e-p:64:64:64-i32:32:32-f32:32:32-n8:16:32"
+target triple = "air64-apple-ios18.0.0"
+
+declare i1 @air.is_null_texture_2d(ptr addrspace(1))
+declare i1 @air.is_null_texture_buffer(ptr addrspace(1))
+define void @k_null_rt(ptr addrspace(1) %t0, ptr addrspace(1) %t1, ptr addrspace(1) %tb, ptr addrspace(1) %outBuf) {
+entry:
+  %z0 = call i1 @air.is_null_texture_2d(ptr addrspace(1) %t0)
+  %z1 = call i1 @air.is_null_texture_2d(ptr addrspace(1) %t1)
+  %zb = call i1 @air.is_null_texture_buffer(ptr addrspace(1) %tb)
+  %a0 = or i1 %z0, %z1
+  %a1 = or i1 %a0, %zb
+  br i1 %a1, label %if_null, label %if_live
+if_null:
+  store i32 99, ptr addrspace(1) %outBuf, align 4
+  br label %done
+if_live:
+  store i32 7, ptr addrspace(1) %outBuf, align 4
+  br label %done
+done:
+  ret void
+}
+!air.kernel = !{!0}
+!0 = !{ptr @k_null_rt, !1, !2}
+!1 = !{}
+!2 = !{!3, !4, !5, !6}
+!3 = !{i32 0, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.read", !"air.arg_type_name", !"texture2d<float, access::read>", !"air.arg_name", !"t0"}
+!4 = !{i32 1, !"air.texture", !"air.location_index", i32 1, i32 1, !"air.read", !"air.arg_type_name", !"texture2d<float, access::read>", !"air.arg_name", !"t1"}
+!5 = !{i32 2, !"air.texture", !"air.location_index", i32 2, i32 1, !"air.read", !"air.arg_type_name", !"texture_buffer<float, access::read>", !"air.arg_name", !"tb"}
+!6 = !{i32 3, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_name", !"uint*", !"air.arg_name", !"outBuf"}
+)LL";
+    const CompiledProbe p_rt = compile_ll_probe(c, rt_ll, "k_null_rt");
+    assert(p_rt.status == NM_AIR_OK);
+    assert(count_substr(p_rt.nir, "txs") >= 3u);
+    const std::string rt_d = to_lower_ascii(p_rt.disasm);
+    assert(count_substr(rt_d, "getsize") >= 2u);
+    assert(count_substr(rt_d, "getbuf") >= 1u);
+    assert(p_rt.nir.find("if ") != std::string::npos || p_rt.nir.find("bcsel") != std::string::npos);
+
+    // 3. Selected mixed null (select cond, t0, null) still checks runtime t0 via GETSIZE AND honors cond
+    const std::string sel_ll = R"LL(
+target datalayout = "e-p:64:64:64-i32:32:32-f32:32:32-n8:16:32"
+target triple = "air64-apple-ios18.0.0"
+
+declare ptr addrspace(1) @air.get_null_texture_2d()
+declare i1 @air.is_null_texture_2d(ptr addrspace(1))
+define void @k_null_sel(ptr addrspace(1) %t0, ptr addrspace(1) %params, ptr addrspace(1) %outBuf) {
+entry:
+  %flag = load i32, ptr addrspace(1) %params, align 4
+  %cond = icmp ne i32 %flag, 0
+  %nt = call ptr addrspace(1) @air.get_null_texture_2d()
+  %pick = select i1 %cond, ptr addrspace(1) %t0, ptr addrspace(1) %nt
+  %z = call i1 @air.is_null_texture_2d(ptr addrspace(1) %pick)
+  %zi = zext i1 %z to i32
+  store i32 %zi, ptr addrspace(1) %outBuf, align 4
+  ret void
+}
+!air.kernel = !{!0}
+!0 = !{ptr @k_null_sel, !1, !2}
+!1 = !{}
+!2 = !{!3, !4, !5}
+!3 = !{i32 0, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.read", !"air.arg_type_name", !"texture2d<float, access::read>", !"air.arg_name", !"t0"}
+!4 = !{i32 1, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read", !"air.address_space", i32 1, !"air.buffer_size", i32 16, !"air.arg_type_name", !"uint*", !"air.arg_name", !"params"}
+!5 = !{i32 2, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_name", !"uint*", !"air.arg_name", !"outBuf"}
+)LL";
+    const CompiledProbe p_sel = compile_ll_probe(c, sel_ll, "k_null_sel");
+    assert(p_sel.status == NM_AIR_OK);
+    assert(count_substr(p_sel.nir, "txs") == 1u);
+    assert(to_lower_ascii(p_sel.disasm).find("getsize") != std::string::npos);
+
+    // 4. Function constant pruning branch -> zero txs/getsize/getbuf; enabled -> emits getsize
+    const std::string fc_ll = R"LL(
+target datalayout = "e-p:64:64:64-i32:32:32-f32:32:32-n8:16:32"
+target triple = "air64-apple-ios18.0.0"
+
+@kUseTex = external constant i8
+declare i1 @air.is_null_texture_2d(ptr addrspace(1))
+define void @k_null_fc(ptr addrspace(1) %t0, ptr addrspace(1) %outBuf) {
+entry:
+  %fv = load i8, ptr @kUseTex, align 1
+  %en = icmp ne i8 %fv, 0
+  br i1 %en, label %check, label %skip
+check:
+  %z = call i1 @air.is_null_texture_2d(ptr addrspace(1) %t0)
+  %zi = zext i1 %z to i32
+  store i32 %zi, ptr addrspace(1) %outBuf, align 4
+  br label %done
+skip:
+  store i32 42, ptr addrspace(1) %outBuf, align 4
+  br label %done
+done:
+  ret void
+}
+!air.function_constants = !{!10}
+!10 = !{ptr @kUseTex, !"bool", !"kUseTex", i32 0, i1 true}
+!air.kernel = !{!0}
+!0 = !{ptr @k_null_fc, !1, !2}
+!1 = !{}
+!2 = !{!3, !4}
+!3 = !{i32 0, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.read", !"air.arg_type_name", !"texture2d<float, access::read>", !"air.arg_name", !"t0"}
+!4 = !{i32 1, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.read_write", !"air.address_space", i32 1, !"air.arg_type_name", !"uint*", !"air.arg_name", !"outBuf"}
+)LL";
+    NmAirFuncConstValue fc_off{};
+    fc_off.index = 0u;
+    fc_off.type  = NM_AIR_FC_BOOL;
+    fc_off.size  = 1u;
+    fc_off.data[0] = 0u;
+    const CompiledProbe p_fc_off = compile_ll_probe(c, fc_ll, "k_null_fc", 0u, &fc_off, 1u);
+    assert(p_fc_off.status == NM_AIR_OK);
+    assert(p_fc_off.nir.find("txs") == std::string::npos);
+    const std::string fc_off_d = to_lower_ascii(p_fc_off.disasm);
+    assert(fc_off_d.find("getsize") == std::string::npos && fc_off_d.find("getbuf") == std::string::npos);
+
+    NmAirFuncConstValue fc_on = fc_off;
+    fc_on.data[0] = 1u;
+    const CompiledProbe p_fc_on = compile_ll_probe(c, fc_ll, "k_null_fc", 0u, &fc_on, 1u);
+    assert(p_fc_on.status == NM_AIR_OK);
+    assert(count_substr(p_fc_on.nir, "txs") == 1u);
+    assert(to_lower_ascii(p_fc_on.disasm).find("getsize") != std::string::npos);
+
+    // 5. CS / VS / FS descriptor set isolation
+    const std::string vs_ll = R"LL(
+target datalayout = "e-p:64:64:64-i32:32:32-f32:32:32-n8:16:32"
+target triple = "air64-apple-ios18.0.0"
+
+declare i1 @air.is_null_texture_2d(ptr addrspace(1))
+define <4 x float> @v_null(ptr addrspace(1) %t0) {
+entry:
+  %z = call i1 @air.is_null_texture_2d(ptr addrspace(1) %t0)
+  %x = select i1 %z, float 0.0, float 1.0
+  %v0 = insertelement <4 x float> <float 0.0, float 0.0, float 0.0, float 1.0>, float %x, i32 0
+  ret <4 x float> %v0
+}
+!air.vertex = !{!0}
+!0 = !{ptr @v_null, !1, !2}
+!1 = !{!4}
+!2 = !{!3}
+!3 = !{i32 0, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.read", !"air.arg_type_name", !"texture2d<float, access::read>", !"air.arg_name", !"t0"}
+!4 = !{!"air.position"}
+)LL";
+    const CompiledProbe p_vs = compile_ll_probe(c, vs_ll, "v_null", NM_AIR_FLAG_FS_DESC_SET_1);
+    assert(p_vs.status == NM_AIR_OK);
+    assert(p_vs.nir.find("txs") != std::string::npos);
+    assert(to_lower_ascii(p_vs.disasm).find("getsize") != std::string::npos);
+    assert(!p_vs.bindings.empty() && p_vs.bindings[0].desc_set == 0u);
+
+    const std::string fs_ll = R"LL(
+target datalayout = "e-p:64:64:64-i32:32:32-f32:32:32-n8:16:32"
+target triple = "air64-apple-ios18.0.0"
+
+declare i1 @air.is_null_texture_2d(ptr addrspace(1))
+define <4 x float> @f_null(ptr addrspace(1) %t0) {
+entry:
+  %z = call i1 @air.is_null_texture_2d(ptr addrspace(1) %t0)
+  %r = select i1 %z, float 0.0, float 1.0
+  %v0 = insertelement <4 x float> <float 0.0, float 0.0, float 0.0, float 1.0>, float %r, i32 0
+  ret <4 x float> %v0
+}
+!air.fragment = !{!0}
+!0 = !{ptr @f_null, !1, !2}
+!1 = !{!4}
+!2 = !{!3}
+!3 = !{i32 0, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.read", !"air.arg_type_name", !"texture2d<float, access::read>", !"air.arg_name", !"t0"}
+!4 = !{!"air.render_target", i32 0, i32 0}
+)LL";
+    const CompiledProbe p_fs = compile_ll_probe(c, fs_ll, "f_null", NM_AIR_FLAG_FS_DESC_SET_1);
+    assert(p_fs.status == NM_AIR_OK);
+    assert(p_fs.nir.find("txs") != std::string::npos);
+    assert(to_lower_ascii(p_fs.disasm).find("getsize") != std::string::npos);
+    assert(!p_fs.bindings.empty() && p_fs.bindings[0].desc_set == 1u);
+    assert(p_rt.bindings[0].desc_set == 0u);
+    // Also verify bindless handle instruction encodes desc_set=1 for FS vs desc_set=0 for CS/VS
+    assert(p_fs.nir.find("desc_set=1") != std::string::npos);
+    assert(p_vs.nir.find("desc_set=0") != std::string::npos);
+    assert(p_rt.nir.find("desc_set=0") != std::string::npos);
+
+    nm_air_compiler_destroy(c);
+    std::printf("  [PASS] test_is_null_texture_lowering (static true, runtime t0/t1 GETSIZE/GETBUF, Selected+null, FC-pruned, CS/VS/FS desc_set)\n");
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -731,6 +1214,8 @@ int main(int argc, char **argv) {
     test_format_v3_atomic_disk_cache();
     test_phase9_compute_imageblock_air_to_ir3();
     test_v59_and_deriv_compiler_invariants(argv[0]);
+    test_stib_nonzero_lod_mip_table();
+    test_is_null_texture_lowering();
     std::printf("ALL PHASE 2/9 NM_AIR GEN8 HOST TESTS PASSED!\n");
     return 0;
 }

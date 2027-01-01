@@ -127,7 +127,66 @@ int main() {
     }
     assert(mlFull.total_bo_bytes == expectedOff);
 
-    std::printf("  [PASS] test_a830_mip_layout (352x1328x3 total=0x%llx, 33x33x3 p1=%u, TILE6_3 bgra=%uB f16=%uB)\n",
+    // Case 6: Per-mip storage descriptor packing (non-zero parent view offset + array layer pitch),
+    // exact null descriptor (all 16 dwords), and slot-247 last mip-table boundary.
+    NmA830LinearMipLayout mlArr{};
+    assert(nm_a830_compute_linear_mip_layout_ex(
+               352u, 1328u, NM_FMT_BGRA8_UNORM, 3u, 2u, 1536u, &mlArr) == NM_EMIT_OK);
+    assert(mlArr.layer_size_bytes != 0u && (mlArr.layer_size_bytes & 0xFFFu) == 0u);
+    const uint64_t parentBaseVa = 0x150000000ULL;
+    const uint64_t parentViewOff = 0x2000ULL;
+    for (uint32_t l = 0u; l < 3u; ++l) {
+        const uint32_t lw = (352u >> l) ? (352u >> l) : 1u;
+        const uint32_t lh = (1328u >> l) ? (1328u >> l) : 1u;
+        const uint64_t lvlVa = parentBaseVa + parentViewOff + mlArr.level_offset[l];
+        NmA830TextureDescParams mp{};
+        mp.gpu_va            = lvlVa;
+        mp.width             = lw;
+        mp.height            = lh;
+        mp.depth_or_layers   = 2u;
+        mp.stride_bytes      = mlArr.level_pitch[l];
+        mp.array_pitch_bytes = mlArr.layer_size_bytes;
+        mp.mip_levels        = 1u;
+        mp.sample_count      = 1u;
+        mp.pixel_format      = NM_FMT_BGRA8_UNORM;
+        mp.layout            = NM_LAYOUT_LINEAR;
+        mp.tex_type          = NM_A740_TEX_2D_ARRAY;
+        uint32_t mdw[16]{};
+        assert(nm_a830_pack_texture_descriptor(&mp, mdw) == NM_EMIT_OK);
+        assert(mdw[0] == static_cast<uint32_t>(((lvlVa >> 6u) & 0x03FFFFFFULL) << 6u));
+        assert((mdw[1] & 0x1FFFFu) == static_cast<uint32_t>((lvlVa >> 32u) & 0x1FFFFULL));
+        assert(((mdw[1] >> 20u) & 0xFFFu) == 2u);
+        assert((mdw[2] & 0x7FFFu) == lw);
+        assert(((mdw[2] >> 15u) & 0x7FFFu) == lh);
+        assert((mdw[6] & 0xFFFFFFu) == (mlArr.level_pitch[l] * 8u));
+        assert((mdw[6] >> 28u) == 0u); // mip_levels == 1 -> miplvls_minus_1 == 0
+        assert((mdw[7] & 0x7FFFFFu) == (mlArr.layer_size_bytes >> 12u));
+    }
+
+    // Exact all-16-dword null descriptor check (DESC_BUFFER, NUM_ELEMENTS=0, SWIZ_ZERO x4)
+    uint32_t ndw[16]{};
+    uint32_t ndw740[16]{};
+    for (uint32_t i = 0u; i < 16u; ++i) {
+        ndw[i] = 0xDEADBEEFu;
+        ndw740[i] = 0xCAFEBABEu;
+    }
+    assert(nm_a830_pack_null_texture_descriptor(ndw) == NM_EMIT_OK);
+    assert(nm_a740_pack_null_texture_descriptor(ndw740) == NM_EMIT_OK);
+    assert(ndw[0] == 0x00000000u);
+    assert(ndw[1] == 0x00180000u); // TEX_BUFFER(4)<<17 | STRUCTSIZETEXELS(1)<<20
+    assert(ndw[2] == 0x00000000u); // NUM_ELEMENTS=0
+    assert(ndw[3] == 0x00092430u); // FMT_8_8_8_8_UNORM(0x30) | WZYX(0) | SWIZ_ZERO(1) x4
+    for (uint32_t i = 4u; i < 16u; ++i) assert(ndw[i] == 0u);
+    for (uint32_t i = 0u; i < 16u; ++i) assert(ndw[i] == ndw740[i]);
+
+    // Slot-247 last mip-table slot boundary (slots 232..247 stay disjoint from 0..199 & 256+)
+    static_assert(NM_A740_SLOT_FB_FETCH_BASE + NM_A740_SLOT_FB_FETCH_MAX == 200u);
+    static_assert(232u >= NM_A740_SLOT_TEXTURE_BASE + NM_A740_SLOT_TEXTURE_MAX);
+    static_assert(232u + 15u == 247u);
+    static_assert(247u < NM_A740_SLOT_ARGBUF_BASE);
+    static_assert((247u + 1u) * NM_A740_BINDLESS_DESC_BYTES <= NM_A740_BINDLESS_TABLE_BYTES);
+
+    std::printf("  [PASS] test_a830_mip_layout (352x1328x3 total=0x%llx, 33x33x3 p1=%u, TILE6_3 bgra=%uB f16=%uB, per-mip/null/slot247 OK)\n",
                 static_cast<unsigned long long>(ml.total_bo_bytes), ml2.level_pitch[1],
                 t63_bgra.layer_size, t63_f16.layer_size);
     return 0;

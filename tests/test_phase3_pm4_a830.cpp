@@ -6,6 +6,7 @@
 #include "a830_pm4_batch_builder.hpp"
 #include "a830_air_pm4_bridge.hpp"
 #include "a830_gen8_regs.hpp"
+#include "a830_pm4/nmv2_a830_regs.h"
 
 #include <cassert>
 #include <cstdio>
@@ -79,6 +80,77 @@ void test_descriptors_ssbo_ubo_ycbcr() {
     assert(nm_a830_pack_sampler_descriptor(&sp, smpDw) == NM_EMIT_OK);
 
     std::printf("  [PASS] test_descriptors_ssbo_ubo_ycbcr (SSBO<=2GiB, UBO, BGRA8, YCbCr 500/501/502, Sampler)\n");
+}
+
+void test_sampler_cubic_and_filter_matrix() {
+    auto hw_expected = [](uint32_t f, bool use_aniso) -> uint32_t {
+        if (f == NM_A740_FILTER_NEAREST) return 0u; // NMV2_TEX_NEAREST
+        if (f == NM_A740_FILTER_LINEAR)  return use_aniso ? 2u : 1u; // ANISO / LINEAR
+        return 3u; // NMV2_TEX_CUBIC (never overridden by aniso)
+    };
+
+    // 1. Full 3x3 min/mag matrix with aniso=1 and aniso=8
+    for (uint32_t aniso : { 1u, 8u }) {
+        const bool use_aniso = (aniso > 1u);
+        for (uint32_t minf = 0u; minf <= 2u; ++minf) {
+            for (uint32_t magf = 0u; magf <= 2u; ++magf) {
+                NmA830SamplerDescParams sp{};
+                sp.min_filter     = minf;
+                sp.mag_filter     = magf;
+                sp.mip_filter     = NM_A740_MIP_LINEAR;
+                sp.max_anisotropy = aniso;
+                sp.addr_s         = NM_A740_ADDR_REPEAT;
+                sp.addr_t         = NM_A740_ADDR_MIRROR_REPEAT;
+                sp.addr_r         = NM_A740_ADDR_CLAMP_TO_EDGE;
+                uint32_t dw[16]{};
+                assert(nm_a830_pack_sampler_descriptor(&sp, dw) == NM_EMIT_OK);
+                const uint32_t exp_mag = hw_expected(magf, use_aniso);
+                const uint32_t exp_min = hw_expected(minf, use_aniso);
+                const uint32_t exp_aniso = (exp_mag == 2u || exp_min == 2u) ? 3u : 0u; // ANISO_8=3, ANISO_1=0
+                assert((dw[0] & 0x3u) == 1u);                     // mip_linear=1, mip_dis=0
+                assert(((dw[0] >> 2) & 0x3u) == exp_mag);
+                assert(((dw[0] >> 4) & 0x3u) == exp_min);
+                assert(((dw[0] >> 6) & 0x7u) == 0u);              // REPEAT=0
+                assert(((dw[0] >> 9) & 0x7u) == 2u);              // MIRROR_REPEAT=2
+                assert(((dw[0] >> 12) & 0x7u) == 1u);             // CLAMP_TO_EDGE=1
+                assert(((dw[0] >> 29) & 0x7u) == exp_aniso);
+            }
+        }
+    }
+
+    // 2. Fail-Fast on unknown filter values (> 2)
+    for (uint32_t bad : { 3u, 99u, 0xFFFFFFFFu }) {
+        NmA830SamplerDescParams sp{};
+        uint32_t dw[16]{};
+        sp.min_filter = bad;
+        sp.mag_filter = NM_A740_FILTER_LINEAR;
+        assert(nm_a830_pack_sampler_descriptor(&sp, dw) == NM_EMIT_ERR_INVALID_ARGUMENT);
+        sp.min_filter = NM_A740_FILTER_CUBIC;
+        sp.mag_filter = bad;
+        assert(nm_a830_pack_sampler_descriptor(&sp, dw) == NM_EMIT_ERR_INVALID_ARGUMENT);
+    }
+
+    // 3. Exact K90 wallpaper inline sampler 178: min=mag=CUBIC(2), mip=NONE(0), wrap=CLAMP_TO_EDGE -> DW0 == 0x127e
+    NmA830SamplerDescParams wp{};
+    wp.min_filter     = NM_A740_FILTER_CUBIC;
+    wp.mag_filter     = NM_A740_FILTER_CUBIC;
+    wp.mip_filter     = NM_A740_MIP_NONE;
+    wp.max_anisotropy = 1u;
+    wp.addr_s         = NM_A740_ADDR_CLAMP_TO_EDGE;
+    wp.addr_t         = NM_A740_ADDR_CLAMP_TO_EDGE;
+    wp.addr_r         = NM_A740_ADDR_CLAMP_TO_EDGE;
+    uint32_t wpDw[16]{};
+    assert(nm_a830_pack_sampler_descriptor(&wp, wpDw) == NM_EMIT_OK);
+    assert(wpDw[0] == 0x127eu);
+    assert(((wpDw[0] >> 2) & 0x3u) == 3u); // XY_MAG = NMV2_TEX_CUBIC
+    assert(((wpDw[0] >> 4) & 0x3u) == 3u); // XY_MIN = NMV2_TEX_CUBIC
+
+    // Also confirm aniso > 1 does NOT alter wallpaper cubic sampler DW0
+    wp.max_anisotropy = 16u;
+    assert(nm_a830_pack_sampler_descriptor(&wp, wpDw) == NM_EMIT_OK);
+    assert(wpDw[0] == 0x127eu);
+
+    std::printf("  [PASS] test_sampler_cubic_and_filter_matrix (3x3 matrix, aniso isolation, bad Fail-Fast, inline178=0x127e)\n");
 }
 
 void test_3d_sysmem_and_gmem_batch_emit() {
@@ -217,6 +289,162 @@ void test_3d_sysmem_and_gmem_batch_emit() {
                     res.word_count, res.ib2_word_count, res.ib2_patch_count, res.segment_count,
                     (unsigned long long)flex.gmem, (unsigned long long)flex.sysmem);
     }
+}
+
+void test_gfx_bindless_uche_dirty_clean() {
+    auto count_ev_cache_clean = [](const uint32_t *words, uint32_t count) -> uint32_t {
+        uint32_t hits = 0u;
+        uint32_t i = 0u;
+        while (i < count) {
+            const uint32_t hdr = words[i];
+            if ((hdr >> 28) == 7u) {
+                const uint32_t op = (hdr >> 16) & 0x7Fu;
+                const uint32_t body = hdr & 0x7FFFu;
+                if (op == NMV2_CP_EVENT_WRITE7 && body >= 1u && i + 1u < count) {
+                    if ((words[i + 1u] & 0xFFu) == NMV2_EV_CACHE_CLEAN) ++hits;
+                }
+                i += 1u + body;
+            } else if ((hdr >> 28) == 4u) {
+                i += 1u + (hdr & 0x7Fu);
+            } else {
+                ++i;
+            }
+        }
+        return hits;
+    };
+
+    auto run_case = [&](bool uche_write, bool rebind_clear, bool with_barrier) -> uint32_t {
+        constexpr uint32_t rtW = 256u;
+        constexpr uint32_t rtH = 256u;
+        constexpr uint32_t stride = rtW * 4u;
+
+        a830::pm4::A830Pm4BatchBuilder b;
+        b.reset(1ULL, 200ULL + (uche_write ? 1ULL : 0ULL) + (rebind_clear ? 2ULL : 0ULL) + (with_barrier ? 4ULL : 0ULL), true);
+
+        NmRenderPassBeginPayload rp{};
+        rp.color_count            = 1u;
+        rp.render_width           = rtW;
+        rp.render_height          = rtH;
+        rp.sample_count           = 1u;
+        rp.render_mode            = NM_RENDER_MODE_SYSMEM;
+        rp.colors[0].va           = 0x83000000ULL;
+        rp.colors[0].size_bytes   = static_cast<uint64_t>(stride) * rtH;
+        rp.colors[0].width        = rtW;
+        rp.colors[0].height       = rtH;
+        rp.colors[0].stride_bytes = stride;
+        rp.colors[0].pixel_format = NM_FMT_BGRA8_UNORM;
+        rp.colors[0].layout       = NM_LAYOUT_LINEAR;
+        rp.colors[0].load_action  = NM_LOAD_ACTION_CLEAR;
+        rp.colors[0].store_action = NM_STORE_ACTION_STORE;
+        rp.colors[0].sample_count = 1u;
+
+        NmAirReflection vs{}, fs{};
+        vs.instrlen_blocks      = 1u;
+        vs.constlen_vec4s       = 4u;
+        vs.full_reg_footprint   = 4u;
+        vs.branchstack          = 2u;
+        vs.vs_vertex_id_regid   = 0u;
+        vs.vs_instance_id_regid = NM_AIR_INVALID_REGID;
+        vs.vs_pos_regid         = 0u;
+
+        fs.instrlen_blocks         = 1u;
+        fs.constlen_vec4s          = 4u;
+        fs.full_reg_footprint      = 4u;
+        fs.branchstack             = 2u;
+        fs.fs_mrt_regid[0]         = 0u;
+        fs.fs_mrt_written_mask     = 1u;
+        fs.fs_depth_regid          = NM_AIR_INVALID_REGID;
+        fs.fs_smask_out_regid      = NM_AIR_INVALID_REGID;
+        fs.fs_face_regid           = NM_AIR_INVALID_REGID;
+        fs.fs_sample_id_regid      = NM_AIR_INVALID_REGID;
+        fs.fs_sample_mask_in_regid = NM_AIR_INVALID_REGID;
+        fs.fs_coord_xy_regid       = NM_AIR_INVALID_REGID;
+        fs.fs_coord_zw_regid       = NM_AIR_INVALID_REGID;
+        fs.fs_stencilref_regid     = NM_AIR_INVALID_REGID;
+        for (int i = 0; i < 7; ++i) fs.fs_ij_regid[i] = NM_AIR_INVALID_REGID;
+
+        NmAirVsFsLinkage link{};
+        link.stride_in_vpc    = 4u;
+        link.pos_loc          = 0u;
+        link.psize_loc        = 0xFFu;
+        link.layer_loc        = 0xFFu;
+        link.viewport_loc     = 0xFFu;
+        link.primid_loc       = 0xFFu;
+        link.viewid_loc       = 0xFFu;
+        link.clip_dist_03_loc = 0xFFu;
+        link.clip_dist_47_loc = 0xFFu;
+        link.vs_out_count     = 1u;
+        link.sp_out_reg_count = 1u;
+        link.sp_vpc_dst_count = 1u;
+        link.vs_out_reg[0]    = (0u) | (0xFu << 8);
+        link.vs_vpc_dst[0]    = 0u;
+
+        auto pipe = a830::pm4::buildNmRenderPipelineBundle(
+            0x84000000ULL, vs, 0x84001000ULL, &fs, &link, 1u, 1u, nullptr);
+
+        NmViewportScissorPayload vp{};
+        vp.width          = static_cast<float>(rtW);
+        vp.height         = static_cast<float>(rtH);
+        vp.znear          = 0.0f;
+        vp.zfar           = 1.0f;
+        vp.scissor_w      = rtW;
+        vp.scissor_h      = rtH;
+        vp.viewport_count = 1u;
+
+        b.beginRenderPass(rp);
+        b.bindRenderPipeline(pipe);
+        b.setViewportScissor(vp);
+        b.setGraphicsBindless(0u, 0x85000000ULL, uche_write);
+        if (rebind_clear) {
+            b.setGraphicsBindless(0u, 0x85000000ULL, false);
+        }
+        b.drawPrimitives(NM_PRIM_TRIANGLE_LIST, 0u, 3u, 1u, 0u);
+        b.endRenderPass();
+
+        std::vector<NmCommandRecord> cmds(b.commandsData(), b.commandsData() + b.commandCount());
+        if (with_barrier) {
+            NmCommandRecord bar{};
+            bar.opcode         = NM_CMD_BARRIER;
+            bar.flags          = NM_CMD_FLAG_SAFE_SPLIT_POINT |
+                                 NM_CMD_FLAG_REQUIRES_CACHE_FLUSH |
+                                 NM_CMD_FLAG_REQUIRES_CACHE_INVALIDATE;
+            bar.pass_id        = 0u; // top-level post-pass RB->TPL1 barrier
+            bar.inline_args[0] = NM_STAGE_COLOR_OUTPUT;
+            bar.inline_args[1] = NM_STAGE_FRAGMENT;
+            bar.inline_args[2] = 0u;
+            cmds.push_back(bar);
+        }
+
+        NmPm4EmitConfig cfg{};
+        cfg.max_dwords_per_ib  = 65536u;
+        cfg.max_bo_refs_per_ib = 512u;
+        cfg.max_relocs_per_ib  = 512u;
+        cfg.max_segments       = 16u;
+        cfg.chip_id            = NM_ADRENO830_CHIP_ID;
+        cfg.flags              = NM_PM4_EMIT_FLAG_GMEM_IB2 | NM_PM4_EMIT_FLAG_NO_RELOC_TABLES;
+
+        NmPm4SegmentedResult res{};
+        assert(nm_pm4_a830_emit_records_inprocess_borrowed(
+                   cmds.data(), static_cast<uint32_t>(cmds.size()),
+                   b.payloadData(), b.payloadBytes(),
+                   b.batchFlags(), b.asGen(), b.batchId(), &cfg, &res) == NM_EMIT_OK);
+        const uint32_t cleans = count_ev_cache_clean(res.words, res.word_count);
+        nm_pm4_a830_release_borrowed();
+        return cleans;
+    };
+
+    // Segment preamble emits a baseline EV_CACHE_CLEAN; compare deltas cleanly.
+    const uint32_t plain_end     = run_case(false, false, false);
+    const uint32_t plain_barrier = run_case(false, false, true);
+    const uint32_t uche_end      = run_case(true,  false, false);
+    const uint32_t uche_barrier  = run_case(true,  false, true);
+    const uint32_t rebind_clear  = run_case(true,  true,  false);
+    assert(plain_barrier == plain_end);       // plain GFX draw + RB->TPL1 barrier: +0 EV_CACHE_CLEAN
+    assert(uche_end      == plain_end + 1u);  // UCHE-write GFX draw: segment end emits +1 EV_CACHE_CLEAN
+    assert(uche_barrier  == plain_end + 1u);  // UCHE-write GFX draw + RB->TPL1 barrier: +1 total (no dup)
+    assert(rebind_clear  == plain_end);       // rebind same slot with false clears dirty bit
+    std::printf("  [PASS] test_gfx_bindless_uche_dirty_clean (base=%u, plainBar=%u, ucheEnd=%u, ucheBar=%u, rebindClear=%u)\n",
+                plain_end, plain_barrier, uche_end, uche_barrier, rebind_clear);
 }
 
 void test_a2d_linear_to_ubwc5_emitter() {
@@ -377,7 +605,9 @@ void test_k90_1206x2622_4tile_gmem_ib2_fbfetch() {
 int main() {
     std::printf("Running Phase 3 Pure C/C++20 pm4-a830 (Zero Rust) Host tests...\n");
     test_descriptors_ssbo_ubo_ycbcr();
+    test_sampler_cubic_and_filter_matrix();
     test_3d_sysmem_and_gmem_batch_emit();
+    test_gfx_bindless_uche_dirty_clean();
     test_a2d_linear_to_ubwc5_emitter();
     test_k90_1206x2622_4tile_gmem_ib2_fbfetch();
     std::printf("ALL PHASE 3 PM4-A830 HOST TESTS PASSED!\n");

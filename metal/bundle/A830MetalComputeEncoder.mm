@@ -382,6 +382,39 @@
                         defS.lod_max_clamp = 16.0f;
                         (void)nm_a830_pack_sampler_descriptor(&defS, dstDw);
                     }
+                } else if (b.kind == NM_AIR_BIND_TEX_MIP_TABLE && b.metal_index < 32u) {
+                    if (b.buffer_size > numSlots - b.desc_slot) {
+                        a830LogDiagOnce("[A830DirectMetal] CS FAIL-FAST: mip-table out of range fn=%s slot=%u cnt=%u numSlots=%u",
+                                        _pipeline->_kernelName ? [_pipeline->_kernelName UTF8String] : "?",
+                                        b.desc_slot, b.buffer_size, numSlots);
+                        [_cmdBuf markEncodingError:MTLCommandBufferErrorInvalidResource
+                                             detail:@"A830DirectMetal compute mip-table out of range"];
+                        return;
+                    }
+                    A830DirectMetalTexture *t = _csTextures[b.metal_index];
+                    uint32_t nullTexDw[16];
+                    if (!t || b.buffer_size > static_cast<uint32_t>(t->_mipmapLevelCount)) {
+                        (void)nm_a830_pack_null_texture_descriptor(nullTexDw);
+                    }
+                    const uint32_t validMips = t ? std::min<uint32_t>(b.buffer_size, static_cast<uint32_t>(t->_mipmapLevelCount)) : 0u;
+                    for (uint32_t m = 0u; m < b.buffer_size; ++m) {
+                        uint32_t *mipDst = slots + (b.desc_slot + m) * 16u;
+                        if (m < validMips) {
+                            if (![t a830PackStorageDescriptorForMipLevel:m outDwords:mipDst]) {
+                                a830LogDiagOnce("[A830DirectMetal] CS FAIL-FAST: mip-table pack failed fn=%s tex=%u mip=%u %lux%lu fmt=%lu",
+                                                _pipeline->_kernelName ? [_pipeline->_kernelName UTF8String] : "?",
+                                                b.metal_index, m,
+                                                static_cast<unsigned long>(t->_width),
+                                                static_cast<unsigned long>(t->_height),
+                                                static_cast<unsigned long>(t->_pixelFormat));
+                                [_cmdBuf markEncodingError:MTLCommandBufferErrorInvalidResource
+                                                     detail:@"A830DirectMetal compute mip-table descriptor pack failed"];
+                                return;
+                            }
+                        } else {
+                            std::memcpy(mipDst, nullTexDw, sizeof(nullTexDw));
+                        }
+                    }
                 }
             }
             if (needVaTable && numSlots > 31u) {

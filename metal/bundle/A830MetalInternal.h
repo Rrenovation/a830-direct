@@ -520,6 +520,7 @@ struct A830SharedEventWaiter {
 - (uint16_t)a830EffectiveLayout;
 - (void)a830BakeTextureDescriptor;
 - (BOOL)a830PackTextureDescriptor:(uint32_t[16])outDwords;
+- (BOOL)a830PackStorageDescriptorForMipLevel:(NSUInteger)level outDwords:(uint32_t[16])outDwords;
 - (id<MTLDevice>)device;
 - (MTLTextureType)textureType;
 - (MTLPixelFormat)pixelFormat;
@@ -1104,6 +1105,8 @@ struct A830SharedEventWaiter {
     uint32_t                           _ownRtCount;
     uint64_t                           _resolveRtIovas[8];
     uint32_t                           _resolveRtCount;
+    uint64_t                           _stibWriteIovas[4];
+    uint32_t                           _stibWriteCount;
     A830TextureBacking                *_rotStoreBackings[16];
     uint32_t                           _rotStoreCount;
     uint64_t                           _depthRtRootIova;

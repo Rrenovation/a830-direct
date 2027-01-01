@@ -751,6 +751,79 @@ static inline uint8_t mtlSwizzleToNm(MTLTextureSwizzle s) {
     return NO;
 }
 
+- (BOOL)a830PackStorageDescriptorForMipLevel:(NSUInteger)level outDwords:(uint32_t[16])outDwords {
+    if (level >= _mipmapLevelCount || [_backing isGpuRotated]) return NO;
+    const uint64_t baseIova = [self a830BaseIova];
+    if (baseIova == 0ULL) return NO;
+    const NSUInteger absLevel = _parentRelativeLevel + level;
+    const bool isUbwc = _backing->_layout.ubwc;
+    const bool isTiled = (_backing->_layout.tile_mode == A830_TILE_6_3);
+    if (isUbwc && (absLevel != 0 || _mipmapLevelCount != 1 || _arrayLength != 1)) return NO;
+    if (isTiled && !isUbwc && (absLevel != 0 || _mipmapLevelCount != 1)) return NO;
+    if (!isTiled && absLevel > 0 &&
+        (!_backing->_hasMipLayout || absLevel >= _backing->_mipLayout.mip_levels)) {
+        return NO;
+    }
+    if (_backing->_plane1Offset != 0ULL && absLevel > 0) return NO;
+
+    const uint32_t depthOrLayers = static_cast<uint32_t>(
+        (_textureType == MTLTextureType3D)
+            ? ((_depth >> level) ? (_depth >> level) : 1)
+            : ((_textureType == MTLTextureTypeCube || _textureType == MTLTextureTypeCubeArray)
+                   ? (_arrayLength * 6u)
+                   : _arrayLength));
+    if (depthOrLayers > 1u && !isTiled && !_backing->_hasMipLayout) return NO;
+
+    uint32_t pitch = 0u;
+    const uint64_t off = [self a830OffsetForLevel:level slice:0 outPitch:&pitch];
+    if (pitch == 0u) return NO;
+    if (_backing->_bo.sizeBytes != 0ULL) {
+        const uint64_t baseSize = [self a830BaseSize];
+        if (off >= baseSize) return NO;
+        if (!isTiled && _backing->_hasMipLayout &&
+            _backing->_mipLayout.level_size[absLevel] > baseSize - off) {
+            return NO;
+        }
+    }
+
+    const uint16_t effLay = isUbwc ? NM_LAYOUT_UBWC_4
+                          : isTiled ? NM_LAYOUT_TILED_6_3
+                          : NM_LAYOUT_LINEAR;
+    NmA830TextureDescParams tp{};
+    tp.gpu_va              = baseIova + off;
+    tp.plane1_gpu_va       = (_backing->_plane1Offset != 0ULL) ? (baseIova + _backing->_plane1Offset) : 0ULL;
+    tp.width               = static_cast<uint32_t>((_width >> level) ? (_width >> level) : 1);
+    tp.height              = static_cast<uint32_t>((_height >> level) ? (_height >> level) : 1);
+    tp.depth_or_layers     = depthOrLayers;
+    tp.stride_bytes        = pitch;
+    tp.array_pitch_bytes   = (depthOrLayers == 1u) ? 0u
+                           : isTiled ? _backing->_layout.layer_size
+                           : (_backing->_hasMipLayout ? _backing->_mipLayout.layer_size_bytes : 0u);
+    tp.plane1_stride_bytes = _backing->_plane1BytesPerRow;
+    tp.mip_levels          = 1u;
+    tp.sample_count        = static_cast<uint32_t>(_backing->_sampleCount);
+    tp.pixel_format        = _nmPixelFormat;
+    tp.layout              = effLay;
+    tp.tex_type            = (_textureType == MTLTextureType1D || _textureType == MTLTextureType1DArray) ? NM_A740_TEX_1D :
+                             (_textureType == MTLTextureTypeCube || _textureType == MTLTextureTypeCubeArray) ? NM_A740_TEX_CUBE :
+                             (_textureType == MTLTextureType3D) ? NM_A740_TEX_3D :
+                             (_textureType == MTLTextureTypeTextureBuffer) ? NM_A740_TEX_BUFFER :
+                             (_backing->_sampleCount > 1) ? NM_A740_TEX_2D_MS : NM_A740_TEX_2D;
+    NmEmitStatus pst = NM_EMIT_OK;
+    if (_hasSwizzle) {
+        const uint8_t sw[4] = {
+            mtlSwizzleToNm(_swizzle.red),
+            mtlSwizzleToNm(_swizzle.green),
+            mtlSwizzleToNm(_swizzle.blue),
+            mtlSwizzleToNm(_swizzle.alpha),
+        };
+        pst = nm_a830_pack_texture_descriptor_ex(&tp, sw, 0.0f, outDwords);
+    } else {
+        pst = nm_a830_pack_texture_descriptor(&tp, outDwords);
+    }
+    return (pst == NM_EMIT_OK) ? YES : NO;
+}
+
 - (id<MTLDevice>)device              { return reinterpret_cast<id<MTLDevice>>(_backing->_device); }
 - (MTLTextureType)textureType        { return _textureType; }
 - (MTLPixelFormat)pixelFormat        { return _pixelFormat; }

@@ -1740,8 +1740,16 @@ static inline uint32_t a830BoFlagClass(uint32_t poolFlags) {
         const uint32_t bc = (desc.borderColor == MTLSamplerBorderColorOpaqueWhite) ? NM_A740_BORDER_OPAQUE_WHITE :
                             (desc.borderColor == MTLSamplerBorderColorOpaqueBlack) ? NM_A740_BORDER_OPAQUE_BLACK :
                                                                                      NM_A740_BORDER_TRANSPARENT_BLACK;
-        sp.min_filter          = (desc.minFilter == MTLSamplerMinMagFilterLinear) ? 1u : 0u;
-        sp.mag_filter          = (desc.magFilter == MTLSamplerMinMagFilterLinear) ? 1u : 0u;
+        const NSUInteger rawMinF = static_cast<NSUInteger>(desc.minFilter);
+        const NSUInteger rawMagF = static_cast<NSUInteger>(desc.magFilter);
+        if (rawMinF > 2u || rawMagF > 2u) {
+            a830LogDiagOnce("[A830DirectMetal] sampler FAIL-FAST unsupported filter min=%lu mag=%lu",
+                            static_cast<unsigned long>(rawMinF),
+                            static_cast<unsigned long>(rawMagF));
+            return nil;
+        }
+        sp.min_filter          = static_cast<uint32_t>(rawMinF); // 0=Nearest, 1=Linear, 2=Cubic
+        sp.mag_filter          = static_cast<uint32_t>(rawMagF);
         sp.mip_filter          = (desc.mipFilter == MTLSamplerMipFilterLinear) ? 2u :
                                  (desc.mipFilter == MTLSamplerMipFilterNearest) ? 1u : 0u;
         sp.max_anisotropy      = desc.maxAnisotropy ? static_cast<uint32_t>(desc.maxAnisotropy) : 1u;
@@ -1755,7 +1763,12 @@ static inline uint32_t a830BoFlagClass(uint32_t poolFlags) {
         sp.lod_min_clamp       = desc.lodMinClamp;
         sp.lod_max_clamp       = desc.lodMaxClamp;
         s->_params = sp;
-        (void)nm_a830_pack_sampler_descriptor(&sp, s->_hwDesc);
+        const NmEmitStatus pst = nm_a830_pack_sampler_descriptor(&sp, s->_hwDesc);
+        if (pst != NM_EMIT_OK) {
+            a830LogDiagOnce("[A830DirectMetal] sampler FAIL-FAST pack failed min=%u mag=%u mip=%u st=%d",
+                            sp.min_filter, sp.mag_filter, sp.mip_filter, static_cast<int>(pst));
+            return nil;
+        }
     }
     return reinterpret_cast<id<MTLSamplerState>>(s);
 }

@@ -94,6 +94,7 @@ static inline uint32_t a830RenderModeEnvOverride() {
     _prePassBarrierInserted = NO;
     _ownRtCount       = 0u;
     _resolveRtCount   = 0u;
+    _stibWriteCount   = 0u;
     _rotStoreCount    = 0u;
     _depthRtRootIova  = 0ULL;
     std::memset(_ownRtStore, 0, sizeof(_ownRtStore));
@@ -1186,6 +1187,7 @@ static inline void a830MapRenderBarrier(MTLBarrierScope scope,
         auto *slots = reinterpret_cast<uint32_t *>(slabCpu);
         const uint32_t *const nullTexDw = a830NullTextureDesc();
         const uint32_t *const defSmpDw  = a830DefaultSamplerDesc();
+        bool hasUcheWrite = false;
 
         for (const auto &b : bindings) {
             if (b.kind == NM_AIR_BIND_FRAMEBUFFER_FETCH || b.desc_set != descSet || b.desc_slot >= numSlots) continue;
@@ -1252,13 +1254,64 @@ static inline void a830MapRenderBarrier(MTLBarrierScope scope,
             } else if (b.kind == NM_AIR_BIND_SAMPLER && b.metal_index < 16u) {
                 A830DirectMetalSampler *s = samplers[b.metal_index];
                 std::memcpy(dstDw, s ? s->_hwDesc : defSmpDw, sizeof(uint32_t) * 16u);
+            } else if (b.kind == NM_AIR_BIND_TEX_MIP_TABLE && b.metal_index < 32u) {
+                if (b.buffer_size > numSlots - b.desc_slot) {
+                    a830LogDiagOnce("[A830DirectMetal] GFX FAIL-FAST: mip-table out of range set=%u slot=%u cnt=%u numSlots=%u",
+                                    descSet, b.desc_slot, b.buffer_size, numSlots);
+                    [_cmdBuf markEncodingError:MTLCommandBufferErrorInvalidResource
+                                         detail:@"A830DirectMetal graphics mip-table out of range"];
+                    packOk = NO;
+                    return;
+                }
+                A830DirectMetalTexture *t = textures[b.metal_index];
+                if (t) {
+                    [t a830NoteGpuWriteOnCommandBuffer:_cmdBuf];
+                    const uint64_t writeIova = t->_backing->_bo.iova;
+                    if (writeIova != 0ULL) {
+                        bool seen = false;
+                        for (uint32_t k = 0u; k < _stibWriteCount; ++k) {
+                            if (_stibWriteIovas[k] == writeIova) { seen = true; break; }
+                        }
+                        if (!seen) {
+                            if (_stibWriteCount < 4u) {
+                                _stibWriteIovas[_stibWriteCount++] = writeIova;
+                            } else {
+                                _cmdBuf->_dirtyRtOverflow = true;
+                            }
+                        }
+                    }
+                    hasUcheWrite = true;
+                    const uint32_t validMips = std::min<uint32_t>(b.buffer_size, static_cast<uint32_t>(t->_mipmapLevelCount));
+                    for (uint32_t m = 0u; m < b.buffer_size; ++m) {
+                        uint32_t *mipDst = slots + (b.desc_slot + m) * 16u;
+                        if (m < validMips) {
+                            if (![t a830PackStorageDescriptorForMipLevel:m outDwords:mipDst]) {
+                                a830LogDiagOnce("[A830DirectMetal] GFX FAIL-FAST: mip-table pack failed set=%u tex=%u mip=%u %lux%lu fmt=%lu",
+                                                descSet, b.metal_index, m,
+                                                static_cast<unsigned long>(t->_width),
+                                                static_cast<unsigned long>(t->_height),
+                                                static_cast<unsigned long>(t->_pixelFormat));
+                                [_cmdBuf markEncodingError:MTLCommandBufferErrorInvalidResource
+                                                     detail:@"A830DirectMetal graphics mip-table descriptor pack failed"];
+                                packOk = NO;
+                                return;
+                            }
+                        } else {
+                            std::memcpy(mipDst, nullTexDw, sizeof(uint32_t) * 16u);
+                        }
+                    }
+                } else {
+                    for (uint32_t m = 0u; m < b.buffer_size; ++m) {
+                        std::memcpy(slots + (b.desc_slot + m) * 16u, nullTexDw, sizeof(uint32_t) * 16u);
+                    }
+                }
             }
         }
         for (const auto &ps : prebakedSmps) {
             if (ps.descSlot >= numSlots) continue;
             std::memcpy(slots + ps.descSlot * 16u, ps.hwDesc, sizeof(uint32_t) * 16u);
         }
-        _cmdBuf->_batch.setGraphicsBindless(descSet, slabIova);
+        _cmdBuf->_batch.setGraphicsBindless(descSet, slabIova, hasUcheWrite);
     };
 
     static const bool sDbgQc = (std::getenv("A830_DEBUG_QC") != nullptr);
@@ -1292,15 +1345,16 @@ static inline void a830MapRenderBarrier(MTLBarrierScope scope,
             packStageBindless(0u, _pipeline->_vsHasBindless, _pipeline->_vsBindings, _pipeline->_vsPrebakedSamplers,
                               _pipeline->_vsMaxDescSlot, _vsBufIovas, _vsBufSizes, _vsBufCpu,
                               _vsTextures, _vsSamplers);
-            _vsBindlessDirty = NO;
+            if (packOk) _vsBindlessDirty = NO;
         }
-        if (_fsBindlessDirty) {
+        if (packOk && _fsBindlessDirty) {
             packStageBindless(1u, _pipeline->_fsHasBindless, _pipeline->_fsBindings, _pipeline->_fsPrebakedSamplers,
                               _pipeline->_fsMaxDescSlot, _fsBufIovas, _fsBufSizes, _fsBufCpu,
                               _fsTextures, _fsSamplers);
-            _fsBindlessDirty = NO;
+            if (packOk) _fsBindlessDirty = NO;
         }
         if (bt0) gA830Prof.bindlessNs.fetch_add(nowNs() - bt0, std::memory_order_relaxed);
+        if (!packOk) return NO;
     }
     if (a830ProfEnabled()) gA830Prof.draws.fetch_add(1ULL, std::memory_order_relaxed);
 
@@ -1335,6 +1389,38 @@ static inline void a830MapRenderBarrier(MTLBarrierScope scope,
         }
     }
     if (dp0) gA830Prof.drawPrepNs.fetch_add(nowNs() - dp0, std::memory_order_relaxed);
+#if defined(A830_ENABLE_DRAW_TRACE) && A830_ENABLE_DRAW_TRACE
+    {
+        static std::atomic<uint32_t> sDrawTraceIdx{0u};
+        const uint32_t di = sDrawTraceIdx.fetch_add(1u, std::memory_order_relaxed);
+        char texBuf[768];
+        size_t texOff = 0u;
+        texBuf[0] = '\0';
+        for (uint32_t ti = 0u; ti < 9u; ++ti) {
+            if (texOff >= sizeof(texBuf) - 1u) break;
+            A830DirectMetalTexture *tx = _fsTextures[ti];
+            const size_t rem = sizeof(texBuf) - texOff;
+            const int n = tx
+                ? std::snprintf(texBuf + texOff, rem, " t%u=%ux%u(f=%u,l=%u,m=%u)",
+                                ti,
+                                static_cast<unsigned>(tx->_width),
+                                static_cast<unsigned>(tx->_height),
+                                static_cast<unsigned>(tx->_nmPixelFormat),
+                                static_cast<unsigned>([tx a830EffectiveLayout]),
+                                static_cast<unsigned>(tx->_mipmapLevelCount))
+                : std::snprintf(texBuf + texOff, rem, " t%u=nil", ti);
+            if (n > 0) texOff += (static_cast<size_t>(n) < rem) ? static_cast<size_t>(n) : (rem - 1u);
+        }
+        a830LogDiag("[A830-DRAW] pid=%d draw=%u vs=%s fs=%s vp=(%.0f,%.0f,%.0f,%.0f) sc=(%u,%u,%u,%u)%s",
+                    static_cast<int>(getpid()), di,
+                    _pipeline->_vsName ? [_pipeline->_vsName UTF8String] : "?",
+                    _pipeline->_fsName ? [_pipeline->_fsName UTF8String] : "?",
+                    _vpScissor.origin_x, _vpScissor.origin_y, _vpScissor.width, _vpScissor.height,
+                    static_cast<unsigned>(_vpScissor.scissor_x), static_cast<unsigned>(_vpScissor.scissor_y),
+                    static_cast<unsigned>(_vpScissor.scissor_w), static_cast<unsigned>(_vpScissor.scissor_h),
+                    texBuf);
+    }
+#endif
     return packOk;
 }
 
@@ -1486,14 +1572,15 @@ static inline void a830MapRenderBarrier(MTLBarrierScope scope,
                     if (op == NM_CMD_DRAW_PRIMITIVES || op == NM_CMD_DRAW_INDEXED_PRIMITIVES ||
                         op == NM_CMD_DRAW_PRIMITIVES_INDIRECT || op == NM_CMD_DRAW_INDEXED_PRIMITIVES_INDIRECT) ++draws;
                 }
-                char texBuf[384];
+                char texBuf[768];
                 size_t texOff = 0u;
                 texBuf[0] = '\0';
-                for (uint32_t ti = 0u; ti < 4u; ++ti) {
+                for (uint32_t ti = 0u; ti < 9u; ++ti) {
                     A830DirectMetalTexture *tx = _fsTextures[ti];
                     if (!tx) continue;
-                    if (texOff < sizeof(texBuf)) {
-                        const int n = std::snprintf(texBuf + texOff, sizeof(texBuf) - texOff,
+                    if (texOff < sizeof(texBuf) - 1u) {
+                        const size_t rem = sizeof(texBuf) - texOff;
+                        const int n = std::snprintf(texBuf + texOff, rem,
                             " t%u=%ux%u(f=%u,lay=%u,m=%u,p=%u,ty=%u)", ti,
                             static_cast<unsigned>(tx->_width), static_cast<unsigned>(tx->_height),
                             static_cast<unsigned>(tx->_nmPixelFormat),
@@ -1501,14 +1588,27 @@ static inline void a830MapRenderBarrier(MTLBarrierScope scope,
                             static_cast<unsigned>(tx->_mipmapLevelCount),
                             static_cast<unsigned>([tx a830BasePitch]),
                             static_cast<unsigned>(tx->_textureType));
-                        if (n > 0) texOff += static_cast<size_t>(n < static_cast<int>(sizeof(texBuf) - texOff) ? n : static_cast<int>(sizeof(texBuf) - texOff) - 1);
+                        if (n > 0) texOff += (static_cast<size_t>(n) < rem) ? static_cast<size_t>(n) : (rem - 1u);
                     }
                 }
+                auto loadCh = [](uint32_t a) -> char {
+                    return (a == NM_LOAD_ACTION_LOAD) ? 'L' : (a == NM_LOAD_ACTION_CLEAR) ? 'C' : 'D';
+                };
+                auto storeCh = [](uint32_t a) -> char {
+                    return (a == NM_STORE_ACTION_STORE) ? 'S' :
+                           (a == NM_STORE_ACTION_MULTISAMPLE_RESOLVE) ? 'R' :
+                           (a == NM_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE) ? 'B' : 'D';
+                };
+                const char c0l = hasColor0 ? loadCh(_rp.colors[0].load_action) : '-';
+                const char c0s = hasColor0 ? storeCh(_rp.colors[0].store_action) : '-';
+                const char dsl = _rp.has_depth_stencil ? loadCh(_rp.depth_stencil.load_action) : '-';
+                const char dss = _rp.has_depth_stencil ? storeCh(_rp.depth_stencil.store_action) : '-';
                 const uint16_t lay = att.layout;
-                a830LogDiag("[A830-RP] pid=%d rt=%ux%u fmt=%u tile=%u ubwc=%u pitch=%u sid=%u vp=(%.0f,%.0f,%.0f,%.0f) sc=(%u,%u,%u,%u) vs=%s fs=%s draws=%u%s prog=%s",
+                a830LogDiag("[A830-RP] pid=%d rt=%ux%u fmt=%u tile=%u ubwc=%u pitch=%u sid=%u plannedMode=%u c0ls=%c/%c dsls=%c/%c vp=(%.0f,%.0f,%.0f,%.0f) sc=(%u,%u,%u,%u) vs=%s fs=%s draws=%u%s prog=%s",
                     static_cast<int>(getpid()), att.width, att.height, att.pixel_format,
                     lay == NM_LAYOUT_TILED_6_3 ? 1u : 0u, lay == NM_LAYOUT_UBWC_4 ? 1u : 0u, att.stride_bytes,
-                    attSid, _vpScissor.origin_x, _vpScissor.origin_y, _vpScissor.width, _vpScissor.height,
+                    attSid, static_cast<unsigned>(_rp.render_mode), c0l, c0s, dsl, dss,
+                    _vpScissor.origin_x, _vpScissor.origin_y, _vpScissor.width, _vpScissor.height,
                     static_cast<unsigned>(_vpScissor.scissor_x), static_cast<unsigned>(_vpScissor.scissor_y),
                     static_cast<unsigned>(_vpScissor.scissor_w), static_cast<unsigned>(_vpScissor.scissor_h),
                     (_pipeline && _pipeline->_vsName) ? [_pipeline->_vsName UTF8String] : "?",
@@ -1524,6 +1624,9 @@ static inline void a830MapRenderBarrier(MTLBarrierScope scope,
         }
         for (uint32_t i = 0u; i < _resolveRtCount; ++i) {
             [_cmdBuf markDirtyRtIova:_resolveRtIovas[i] isDepth:NO];
+        }
+        for (uint32_t i = 0u; i < _stibWriteCount; ++i) {
+            [_cmdBuf markDirtyRtIova:_stibWriteIovas[i] isDepth:NO];
         }
         if (_rp.has_depth_stencil && _depthRtRootIova != 0ULL &&
             _rp.depth_stencil.store_action != NM_STORE_ACTION_DONT_CARE) {

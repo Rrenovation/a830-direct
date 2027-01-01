@@ -1977,6 +1977,7 @@ static NmEmitStatus replay_pass_commands(EmitContext &ctx,
     uint32_t act_pso_ci = kNoCi;
     uint32_t act_vfd_ci = kNoCi;
     uint32_t act_bl_ci[8];
+    uint8_t gfx_bl_uche_write_mask = 0u;
     uint32_t act_ubo_ci[2][16];
     uint32_t act_ind_const_ci[2][128];
     for (uint32_t &v : act_bl_ci) v = kNoCi;
@@ -2518,6 +2519,12 @@ static NmEmitStatus replay_pass_commands(EmitContext &ctx,
                 ctx.bl_gfx_va[slot] = va;
                 ctx.gfx.bl_va[slot] = va;
                 ctx.gfx.bl_dirty_mask |= static_cast<uint8_t>(1u << slot);
+                const uint8_t bl_bit = static_cast<uint8_t>(1u << slot);
+                if ((c.flags & NM_CMD_FLAG_REQUIRES_CACHE_FLUSH) != 0u) {
+                    gfx_bl_uche_write_mask |= bl_bit;
+                } else {
+                    gfx_bl_uche_write_mask &= static_cast<uint8_t>(~bl_bit);
+                }
                 break;
             }
             case NM_CMD_SET_GRAPHICS_CONSTANTS: {
@@ -2741,6 +2748,10 @@ static NmEmitStatus replay_pass_commands(EmitContext &ctx,
                     skip_imm, skip_sp, desired_sds_va, desired_sds_dwords);
                 draw.memory_barrier_mask = saved_b;
                 if (st != NMV2_OK) return fail_at(map_nmv2_status(st), __FILE__, __LINE__, ci, c.opcode, "emit_draw");
+                if (gfx_bl_uche_write_mask != 0u) {
+                    ctx.cs_uche_dirty = true;
+                    ctx.barrier_uche_cleaned = false;
+                }
                 emitted_pso_ci = act_pso_ci;
                 emitted_vs_max_vec4 = std::max<uint32_t>(emitted_vs_max_vec4, ctx.gfx.vs_const.max_vec4);
                 emitted_fs_max_vec4 = std::max<uint32_t>(emitted_fs_max_vec4, ctx.gfx.fs_const.max_vec4);
@@ -2808,6 +2819,10 @@ static NmEmitStatus replay_pass_commands(EmitContext &ctx,
                     skip_imm, skip_sp, desired_sds_va, desired_sds_dwords);
                 draw.memory_barrier_mask = saved_b;
                 if (st != NMV2_OK) return fail_at(map_nmv2_status(st), __FILE__, __LINE__, ci, c.opcode, "emit_draw_idx");
+                if (gfx_bl_uche_write_mask != 0u) {
+                    ctx.cs_uche_dirty = true;
+                    ctx.barrier_uche_cleaned = false;
+                }
                 emitted_pso_ci = act_pso_ci;
                 emitted_vs_max_vec4 = std::max<uint32_t>(emitted_vs_max_vec4, ctx.gfx.vs_const.max_vec4);
                 emitted_fs_max_vec4 = std::max<uint32_t>(emitted_fs_max_vec4, ctx.gfx.fs_const.max_vec4);
@@ -2888,6 +2903,10 @@ static NmEmitStatus replay_pass_commands(EmitContext &ctx,
                         skip_imm, skip_sp, desired_sds_va, desired_sds_dwords);
                     draw.memory_barrier_mask = saved_b;
                     if (st != NMV2_OK) return fail_at(map_nmv2_status(st), __FILE__, __LINE__, ci, c.opcode, "emit_draw_ind");
+                    if (gfx_bl_uche_write_mask != 0u) {
+                        ctx.cs_uche_dirty = true;
+                        ctx.barrier_uche_cleaned = false;
+                    }
                     emitted_pso_ci = act_pso_ci;
                     emitted_vs_max_vec4 = std::max<uint32_t>(emitted_vs_max_vec4, ctx.gfx.vs_const.max_vec4);
                     emitted_fs_max_vec4 = std::max<uint32_t>(emitted_fs_max_vec4, ctx.gfx.fs_const.max_vec4);
@@ -3003,6 +3022,10 @@ static NmEmitStatus replay_pass_commands(EmitContext &ctx,
                         skip_imm, skip_sp, desired_sds_va, desired_sds_dwords);
                     draw.memory_barrier_mask = saved_b;
                     if (st != NMV2_OK) return fail_at(map_nmv2_status(st), __FILE__, __LINE__, ci, c.opcode, "emit_draw_indi");
+                    if (gfx_bl_uche_write_mask != 0u) {
+                        ctx.cs_uche_dirty = true;
+                        ctx.barrier_uche_cleaned = false;
+                    }
                     emitted_pso_ci = act_pso_ci;
                     emitted_vs_max_vec4 = std::max<uint32_t>(emitted_vs_max_vec4, ctx.gfx.vs_const.max_vec4);
                     emitted_fs_max_vec4 = std::max<uint32_t>(emitted_fs_max_vec4, ctx.gfx.fs_const.max_vec4);
