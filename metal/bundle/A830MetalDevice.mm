@@ -17,6 +17,281 @@ static uint64_t a830QueryProcessMemoryLimitBytes() {
     return 0ULL;
 }
 
+// ---------------------------------------------------------------------------
+// P2 Batch A: O(1) BO pool (23 size classes x 4 flag classes) and O(1) IOSurface
+// cache (open-addressing hash + dual idle LRU lists). State is allocated once in
+// -initWithAcceleratorPort: and stored directly in the _poolState ivar (zero locks).
+// ---------------------------------------------------------------------------
+static constexpr uint32_t kBoPoolCapEntries = 384u;
+static constexpr uint16_t kNilPoolIdx       = 0xFFFFu;
+static constexpr uint32_t kEvictStackBatch  = 32u;
+static constexpr uint32_t kMaxIdlePinnedUbwc5Count = 8u;
+
+struct A830BoPoolNode {
+    A830BoAllocation bo{};
+    uint16_t prevLru = kNilPoolIdx;
+    uint16_t nextLru = kNilPoolIdx;
+    uint16_t nextInBucket = kNilPoolIdx;
+    uint16_t nextFree = kNilPoolIdx;
+    uint8_t  sizeClass = 0u;
+    uint8_t  flagClass = 0u;
+};
+
+struct A830IoSurfCacheNode {
+    A830CachedIoSurfEntryData e{};
+    uint16_t prevLru = kNilPoolIdx;
+    uint16_t nextLru = kNilPoolIdx;
+    uint16_t nextFree = kNilPoolIdx;
+    uint8_t  lruKind = 0xFFu; // 0xFF = not in idle LRU, 0 = normal idle, 1 = UBWC-capable idle
+};
+
+static constexpr uint32_t kIoSurfNodeCap   = 512u;  // Max cached IOSurface entries (preallocated)
+static constexpr uint32_t kIoSurfHashSize  = 1024u; // 2^10 buckets (load factor <= 0.5)
+static constexpr uint16_t kIoSurfTombstone = 0xFFFEu;
+
+struct A830DevicePoolState {
+    // BO pool: 92 intrusive bucket stacks + global intrusive doubly-linked LRU + free-index stack.
+    A830BoPoolNode boNodes[kBoPoolCapEntries];
+    uint16_t boBucketHead[23][4];
+    uint16_t boFreeHead = 0u;
+    uint16_t boLruHead  = kNilPoolIdx;
+    uint16_t boLruTail  = kNilPoolIdx;
+    uint64_t boTotalBytes = 0ULL;
+    uint32_t boTotalCount = 0u;
+
+    // IOSurface cache: fixed node pool + open-addressing bucket table + dual idle LRU lists.
+    A830IoSurfCacheNode isoNodes[kIoSurfNodeCap];
+    uint16_t isoBuckets[kIoSurfHashSize];
+    uint16_t isoFreeHead = 0u;
+    uint16_t isoNormalHead = kNilPoolIdx, isoNormalTail = kNilPoolIdx;
+    uint16_t isoUbwcHead   = kNilPoolIdx, isoUbwcTail   = kNilPoolIdx;
+    uint32_t isoNormalCount = 0u, isoUbwcCount = 0u;
+    uint64_t isoNormalBytes = 0ULL;
+    uint32_t isoUsedNodes = 0u;
+    uint32_t isoTombstones = 0u;
+
+    A830DevicePoolState() {
+        for (uint32_t i = 0u; i < kBoPoolCapEntries; ++i) {
+            boNodes[i].nextFree = static_cast<uint16_t>(i + 1u);
+        }
+        boNodes[kBoPoolCapEntries - 1u].nextFree = kNilPoolIdx;
+        std::memset(boBucketHead, 0xFF, sizeof(boBucketHead));
+        for (uint32_t i = 0u; i < kIoSurfNodeCap; ++i) {
+            isoNodes[i].nextFree = static_cast<uint16_t>(i + 1u);
+        }
+        isoNodes[kIoSurfNodeCap - 1u].nextFree = kNilPoolIdx;
+        std::memset(isoBuckets, 0, sizeof(isoBuckets)); // Stores (nodeIdx + 1), so 0 = empty
+    }
+};
+
+static inline uint32_t a830HashIsoSurfKey(uint32_t sid, uint64_t) {
+    uint64_t x = static_cast<uint64_t>(sid) * 0x9E3779B97F4A7C15ULL;
+    x ^= x >> 33;
+    return static_cast<uint32_t>(x & (kIoSurfHashSize - 1u));
+}
+
+// All functions below require caller to hold the respective lock (_boPoolLock / _iosurfCacheLock).
+
+static inline void a830BoPoolLruUnlink(A830DevicePoolState *ps, uint16_t idx) {
+    A830BoPoolNode &n = ps->boNodes[idx];
+    if (n.prevLru != kNilPoolIdx) ps->boNodes[n.prevLru].nextLru = n.nextLru;
+    else ps->boLruHead = n.nextLru;
+    if (n.nextLru != kNilPoolIdx) ps->boNodes[n.nextLru].prevLru = n.prevLru;
+    else ps->boLruTail = n.prevLru;
+    n.prevLru = kNilPoolIdx;
+    n.nextLru = kNilPoolIdx;
+}
+
+static inline void a830BoPoolLruPushTail(A830DevicePoolState *ps, uint16_t idx) {
+    A830BoPoolNode &n = ps->boNodes[idx];
+    n.prevLru = ps->boLruTail;
+    n.nextLru = kNilPoolIdx;
+    if (ps->boLruTail != kNilPoolIdx) ps->boNodes[ps->boLruTail].nextLru = idx;
+    else ps->boLruHead = idx;
+    ps->boLruTail = idx;
+}
+
+// Remove BO node from its bucket stack + global LRU and return it to the free-index stack.
+static void a830BoPoolRemoveNode(A830DevicePoolState *ps, uint16_t idx, bool unlinkLru) {
+    A830BoPoolNode &n = ps->boNodes[idx];
+    if (unlinkLru) a830BoPoolLruUnlink(ps, idx);
+    uint16_t *link = &ps->boBucketHead[n.sizeClass][n.flagClass];
+    while (*link != kNilPoolIdx) {
+        if (*link == idx) {
+            *link = n.nextInBucket;
+            break;
+        }
+        link = &ps->boNodes[*link].nextInBucket;
+    }
+    ps->boTotalBytes = (ps->boTotalBytes >= n.bo.sizeBytes) ? (ps->boTotalBytes - n.bo.sizeBytes) : 0ULL;
+    ps->boTotalCount--;
+    n.bo = A830BoAllocation{};
+    n.nextFree = ps->boFreeHead;
+    ps->boFreeHead = idx;
+}
+
+// IOSurface idle LRU helpers (lock held)
+static inline void a830IsoIdleUnlink(A830DevicePoolState *ps, uint16_t idx) {
+    A830IoSurfCacheNode &n = ps->isoNodes[idx];
+    uint8_t kind = n.lruKind;
+    if (kind == 0xFFu) return;
+    if (n.prevLru != kNilPoolIdx) ps->isoNodes[n.prevLru].nextLru = n.nextLru;
+    else if (kind == 0u) ps->isoNormalHead = n.nextLru;
+    else ps->isoUbwcHead = n.nextLru;
+    if (n.nextLru != kNilPoolIdx) ps->isoNodes[n.nextLru].prevLru = n.prevLru;
+    else if (kind == 0u) ps->isoNormalTail = n.prevLru;
+    else ps->isoUbwcTail = n.prevLru;
+    n.prevLru = n.nextLru = kNilPoolIdx;
+    n.lruKind = 0xFFu;
+    if (kind == 0u) {
+        ps->isoNormalCount--;
+        ps->isoNormalBytes = (ps->isoNormalBytes >= n.e.allocSize) ? (ps->isoNormalBytes - n.e.allocSize) : 0ULL;
+    } else {
+        ps->isoUbwcCount--;
+    }
+}
+
+static inline void a830IsoIdleLinkTail(A830DevicePoolState *ps, uint16_t idx) {
+    A830IoSurfCacheNode &n = ps->isoNodes[idx];
+    if (n.e.liveRefs != 0u || n.lruKind != 0xFFu) return;
+    const uint8_t kind = a830_mod_cap_ubwc5(n.e.kernelLayout.modifier) ? 1u : 0u;
+    n.lruKind = kind;
+    n.nextLru = kNilPoolIdx;
+    if (kind == 0u) {
+        n.prevLru = ps->isoNormalTail;
+        if (ps->isoNormalTail != kNilPoolIdx) ps->isoNodes[ps->isoNormalTail].nextLru = idx;
+        else ps->isoNormalHead = idx;
+        ps->isoNormalTail = idx;
+        ps->isoNormalCount++;
+        ps->isoNormalBytes += n.e.allocSize;
+    } else {
+        n.prevLru = ps->isoUbwcTail;
+        if (ps->isoUbwcTail != kNilPoolIdx) ps->isoNodes[ps->isoUbwcTail].nextLru = idx;
+        else ps->isoUbwcHead = idx;
+        ps->isoUbwcTail = idx;
+        ps->isoUbwcCount++;
+    }
+}
+
+static inline void a830IsoIdleRefreshClass(A830DevicePoolState *ps, uint16_t idx) {
+    A830IoSurfCacheNode &n = ps->isoNodes[idx];
+    if (n.lruKind != 0xFFu) a830IsoIdleUnlink(ps, idx);
+    a830IsoIdleLinkTail(ps, idx);
+}
+
+static inline uint16_t a830IsoFindSlot(A830DevicePoolState *ps, uint32_t sid, uint64_t allocSize) {
+    const uint32_t h0 = a830HashIsoSurfKey(sid, allocSize);
+    for (uint32_t probe = 0u; probe < kIoSurfHashSize; ++probe) {
+        const uint16_t slot = ps->isoBuckets[(h0 + probe) & (kIoSurfHashSize - 1u)];
+        if (slot == 0u) return kNilPoolIdx;
+        if (slot != kIoSurfTombstone) {
+            const uint32_t idx = static_cast<uint32_t>(slot - 1u);
+            if (ps->isoNodes[idx].e.surfId == sid && ps->isoNodes[idx].e.allocSize == allocSize) {
+                return static_cast<uint16_t>(idx);
+            }
+        }
+    }
+    return kNilPoolIdx;
+}
+
+static inline void a830IsoEraseFromHash(A830DevicePoolState *ps, uint16_t idx) {
+    const auto &e = ps->isoNodes[idx].e;
+    const uint32_t h0 = a830HashIsoSurfKey(e.surfId, e.allocSize);
+    for (uint32_t probe = 0u; probe < kIoSurfHashSize; ++probe) {
+        const uint16_t slot = ps->isoBuckets[(h0 + probe) & (kIoSurfHashSize - 1u)];
+        if (slot == 0u) break;
+        if (slot == static_cast<uint16_t>(idx + 1u)) {
+            ps->isoBuckets[(h0 + probe) & (kIoSurfHashSize - 1u)] = kIoSurfTombstone;
+            ps->isoTombstones++;
+            return;
+        }
+    }
+}
+
+// Rehash in-place when tombstones accumulate (cold path only, zero heap alloc).
+// Scans ONLY existing bucket entries so unallocated/newly-popped free nodes are never inserted.
+static void a830IsoRehashIfNeeded(A830DevicePoolState *ps) {
+    if (ps->isoTombstones < 256u) return;
+    uint16_t tmp[kIoSurfHashSize];
+    std::memset(tmp, 0, sizeof(tmp));
+    for (uint32_t b = 0u; b < kIoSurfHashSize; ++b) {
+        const uint16_t slot = ps->isoBuckets[b];
+        if (slot == 0u || slot == kIoSurfTombstone) continue;
+        const auto &e = ps->isoNodes[static_cast<uint32_t>(slot - 1u)].e;
+        const uint32_t h0 = a830HashIsoSurfKey(e.surfId, e.allocSize);
+        for (uint32_t probe = 0u; probe < kIoSurfHashSize; ++probe) {
+            uint16_t &cell = tmp[(h0 + probe) & (kIoSurfHashSize - 1u)];
+            if (cell == 0u) {
+                cell = slot;
+                break;
+            }
+        }
+    }
+    std::memcpy(ps->isoBuckets, tmp, sizeof(ps->isoBuckets));
+    ps->isoTombstones = 0u;
+}
+
+// Reset an UNLINKED node's fields and push it back onto isoFreeHead WITHOUT hash erase.
+// (For nodes that are already in the hash table, use a830IsoRecycleNode instead.)
+static inline void a830IsoResetFreeNode(A830DevicePoolState *ps, uint16_t idx) {
+    A830IoSurfCacheNode &n = ps->isoNodes[idx];
+    n.e = A830CachedIoSurfEntryData{};
+    n.prevLru = n.nextLru = kNilPoolIdx;
+    n.lruKind = 0xFFu;
+    n.nextFree = ps->isoFreeHead;
+    ps->isoFreeHead = idx;
+    ps->isoUsedNodes--;
+}
+
+static inline uint16_t a830IsoAllocNode(A830DevicePoolState *ps) {
+    a830IsoRehashIfNeeded(ps); // Rehash BEFORE touching free list so unallocated nodes are not scanned.
+    if (ps->isoFreeHead == kNilPoolIdx) return kNilPoolIdx;
+    const uint16_t idx = ps->isoFreeHead;
+    ps->isoFreeHead = ps->isoNodes[idx].nextFree;
+    ps->isoUsedNodes++;
+    return idx;
+}
+
+static inline void a830IsoRecycleNode(A830DevicePoolState *ps, uint16_t idx) {
+    a830IsoEraseFromHash(ps, idx);
+    a830IsoIdleUnlink(ps, idx);
+    a830IsoResetFreeNode(ps, idx);
+}
+
+struct A830IsoEvictItem {
+    A830BoAllocation bo;
+    IOSurfaceRef surf;
+};
+
+static uint32_t a830IsoEvictToBudget(A830DevicePoolState *ps, size_t maxIdleEntries,
+                                     uint64_t maxIdleBytes, uint32_t kMaxPinnedUbwc,
+                                     A830IsoEvictItem *outItems, uint32_t maxOut) {
+    uint32_t outCnt = 0u;
+    while (outCnt < maxOut) {
+        bool pickNormal = false;
+        if ((ps->isoNormalCount > maxIdleEntries || ps->isoNormalBytes > maxIdleBytes) &&
+            ps->isoNormalHead != kNilPoolIdx) {
+            pickNormal = true;
+        } else if (ps->isoUbwcCount > kMaxPinnedUbwc && ps->isoUbwcHead != kNilPoolIdx) {
+            pickNormal = false;
+        } else {
+            break;
+        }
+        const uint16_t idx = pickNormal ? ps->isoNormalHead : ps->isoUbwcHead;
+        A830IsoEvictItem item{ ps->isoNodes[idx].e.bo, ps->isoNodes[idx].e.surf };
+        a830IsoRecycleNode(ps, idx);
+        outItems[outCnt++] = item;
+    }
+    return outCnt;
+}
+
+static void a830FreeIsoEvictItems(io_connect_t conn, uint32_t ctxHandle, A830IsoEvictItem *items, uint32_t count) {
+    for (uint32_t i = 0u; i < count; ++i) {
+        if (items[i].bo.handle != 0ULL) a830FreeBo(conn, ctxHandle, items[i].bo);
+        if (items[i].surf) CFRelease(items[i].surf);
+    }
+}
+
 @implementation A830DirectMetalDevice
 
 + (void)load {
@@ -138,6 +413,8 @@ static uint64_t a830QueryProcessMemoryLimitBytes() {
         _iosurfIdleMaxEntries = 32u;
     }
     _airIdleTeardownNs = tightMemBudget ? (5000ULL * 1000000ULL) : (60000ULL * 1000000ULL);
+    _poolState = new (std::nothrow) A830DevicePoolState();
+    if (!_poolState) return nil;
 
     // Initialize lock-striped Gen8 AIR compiler pool (lazy slot creation, idle reclaim)
     // + Seatbelt-sandbox-safe zero-mmap flock MetalPackStore (reused verbatim from Snapdragon-Hackintosh).
@@ -182,35 +459,55 @@ static uint64_t a830QueryProcessMemoryLimitBytes() {
 
 - (void)a830HandleMemoryPressure:(dispatch_source_memorypressure_flags_t)flags {
     const bool critical = (flags & DISPATCH_MEMORYPRESSURE_CRITICAL) != 0u;
-    // 1. Drain BO pool (100% on CRITICAL, 50% on WARN)
-    std::vector<A830BoAllocation> evictBos;
-    {
-        std::lock_guard<std::mutex> g(_boPoolLock);
-        const uint64_t targetBytes = critical ? 0ULL : (_boPoolBytes / 2ULL);
-        while (!_boPool.empty() && _boPoolBytes > targetBytes) {
-            A830BoAllocation old = _boPool.front();
-            _boPool.erase(_boPool.begin());
-            _boPoolBytes = (_boPoolBytes >= old.sizeBytes) ? (_boPoolBytes - old.sizeBytes) : 0ULL;
-            evictBos.push_back(old);
-        }
-    }
-    for (auto &bo : evictBos) a830FreeBo(_boConn, _boCtxHandle, bo);
-
-    // 2. Drain idle IOSurface cache entries (all idle on CRITICAL, non-UBWC5 idle on WARN)
-    std::vector<A830CachedIOSurfaceEntry> evictSurfs;
-    {
-        std::lock_guard<std::mutex> g(_iosurfCacheLock);
-        for (size_t i = _iosurfCache.size(); i > 0u; --i) {
-            auto &e = _iosurfCache[i - 1u];
-            if (e.liveRefs == 0u && (critical || !a830_mod_is_ubwc5(e.kernelLayout.modifier))) {
-                evictSurfs.push_back(e);
-                _iosurfCache.erase(_iosurfCache.begin() + static_cast<ptrdiff_t>(i - 1u));
+    A830DevicePoolState *ps = _poolState;
+    // 1. Drain BO pool from LRU head in fixed stack batches (O(1) unlink per item, free outside lock)
+    bool targetInit = false;
+    uint64_t targetBytes = 0ULL;
+    for (;;) {
+        A830BoAllocation batch[kEvictStackBatch];
+        uint32_t cnt = 0u;
+        {
+            std::lock_guard<std::mutex> g(_boPoolLock);
+            if (!targetInit) {
+                targetBytes = critical ? 0ULL : (ps->boTotalBytes / 2ULL);
+                targetInit = true;
+            }
+            while (ps->boLruHead != kNilPoolIdx && ps->boTotalBytes > targetBytes && cnt < kEvictStackBatch) {
+                const uint16_t idx = ps->boLruHead;
+                batch[cnt++] = ps->boNodes[idx].bo;
+                a830BoPoolRemoveNode(ps, idx, true);
             }
         }
+        for (uint32_t i = 0u; i < cnt; ++i) a830FreeBo(_boConn, _boCtxHandle, batch[i]);
+        if (cnt < kEvictStackBatch) break;
     }
-    for (auto &ev : evictSurfs) {
-        a830FreeBo(_boConn, _boCtxHandle, ev.bo);
-        if (ev.surf) CFRelease(ev.surf);
+
+    // 2. Drain idle IOSurface cache entries from idle LRU lists (all idle on CRITICAL, non-UBWC5 idle on WARN)
+    for (;;) {
+        A830IsoEvictItem batch[kEvictStackBatch];
+        uint32_t cnt = 0u;
+        {
+            std::lock_guard<std::mutex> g(_iosurfCacheLock);
+            while (cnt < kEvictStackBatch) {
+                // Pick oldest non-UBWC5 (WARN) or any (CRITICAL) idle entry from LRU heads.
+                uint16_t chosen = kNilPoolIdx;
+                if (critical) {
+                    const uint16_t nh = ps->isoNormalHead, uh = ps->isoUbwcHead;
+                    if (nh != kNilPoolIdx && uh != kNilPoolIdx) {
+                        chosen = (ps->isoNodes[nh].e.lastUseSeq < ps->isoNodes[uh].e.lastUseSeq) ? nh : uh;
+                    } else {
+                        chosen = (nh != kNilPoolIdx) ? nh : uh;
+                    }
+                } else {
+                    chosen = ps->isoNormalHead;
+                }
+                if (chosen == kNilPoolIdx) break;
+                batch[cnt++] = A830IsoEvictItem{ ps->isoNodes[chosen].e.bo, ps->isoNodes[chosen].e.surf };
+                a830IsoRecycleNode(ps, chosen);
+            }
+        }
+        a830FreeIsoEvictItems(_boConn, _boCtxHandle, batch, cnt);
+        if (cnt < kEvictStackBatch) break;
     }
 
     // 3. Reclaim idle AIR compiler workers & Mesa malloc zones
@@ -221,10 +518,10 @@ static uint64_t a830QueryProcessMemoryLimitBytes() {
     malloc_zone_pressure_relief(nullptr, 0);
 }
 
-static inline uint64_t a830BoBucketSize(uint64_t alignedSize) {
+static inline uint32_t a830BoSizeClass(uint64_t alignedSize) {
     // 23 geometric size classes (4 KiB .. 32 MiB) so animating QuartzCore offscreen
     // blur/folder RTs (including full-screen 1206x2622 RGBA16F = 25.3 MiB) hit the BO pool ~99%.
-    static constexpr uint64_t kBuckets[] = {
+    static constexpr uint64_t kBuckets[23] = {
         4ULL << 10,   8ULL << 10,  16ULL << 10,  32ULL << 10,
         64ULL << 10,  96ULL << 10, 128ULL << 10, 192ULL << 10,
         256ULL << 10, 384ULL << 10, 512ULL << 10, 768ULL << 10,
@@ -232,16 +529,35 @@ static inline uint64_t a830BoBucketSize(uint64_t alignedSize) {
         4ULL << 20,   6ULL << 20,   8ULL << 20,  12ULL << 20,
         16ULL << 20,  24ULL << 20,  32ULL << 20
     };
-    for (uint64_t b : kBuckets) {
-        if (alignedSize <= b) return b;
+    for (uint32_t i = 0u; i < 23u; ++i) {
+        if (alignedSize <= kBuckets[i]) return i;
     }
-    return alignedSize;
+    return 23u; // Out of pooled size classes
+}
+
+static inline uint64_t a830BoBucketSizeForClass(uint32_t sc) {
+    static constexpr uint64_t kBuckets[23] = {
+        4ULL << 10,   8ULL << 10,  16ULL << 10,  32ULL << 10,
+        64ULL << 10,  96ULL << 10, 128ULL << 10, 192ULL << 10,
+        256ULL << 10, 384ULL << 10, 512ULL << 10, 768ULL << 10,
+        1ULL << 20,   1536ULL << 10, 2ULL << 20, 3ULL << 20,
+        4ULL << 20,   6ULL << 20,   8ULL << 20,  12ULL << 20,
+        16ULL << 20,  24ULL << 20,  32ULL << 20
+    };
+    return (sc < 23u) ? kBuckets[sc] : 0ULL;
 }
 
 static inline uint32_t a830PoolKeyFlags(uint32_t flags) {
     // Kernel handleBoAlloc only distinguishes CPU_MAP and READ_ONLY; UBWC5 private RTs
     // and TILE6_3/Linear private RTs share identical physical GPU-only BOs.
     return flags & (A830_BO_CPU_MAP | A830_BO_READ_ONLY);
+}
+
+static inline uint32_t a830BoFlagClass(uint32_t poolFlags) {
+    uint32_t fc = 0u;
+    if (poolFlags & A830_BO_CPU_MAP)   fc |= 1u;
+    if (poolFlags & A830_BO_READ_ONLY) fc |= 2u;
+    return fc;
 }
 
 - (BOOL)a830AcquirePooledBo:(uint64_t)sizeBytes
@@ -255,30 +571,37 @@ static inline uint32_t a830PoolKeyFlags(uint32_t flags) {
     const uint64_t alignedSize = (sizeBytes + 4095ULL) & ~4095ULL;
     if (alignedSize == 0ULL) return NO;
     const bool usePool = (conn == _boConn && ctxHandle == _boCtxHandle);
-    const uint64_t bucketSize = usePool ? a830BoBucketSize(alignedSize) : alignedSize;
+    const uint32_t sc = a830BoSizeClass(alignedSize);
+    const uint64_t bucketSize = usePool ? a830BoBucketSizeForClass(sc) : alignedSize;
     const uint32_t poolFlags  = a830PoolKeyFlags(flags);
+    const uint32_t fc         = a830BoFlagClass(poolFlags);
+    A830DevicePoolState *ps   = _poolState;
 
     auto tryPopFromPool = [&]() -> bool {
+        if (sc >= 23u) return false;
         std::lock_guard<std::mutex> g(_boPoolLock);
-        size_t bestIdx = SIZE_MAX;
-        uint64_t bestSz = UINT64_MAX;
-        for (size_t i = _boPool.size(); i > 0; --i) {
-            const A830BoAllocation &cand = _boPool[i - 1u];
-            if (a830PoolKeyFlags(cand.allocFlags) == poolFlags &&
-                cand.sizeBytes >= alignedSize &&
-                cand.sizeBytes <= bucketSize) {
-                if (cand.sizeBytes < bestSz) {
-                    bestSz = cand.sizeBytes;
-                    bestIdx = i - 1u;
-                    if (bestSz == bucketSize) break;
-                }
+        uint16_t prev = kNilPoolIdx;
+        uint16_t cur  = ps->boBucketHead[sc][fc];
+        // O(1) bounded walk (<= 8 candidates) within the exact (sizeClass, flagClass) stack.
+        for (uint32_t step = 0u; step < 8u && cur != kNilPoolIdx; ++step) {
+            A830BoPoolNode &cand = ps->boNodes[cur];
+            if (cand.bo.sizeBytes >= alignedSize && cand.bo.sizeBytes <= bucketSize) {
+                // Unlink from bucket stack (single-linked via prev) and from global LRU.
+                if (prev != kNilPoolIdx) ps->boNodes[prev].nextInBucket = cand.nextInBucket;
+                else ps->boBucketHead[sc][fc] = cand.nextInBucket;
+                a830BoPoolLruUnlink(ps, cur);
+                ps->boTotalBytes = (ps->boTotalBytes >= cand.bo.sizeBytes) ? (ps->boTotalBytes - cand.bo.sizeBytes) : 0ULL;
+                ps->boTotalCount--;
+                *outBo = cand.bo;
+                cand.bo = A830BoAllocation{};
+                cand.nextFree = ps->boFreeHead;
+                ps->boFreeHead = cur;
+                return true;
             }
+            prev = cur;
+            cur = cand.nextInBucket;
         }
-        if (bestIdx == SIZE_MAX) return false;
-        *outBo = _boPool[bestIdx];
-        _boPool.erase(_boPool.begin() + static_cast<ptrdiff_t>(bestIdx));
-        _boPoolBytes = (_boPoolBytes >= outBo->sizeBytes) ? (_boPoolBytes - outBo->sizeBytes) : 0ULL;
-        return true;
+        return false;
     };
 
     if (usePool) {
@@ -313,29 +636,53 @@ static inline uint32_t a830PoolKeyFlags(uint32_t flags) {
                   ctxHandle:(uint32_t)ctxHandle {
     if (bo.handle == 0ULL) return;
     static constexpr uint64_t kMaxSingleBoBytes = 32ULL << 20;  // 32 MiB (covers 1206x2622 RGBA16F)
+    A830DevicePoolState *ps = _poolState;
     const uint64_t maxPoolBytes   = _boPoolMaxBytes;
-    const size_t   maxPoolEntries = _boPoolMaxEntries;
-    if (conn == _boConn && ctxHandle == _boCtxHandle &&
+    const size_t   maxPoolEntries = (_boPoolMaxEntries < kBoPoolCapEntries) ? _boPoolMaxEntries : kBoPoolCapEntries;
+    const uint32_t sc = (bo.sizeBytes != 0ULL) ? a830BoSizeClass((bo.sizeBytes + 4095ULL) & ~4095ULL) : 23u;
+    const uint32_t fc = a830BoFlagClass(a830PoolKeyFlags(bo.allocFlags));
+    if (sc < 23u && conn == _boConn && ctxHandle == _boCtxHandle &&
         bo.sizeBytes > 0ULL && bo.sizeBytes <= kMaxSingleBoBytes &&
-        bo.sizeBytes <= maxPoolBytes) {
-        std::vector<A830BoAllocation> evict;
-        {
-            std::lock_guard<std::mutex> g(_boPoolLock);
-            while ((!_boPool.empty()) &&
-                   (_boPool.size() >= maxPoolEntries || _boPoolBytes + bo.sizeBytes > maxPoolBytes)) {
-                A830BoAllocation old = _boPool.front();
-                _boPool.erase(_boPool.begin());
-                _boPoolBytes = (_boPoolBytes >= old.sizeBytes) ? (_boPoolBytes - old.sizeBytes) : 0ULL;
-                evict.push_back(old);
+        bo.sizeBytes <= maxPoolBytes && maxPoolEntries > 0u) {
+        for (;;) {
+            A830BoAllocation evictStack[kEvictStackBatch];
+            uint32_t evictCnt = 0u;
+            bool pooled = false;
+            {
+                std::lock_guard<std::mutex> g(_boPoolLock);
+                while (ps->boLruHead != kNilPoolIdx && evictCnt < kEvictStackBatch &&
+                       (ps->boTotalCount + 1u > maxPoolEntries ||
+                        ps->boTotalBytes + bo.sizeBytes > maxPoolBytes)) {
+                    const uint16_t oldIdx = ps->boLruHead;
+                    evictStack[evictCnt++] = ps->boNodes[oldIdx].bo;
+                    a830BoPoolRemoveNode(ps, oldIdx, true);
+                }
+                const bool roomForBo = (ps->boTotalCount < maxPoolEntries &&
+                                        ps->boTotalBytes + bo.sizeBytes <= maxPoolBytes);
+                if (roomForBo && ps->boFreeHead != kNilPoolIdx) {
+                    const uint16_t idx = ps->boFreeHead;
+                    ps->boFreeHead = ps->boNodes[idx].nextFree;
+                    A830BoPoolNode &node = ps->boNodes[idx];
+                    node.bo = bo;
+                    node.sizeClass = static_cast<uint8_t>(sc);
+                    node.flagClass = static_cast<uint8_t>(fc);
+                    node.nextInBucket = ps->boBucketHead[sc][fc];
+                    ps->boBucketHead[sc][fc] = idx;
+                    a830BoPoolLruPushTail(ps, idx);
+                    ps->boTotalBytes += bo.sizeBytes;
+                    ps->boTotalCount++;
+                    bo = A830BoAllocation{};
+                    pooled = true;
+                }
             }
-            _boPool.push_back(bo);
-            _boPoolBytes += bo.sizeBytes;
-            bo = A830BoAllocation{};
+            for (uint32_t i = 0u; i < evictCnt; ++i) {
+                a830FreeBo(conn, ctxHandle, evictStack[i]);
+            }
+            if (pooled || bo.handle == 0ULL) return;
+            // Only loop again when we freed eviction victims and need to make further room.
+            // If LRU was already empty or node pool is full and nothing was evicted, break to direct free.
+            if (evictCnt == 0u || evictCnt < kEvictStackBatch) break;
         }
-        for (auto &old : evict) {
-            a830FreeBo(conn, ctxHandle, old);
-        }
-        return;
     }
     a830FreeBo(conn, ctxHandle, bo);
 }
@@ -346,16 +693,16 @@ static inline uint32_t a830PoolKeyFlags(uint32_t flags) {
                          outBo:(A830BoAllocation *)outBo
                       outCached:(BOOL *)outCached {
     return [self a830AcquireIOSurfaceBo:surface conn:conn ctxHandle:ctxHandle
-                                  flags:0u outBo:outBo outCached:outCached outLayout:nullptr];
+                                   flags:0u outBo:outBo outCached:outCached outLayout:nullptr];
 }
 
 - (BOOL)a830AcquireIOSurfaceBo:(IOSurfaceRef)surface
                           conn:(io_connect_t)conn
                      ctxHandle:(uint32_t)ctxHandle
                          flags:(uint32_t)importFlags
-                         outBo:(A830BoAllocation *)outBo
-                      outCached:(BOOL *)outCached
-                      outLayout:(A830ImportedSurfaceLayout *)outLayout {
+                          outBo:(A830BoAllocation *)outBo
+                       outCached:(BOOL *)outCached
+                       outLayout:(A830ImportedSurfaceLayout *)outLayout {
     if (outCached) *outCached = NO;
     if (outLayout) *outLayout = A830ImportedSurfaceLayout{};
     if (!surface || !outBo) return NO;
@@ -365,20 +712,19 @@ static inline uint32_t a830PoolKeyFlags(uint32_t flags) {
     if (conn != _boConn || ctxHandle != _boCtxHandle || sid == 0u || allocSz == 0ULL || allocSz > kMaxCacheSingleBytes) {
         return a830ImportIOSurfaceBo(conn, ctxHandle, surface, importFlags, *outBo, outLayout) ? YES : NO;
     }
+    A830DevicePoolState *ps = _poolState;
     const bool reqLinear = (importFlags & A830_IMPORT_REQUIRE_LINEAR) != 0u;
     const uint32_t curEpoch = (_primaryQueue && _primaryQueue->_stat)
         ? __atomic_load_n(&_primaryQueue->_stat->layout_epoch, __ATOMIC_ACQUIRE)
         : 0u;
     {
         std::lock_guard<std::mutex> g(_iosurfCacheLock);
-        for (auto &e : _iosurfCache) {
-            if (e.surfId == sid && e.allocSize == allocSz) {
-                if (curEpoch == 0u || e.observedLayoutEpoch != curEpoch) {
-                    break; // Global layout_epoch changed -> refresh authoritative layout from kernel
-                }
-                if (reqLinear && a830_mod_is_ubwc5(e.kernelLayout.modifier)) {
-                    break; // Caller requires linear -> let kernel decompress once
-                }
+        const uint16_t idx = a830IsoFindSlot(ps, sid, allocSz);
+        if (idx != kNilPoolIdx) {
+            auto &e = ps->isoNodes[idx].e;
+            if (curEpoch != 0u && e.observedLayoutEpoch == curEpoch &&
+                (!reqLinear || !a830_mod_is_ubwc5(e.kernelLayout.modifier))) {
+                a830IsoIdleUnlink(ps, idx);
                 e.liveRefs++;
                 e.lastUseSeq = ++_iosurfCacheSeq;
                 *outBo = e.bo;
@@ -396,83 +742,101 @@ static inline uint32_t a830PoolKeyFlags(uint32_t flags) {
     const uint32_t postEpoch = (_primaryQueue && _primaryQueue->_stat)
         ? __atomic_load_n(&_primaryQueue->_stat->layout_epoch, __ATOMIC_ACQUIRE)
         : curEpoch;
-    std::vector<A830CachedIOSurfaceEntry> evicted;
-    {
-        std::lock_guard<std::mutex> g(_iosurfCacheLock);
-        for (auto &e : _iosurfCache) {
-            if (e.surfId == sid && e.allocSize == allocSz) {
-                e.liveRefs++;
-                e.lastUseSeq          = ++_iosurfCacheSeq;
-                e.kernelLayout        = importedLayout;
-                e.observedLayoutEpoch = postEpoch;
-                *outBo = e.bo;
-                if (outLayout) *outLayout = importedLayout;
-                if (outCached) *outCached = YES;
-                // Release our duplicate import outside the lock
-                A830CachedIOSurfaceEntry dup{};
-                dup.bo = imported;
-                evicted.push_back(dup);
-                goto finish_evict;
-            }
-        }
-        CFRetain(surface);
-        A830CachedIOSurfaceEntry entry{};
-        entry.surfId              = sid;
-        entry.allocSize           = allocSz;
-        entry.surf                = surface;
-        entry.bo                  = imported;
-        entry.kernelLayout        = importedLayout;
-        entry.observedLayoutEpoch = postEpoch;
-        entry.liveRefs            = 1u;
-        entry.lastUseSeq          = ++_iosurfCacheSeq;
-        _iosurfCache.push_back(entry);
-        *outBo = imported;
-        if (outLayout) *outLayout = importedLayout;
-        if (outCached) *outCached = YES;
-        const size_t   maxIdleEntries = _iosurfIdleMaxEntries;
-        const uint64_t maxIdleBytes   = _iosurfIdleMaxBytes;
-        static constexpr size_t kMaxIdlePinnedUbwc5 = 8u;
+    // 0 = not handled yet, 1 = inserted into cache (ownership moved), 2 = reused existing entry
+    // (duplicate `imported` must be freed outside lock), 3 = pass-through to caller (`outCached = NO`).
+    int outcome = 0;
+    const size_t   maxIdleEntries = _iosurfIdleMaxEntries;
+    const uint64_t maxIdleBytes   = _iosurfIdleMaxBytes;
+
+    // Pass 0: try insert. If pool was full of idle entries that we just evicted (freeing slots),
+    // pass 1 retries insertion; if still full of liveRefs>0 entries, pass imported straight through.
+    for (uint32_t pass = 0u; pass < 2u && outcome == 0; ++pass) {
         for (;;) {
-            size_t idleCnt = 0u;
-            uint64_t idleBytes = 0ULL;
-            size_t oldestIdx = SIZE_MAX;
-            uint64_t oldestSeq = UINT64_MAX;
-            size_t pinnedIdleCnt = 0u;
-            size_t oldestPinnedIdx = SIZE_MAX;
-            uint64_t oldestPinnedSeq = UINT64_MAX;
-            for (size_t i = 0u; i < _iosurfCache.size(); ++i) {
-                if (_iosurfCache[i].liveRefs == 0u) {
-                    if (a830_mod_cap_ubwc5(_iosurfCache[i].kernelLayout.modifier)) {
-                        pinnedIdleCnt++;
-                        if (_iosurfCache[i].lastUseSeq < oldestPinnedSeq) {
-                            oldestPinnedSeq = _iosurfCache[i].lastUseSeq;
-                            oldestPinnedIdx = i;
-                        }
-                    } else {
-                        idleCnt++;
-                        idleBytes += _iosurfCache[i].allocSize;
-                        if (_iosurfCache[i].lastUseSeq < oldestSeq) {
-                            oldestSeq = _iosurfCache[i].lastUseSeq;
-                            oldestIdx = i;
+            A830IsoEvictItem evictStack[kEvictStackBatch];
+            uint32_t evictCnt = 0u;
+            bool needMore = false;
+            bool freedIdleThisPass = false;
+            {
+                std::lock_guard<std::mutex> g(_iosurfCacheLock);
+                const uint16_t existing = a830IsoFindSlot(ps, sid, allocSz);
+                if (existing != kNilPoolIdx) {
+                    auto &e = ps->isoNodes[existing].e;
+                    a830IsoIdleUnlink(ps, existing);
+                    e.liveRefs++;
+                    e.lastUseSeq          = ++_iosurfCacheSeq;
+                    e.kernelLayout        = importedLayout;
+                    e.observedLayoutEpoch = postEpoch;
+                    *outBo = e.bo;
+                    if (outLayout) *outLayout = importedLayout;
+                    if (outCached) *outCached = YES;
+                    outcome = 2;
+                    break;
+                }
+
+                const uint16_t idx = a830IsoAllocNode(ps);
+                if (idx != kNilPoolIdx) {
+                    CFRetain(surface);
+                    auto &n = ps->isoNodes[idx];
+                    n.e = A830CachedIoSurfEntryData{};
+                    n.e.surfId              = sid;
+                    n.e.allocSize           = allocSz;
+                    n.e.surf                = surface;
+                    n.e.bo                  = imported;
+                    n.e.kernelLayout        = importedLayout;
+                    n.e.observedLayoutEpoch = postEpoch;
+                    n.e.liveRefs            = 1u;
+                    n.e.lastUseSeq          = ++_iosurfCacheSeq;
+                    n.prevLru = n.nextLru = kNilPoolIdx;
+                    n.lruKind = 0xFFu; // liveRefs = 1 -> not idle
+                    const uint32_t h0 = a830HashIsoSurfKey(sid, allocSz);
+                    uint32_t insertPos = kIoSurfHashSize;
+                    for (uint32_t probe = 0u; probe < kIoSurfHashSize; ++probe) {
+                        const uint32_t pos = (h0 + probe) & (kIoSurfHashSize - 1u);
+                        const uint16_t cell = ps->isoBuckets[pos];
+                        if (cell == kIoSurfTombstone && insertPos == kIoSurfHashSize) {
+                            insertPos = pos;
+                        } else if (cell == 0u) {
+                            if (insertPos == kIoSurfHashSize) insertPos = pos;
+                            break;
                         }
                     }
+                    if (insertPos != kIoSurfHashSize) {
+                        if (ps->isoBuckets[insertPos] == kIoSurfTombstone) ps->isoTombstones--;
+                        ps->isoBuckets[insertPos] = static_cast<uint16_t>(idx + 1u);
+                        *outBo = imported;
+                        if (outLayout) *outLayout = importedLayout;
+                        if (outCached) *outCached = YES;
+                        outcome = 1; // Cache owns `imported` now; never free it below.
+                    } else {
+                        CFRelease(surface);
+                        a830IsoResetFreeNode(ps, idx);
+                    }
                 }
+
+                evictCnt = a830IsoEvictToBudget(ps, maxIdleEntries, maxIdleBytes,
+                                               kMaxIdlePinnedUbwc5Count, evictStack, kEvictStackBatch);
+                needMore = (evictCnt == kEvictStackBatch);
+                freedIdleThisPass = (evictCnt > 0u);
             }
-            if ((idleCnt > maxIdleEntries || idleBytes > maxIdleBytes) && oldestIdx != SIZE_MAX) {
-                evicted.push_back(_iosurfCache[oldestIdx]);
-                _iosurfCache.erase(_iosurfCache.begin() + static_cast<ptrdiff_t>(oldestIdx));
-            } else if (pinnedIdleCnt > kMaxIdlePinnedUbwc5 && oldestPinnedIdx != SIZE_MAX) {
-                evicted.push_back(_iosurfCache[oldestPinnedIdx]);
-                _iosurfCache.erase(_iosurfCache.begin() + static_cast<ptrdiff_t>(oldestPinnedIdx));
-            } else {
-                break;
-            }
+            a830FreeIsoEvictItems(conn, ctxHandle, evictStack, evictCnt);
+            if (needMore) continue; // Finish draining budget-evicted idle entries before deciding.
+
+            if (outcome != 0) break;
+            // Could not insert (`outcome == 0`): retry once ONLY if idle eviction freed node slots.
+            if (pass == 0u && freedIdleThisPass) break; // Inner break -> outer loop pass=1 retries.
+            // Still full (512 live nodes / hash full) after retry: pass imported to caller WITHOUT freeing!
+            *outBo = imported;
+            if (outLayout) *outLayout = importedLayout;
+            if (outCached) *outCached = NO;
+            outcome = 3;
+            break;
         }
     }
-finish_evict:
-    for (auto &ev : evicted) {
-        a830FreeBo(conn, ctxHandle, ev.bo);
-        if (ev.surf) CFRelease(ev.surf);
+    // outcome == 1: cache owns imported (do not free).
+    // outcome == 2: caller got existing cached BO; free our duplicate import outside the lock.
+    // outcome == 3: caller got imported directly with outCached == NO (caller will free it).
+    if (outcome == 2) {
+        a830FreeBo(conn, ctxHandle, imported);
     }
     return YES;
 }
@@ -488,13 +852,13 @@ finish_evict:
     const uint32_t curEpoch = (_primaryQueue && _primaryQueue->_stat)
         ? __atomic_load_n(&_primaryQueue->_stat->layout_epoch, __ATOMIC_ACQUIRE)
         : 0u;
+    A830DevicePoolState *ps = _poolState;
     if (curEpoch != 0u) {
         std::lock_guard<std::mutex> g(_iosurfCacheLock);
-        for (const auto &e : _iosurfCache) {
-            if (e.surfId == sid && e.allocSize == allocSz && e.observedLayoutEpoch == curEpoch) {
-                if (outLayout) *outLayout = e.kernelLayout;
-                return YES;
-            }
+        const uint16_t idx = a830IsoFindSlot(ps, sid, allocSz);
+        if (idx != kNilPoolIdx && ps->isoNodes[idx].e.observedLayoutEpoch == curEpoch) {
+            if (outLayout) *outLayout = ps->isoNodes[idx].e.kernelLayout;
+            return YES;
         }
     }
     A830BoAllocation dupBo{};
@@ -507,12 +871,12 @@ finish_evict:
         : curEpoch;
     {
         std::lock_guard<std::mutex> g(_iosurfCacheLock);
-        for (auto &e : _iosurfCache) {
-            if (e.surfId == sid && e.allocSize == allocSz) {
-                e.kernelLayout        = freshLayout;
-                e.observedLayoutEpoch = postEpoch;
-                break;
-            }
+        const uint16_t idx = a830IsoFindSlot(ps, sid, allocSz);
+        if (idx != kNilPoolIdx) {
+            auto &e = ps->isoNodes[idx].e;
+            e.kernelLayout        = freshLayout;
+            e.observedLayoutEpoch = postEpoch;
+            a830IsoIdleRefreshClass(ps, idx);
         }
     }
     a830FreeBo(conn, ctxHandle, dupBo);
@@ -522,59 +886,42 @@ finish_evict:
 
 - (void)a830ReleaseIOSurfaceBo:(uint32_t)surfId handle:(uint64_t)boHandle {
     if (surfId == 0u || boHandle == 0ULL) return;
+    A830DevicePoolState *ps = _poolState;
     const size_t   maxIdleEntries = (_iosurfIdleMaxEntries > 8u) ? (_iosurfIdleMaxEntries - 8u) : _iosurfIdleMaxEntries;
     const uint64_t maxIdleBytes   = _iosurfIdleMaxBytes;
-    static constexpr size_t kMaxIdlePinnedUbwc5 = 8u;
-    std::vector<A830CachedIOSurfaceEntry> evicted;
-    {
-        std::lock_guard<std::mutex> g(_iosurfCacheLock);
-        for (auto &e : _iosurfCache) {
-            if (e.surfId == surfId && e.bo.handle == boHandle) {
-                if (e.liveRefs > 0u) e.liveRefs--;
-                e.lastUseSeq = ++_iosurfCacheSeq;
-                break;
-            }
-        }
-        for (;;) {
-            size_t idleCnt = 0u;
-            uint64_t idleBytes = 0ULL;
-            size_t oldestIdx = SIZE_MAX;
-            uint64_t oldestSeq = UINT64_MAX;
-            size_t pinnedIdleCnt = 0u;
-            size_t oldestPinnedIdx = SIZE_MAX;
-            uint64_t oldestPinnedSeq = UINT64_MAX;
-            for (size_t i = 0u; i < _iosurfCache.size(); ++i) {
-                if (_iosurfCache[i].liveRefs == 0u) {
-                    if (a830_mod_cap_ubwc5(_iosurfCache[i].kernelLayout.modifier)) {
-                        pinnedIdleCnt++;
-                        if (_iosurfCache[i].lastUseSeq < oldestPinnedSeq) {
-                            oldestPinnedSeq = _iosurfCache[i].lastUseSeq;
-                            oldestPinnedIdx = i;
-                        }
-                    } else {
-                        idleCnt++;
-                        idleBytes += _iosurfCache[i].allocSize;
-                        if (_iosurfCache[i].lastUseSeq < oldestSeq) {
-                            oldestSeq = _iosurfCache[i].lastUseSeq;
-                            oldestIdx = i;
-                        }
+
+    for (;;) {
+        A830IsoEvictItem evictStack[kEvictStackBatch];
+        uint32_t evictCnt = 0u;
+        bool batchFull = false;
+        {
+            std::lock_guard<std::mutex> g(_iosurfCacheLock);
+            // Lookup by sid + boHandle via hash probe on sid (allocSize fixed per surface ID lifetime).
+            const uint32_t h0 = a830HashIsoSurfKey(surfId, 0ULL);
+            uint16_t target = kNilPoolIdx;
+            for (uint32_t probe = 0u; probe < kIoSurfHashSize; ++probe) {
+                const uint16_t slot = ps->isoBuckets[(h0 + probe) & (kIoSurfHashSize - 1u)];
+                if (slot == 0u) break;
+                if (slot != kIoSurfTombstone) {
+                    const uint32_t idx = static_cast<uint32_t>(slot - 1u);
+                    if (ps->isoNodes[idx].e.surfId == surfId && ps->isoNodes[idx].e.bo.handle == boHandle) {
+                        target = static_cast<uint16_t>(idx);
+                        break;
                     }
                 }
             }
-            if ((idleCnt > maxIdleEntries || idleBytes > maxIdleBytes) && oldestIdx != SIZE_MAX) {
-                evicted.push_back(_iosurfCache[oldestIdx]);
-                _iosurfCache.erase(_iosurfCache.begin() + static_cast<ptrdiff_t>(oldestIdx));
-            } else if (pinnedIdleCnt > kMaxIdlePinnedUbwc5 && oldestPinnedIdx != SIZE_MAX) {
-                evicted.push_back(_iosurfCache[oldestPinnedIdx]);
-                _iosurfCache.erase(_iosurfCache.begin() + static_cast<ptrdiff_t>(oldestPinnedIdx));
-            } else {
-                break;
+            if (target != kNilPoolIdx) {
+                auto &e = ps->isoNodes[target].e;
+                if (e.liveRefs > 0u) e.liveRefs--;
+                e.lastUseSeq = ++_iosurfCacheSeq;
+                if (e.liveRefs == 0u) a830IsoIdleLinkTail(ps, target);
             }
+            evictCnt = a830IsoEvictToBudget(ps, maxIdleEntries, maxIdleBytes,
+                                           kMaxIdlePinnedUbwc5Count, evictStack, kEvictStackBatch);
+            batchFull = (evictCnt == kEvictStackBatch);
         }
-    }
-    for (auto &ev : evicted) {
-        a830FreeBo(_boConn, _boCtxHandle, ev.bo);
-        if (ev.surf) CFRelease(ev.surf);
+        a830FreeIsoEvictItems(_boConn, _boCtxHandle, evictStack, evictCnt);
+        if (!batchFull) break;
     }
 }
 
@@ -648,28 +995,22 @@ finish_evict:
         dispatch_source_cancel(_memPressureSource);
         _memPressureSource = nil;
     }
-    {
-        std::vector<A830CachedIOSurfaceEntry> drainIso;
-        {
-            std::lock_guard<std::mutex> g(_iosurfCacheLock);
-            drainIso.swap(_iosurfCache);
-        }
-        for (auto &ev : drainIso) {
-            a830FreeBo(_boConn, _boCtxHandle, ev.bo);
-            if (ev.surf) CFRelease(ev.surf);
-        }
+    A830DevicePoolState *ps = _poolState;
+    _poolState = nullptr;
+    // Drain all cached IOSurface BOs/surfaces (dealloc is single-threaded).
+    for (uint32_t i = 0u; i < kIoSurfNodeCap; ++i) {
+        A830BoAllocation b = ps->isoNodes[i].e.bo;
+        IOSurfaceRef s = ps->isoNodes[i].e.surf;
+        if (b.handle != 0ULL) a830FreeBo(_boConn, _boCtxHandle, b);
+        if (s) CFRelease(s);
     }
-    {
-        std::vector<A830BoAllocation> drain;
-        {
-            std::lock_guard<std::mutex> g(_boPoolLock);
-            drain.swap(_boPool);
-            _boPoolBytes = 0ULL;
-        }
-        for (auto &bo : drain) {
-            a830FreeBo(_boConn, _boCtxHandle, bo);
-        }
+    // Drain all pooled BOs.
+    for (uint32_t i = 0u; i < kBoPoolCapEntries; ++i) {
+        A830BoAllocation b = ps->boNodes[i].bo;
+        if (b.handle != 0ULL) a830FreeBo(_boConn, _boCtxHandle, b);
     }
+    delete ps;
+
     {
         std::lock_guard<std::mutex> g(_yuvPipeLock);
         for (int i = 0; i < 2; ++i) {

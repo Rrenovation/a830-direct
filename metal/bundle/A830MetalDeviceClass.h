@@ -34,21 +34,9 @@
     std::mutex                       _backingLock;
     NSMapTable<NSNumber *, A830TextureBacking *> *_backingTable;
     std::mutex                       _boPoolLock;
-    std::vector<A830BoAllocation>    _boPool;
-    uint64_t                         _boPoolBytes;
-    struct A830CachedIOSurfaceEntry {
-        uint32_t                  surfId;
-        uint64_t                  allocSize;
-        IOSurfaceRef              surf;
-        A830BoAllocation          bo;
-        A830ImportedSurfaceLayout kernelLayout;
-        uint32_t                  observedLayoutEpoch;
-        uint32_t                  liveRefs;
-        uint64_t                  lastUseSeq;
-    };
     std::mutex                       _iosurfCacheLock;
-    std::vector<A830CachedIOSurfaceEntry> _iosurfCache;
     uint64_t                         _iosurfCacheSeq;
+    struct A830DevicePoolState      *_poolState; // O(1) BO size-class pool + IOSurface hash/LRU state (never nil after init)
     struct A830GpuYuvPipeline {
         bool                              ready = false;
         bool                              failed = false;

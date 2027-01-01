@@ -169,9 +169,13 @@ static bool a830EmitPm4BatchToCommandBuffer(const a830::pm4::A830Pm4BatchBuilder
     _scheduledHandlers  = nil;
     _completedHandlers  = nil;
     _dirtyRtCount       = 0u;
+    _dirtyRtEpoch       = 1u;
+    std::memset(_dirtyRtGen, 0, sizeof(_dirtyRtGen));
     _dirtyRtOverflow    = false;
     _dirtyRtHasDepth    = false;
-    std::memset(_retFilter, 0, sizeof(_retFilter));
+    _retFilterEpoch     = 1u;
+    _retFilterCount     = 0u;
+    std::memset(_retFilterGen, 0, sizeof(_retFilterGen));
     return self;
 }
 
@@ -224,26 +228,46 @@ static bool a830EmitPm4BatchToCommandBuffer(const a830::pm4::A830Pm4BatchBuilder
 - (void)markDirtyRtIova:(uint64_t)iova isDepth:(BOOL)isDepth {
     if (iova == 0ULL) return;
     if (isDepth) _dirtyRtHasDepth = true;
-    for (uint32_t i = 0u; i < _dirtyRtCount; ++i) {
-        if (_dirtyRtIovas[i] == iova) return;
+    if (_dirtyRtOverflow) return;
+    const uint32_t gen = _dirtyRtEpoch;
+    uint32_t idx = static_cast<uint32_t>((iova >> 6) ^ (iova >> 17)) & 63u;
+    for (uint32_t probe = 0u; probe < 64u; ++probe, idx = (idx + 1u) & 63u) {
+        if (_dirtyRtGen[idx] != gen) {
+            // Allow up to 48 distinct dirty RTs (47-pass compositor never overflows).
+            if (_dirtyRtCount >= 48u) {
+                _dirtyRtOverflow = true;
+                return;
+            }
+            _dirtyRtKeys[idx]  = iova;
+            _dirtyRtDepth[idx] = isDepth ? 1u : 0u;
+            _dirtyRtGen[idx]   = gen;
+            _dirtyRtCount++;
+            return;
+        }
+        if (_dirtyRtKeys[idx] == iova) return;
     }
-    if (_dirtyRtCount < 16u) {
-        _dirtyRtIovas[_dirtyRtCount++] = iova;
-    } else {
-        _dirtyRtOverflow = true;
-    }
+    _dirtyRtOverflow = true;
 }
 
 - (BOOL)isDirtyRtIova:(uint64_t)iova {
     if (iova == 0ULL || (_dirtyRtCount == 0u && !_dirtyRtOverflow)) return NO;
     if (_dirtyRtOverflow) return YES;
-    for (uint32_t i = 0u; i < _dirtyRtCount; ++i) {
-        if (_dirtyRtIovas[i] == iova) return YES;
+    const uint32_t gen = _dirtyRtEpoch;
+    uint32_t idx = static_cast<uint32_t>((iova >> 6) ^ (iova >> 17)) & 63u;
+    for (uint32_t probe = 0u; probe < 64u; ++probe, idx = (idx + 1u) & 63u) {
+        if (_dirtyRtGen[idx] != gen) return NO;
+        if (_dirtyRtKeys[idx] == iova) return YES;
     }
     return NO;
 }
 
 - (void)clearDirtyRts {
+    uint32_t nextEpoch = _dirtyRtEpoch + 1u;
+    if (nextEpoch == 0u) {
+        std::memset(_dirtyRtGen, 0, sizeof(_dirtyRtGen));
+        nextEpoch = 1u;
+    }
+    _dirtyRtEpoch = nextEpoch;
     _dirtyRtCount = 0u;
     _dirtyRtOverflow = false;
     _dirtyRtHasDepth = false;

@@ -305,21 +305,32 @@
     std::vector<const void *> toRelease;
     {
         std::lock_guard<std::mutex> rg(_retireLock);
+        _reapScratch.clear(); // Retains heap capacity from prior reaps.
         if (_epochPool && _epochPool->pending() > 0u) {
             _epochPool->reclaim(done, [&](const void *p) {
-                if (p) toRelease.push_back(p);
+                if (p) _reapScratch.push_back(p);
             });
         }
         while (!_epochOverflow.empty() && _epochOverflow.front().fence <= done) {
-            if (_epochOverflow.front().cfRef) toRelease.push_back(_epochOverflow.front().cfRef);
+            if (_epochOverflow.front().cfRef) _reapScratch.push_back(_epochOverflow.front().cfRef);
             _epochOverflow.pop_front();
         }
+        toRelease.swap(_reapScratch); // O(1) pointer swap inside lock; release outside lock
     }
     // Release outside `_retireLock` so BO pool returns never nest `_boPoolLock` under `_retireLock`.
     for (const void *p : toRelease) {
         CFRelease(p);
     }
-    return static_cast<uint32_t>(toRelease.size());
+    const uint32_t releasedCount = static_cast<uint32_t>(toRelease.size());
+    toRelease.clear(); // Keep capacity for next reap
+    {
+        std::lock_guard<std::mutex> rg(_retireLock);
+        if (toRelease.capacity() >= _reapScratch.capacity()) {
+            _reapScratch.clear();
+            _reapScratch.swap(toRelease);
+        }
+    }
+    return releasedCount;
 }
 
 - (void)borrowBatch:(a830::pm4::A830Pm4BatchBuilder &)outBatch retVec:(std::vector<const void *> &)outRet {

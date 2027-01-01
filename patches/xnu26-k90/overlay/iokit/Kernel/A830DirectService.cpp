@@ -196,72 +196,194 @@ struct A830TrackedSurf {
 };
 
 struct A830SurfCacheTracker {
+    static constexpr uint16_t kEmpty = 0xFFFFu;
+    static constexpr uint32_t kHashSize = 2048u;
+    static constexpr uint32_t kHashMask = kHashSize - 1u;
+
     IOLock          *lock    = nullptr;
     A830TrackedSurf *entries = nullptr;
-    uint32_t         count   = 0u;
+    uint32_t         count   = 0u; // high-water/active count kept in sync with activeCount
+    uint16_t         hashIdx[kHashSize];
+    uint16_t         activeSlots[kMaxTrackedSurfaces];
+    uint16_t         activePos[kMaxTrackedSurfaces];
+    uint16_t         freeSlots[kMaxTrackedSurfaces];
+    uint16_t         activeCount = 0u;
+    uint16_t         freeTop     = 0u;
+    uint32_t         flushers    = 0u; // in-flight flushDirty() callers (protected by lock)
+
+    // Caller holds lock; spin-free wait helper called without holding lock.
+    void waitFlushersDrained() {
+        uint32_t tries = 0u;
+        for (;;) {
+            IOLockLock(lock);
+            const bool done = (flushers == 0u);
+            IOLockUnlock(lock);
+            if (done) return;
+            if (tries == 400u) {
+                IOLog("a830: flushDirty still in flight during teardown; continuing to wait\n");
+            }
+            ++tries;
+            delay(50u);
+        }
+    }
+
+    void reset() {
+        count = 0u;
+        activeCount = 0u;
+        freeTop = static_cast<uint16_t>(kMaxTrackedSurfaces);
+        for (uint32_t i = 0; i < kHashSize; ++i) hashIdx[i] = kEmpty;
+        for (uint32_t i = 0; i < kMaxTrackedSurfaces; ++i) {
+            freeSlots[i] = static_cast<uint16_t>(kMaxTrackedSurfaces - 1u - i);
+            activePos[i] = kEmpty;
+        }
+    }
+
+    static inline uint32_t bucketFor(const MiniIOSurface *s) {
+        const uint64_t k = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(s));
+        return static_cast<uint32_t>(((k >> 4u) * 0x9E3779B97F4A7C15ULL) >> 51u) & kHashMask;
+    }
+
+    uint16_t findSlotLocked(const MiniIOSurface *s) const {
+        uint32_t h = bucketFor(s);
+        for (;;) {
+            const uint16_t slot = hashIdx[h];
+            if (slot == kEmpty) return kEmpty;
+            if (entries[slot].surface == s) return slot;
+            h = (h + 1u) & kHashMask;
+        }
+    }
+
+    void insertHashLocked(uint16_t slot) {
+        uint32_t h = bucketFor(entries[slot].surface);
+        while (hashIdx[h] != kEmpty) h = (h + 1u) & kHashMask;
+        hashIdx[h] = slot;
+    }
+
+    void removeHashLocked(uint16_t target) {
+        uint32_t pos = bucketFor(entries[target].surface);
+        while (hashIdx[pos] != target) pos = (pos + 1u) & kHashMask;
+        for (;;) {
+            hashIdx[pos] = kEmpty;
+            uint32_t j = (pos + 1u) & kHashMask;
+            bool moved = false;
+            while (hashIdx[j] != kEmpty) {
+                const uint16_t cand = hashIdx[j];
+                const uint32_t home = bucketFor(entries[cand].surface);
+                if (((pos - home) & kHashMask) <= ((j - home) & kHashMask)) {
+                    hashIdx[pos] = cand;
+                    pos = j;
+                    moved = true;
+                    break;
+                }
+                j = (j + 1u) & kHashMask;
+            }
+            if (!moved) break;
+        }
+    }
 
     void track(MiniIOSurface *s, uint64_t bytes, uint32_t seed, uint64_t curNs, bool alreadyPushed) {
         if (!lock || !entries || !s) return;
         IOLockLock(lock);
-        for (uint32_t i = 0; i < count; ++i) {
-            if (entries[i].surface == s) {
-                if (bytes > entries[i].bytes) entries[i].bytes = bytes;
-                if (alreadyPushed) {
-                    entries[i].lastSeed   = seed;
-                    entries[i].lastPushNs = curNs;
-                    entries[i].pushed     = true;
-                }
-                IOLockUnlock(lock);
-                return;
+        uint16_t slot = findSlotLocked(s);
+        if (slot != kEmpty) {
+            A830TrackedSurf &e = entries[slot];
+            if (bytes > e.bytes) e.bytes = bytes;
+            if (alreadyPushed) {
+                e.lastSeed   = seed;
+                e.lastPushNs = curNs;
+                e.pushed     = true;
             }
+            IOLockUnlock(lock);
+            return;
         }
-        if (count < kMaxTrackedSurfaces) {
-            A830TrackedSurf &e = entries[count++];
-            e.surface    = s;
-            e.bytes      = bytes;
-            e.lastSeed   = seed;
-            e.pushed     = alreadyPushed;
-            e.lastPushNs = curNs;
+        if (freeTop == 0u) {
+            IOLockUnlock(lock);
+            return;
         }
+        slot = freeSlots[--freeTop];
+        A830TrackedSurf &e = entries[slot];
+        e.surface    = s;
+        e.bytes      = bytes;
+        e.lastSeed   = seed;
+        e.pushed     = alreadyPushed;
+        e.lastPushNs = curNs;
+        insertHashLocked(slot);
+        activePos[slot] = activeCount;
+        activeSlots[activeCount++] = slot;
+        count = activeCount;
         IOLockUnlock(lock);
     }
 
     void untrack(MiniIOSurface *s) {
         if (!lock || !entries || !s) return;
         IOLockLock(lock);
-        for (uint32_t i = 0; i < count; ++i) {
-            if (entries[i].surface == s) {
-                entries[i] = entries[--count];
-                break;
-            }
+        const uint16_t slot = findSlotLocked(s);
+        if (slot != kEmpty) {
+            removeHashLocked(slot);
+            const uint16_t pos = activePos[slot];
+            const uint16_t lastSlot = activeSlots[--activeCount];
+            activeSlots[pos] = lastSlot;
+            activePos[lastSlot] = pos;
+            activePos[slot] = kEmpty;
+            entries[slot] = A830TrackedSurf{};
+            freeSlots[freeTop++] = slot;
+            count = activeCount;
         }
         IOLockUnlock(lock);
     }
 
     void flushDirty(uint64_t targetSid, uint64_t waitSid, uint64_t curNs) {
-        if (!lock || !entries) return;
-        IOLockLock(lock);
+        IOLock *lk = lock;
+        if (!lk || !entries) return;
+        IOLockLock(lk);
+        ++flushers;
+        IOLockUnlock(lk);
+        struct PendingClean {
+            MiniIOSurface *surf;
+            uint64_t       bytes;
+        };
         bool flushedAny = false;
-        for (uint32_t i = 0; i < count; ++i) {
-            A830TrackedSurf &e = entries[i];
-            MiniIOSurface *s = e.surface;
-            if (!s || !s->kpixels || e.bytes == 0ULL) continue;
-            const uint32_t seed = s->shared() ? __atomic_load_n(&s->shared()->seed, __ATOMIC_ACQUIRE) : 0u;
-            const bool isExplicit = (targetSid != 0ULL && s->sid == static_cast<uint32_t>(targetSid)) ||
-                                    (waitSid != 0ULL && s->sid == static_cast<uint32_t>(waitSid));
-            if (e.pushed && seed == e.lastSeed && (!isExplicit || (curNs - e.lastPushNs) < 4000000ULL)) {
-                continue;
+        for (;;) {
+            PendingClean batch[32];
+            uint32_t batchCount = 0u;
+            IOLockLock(lk);
+            const uint16_t n = activeCount;
+            for (uint32_t i = 0; i < n && batchCount < 32u; ++i) {
+                A830TrackedSurf &e = entries[activeSlots[i]];
+                MiniIOSurface *s = e.surface;
+                if (!s || !s->kpixels || e.bytes == 0ULL) continue;
+                const uint32_t seed = s->shared() ? __atomic_load_n(&s->shared()->seed, __ATOMIC_ACQUIRE) : 0u;
+                const bool isExplicit = (targetSid != 0ULL && s->sid == static_cast<uint32_t>(targetSid)) ||
+                                        (waitSid != 0ULL && s->sid == static_cast<uint32_t>(waitSid));
+                if (e.pushed && seed == e.lastSeed && (!isExplicit || (curNs - e.lastPushNs) < 4000000ULL)) {
+                    continue;
+                }
+                e.lastSeed   = seed;
+                e.lastPushNs = curNs;
+                e.pushed     = true;
+                s->retain(); // OSObject ref keeps free() (and kpixels/backing teardown) from running outside the lock
+                batch[batchCount].surf  = s;
+                batch[batchCount].bytes = e.bytes;
+                ++batchCount;
             }
-            e.lastSeed   = seed;
-            e.lastPushNs = curNs;
-            e.pushed     = true;
-            annibale_gpu_to_memory(s->kpixels, e.bytes);
+            IOLockUnlock(lk);
+
+            for (uint32_t b = 0; b < batchCount; ++b) {
+                MiniIOSurface *s = batch[b].surf;
+                annibale_gpu_to_memory(s->kpixels, batch[b].bytes);
+                s->release();
+            }
+            if (batchCount == 0u) break;
             flushedAny = true;
+            if (batchCount < 32u) break;
         }
-        IOLockUnlock(lock);
         if (flushedAny) {
             annibale_gpu_to_memory(nullptr, 0ULL);
         }
+        IOLockLock(lk);
+        --flushers;
+        IOLockUnlock(lk);
+        // Do not touch any member of 'this' after dropping flushers.
     }
 };
 
@@ -302,6 +424,7 @@ static IOLock                                    *gColdLock = nullptr; // Cold-p
 static IOLock                                    *gKernelBlitLock = nullptr; // Serializes cold-path CPU-lock UBWC5->Linear hardware A2D decompress
 static IOSimpleLock                              *gUbwc5SidecarLock = nullptr; // Non-preemptible writer spinlock for gUbwc5Sidecar seqlock (prevents fb_pri=92 reader livelock)
 static FeederSlot                                 gFeederSlots[kMaxFeederSlots]{};
+static uint64_t                                   gActiveSlotMask = 0ULL; // atomic bitmask of slots ever published active
 static uint32_t                                   gHwSlotRefCount[kMaxHwSlots]{};
 static pid_t                                      gRb0OwnerPid = 0;
 static uint32_t                                   gHwSlotLastHwTs[kMaxHwSlots]{};
@@ -349,7 +472,10 @@ static uint64_t                                   gKernelDecompressCount = 0ULL;
 
 static void a830BumpLayoutEpoch() {
     const uint32_t next = __atomic_add_fetch(&gSurfaceLayoutEpoch, 1u, __ATOMIC_ACQ_REL);
-    for (uint32_t i = 0; i < kMaxFeederSlots; ++i) {
+    uint64_t m = __atomic_load_n(&gActiveSlotMask, __ATOMIC_ACQUIRE);
+    while (m != 0ULL) {
+        const uint32_t i = static_cast<uint32_t>(__builtin_ctzll(m));
+        m &= (m - 1ULL);
         if (__atomic_load_n(&gFeederSlots[i].active, __ATOMIC_ACQUIRE) == 0u) continue;
         if (gFeederSlots[i].statPage) {
             __atomic_store_n(&gFeederSlots[i].statPage->layout_epoch, next, __ATOMIC_RELEASE);
@@ -424,7 +550,10 @@ static bool anyFeederWorkPending() {
         kBlitState == kKernelBlitAbandoned) {
         return true;
     }
-    for (uint32_t i = 0; i < kMaxFeederSlots; ++i) {
+    uint64_t m = __atomic_load_n(&gActiveSlotMask, __ATOMIC_ACQUIRE);
+    while (m != 0ULL) {
+        const uint32_t i = static_cast<uint32_t>(__builtin_ctzll(m));
+        m &= (m - 1ULL);
         if (__atomic_load_n(&gFeederSlots[i].active, __ATOMIC_ACQUIRE) == 0u) continue;
         if (gFeederSlots[i].hasStashed) return true;
         A830SubmitRing *ring = gFeederSlots[i].submitRing;
@@ -442,7 +571,10 @@ static bool anyFeederInflight() {
         kBlitState == kKernelBlitAbandoned) {
         return true;
     }
-    for (uint32_t i = 0; i < kMaxFeederSlots; ++i) {
+    uint64_t m = __atomic_load_n(&gActiveSlotMask, __ATOMIC_ACQUIRE);
+    while (m != 0ULL) {
+        const uint32_t i = static_cast<uint32_t>(__builtin_ctzll(m));
+        m &= (m - 1ULL);
         if (__atomic_load_n(&gFeederSlots[i].active, __ATOMIC_ACQUIRE) == 0u) continue;
         for (uint32_t k = 0; k < 16u; ++k) {
             if (gFeederSlots[i].inflight[k].active) return true;
@@ -453,7 +585,10 @@ static bool anyFeederInflight() {
 
 static void broadcastFeederState(uint32_t state) {
     const uint32_t epoch = __atomic_load_n(&gSurfaceLayoutEpoch, __ATOMIC_ACQUIRE);
-    for (uint32_t i = 0; i < kMaxFeederSlots; ++i) {
+    uint64_t m = __atomic_load_n(&gActiveSlotMask, __ATOMIC_ACQUIRE);
+    while (m != 0ULL) {
+        const uint32_t i = static_cast<uint32_t>(__builtin_ctzll(m));
+        m &= (m - 1ULL);
         if (__atomic_load_n(&gFeederSlots[i].active, __ATOMIC_ACQUIRE) == 0u) continue;
         if (gFeederSlots[i].statPage) {
             __atomic_store_n(&gFeederSlots[i].statPage->layout_epoch, epoch, __ATOMIC_RELEASE);
@@ -579,7 +714,10 @@ static bool a830_surface_wait_pending(uint32_t sid, uint64_t milliseconds) {
     if (sid == 0u) return true;
     const uint64_t deadlineNs = (milliseconds != 0ULL) ? (nowNs() + milliseconds * 1000000ULL) : 0ULL;
 
-    for (uint32_t s = 0u; s < kMaxFeederSlots; ++s) {
+    uint64_t sm = __atomic_load_n(&gActiveSlotMask, __ATOMIC_ACQUIRE);
+    while (sm != 0ULL) {
+        const uint32_t s = static_cast<uint32_t>(__builtin_ctzll(sm));
+        sm &= (sm - 1ULL);
         FeederSlot &st = gFeederSlots[s];
         if (__atomic_load_n(&st.active, __ATOMIC_ACQUIRE) == 0u) continue;
         __atomic_fetch_add(&st.readers, 1u, __ATOMIC_ACQ_REL);
@@ -637,8 +775,10 @@ static bool isSingleSurfaceCrossSlotHazard(uint32_t waitSid, uint32_t readerSlot
     // Check async 16-slot pending_surf table across all other active feeder slots on a different HW slot
     // so an async writer (e.g. SpringBoard / app on RB1) whose CB is still queued in its SPSC ring is
     // never overtaken by a higher-priority reader (e.g. backboardd on RB0)!
-    for (uint32_t other = 0u; other < kMaxFeederSlots; ++other) {
-        if (other == readerSlot) continue;
+    uint64_t otherMask = __atomic_load_n(&gActiveSlotMask, __ATOMIC_ACQUIRE) & ~(1ULL << readerSlot);
+    while (otherMask != 0ULL) {
+        const uint32_t other = static_cast<uint32_t>(__builtin_ctzll(otherMask));
+        otherMask &= (otherMask - 1ULL);
         FeederSlot &ost = gFeederSlots[other];
         if (__atomic_load_n(&ost.active, __ATOMIC_ACQUIRE) == 0u) continue;
         if (ost.k90Slot == readerK90Slot || !ost.submitRing || !ost.statPage) continue;
@@ -672,8 +812,10 @@ static bool isCrossSlotHazard(const A830SubmitSlot &s,
     // Overflow fallback: CB sampled >8 distinct client IOSurfaces — serialize against any
     // other HW slot that currently has an unretired IOSurface write.
     if ((s.flags & A830_SUBMIT_WAIT_ALL_READS) != 0u) {
-        for (uint32_t other = 0u; other < kMaxFeederSlots; ++other) {
-            if (other == readerSlot) continue;
+        uint64_t otherMask = __atomic_load_n(&gActiveSlotMask, __ATOMIC_ACQUIRE) & ~(1ULL << readerSlot);
+        while (otherMask != 0ULL) {
+            const uint32_t other = static_cast<uint32_t>(__builtin_ctzll(otherMask));
+            otherMask &= (otherMask - 1ULL);
             FeederSlot &ost = gFeederSlots[other];
             if (__atomic_load_n(&ost.active, __ATOMIC_ACQUIRE) == 0u) continue;
             if (ost.k90Slot == readerK90Slot || !ost.submitRing || !ost.statPage) continue;
@@ -733,7 +875,10 @@ static bool slotSubmissionTouchesSid(const A830SubmitSlot &s,
 
 static bool isSurfaceInflightOnAnySlot(uint32_t sid) {
     if (sid == 0u) return false;
-    for (uint32_t i = 0u; i < kMaxFeederSlots; ++i) {
+    uint64_t m = __atomic_load_n(&gActiveSlotMask, __ATOMIC_ACQUIRE);
+    while (m != 0ULL) {
+        const uint32_t i = static_cast<uint32_t>(__builtin_ctzll(m));
+        m &= (m - 1ULL);
         if (__atomic_load_n(&gFeederSlots[i].active, __ATOMIC_ACQUIRE) == 0u) continue;
         for (uint32_t k = 0u; k < 16u; ++k) {
             const InflightPair &rec = gFeederSlots[i].inflight[k];
@@ -922,13 +1067,7 @@ static void a830_feeder_thread(void *, wait_result_t) {
             }
         }
 
-        bool anyActive = false;
-        for (uint32_t i = 0; i < kMaxFeederSlots; ++i) {
-            if (__atomic_load_n(&gFeederSlots[i].active, __ATOMIC_ACQUIRE) != 0u) {
-                anyActive = true;
-                break;
-            }
-        }
+        const bool anyActive = (__atomic_load_n(&gActiveSlotMask, __ATOMIC_ACQUIRE) != 0ULL);
         const uint32_t kBlitState = __atomic_load_n(&gKernelBlitReq.state, __ATOMIC_ACQUIRE);
         const bool anyWork = anyActive || (kBlitState == kKernelBlitPending) ||
                              (kBlitState == kKernelBlitClaimed) || (kBlitState == kKernelBlitSubmitted) ||
@@ -946,7 +1085,10 @@ static void a830_feeder_thread(void *, wait_result_t) {
                 aoCache = a830_k90_read_ao_ts();
                 lastAoReadNs = curNs;
             }
-            for (uint32_t i = 0; i < kMaxFeederSlots; ++i) {
+            uint64_t rm = __atomic_load_n(&gActiveSlotMask, __ATOMIC_ACQUIRE);
+            while (rm != 0ULL) {
+                const uint32_t i = static_cast<uint32_t>(__builtin_ctzll(rm));
+                rm &= (rm - 1ULL);
                 if (__atomic_load_n(&gFeederSlots[i].active, __ATOMIC_ACQUIRE) != 0u) {
                     (void)retireFeederSlot(gFeederSlots[i], curNs, aoCache, freqCache, refreshAo);
                 }
@@ -1132,18 +1274,29 @@ static void a830_feeder_thread(void *, wait_result_t) {
             }
 
             // Strict priority: compositor (RB0) virtual slots drained first (unrelated SIDs never stall!)
-            for (uint32_t i = 0u; i < kMaxFeederSlots; ++i) {
+            const uint64_t drainMask = __atomic_load_n(&gActiveSlotMask, __ATOMIC_ACQUIRE);
+            uint64_t compMask = drainMask;
+            while (compMask != 0ULL) {
+                const uint32_t i = static_cast<uint32_t>(__builtin_ctzll(compMask));
+                compMask &= (compMask - 1ULL);
                 if (__atomic_load_n(&gFeederSlots[i].active, __ATOMIC_ACQUIRE) != 0u &&
                     gFeederSlots[i].isCompositor) {
                     drainFeederSlot(i, doorbellMask, submitted, deferred, blockedSid);
                 }
             }
-            // Round-robin all non-compositor (RB1) virtual slots
-            for (uint32_t step = 0u; step < kMaxFeederSlots; ++step) {
-                const uint32_t idx = (rrCursor + step) % kMaxFeederSlots;
-                if (__atomic_load_n(&gFeederSlots[idx].active, __ATOMIC_ACQUIRE) != 0u &&
-                    !gFeederSlots[idx].isCompositor) {
-                    drainFeederSlot(idx, doorbellMask, submitted, deferred, blockedSid);
+            // Round-robin all non-compositor (RB1) virtual slots (exact (rrCursor+step)%64 order)
+            const uint32_t rrPos = rrCursor & (kMaxFeederSlots - 1u);
+            uint64_t rrFirst = drainMask & (~0ULL << rrPos);
+            uint64_t rrSecond = (rrPos == 0u) ? 0ULL : (drainMask & ((1ULL << rrPos) - 1ULL));
+            for (int pass = 0; pass < 2; ++pass) {
+                uint64_t rb = (pass == 0) ? rrFirst : rrSecond;
+                while (rb != 0ULL) {
+                    const uint32_t idx = static_cast<uint32_t>(__builtin_ctzll(rb));
+                    rb &= (rb - 1ULL);
+                    if (__atomic_load_n(&gFeederSlots[idx].active, __ATOMIC_ACQUIRE) != 0u &&
+                        !gFeederSlots[idx].isCompositor) {
+                        drainFeederSlot(idx, doorbellMask, submitted, deferred, blockedSid);
+                    }
                 }
             }
             rrCursor = (rrCursor + 1u) % kMaxFeederSlots;
@@ -1152,7 +1305,10 @@ static void a830_feeder_thread(void *, wait_result_t) {
         if (doorbellMask != 0u) {
             // Single coalesced GMU doorbell MMIO write for the entire drain pass!
             a830_k90_ring_doorbell(doorbellMask);
-            for (uint32_t i = 0; i < kMaxFeederSlots; ++i) {
+            uint64_t dm = __atomic_load_n(&gActiveSlotMask, __ATOMIC_ACQUIRE);
+            while (dm != 0ULL) {
+                const uint32_t i = static_cast<uint32_t>(__builtin_ctzll(dm));
+                dm &= (dm - 1ULL);
                 FeederSlot &st = gFeederSlots[i];
                 if (__atomic_load_n(&st.active, __ATOMIC_ACQUIRE) != 0u &&
                     st.statPage && st.pendingScheduledFence > st.statPage->scheduled_fence) {
@@ -1427,7 +1583,10 @@ static inline void a830GarbageFlush(A830Garbage &g) {
 static bool a830SnapshotBusySlots(MiniIOSurface *surf, A830DeferredBo &d) {
     d.drawnFence = 0u;
     d.slotMask   = 0u;
-    for (uint32_t s = 0; s < kMaxFeederSlots; ++s) {
+    uint64_t sm = __atomic_load_n(&gActiveSlotMask, __ATOMIC_ACQUIRE);
+    while (sm != 0ULL) {
+        const uint32_t s = static_cast<uint32_t>(__builtin_ctzll(sm));
+        sm &= (sm - 1ULL);
         if (__atomic_load_n(&gFeederSlots[s].active, __ATOMIC_ACQUIRE) == 0u) continue;
         A830SubmitRing *ring = gFeederSlots[s].submitRing;
         volatile A830HwTimestamps *hwTs = gFeederSlots[s].hwTs;
@@ -1494,8 +1653,14 @@ private:
     uint64_t                   fNextBoHandle = 1ULL;
     A830ClientContext          fContexts[kMaxClientContexts]{};
     A830ClientBo              *fBos          = nullptr;
+    uint16_t                  *fBoIdxMem     = nullptr; // [kMaxClientBos + 16384], cold-allocated in start()
+    uint16_t                  *fBoFreeStack  = nullptr; // fBoIdxMem[0 .. kMaxClientBos)
+    uint16_t                  *fBoHandleHash = nullptr; // fBoIdxMem[kMaxClientBos .. +8192) O(1) handle -> slot
+    uint16_t                  *fBoSurfHash   = nullptr; // fBoIdxMem[kMaxClientBos+8192 .. +8192) (sid,bytes) -> slot
+    uint16_t                   fBoFreeTop    = 0u;
     A830DeferredBo            *fLeft         = nullptr;
     uint32_t                   fLeftCount    = 0u;
+    uint32_t                   fDeferredCursor = 0u;
     A830SurfCacheTracker      *fSurfTracker  = nullptr;
 
     IOReturn handleQueryCaps(IOExternalMethodArguments *args);
@@ -1507,6 +1672,72 @@ private:
     IOReturn handleImportUserptr(IOExternalMethodArguments *args);
     IOReturn handleBindUbwc5(IOExternalMethodArguments *args);
     IOReturn handleRingDoorbell(IOExternalMethodArguments *args);
+
+    static constexpr uint16_t kBoHashEmpty = 0xFFFFu;
+
+    void initBoIndexes();
+    static inline uint32_t boHandleBucket(uint64_t handle) {
+        return static_cast<uint32_t>((handle * 0x9E3779B97F4A7C15ULL) >> 51u) & 8191u;
+    }
+    static inline uint32_t boSurfBucket(uint32_t sid, uint64_t bytes) {
+        // Cluster purely by (sid, bytes) so RO/RW flag variants live in one contiguous probe chain.
+        const uint64_t key = (static_cast<uint64_t>(sid) * 0x9E3779B97F4A7C15ULL) ^
+                             (bytes * 0xBF58476D1CE4E5B9ULL);
+        return static_cast<uint32_t>((key >> 51u)) & 8191u;
+    }
+    uint32_t allocBoSlotLocked() {
+        if (fBoFreeTop == 0u) return kMaxClientBos;
+        return static_cast<uint32_t>(fBoFreeStack[--fBoFreeTop]);
+    }
+    void returnBoSlotLocked(uint32_t idx) {
+        fBoFreeStack[fBoFreeTop++] = static_cast<uint16_t>(idx);
+    }
+    void publishBoLocked(uint32_t idx) {
+        uint32_t h = boHandleBucket(fBos[idx].handle);
+        while (fBoHandleHash[h] != kBoHashEmpty) h = (h + 1u) & 8191u;
+        fBoHandleHash[h] = static_cast<uint16_t>(idx);
+        if (fBos[idx].surface != nullptr && fBos[idx].surface->sid != 0u) {
+            const uint32_t sid = fBos[idx].surface->sid;
+            h = boSurfBucket(sid, fBos[idx].bytes);
+            while (fBoSurfHash[h] != kBoHashEmpty) h = (h + 1u) & 8191u;
+            fBoSurfHash[h] = static_cast<uint16_t>(idx);
+        }
+    }
+    void removeFromHashLocked(uint16_t *tab, uint32_t bucket, uint16_t idx) {
+        uint32_t pos = bucket;
+        while (tab[pos] != idx) pos = (pos + 1u) & 8191u;
+        for (;;) {
+            tab[pos] = kBoHashEmpty;
+            uint32_t j = (pos + 1u) & 8191u;
+            bool moved = false;
+            while (tab[j] != kBoHashEmpty) {
+                const uint16_t cand = tab[j];
+                uint32_t home;
+                if (tab == fBoHandleHash) {
+                    home = boHandleBucket(fBos[cand].handle);
+                } else {
+                    home = boSurfBucket(fBos[cand].surface->sid, fBos[cand].bytes);
+                }
+                if (((pos - home) & 8191u) <= ((j - home) & 8191u)) {
+                    tab[pos] = cand;
+                    pos = j;
+                    moved = true;
+                    break;
+                }
+                j = (j + 1u) & 8191u;
+            }
+            if (!moved) break;
+        }
+    }
+    uint32_t findBoByHandleLocked(uint64_t handle) const {
+        uint32_t h = boHandleBucket(handle);
+        while (true) {
+            const uint16_t slot = fBoHandleHash[h];
+            if (slot == kBoHashEmpty) return kMaxClientBos;
+            if (fBos[slot].handle == handle) return static_cast<uint32_t>(slot);
+            h = (h + 1u) & 8191u;
+        }
+    }
 
     void destroyContextLocked(uint32_t idx);
     void reapDeferredBosLocked(A830Garbage &garbage, uint32_t budget);
@@ -1568,8 +1799,27 @@ bool A830DirectUserClient::start(IOService *provider) {
     if (!fBos || !fLeft || !fSurfTracker) return false;
     fSurfTracker->entries = IONewZero(A830TrackedSurf, kMaxTrackedSurfaces);
     fSurfTracker->lock = IOLockAlloc();
-    if (!fSurfTracker->entries || !fSurfTracker->lock) return false;
+    fBoIdxMem = IONew(uint16_t, kMaxClientBos + 16384u);
+    if (!fSurfTracker->entries || !fSurfTracker->lock || !fBoIdxMem) {
+        return false;
+    }
+    fBoFreeStack  = fBoIdxMem;
+    fBoHandleHash = fBoIdxMem + kMaxClientBos;
+    fBoSurfHash   = fBoIdxMem + kMaxClientBos + 8192u;
+    fSurfTracker->reset();
+    initBoIndexes();
     return true;
+}
+
+void A830DirectUserClient::initBoIndexes() {
+    fBoFreeTop = static_cast<uint16_t>(kMaxClientBos);
+    for (uint32_t i = 0; i < kMaxClientBos; ++i) {
+        fBoFreeStack[i] = static_cast<uint16_t>(kMaxClientBos - 1u - i); // pop yields 0,1,2,...
+    }
+    for (uint32_t i = 0; i < 8192u; ++i) {
+        fBoHandleHash[i] = kBoHashEmpty;
+        fBoSurfHash[i]   = kBoHashEmpty;
+    }
 }
 
 void A830DirectUserClient::destroyContextLocked(uint32_t idx) {
@@ -1592,6 +1842,7 @@ void A830DirectUserClient::destroyContextLocked(uint32_t idx) {
             delay(500u);
         }
         __atomic_store_n(&gFeederSlots[fs].active, 0u, __ATOMIC_RELEASE);
+        __atomic_fetch_and(&gActiveSlotMask, ~(1ULL << fs), __ATOMIC_RELEASE);
         __atomic_store_n(&gFeederSlots[fs].surfTracker, nullptr, __ATOMIC_RELEASE);
         __atomic_thread_fence(__ATOMIC_SEQ_CST);
         // Wait for any lock-free readers (a830_surface_wait_pending) and one feeder yield cycle
@@ -1600,7 +1851,8 @@ void A830DirectUserClient::destroyContextLocked(uint32_t idx) {
         }
         delay(200u);
         if (fSurfTracker && fSurfTracker->lock) {
-            // Barrier against any in-flight flushDirty() on the feeder thread
+            // Barrier against any in-flight flushDirty() (including unlocked clean batches) on the feeder thread
+            fSurfTracker->waitFlushersDrained();
             IOLockLock(fSurfTracker->lock);
             IOLockUnlock(fSurfTracker->lock);
         }
@@ -1627,41 +1879,51 @@ void A830DirectUserClient::destroyContextLocked(uint32_t idx) {
 
 void A830DirectUserClient::reapDeferredBosLocked(A830Garbage &garbage, uint32_t budget) {
     if (!fLeft || fLeftCount == 0u) return;
+    // budget == 0 keeps legacy meaning: drain budget limited only by garbage capacity (free() path).
+    const uint32_t maxReap = (budget != 0u) ? budget : kMaxDeferredBos;
+    const uint32_t maxCheck = (budget == 0u || budget == kMaxGarbage) ? fLeftCount : 32u;
     uint32_t reaped = 0u;
-    for (uint32_t i = 0; i < fLeftCount;) {
-        if ((budget != 0u && reaped >= budget) ||
-            garbage.memoryCount >= kMaxGarbage || garbage.surfaceCount >= kMaxGarbage) {
+    uint32_t checked = 0u;
+    uint32_t pos = fDeferredCursor % fLeftCount;
+    while (checked < maxCheck && reaped < maxReap && fLeftCount != 0u) {
+        if (garbage.memoryCount >= kMaxGarbage || garbage.surfaceCount >= kMaxGarbage) {
             break;
         }
-        A830DeferredBo &d = fLeft[i];
-        if (!a830DeferredBoRetired(d)) {
-            ++i;
-            continue;
-        }
-        bool unmapped = true;
-        if (d.iova != 0ULL && d.bytes != 0ULL) {
+        A830DeferredBo &d = fLeft[pos];
+        ++checked;
+        bool retiredOk = a830DeferredBoRetired(d);
+        if (retiredOk && d.iova != 0ULL && d.bytes != 0ULL) {
             AnnibaleGPULock();
             if (annibale_gpu_ready() && annibale_gpu_unmap(d.iova, d.bytes)) {
                 annibale_gpu_address_free(d.iova, d.bytes);
             } else {
-                unmapped = false;
+                retiredOk = false;
             }
             AnnibaleGPUUnlock();
         }
-        if (!unmapped) {
-            ++i;
-            continue;
+        if (retiredOk) {
+            a830GarbagePush(garbage, d.memory, d.surface);
+            fLeft[pos] = fLeft[fLeftCount - 1u];
+            --fLeftCount;
+            ++reaped;
+            if (pos >= fLeftCount) pos = 0u;
+            continue; // swapped-in entry at pos is examined on next iteration (counts toward checked)
         }
-        a830GarbagePush(garbage, d.memory, d.surface);
-        fLeft[i] = fLeft[--fLeftCount];
-        reaped++;
+        if (++pos >= fLeftCount) pos = 0u;
     }
+    fDeferredCursor = (fLeftCount != 0u) ? (pos % fLeftCount) : 0u;
 }
+
 
 void A830DirectUserClient::freeBoLocked(uint32_t idx, A830Garbage &garbage) {
     if (!fBos || idx >= kMaxClientBos || !fBos[idx].inUse) return;
     A830ClientBo bo = fBos[idx];
+    removeFromHashLocked(fBoHandleHash, boHandleBucket(bo.handle), static_cast<uint16_t>(idx));
+    if (bo.surface != nullptr && bo.surface->sid != 0u) {
+        removeFromHashLocked(fBoSurfHash, boSurfBucket(bo.surface->sid, bo.bytes), static_cast<uint16_t>(idx));
+    }
     fBos[idx] = A830ClientBo{};
+    returnBoSlotLocked(idx);
 
     if (bo.surface) {
         if (!adreno8_gpu_coherent && bo.surface->kpixels && bo.bytes != 0ULL) {
@@ -1795,11 +2057,28 @@ void A830DirectUserClient::free(void) {
                 }
             }
         }
-        reapDeferredBosLocked(garbage, 0u);
+        for (uint32_t pass = 0; pass < 200u && fLeftCount > 0u; ++pass) {
+            reapDeferredBosLocked(garbage, 0u);
+            IOLockUnlock(gColdLock);
+            a830GarbageFlush(garbage);
+            IOLockLock(gColdLock);
+            if (fLeftCount == 0u) break;
+            if (pass != 0u) delay(500u);
+        }
         IOLockUnlock(gColdLock);
         a830GarbageFlush(garbage);
     }
+    if (fBoIdxMem) {
+        IODelete(fBoIdxMem, uint16_t, kMaxClientBos + 16384u);
+        fBoIdxMem     = nullptr;
+        fBoFreeStack  = nullptr;
+        fBoHandleHash = nullptr;
+        fBoSurfHash   = nullptr;
+    }
     if (fSurfTracker) {
+        if (fSurfTracker->lock) {
+            fSurfTracker->waitFlushersDrained();
+        }
         if (fSurfTracker->entries) {
             IODelete(fSurfTracker->entries, A830TrackedSurf, kMaxTrackedSurfaces);
             fSurfTracker->entries = nullptr;
@@ -2035,6 +2314,7 @@ IOReturn A830DirectUserClient::handleCreateContext(IOExternalMethodArguments *ar
     fs.hwTs           = reinterpret_cast<volatile A830HwTimestamps *>(hw.timestamp_view);
     fs.statPage       = stat;
     fs.surfTracker    = fSurfTracker;
+    __atomic_fetch_or(&gActiveSlotMask, 1ULL << fsIdx, __ATOMIC_RELEASE);
     __atomic_store_n(&fs.active, 1u, __ATOMIC_RELEASE);
 
     A830ClientContext &ctx = fContexts[ctxIdx];
@@ -2139,13 +2419,7 @@ IOReturn A830DirectUserClient::handleBoAlloc(IOExternalMethodArguments *args) {
     A830Garbage garbage{};
     IOLockLock(gColdLock);
     reapDeferredBosLocked(garbage, 16u);
-    uint32_t boIdx = kMaxClientBos;
-    for (uint32_t i = 0; i < kMaxClientBos; ++i) {
-        if (!fBos[i].inUse) {
-            boIdx = i;
-            break;
-        }
-    }
+    const uint32_t boIdx = allocBoSlotLocked();
     if (boIdx == kMaxClientBos) {
         IOLockUnlock(gColdLock);
         a830GarbageFlush(garbage);
@@ -2159,6 +2433,7 @@ IOReturn A830DirectUserClient::handleBoAlloc(IOExternalMethodArguments *args) {
         // Reclaim retired deferred BOs and retry VA reservation once
         reapDeferredBosLocked(garbage, kMaxGarbage);
         if (!mapMemoryIntoGpuLocked(mem, 0ULL, size, readOnly, &iova)) {
+            returnBoSlotLocked(boIdx); // return popped slot
             IOLockUnlock(gColdLock);
             a830GarbageFlush(garbage);
             mem->release();
@@ -2175,6 +2450,7 @@ IOReturn A830DirectUserClient::handleBoAlloc(IOExternalMethodArguments *args) {
     bo.bytes      = size;
     bo.memory     = mem;
     bo.surface    = nullptr;
+    publishBoLocked(boIdx);
 
     auto *out = static_cast<A830BoAllocReply *>(args->structureOutput);
     *out = A830BoAllocReply{};
@@ -2199,16 +2475,14 @@ IOReturn A830DirectUserClient::handleBoFree(IOExternalMethodArguments *args) {
     A830Garbage garbage{};
     IOLockLock(gColdLock);
     IOReturn ret = kIOReturnNotFound;
-    for (uint32_t i = 0; i < kMaxClientBos; ++i) {
-        if (fBos[i].inUse && fBos[i].handle == req->bo_handle) {
-            if (fBos[i].importRefs > 1u) {
-                fBos[i].importRefs--;
-            } else {
-                freeBoLocked(i, garbage);
-            }
-            ret = kIOReturnSuccess;
-            break;
+    const uint32_t found = findBoByHandleLocked(req->bo_handle);
+    if (found != kMaxClientBos && fBos[found].inUse) {
+        if (fBos[found].importRefs > 1u) {
+            fBos[found].importRefs--;
+        } else {
+            freeBoLocked(found, garbage);
         }
+        ret = kIOReturnSuccess;
     }
     reapDeferredBosLocked(garbage, 16u);
     IOLockUnlock(gColdLock);
@@ -2260,10 +2534,35 @@ IOReturn A830DirectUserClient::handleImportIOSurface(IOExternalMethodArguments *
     // Fast path: reuse an existing SMMU mapping for the same MiniIOSurface in this client
     IOLockLock(gColdLock);
     reapDeferredBosLocked(garbage, 16u);
-    for (uint32_t i = 0; i < kMaxClientBos; ++i) {
-        if (fBos[i].inUse && fBos[i].surface == s && fBos[i].bytes == size) {
+    if (s->sid != 0u) {
+        uint32_t h = boSurfBucket(s->sid, size);
+        // Walk the whole (sid, bytes) probe cluster so every RO/RW variant is considered.
+        int32_t roCandidate = -1;
+        int32_t rwCandidate = -1;
+        uint32_t clusterVisited = 0u;
+        while (fBoSurfHash[h] != kBoHashEmpty && clusterVisited < 8192u) {
+            ++clusterVisited;
+            const uint32_t i = static_cast<uint32_t>(fBoSurfHash[h]);
+            h = (h + 1u) & 8191u;
+            if (!fBos[i].inUse || fBos[i].surface != s || fBos[i].bytes != size) continue;
             const bool existingRo = (fBos[i].flags & A830_BO_READ_ONLY) != 0u;
-            if (!existingRo || readOnly) {
+            if (existingRo) {
+                if (roCandidate < 0 || i < static_cast<uint32_t>(roCandidate)) roCandidate = static_cast<int32_t>(i);
+            } else if (rwCandidate < 0 || i < static_cast<uint32_t>(rwCandidate)) {
+                rwCandidate = static_cast<int32_t>(i);
+            }
+        }
+        uint32_t chosen = kMaxClientBos;
+        if (readOnly) {
+            if (roCandidate >= 0) chosen = static_cast<uint32_t>(roCandidate);
+            if (rwCandidate >= 0 && static_cast<uint32_t>(rwCandidate) < chosen) chosen = static_cast<uint32_t>(rwCandidate);
+        } else if (rwCandidate >= 0) {
+            chosen = static_cast<uint32_t>(rwCandidate);
+        }
+        const uint32_t i = chosen;
+        {
+            // Match legacy 0..kMaxClientBos ascending slot scan: lowest matching slot index wins.
+            if (i != kMaxClientBos) {
                 fBos[i].importRefs++;
                 if (fSurfTracker) {
                     fSurfTracker->track(s, size, curSeed, nowNs(), !adreno8_gpu_coherent);
@@ -2303,13 +2602,7 @@ IOReturn A830DirectUserClient::handleImportIOSurface(IOExternalMethodArguments *
     }
 
     IOLockLock(gColdLock);
-    uint32_t boIdx = kMaxClientBos;
-    for (uint32_t i = 0; i < kMaxClientBos; ++i) {
-        if (!fBos[i].inUse) {
-            boIdx = i;
-            break;
-        }
-    }
+    const uint32_t boIdx = allocBoSlotLocked();
     if (boIdx == kMaxClientBos) {
         IOLockUnlock(gColdLock);
         subMem->release();
@@ -2321,6 +2614,7 @@ IOReturn A830DirectUserClient::handleImportIOSurface(IOExternalMethodArguments *
     if (!mapMemoryIntoGpuLocked(pixelsMemory, pixelsOffset, size, readOnly, &iova)) {
         reapDeferredBosLocked(garbage, kMaxGarbage);
         if (!mapMemoryIntoGpuLocked(pixelsMemory, pixelsOffset, size, readOnly, &iova)) {
+            returnBoSlotLocked(boIdx);
             IOLockUnlock(gColdLock);
             a830GarbageFlush(garbage);
             subMem->release();
@@ -2338,6 +2632,7 @@ IOReturn A830DirectUserClient::handleImportIOSurface(IOExternalMethodArguments *
     bo.bytes      = size;
     bo.memory     = subMem;
     bo.surface    = s;
+    publishBoLocked(boIdx);
     if (fSurfTracker) {
         fSurfTracker->track(s, size, curSeed, nowNs(), !adreno8_gpu_coherent);
     }
@@ -2405,13 +2700,7 @@ IOReturn A830DirectUserClient::handleImportUserptr(IOExternalMethodArguments *ar
     A830Garbage garbage{};
     IOLockLock(gColdLock);
     reapDeferredBosLocked(garbage, 16u);
-    uint32_t boIdx = kMaxClientBos;
-    for (uint32_t i = 0; i < kMaxClientBos; ++i) {
-        if (!fBos[i].inUse) {
-            boIdx = i;
-            break;
-        }
-    }
+    const uint32_t boIdx = allocBoSlotLocked();
     if (boIdx == kMaxClientBos) {
         IOLockUnlock(gColdLock);
         a830GarbageFlush(garbage);
@@ -2423,6 +2712,7 @@ IOReturn A830DirectUserClient::handleImportUserptr(IOExternalMethodArguments *ar
     if (!mapMemoryIntoGpuLocked(mem, 0ULL, req->bytes, readOnly, &iova)) {
         reapDeferredBosLocked(garbage, kMaxGarbage);
         if (!mapMemoryIntoGpuLocked(mem, 0ULL, req->bytes, readOnly, &iova)) {
+            returnBoSlotLocked(boIdx);
             IOLockUnlock(gColdLock);
             a830GarbageFlush(garbage);
             mem->release();
@@ -2439,6 +2729,7 @@ IOReturn A830DirectUserClient::handleImportUserptr(IOExternalMethodArguments *ar
     bo.bytes      = req->bytes;
     bo.memory     = mem;
     bo.surface    = nullptr;
+    publishBoLocked(boIdx);
 
     auto *out = static_cast<A830ImportUserptrReply *>(args->structureOutput);
     *out = A830ImportUserptrReply{};

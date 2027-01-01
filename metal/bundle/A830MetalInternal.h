@@ -79,6 +79,18 @@ struct A830ImportedSurfaceLayout {
     uint32_t metaStride  = 0u;
 };
 
+struct A830CachedIoSurfEntryData {
+    uint32_t                  surfId = 0u;
+    uint64_t                  allocSize = 0ULL;
+    IOSurfaceRef              surf = nullptr;
+    A830BoAllocation          bo{};
+    A830ImportedSurfaceLayout kernelLayout{};
+    uint32_t                  observedLayoutEpoch = 0u;
+    uint32_t                  liveRefs = 0u;
+    uint64_t                  lastUseSeq = 0ULL;
+};
+
+
 struct A830VfdBindingSpec {
     uint32_t metalBufferIndex = 0u;
     uint32_t stride           = 0u;
@@ -718,6 +730,7 @@ struct A830SharedEventWaiter {
     std::atomic<uint64_t>         _totalCommits;
     std::mutex                    _arenaLock;  // Per-queue only (NEVER global!)
     std::mutex                    _retireLock;
+    std::vector<const void *>     _reapScratch; // Reused reap batch buffer (protected by _retireLock)
     std::unique_ptr<a830::runtime::EpochReclaimPool<const void *, 8192u>> _epochPool;
     std::deque<A830EpochOverflowEntry> _epochOverflow;
     uint64_t                      _epochLastFence;
@@ -819,13 +832,20 @@ struct A830SharedEventWaiter {
     NSMutableArray<A830TextureBacking *> *_cpuWritebackBackings;
     NSUInteger                     _protectionOptions;
     BOOL                           _retainedReferences;
-    uint64_t                       _dirtyRtIovas[16];
-    uint32_t                       _dirtyRtCount;
+    // 64-slot open-addressing dirty-RT set with epoch tags (overflow at 48 distinct RTs).
+    uint64_t                       _dirtyRtKeys[64];
+    uint8_t                        _dirtyRtDepth[64];
+    uint32_t                       _dirtyRtGen[64];
+    uint32_t                       _dirtyRtEpoch;
+    uint16_t                       _dirtyRtCount;
     bool                           _dirtyRtOverflow;
     bool                           _dirtyRtHasDepth;
-    // Per-CB zero-ObjC resource retention filter + deferred EpochReclaimPool vector
+    // Per-CB zero-ObjC resource retention filter (128-slot open-addressing + epoch) + deferred vector
     std::vector<const void *>      _retainedPtrs;
-    const void                    *_retFilter[64];
+    void                          *_retFilterKeys[128];
+    uint32_t                       _retFilterGen[128];
+    uint32_t                       _retFilterEpoch;
+    uint16_t                       _retFilterCount;
     // Per-CB lock-free bump scratch sub-allocator (shared across all 47+ render passes -> ~2 locks/CB!)
     uint64_t                       _localScratchIova;
     uint8_t                       *_localScratchCpu;
@@ -1267,18 +1287,27 @@ inline void a830RetainResourceFast(A830DirectMetalCommandBuffer *cb, id res) {
     if (!res || !cb) return;
     const uint64_t rt0 = a830ProfEnabled() ? nowNs() : 0ULL;
     const void *p = (__bridge const void *)res;
-    const uintptr_t h = (reinterpret_cast<uintptr_t>(p) >> 4) ^ (reinterpret_cast<uintptr_t>(p) >> 13);
-    const uint32_t s0 = static_cast<uint32_t>(h & 63u);
-    const uint32_t s1 = (s0 + 1u) & 63u;
-    if (cb->_retFilter[s0] == p || cb->_retFilter[s1] == p) {
-        if (rt0) {
-            gA830Prof.retainCalls.fetch_add(1ULL, std::memory_order_relaxed);
-            gA830Prof.retainNs.fetch_add(nowNs() - rt0, std::memory_order_relaxed);
+    const uintptr_t h = (reinterpret_cast<uintptr_t>(p) >> 4) * 0x9E3779B97F4A7C15ULL;
+    uint32_t idx = static_cast<uint32_t>(h >> 57); // top 7 bits -> 0..127
+    const uint32_t gen = cb->_retFilterEpoch;
+    for (uint32_t probe = 0u; probe < 128u; ++probe, idx = (idx + 1u) & 127u) {
+        if (cb->_retFilterGen[idx] != gen) {
+            // Empty slot: insert unless load limit reached (overflow falls back to retaining directly).
+            if (cb->_retFilterCount < 96u) {
+                cb->_retFilterKeys[idx] = const_cast<void *>(p);
+                cb->_retFilterGen[idx] = gen;
+                cb->_retFilterCount++;
+            }
+            break;
         }
-        return;
+        if (cb->_retFilterKeys[idx] == p) {
+            if (rt0) {
+                gA830Prof.retainCalls.fetch_add(1ULL, std::memory_order_relaxed);
+                gA830Prof.retainNs.fetch_add(nowNs() - rt0, std::memory_order_relaxed);
+            }
+            return; // Already retained in this CB epoch
+        }
     }
-    if (cb->_retFilter[s0] == nullptr) cb->_retFilter[s0] = p;
-    else cb->_retFilter[s1] = p;
     cb->_retainedPtrs.push_back(CFRetain((__bridge CFTypeRef)res));
     if (rt0) {
         gA830Prof.retainCalls.fetch_add(1ULL, std::memory_order_relaxed);
