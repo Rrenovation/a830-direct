@@ -382,12 +382,6 @@ static nmv2_stencil_op_t map_stencil_op_a830(uint32_t op) {
                : NMV2_STENCIL_KEEP;
 }
 
-static bool resource_is_scanout(const NmResourceDescriptor &rd) {
-    return ((rd.visibility.capability_flags & NM_VIS_SCANOUT_COMPATIBLE) != 0u) ||
-           ((rd.visibility.capability_flags & NM_VIS_EXTERNAL_SHARED) != 0u) ||
-           (rd.visibility.coherency_mode == NM_COHERENCY_HOST_IMPORT_EXPLICIT_MAINT);
-}
-
 static const NmResourceDescriptor *find_resource_by_va(const NmResourceDescriptor *res,
                                                        uint32_t res_count,
                                                        uint64_t va) {
@@ -613,12 +607,9 @@ static void populate_surface_from_att(const NmRenderPassAttachmentDesc &att,
         (att.pixel_format == NM_FMT_NONE) ? NMV2_FMT_INVALID : NMV2_FMT_RGBA8_UNORM;
     (void)map_nm_to_nmv2_pixel_format(att.pixel_format, &pf);
 
-    const NmResourceDescriptor *rd = find_resource_by_va(resources, res_count, att.va);
-    const bool scanout = rd ? resource_is_scanout(*rd) : false;
-    const bool is_ubwc = (!scanout && att.layout == NM_LAYOUT_UBWC_4);
-    /* Scanout IOSurfaces remain TILE6_LINEAR unless Sidecar UBWC5 is explicitly bound;
-     * GpuPrivate RTs may use TILE6_3 or SM8750 UBWC 5.0 (NM_LAYOUT_UBWC_4). */
-    const uint32_t tiled = scanout ? 0u : ((att.layout == NM_LAYOUT_TILED_6_3 || is_ubwc) ? 1u : 0u);
+    /* Derive tiling & UBWC strictly from the attachment's real layout, never a scanout label. */
+    const bool is_ubwc = (att.layout == NM_LAYOUT_UBWC_4);
+    const uint32_t tiled = (att.layout == NM_LAYOUT_TILED_6_3 || is_ubwc) ? 1u : 0u;
 
     out_surf->bo = (att.va != 0ULL) ? out_bo : nullptr;
     out_surf->offset = 0ULL;
@@ -1077,6 +1068,7 @@ static nmv2_status_t begin_segment(EmitContext &ctx) {
     ctx.cs_uche_dirty = false;
     ctx.ccu_or_a2d_dirty = false;
     ctx.ccu_depth_dirty = false;
+    ctx.stream.flags &= ~NMV2_STREAM_INTERNAL_DEFER_DEPTH;
     ctx.cp_mem_write_dirty = false;
     ctx.has_gpu_writes = false;
     ctx.in_compute_mode = false;
@@ -1133,6 +1125,7 @@ static NmEmitStatus flush_segment(EmitContext &ctx) {
         ctx.ccu_or_a2d_dirty = false;
         ctx.a2d_uche_sync_needed = false;
         ctx.ccu_depth_dirty = false;
+        ctx.stream.flags &= ~NMV2_STREAM_INTERNAL_DEFER_DEPTH;
         ctx.has_gpu_writes = false;
         ctx.sysmem_end_flush_deferred = false;
         ctx.barrier_ccu_cleaned = true;
@@ -1151,6 +1144,7 @@ static NmEmitStatus flush_segment(EmitContext &ctx) {
         ctx.ccu_or_a2d_dirty = false;
         ctx.a2d_uche_sync_needed = false;
         ctx.ccu_depth_dirty = false;
+        ctx.stream.flags &= ~NMV2_STREAM_INTERNAL_DEFER_DEPTH;
         ctx.has_gpu_writes = false;
         ctx.barrier_ccu_cleaned = true;
         ctx.barrier_uche_cleaned = true;
@@ -1293,6 +1287,7 @@ static NmEmitStatus flush_deferred_sysmem_if_needed(EmitContext &ctx) {
     ctx.ccu_or_a2d_dirty = false;
     ctx.a2d_uche_sync_needed = false;
     ctx.ccu_depth_dirty = false;
+    ctx.stream.flags &= ~NMV2_STREAM_INTERNAL_DEFER_DEPTH;
     ctx.cs_uche_dirty = false;
     ctx.has_gpu_writes = false;
     ctx.sysmem_end_flush_deferred = false;
@@ -1326,6 +1321,7 @@ static NmEmitStatus flush_ccu_before_me_write(EmitContext &ctx) {
     ctx.ccu_or_a2d_dirty = false;
     ctx.a2d_uche_sync_needed = false;
     ctx.ccu_depth_dirty = false;
+    ctx.stream.flags &= ~NMV2_STREAM_INTERNAL_DEFER_DEPTH;
     ctx.sysmem_end_flush_deferred = false;
     ctx.barrier_ccu_cleaned = true;
     ctx.barrier_wfi_done = true;
@@ -3597,6 +3593,7 @@ static NmEmitStatus emit_records_core(const NmCommandBatchHeader &hdr,
                             ctx.ccu_or_a2d_dirty = false;
                             ctx.a2d_uche_sync_needed = false;
                             ctx.ccu_depth_dirty = false;
+                            ctx.stream.flags &= ~NMV2_STREAM_INTERNAL_DEFER_DEPTH;
                             if (need_uche_c) {
                                 ctx.cs_uche_dirty = false;
                                 ctx.barrier_uche_cleaned = true;
@@ -3728,6 +3725,7 @@ static NmEmitStatus emit_records_core(const NmCommandBatchHeader &hdr,
                         ctx.ccu_or_a2d_dirty = false;
                         ctx.a2d_uche_sync_needed = false;
                         ctx.ccu_depth_dirty = false;
+                        ctx.stream.flags &= ~NMV2_STREAM_INTERNAL_DEFER_DEPTH;
                         ctx.cs_uche_dirty = false;
                         if (effective_inv || need_full_ccu_inv) ctx.cp_mem_write_dirty = false;
                         ctx.barrier_ccu_cleaned = true;
@@ -4028,6 +4026,7 @@ static NmEmitStatus emit_records_core(const NmCommandBatchHeader &hdr,
                     ctx.cur_seg_flags |= NM_IB_SEG_HAS_POST_BARRIER;
                     ctx.ccu_or_a2d_dirty = false;
                     ctx.ccu_depth_dirty = false;
+                    ctx.stream.flags &= ~NMV2_STREAM_INTERNAL_DEFER_DEPTH;
                     ctx.cp_mem_write_dirty = false;
                 }
                 const NmEmitStatus fst = flush_cs_pipeline_and_pending();
@@ -4090,6 +4089,7 @@ static NmEmitStatus emit_records_core(const NmCommandBatchHeader &hdr,
                     ctx.cur_seg_flags |= NM_IB_SEG_HAS_POST_BARRIER;
                     ctx.ccu_or_a2d_dirty = false;
                     ctx.ccu_depth_dirty = false;
+                    ctx.stream.flags &= ~NMV2_STREAM_INTERNAL_DEFER_DEPTH;
                     ctx.cp_mem_write_dirty = false;
                 }
                 const NmEmitStatus fst = flush_cs_pipeline_and_pending();
@@ -4757,6 +4757,30 @@ static NmEmitStatus emit_records_core(const NmCommandBatchHeader &hdr,
                         return fail_at(dfst, __FILE__, __LINE__, ci, cmd.opcode, "defer sysmem flush predraw");
                     }
                 }
+                /* Mesa 26.3.3 tu_cmd_buffer.cc:411-425: outstanding SYSMEM depth writes in CCU
+                 * must be cleaned + invalidated before this pass's A2D D/S clear overwrites CCU.
+                 * Color writes may stay deferred; only clear the depth-dirty bit. */
+                if (gplan.use_gmem == 0u && ctx.sysmem_end_flush_deferred && ctx.ccu_depth_dirty) {
+                    const uint32_t next_ds_smp = rp.depth_surface.sample_count ? rp.depth_surface.sample_count
+                                                                              : (rp.sample_count ? rp.sample_count : 1u);
+                    const bool a2d_d_clear = (rp.depth_surface.bo != nullptr) &&
+                                             (rp.depth_load_action == NMV2_LOAD_CLEAR) && next_ds_smp <= 1u;
+                    const bool a2d_s_clear = (rp.stencil_surface.bo != nullptr) &&
+                                             (rp.stencil_load_action == NMV2_LOAD_CLEAR) && next_ds_smp <= 1u;
+                    if (a2d_d_clear || a2d_s_clear) {
+                        if (!ensure_stream_scratch_capacity(ctx, 16u)) {
+                            return fail_at(NM_EMIT_ERR_OUT_OF_CAPACITY, __FILE__, __LINE__, ci, cmd.opcode, "pre-depth-clear cap");
+                        }
+                        const nmv2_status_t dst_sync = nmv2_pm4_emit_ccu_depth_pre_clear_sync(&ctx.stream);
+                        if (dst_sync != NMV2_OK) {
+                            return fail_at(map_nmv2_status(dst_sync), __FILE__, __LINE__, ci, cmd.opcode, "pre-depth-clear sync");
+                        }
+                        ctx.cur_seg_flags |= NM_IB_SEG_HAS_POST_BARRIER;
+                        ctx.ccu_depth_dirty = false;
+                        ctx.stream.flags &= ~NMV2_STREAM_INTERNAL_DEFER_DEPTH;
+                        ctx.barrier_wfi_done = true;
+                    }
+                }
                 /* Publish only genuine un-barriered A2D blit, compute UCHE, ME write, or SYSMEM fb_fetch
                  * writes — never nuke 3 MiB UCHE + drain all 3 slices between independent SYSMEM passes! */
                 const bool need_prepass_sync =
@@ -4784,6 +4808,7 @@ static NmEmitStatus emit_records_core(const NmCommandBatchHeader &hdr,
                         ctx.ccu_or_a2d_dirty = false;
                         ctx.a2d_uche_sync_needed = false;
                         ctx.ccu_depth_dirty = false;
+                        ctx.stream.flags &= ~NMV2_STREAM_INTERNAL_DEFER_DEPTH;
                         ctx.cs_uche_dirty = false;
                         ctx.cp_mem_write_dirty = false;
                         ctx.has_gpu_writes = false;
@@ -5074,6 +5099,7 @@ static NmEmitStatus emit_records_core(const NmCommandBatchHeader &hdr,
                     /* fix8: emit_rp_end_internal already emitted CCU_CLEAN_COLOR (+DEPTH) + EV_CACHE_CLEAN + EV_CACHE_INVALIDATE7 + WMW + WFI. */
                     ctx.ccu_or_a2d_dirty = false;
                     ctx.ccu_depth_dirty = false;
+                    ctx.stream.flags &= ~NMV2_STREAM_INTERNAL_DEFER_DEPTH;
                     ctx.cs_uche_dirty = false;
                     ctx.has_gpu_writes = false;
                     ctx.sysmem_end_flush_deferred = false;
@@ -5179,10 +5205,20 @@ static NmEmitStatus emit_records_core(const NmCommandBatchHeader &hdr,
                 const uint16_t dst_nm_fmt = static_cast<uint16_t>((cmd.inline_args[4] >> 16u) & 0xFFFFu);
                 const uint16_t src_layout = static_cast<uint16_t>((cmd.inline_args[4] >> 32u) & 0xFFFFu);
                 const uint16_t dst_layout = static_cast<uint16_t>((cmd.inline_args[4] >> 48u) & 0xFFFFu);
+                /* Mesa 26.3.3 tu_clear_blit.cc:2190-2195 copy_format: raw memcpy-style copies
+                 * reinterpret SNORM as the equivalent UNORM so -1.0 bit pattern 0x80 is never
+                 * rewritten to 0x81 by the hardware's SNORM clamp. Applies ONLY to raw blit copies
+                 * (not clear or filtered blits). */
                 auto alias_a2d_depth_fmt = [](nmv2_pixel_format_t fmt) -> nmv2_pixel_format_t {
                     if (fmt == NMV2_FMT_DEPTH16_UNORM) return NMV2_FMT_R16_UINT;
                     if (fmt == NMV2_FMT_DEPTH32_FLOAT) return NMV2_FMT_R32_UINT;
                     if (fmt == NMV2_FMT_STENCIL8) return NMV2_FMT_R8_UINT;
+                    if (fmt == NMV2_FMT_R8_SNORM) return NMV2_FMT_R8_UNORM;
+                    if (fmt == NMV2_FMT_RG8_SNORM) return NMV2_FMT_RG8_UNORM;
+                    if (fmt == NMV2_FMT_RGBA8_SNORM) return NMV2_FMT_RGBA8_UNORM;
+                    if (fmt == NMV2_FMT_R16_SNORM) return NMV2_FMT_R16_UNORM;
+                    if (fmt == NMV2_FMT_RG16_SNORM) return NMV2_FMT_RG16_UNORM;
+                    if (fmt == NMV2_FMT_RGBA16_SNORM) return NMV2_FMT_RGBA16_UNORM;
                     return fmt;
                 };
                 nmv2_pixel_format_t spf{}, dpf{};
@@ -5264,6 +5300,13 @@ static NmEmitStatus emit_records_core(const NmCommandBatchHeader &hdr,
                 if (pf == NMV2_FMT_DEPTH16_UNORM) pf = NMV2_FMT_R16_UINT;
                 else if (pf == NMV2_FMT_DEPTH32_FLOAT) pf = NMV2_FMT_R32_UINT;
                 else if (pf == NMV2_FMT_STENCIL8) pf = NMV2_FMT_R8_UINT;
+                /* Mesa tu_clear_blit.cc:2195: raw b2t/t2b copies treat SNORM as UNORM bit-for-bit. */
+                else if (pf == NMV2_FMT_R8_SNORM) pf = NMV2_FMT_R8_UNORM;
+                else if (pf == NMV2_FMT_RG8_SNORM) pf = NMV2_FMT_RG8_UNORM;
+                else if (pf == NMV2_FMT_RGBA8_SNORM) pf = NMV2_FMT_RGBA8_UNORM;
+                else if (pf == NMV2_FMT_R16_SNORM) pf = NMV2_FMT_R16_UNORM;
+                else if (pf == NMV2_FMT_RG16_SNORM) pf = NMV2_FMT_RG16_UNORM;
+                else if (pf == NMV2_FMT_RGBA16_SNORM) pf = NMV2_FMT_RGBA16_UNORM;
                 if ((cp.origin_x % b2t_bw) != 0u || (cp.origin_y % b2t_bh) != 0u) {
                     return fail_at(NM_EMIT_ERR_INVALID_ALIGNMENT, __FILE__, __LINE__, ci, cmd.opcode, "b2t block origin");
                 }
@@ -5298,38 +5341,63 @@ static NmEmitStatus emit_records_core(const NmCommandBatchHeader &hdr,
                     const NmEmitStatus ust = flush_uche_before_a2d(ctx);
                     if (ust != NM_EMIT_OK) return fail_at(ust, __FILE__, __LINE__, ci, cmd.opcode, "b2t row uche sync");
                     const uint32_t is_tiled = (cp.tex_layout == NM_LAYOUT_TILED_6_3 || cp.tex_layout == NM_LAYOUT_UBWC_4) ? 1u : 0u;
+                    /* Mesa 26.3.3 tu_clear_blit.cc:3202-3211 / 3861-3874: A2D DEST_BR is 14-bit
+                     * (max index 0x3FFF => span <= 16384). When aligning the buffer VA to 64B shifts
+                     * src_x or dst_x past 0, or width exceeds 16384, split each row into sub-16384
+                     * segments advancing both src and dst offsets. */
                     for (uint32_t row = 0u; row < tx_copy_h; ++row) {
-                        const uint64_t row_va = cp.buf_va + static_cast<uint64_t>(row) * static_cast<uint64_t>(cp.buf_bytes_per_row);
-                        if ((row_va & (cpp64 - 1ULL)) != 0ULL) {
-                            return fail_at(NM_EMIT_ERR_INVALID_ALIGNMENT, __FILE__, __LINE__, ci, cmd.opcode, "b2t row va align");
-                        }
-                        if (ensure_room_or_split(ctx, 112u, 2u) != NM_EMIT_OK) {
-                            return fail_at(NM_EMIT_ERR_OUT_OF_CAPACITY, __FILE__, __LINE__, ci, cmd.opcode, "b2t row budget");
-                        }
-                        const uint64_t aligned_va = row_va & ~63ULL;
-                        const uint32_t src_x = static_cast<uint32_t>((row_va & 63ULL) / cpp64);
-                        const uint32_t buf_pitch = static_cast<uint32_t>(
-                            (((static_cast<uint64_t>(src_x + tx_copy_w) * cpp64) + 63ULL) & ~63ULL));
-                        nmv2_bo_t rbbo{}, rtbo{};
-                        rbbo.handle = 1ULL; rbbo.iova = aligned_va;
-                        rtbo.handle = 2ULL; rtbo.iova = cp.tex_va; rtbo.size = cp.tex_size_bytes;
-                        nmv2_surface_desc_t rbs{}, rts{};
-                        rbs.bo = &rbbo; rbs.width = src_x + tx_copy_w; rbs.height = 1u; rbs.stride_bytes = buf_pitch; rbs.format = pf; rbs.sample_count = 1u;
-                        rts.bo = &rtbo; rts.width = tx_tex_w; rts.height = tx_tex_h; rts.stride_bytes = cp.tex_bytes_per_row; rts.format = pf; rts.sample_count = 1u; rts.tiled = is_tiled;
-                        if (cp.tex_layout == NM_LAYOUT_UBWC_4 && !populate_surface_ubwc_fields(cp.pixel_format, cp.tex_layout, &rts)) {
-                            return fail_at(NM_EMIT_ERR_UNSUPPORTED_FEATURE, __FILE__, __LINE__, ci, cmd.opcode, "b2t row UBWC invalid");
-                        }
-                        nmv2_rect_t rbr{src_x, 0u, tx_copy_w, 1u};
-                        nmv2_rect_t rtr{tx_origin_x, tx_origin_y + row, tx_copy_w, 1u};
-                        /* G-P0-3: Hoist post-blit WFI/cache sync out of the per-row loop to the final row
-                         * ONLY for non-UBWC targets. UBWC5 shares 16x4 macroblock flag bytes across 4 rows,
-                         * so back-to-back 1px rows into UBWC5 MUST synchronize per row if ever hit. */
+                        const uint64_t row_va_base = cp.buf_va + static_cast<uint64_t>(row) * static_cast<uint64_t>(cp.buf_bytes_per_row);
                         const bool is_last_row = (row + 1u == tx_copy_h);
-                        const bool row_sync = is_last_row || (cp.tex_layout == NM_LAYOUT_UBWC_4);
-                        const nmv2_status_t rst2 = (cmd.opcode == NM_CMD_BLIT_COPY_BUFFER_TO_TEXTURE)
-                            ? nmv2_pm4_emit_blit_2d_surfaces_ex(&ctx.stream, &rbs, &rbr, &rts, &rtr, false, row_sync)
-                            : nmv2_pm4_emit_blit_2d_surfaces_ex(&ctx.stream, &rts, &rtr, &rbs, &rbr, false, row_sync);
-                        if (rst2 != NMV2_OK) return fail_at(map_nmv2_status(rst2), __FILE__, __LINE__, ci, cmd.opcode, "b2t row blit");
+                        uint32_t done = 0u;
+                        while (done < tx_copy_w) {
+                            const uint64_t va = row_va_base + static_cast<uint64_t>(done) * cpp64;
+                            if ((va & (cpp64 - 1ULL)) != 0ULL) {
+                                return fail_at(NM_EMIT_ERR_INVALID_ALIGNMENT, __FILE__, __LINE__, ci, cmd.opcode, "b2t row va align");
+                            }
+                            const uint64_t aligned_va = va & ~63ULL;
+                            const uint32_t x = static_cast<uint32_t>((va & 63ULL) / cpp64);
+                            const bool to_tex = (cmd.opcode == NM_CMD_BLIT_COPY_BUFFER_TO_TEXTURE);
+                            const uint32_t tex_x = tx_origin_x + done;
+                            /* Re-align buffer base every segment (va advances by done*cpp so x =
+                             * (va & 63)/cpp returns to [0, 63/cpp]); segment width is bounded by
+                             * 16384 - x on the 14-bit GRAS_A2D_DEST_BR side. */
+                            uint32_t seg_w = tx_copy_w - done;
+                            if (seg_w > 16384u - x) seg_w = 16384u - x;
+                            if (to_tex) {
+                                if (tex_x >= 16384u) {
+                                    return fail_at(NM_EMIT_ERR_INVALID_ARGUMENT, __FILE__, __LINE__, ci, cmd.opcode, "b2t dst x14 overflow");
+                                }
+                                if (seg_w > 16384u - tex_x) seg_w = 16384u - tex_x;
+                            }
+                            if (seg_w == 0u) {
+                                return fail_at(NM_EMIT_ERR_INVALID_ARGUMENT, __FILE__, __LINE__, ci, cmd.opcode, "b2t zero segment");
+                            }
+                            if (ensure_room_or_split(ctx, 112u, 2u) != NM_EMIT_OK) {
+                                return fail_at(NM_EMIT_ERR_OUT_OF_CAPACITY, __FILE__, __LINE__, ci, cmd.opcode, "b2t row budget");
+                            }
+                            const uint32_t buf_pitch = static_cast<uint32_t>(
+                                (((static_cast<uint64_t>(x + seg_w) * cpp64) + 63ULL) & ~63ULL));
+                            nmv2_bo_t rbbo{}, rtbo{};
+                            rbbo.handle = 1ULL; rbbo.iova = aligned_va;
+                            rtbo.handle = 2ULL; rtbo.iova = cp.tex_va; rtbo.size = cp.tex_size_bytes;
+                            nmv2_surface_desc_t rbs{}, rts{};
+                            rbs.bo = &rbbo; rbs.width = x + seg_w; rbs.height = 1u; rbs.stride_bytes = buf_pitch; rbs.format = pf; rbs.sample_count = 1u;
+                            rts.bo = &rtbo; rts.width = tx_tex_w; rts.height = tx_tex_h; rts.stride_bytes = cp.tex_bytes_per_row; rts.format = pf; rts.sample_count = 1u; rts.tiled = is_tiled;
+                            if (cp.tex_layout == NM_LAYOUT_UBWC_4 && !populate_surface_ubwc_fields(cp.pixel_format, cp.tex_layout, &rts)) {
+                                return fail_at(NM_EMIT_ERR_UNSUPPORTED_FEATURE, __FILE__, __LINE__, ci, cmd.opcode, "b2t row UBWC invalid");
+                            }
+                            nmv2_rect_t rbr{x, 0u, seg_w, 1u};
+                            nmv2_rect_t rtr{tex_x, tx_origin_y + row, seg_w, 1u};
+                            /* Sync on the last segment of the final row (or every segment for UBWC5,
+                             * which shares 16x4 macroblock flag bytes across neighboring segments). */
+                            const bool row_sync = (cp.tex_layout == NM_LAYOUT_UBWC_4) ||
+                                                 (is_last_row && (done + seg_w == tx_copy_w));
+                            const nmv2_status_t rst2 = (cmd.opcode == NM_CMD_BLIT_COPY_BUFFER_TO_TEXTURE)
+                                ? nmv2_pm4_emit_blit_2d_surfaces_ex(&ctx.stream, &rbs, &rbr, &rts, &rtr, false, row_sync)
+                                : nmv2_pm4_emit_blit_2d_surfaces_ex(&ctx.stream, &rts, &rtr, &rbs, &rbr, false, row_sync);
+                            if (rst2 != NMV2_OK) return fail_at(map_nmv2_status(rst2), __FILE__, __LINE__, ci, cmd.opcode, "b2t row blit");
+                            done += seg_w;
+                        }
                     }
                     ctx.ccu_or_a2d_dirty = true;
                     ctx.a2d_uche_sync_needed = true;
@@ -5371,11 +5439,63 @@ static NmEmitStatus emit_records_core(const NmCommandBatchHeader &hdr,
                 if (cp.tex_layout == NM_LAYOUT_UBWC_4 && !populate_surface_ubwc_fields(cp.pixel_format, cp.tex_layout, &ts)) {
                     return fail_at(NM_EMIT_ERR_UNSUPPORTED_FEATURE, __FILE__, __LINE__, ci, cmd.opcode, "b2t UBWC invalid");
                 }
-                nmv2_rect_t br{0u, 0u, tx_copy_w, tx_copy_h};
-                nmv2_rect_t tr{tx_origin_x, tx_origin_y, tx_copy_w, tx_copy_h};
-                const nmv2_status_t st = (cmd.opcode == NM_CMD_BLIT_COPY_BUFFER_TO_TEXTURE)
-                    ? nmv2_pm4_emit_blit_2d_surfaces(&ctx.stream, &bs, &br, &ts, &tr, false)
-                    : nmv2_pm4_emit_blit_2d_surfaces(&ctx.stream, &ts, &tr, &bs, &br, false);
+                /* Split horizontally when the full-row blit exceeds the 14-bit DEST_BR span.
+                 * Re-align a per-segment buffer view so br.x = buf_x < 64 never overflows 14 bits,
+                 * while buf_bytes_per_row stays the full row stride for multi-row h stepping. */
+                const bool to_tex_aligned = (cmd.opcode == NM_CMD_BLIT_COPY_BUFFER_TO_TEXTURE);
+                const bool texCanOffsetFold = (cp.tex_layout == NM_LAYOUT_LINEAR && !ts.tiled && ts.ubwc == 0u);
+                nmv2_status_t st = NMV2_OK;
+                uint32_t x_done = 0u;
+                while (x_done < tx_copy_w) {
+                    const uint64_t seg_buf_va = cp.buf_va + static_cast<uint64_t>(x_done) * cpp64;
+                    const uint64_t aligned_va = seg_buf_va & ~63ULL;
+                    const uint32_t buf_x = static_cast<uint32_t>((seg_buf_va & 63ULL) / cpp64);
+                    const uint32_t raw_tex_x = tx_origin_x + x_done;
+                    uint32_t tex_rect_x = raw_tex_x;
+                    uint64_t tex_off_delta = 0ULL;
+                    uint32_t seg_w = tx_copy_w - x_done;
+                    if (to_tex_aligned) {
+                        if (raw_tex_x >= 16384u) {
+                            if (!texCanOffsetFold) {
+                                // Tiled/UBWC2D X past 14-bit DEST_BR cannot use linear byte-offset folding.
+                                return fail_at(NM_EMIT_ERR_UNSUPPORTED_FEATURE, __FILE__, __LINE__, ci, cmd.opcode, "b2t tiled dst x >= 16384");
+                            }
+                            /* Linear textures only: fold whole 4KiB-aligned texel groups into the segment
+                             * byte offset (4KiB alignment), so DEST_BR.x stays < fold_px. */
+                            const uint32_t fold_px = (cpp64 <= 4096ULL) ? (4096u / static_cast<uint32_t>(cpp64)) : 1u;
+                            const uint32_t folded_tex_x = fold_px ? (raw_tex_x / fold_px) * fold_px : 0u;
+                            tex_off_delta = static_cast<uint64_t>(folded_tex_x) * cpp64;
+                            tex_rect_x = raw_tex_x - folded_tex_x;
+                        }
+                        if (tex_rect_x >= 16384u) {
+                            return fail_at(NM_EMIT_ERR_UNSUPPORTED_FEATURE, __FILE__, __LINE__, ci, cmd.opcode, "b2t dst x14 overflow");
+                        }
+                        if (seg_w > 16384u - tex_rect_x) seg_w = 16384u - tex_rect_x;
+                    } else if (seg_w > 16384u - buf_x) {
+                        seg_w = 16384u - buf_x;
+                    }
+                    if (seg_w == 0u) {
+                        return fail_at(NM_EMIT_ERR_INVALID_ARGUMENT, __FILE__, __LINE__, ci, cmd.opcode, "b2t zero segment");
+                    }
+                    if (ensure_room_or_split(ctx, 112u, 2u) != NM_EMIT_OK) {
+                        return fail_at(NM_EMIT_ERR_OUT_OF_CAPACITY, __FILE__, __LINE__, ci, cmd.opcode, "b2t split budget");
+                    }
+                    bbo.iova = aligned_va;
+                    bs.width = buf_x + seg_w;
+                    nmv2_surface_desc_t ts_seg = ts;
+                    if (tex_off_delta != 0ULL) {
+                        ts_seg.offset = ts.offset + tex_off_delta;
+                        ts_seg.width = tex_rect_x + seg_w;
+                        ts_seg.height = tx_origin_y + tx_copy_h;
+                    }
+                    nmv2_rect_t br{buf_x, 0u, seg_w, tx_copy_h};
+                    nmv2_rect_t tr{tex_rect_x, tx_origin_y, seg_w, tx_copy_h};
+                    st = to_tex_aligned
+                        ? nmv2_pm4_emit_blit_2d_surfaces(&ctx.stream, &bs, &br, &ts_seg, &tr, false)
+                        : nmv2_pm4_emit_blit_2d_surfaces(&ctx.stream, &ts, &tr, &bs, &br, false);
+                    if (st != NMV2_OK) break;
+                    x_done += seg_w;
+                }
                 if (st != NMV2_OK) return fail_at(map_nmv2_status(st), __FILE__, __LINE__, ci, cmd.opcode, "b2t/t2b");
                 ctx.ccu_or_a2d_dirty = true;
                 ctx.a2d_uche_sync_needed = true;

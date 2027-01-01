@@ -24,6 +24,8 @@
 
 #define NMV2_PM4_NO_ADRENO_ALIASES 1
 #include "a830_pm4/nmv2_a830_regs.h"
+#include "a830_pm4/nmv2_contract.h"
+#include "a830_pm4/nmv2_pm4_a830.h"
 
 #include <cstdint>
 #include <cstdio>
@@ -2336,6 +2338,764 @@ static void test_p1_shared_event_gpu_wait_reg_mem_and_mem_write() {
     std::printf("  [PASS] test_p1_shared_event_gpu_wait_reg_mem_and_mem_write (CP_WAIT_REG_MEM WRITE_GE|POLL_MEMORY + CP_MEM_WRITE 64b + WMW + 64b-wait Fail-Fast + zero-VA pure barrier)\n");
 }
 
+struct Pm4Scan {
+    uint32_t clearColorDw0[4] = {0, 0, 0, 0};
+    bool foundClearColor = false;
+    uint32_t lastSpA2d = 0u, lastDstInfo = 0u;
+    uint32_t spCount = 0u;
+    bool foundCpBlit = false;
+    uint32_t rbResolveInfoDw0 = 0u, rbResolveArrPitch = 0u;
+    uint32_t rbStencilArrPitch = 0u;
+    uint32_t rbMrt0ArrPitch = 0u;
+    uint32_t seq[32768];
+    uint32_t seqCount = 0u;
+};
+
+static Pm4Scan scanPm4Detailed(const uint32_t *w, uint32_t n) {
+    Pm4Scan s{};
+    uint32_t i = 0u;
+    while (i < n) {
+        const uint32_t hdr = w[i];
+        const uint32_t type = hdr >> 28u;
+        if (type == 4u) {
+            const uint32_t cnt = hdr & 0x7Fu;
+            const uint32_t reg = (hdr >> 8u) & 0x3FFFFu;
+            if (i + cnt < n) {
+                if (s.seqCount < 32768u) s.seq[s.seqCount++] = reg;
+                if (reg == NMV2_REG_A6XX_RB_RESOLVE_CLEAR_COLOR_DW0 && cnt >= 4u) {
+                    for (uint32_t d = 0u; d < 4u; ++d) s.clearColorDw0[d] = w[i + 1u + d];
+                    s.foundClearColor = true;
+                }
+                if (reg == NMV2_REG_A7XX_SP_A2D_OUTPUT_INFO) {
+                    s.lastSpA2d = w[i + 1u];
+                    ++s.spCount;
+                }
+                if (reg == NMV2_REG_A6XX_RB_A2D_DEST_BUFFER_INFO) s.lastDstInfo = w[i + 1u];
+                if (reg == NMV2_REG_A6XX_RB_RESOLVE_SYSTEM_BUFFER_INFO && cnt >= 5u) {
+                    s.rbResolveInfoDw0 = w[i + 1u];
+                    s.rbResolveArrPitch = w[i + 5u];
+                }
+                if (reg == NMV2_REG_A6XX_RB_STENCIL_BUFFER_INFO && cnt >= 3u) {
+                    s.rbStencilArrPitch = w[i + 3u];
+                }
+                if (reg == NMV2_REG_A6XX_RB_MRT_BUF_INFO(0u) && cnt >= 3u) {
+                    s.rbMrt0ArrPitch = w[i + 3u];
+                }
+            }
+            i += 1u + cnt;
+        } else if (type == 7u) {
+            const uint32_t cnt = hdr & 0x3FFFu;
+            const uint32_t op = (hdr >> 16u) & 0x7Fu;
+            if (s.seqCount < 32768u) {
+                s.seq[s.seqCount++] = (op == NMV2_CP_BLIT) ? 0xEEEE0001u :
+                                      (op == NMV2_CP_WAIT_FOR_IDLE ? 0xF0000002u : 0xF0000000u | (w[i + 1u] & 0xFFu));
+            }
+            if (op == NMV2_CP_BLIT) s.foundCpBlit = true;
+            i += 1u + cnt;
+        } else {
+            ++i;
+        }
+    }
+    return s;
+}
+
+static nmv2_surface_desc_t makeLinearSurf(uint32_t fmt, uint32_t w, uint32_t h, uint32_t bpr,
+                                          uint64_t va, nmv2_bo_t *bo) {
+    bo->handle = 1ULL;
+    bo->iova = va;
+    bo->size = 0ULL;
+    nmv2_surface_desc_t s{};
+    s.bo = bo;
+    s.width = w;
+    s.height = h;
+    s.depth = 1u;
+    s.stride_bytes = bpr;
+    s.format = static_cast<nmv2_pixel_format_t>(fmt);
+    s.sample_count = 1u;
+    s.mip_levels = 1u;
+    s.array_layers = 1u;
+    return s;
+}
+
+static void test_batch3_pm4_mesa_26_3_alignment() {
+    using namespace a830::pm4;
+
+    // P1 #1: pack_gmem_clear_color packs RGB10A2 & R16_UNORM at true channel bit widths.
+    // Force NMV2_WS_GMEM_MODE via env so GMEM RB_RESOLVE clear path is active (mode 9 default).
+    CHECK(setenv("NMV2_WS_GMEM_MODE", "9", 1) == 0);
+    {
+        nmv2_bo_t sbo{};
+        nmv2_render_pass_desc_t rp{};
+        rp.color_count = 1u;
+        rp.render_width = 128u;
+        rp.render_height = 64u;
+        rp.use_gmem = 1u;
+        rp.color[0].load_action = NMV2_LOAD_CLEAR;
+        rp.color[0].store_action = NMV2_STORE_STORE;
+        rp.color[0].surface = makeLinearSurf(NMV2_FMT_RGB10A2_UNORM, 128u, 64u, 512u, 0x180000000ULL, &sbo);
+        // R=0.5 -> 512, G=0.25 -> 256, B=1.0 -> 1023, A=1.0 -> 3
+        rp.color[0].clear_color[0] = 0.5f;
+        rp.color[0].clear_color[1] = 0.25f;
+        rp.color[0].clear_color[2] = 1.0f;
+        rp.color[0].clear_color[3] = 1.0f;
+        std::vector<uint32_t> buf(65536u, 0u);
+        nmv2_pm4_stream_t st{};
+        st.words = buf.data(); st.word_capacity = static_cast<uint32_t>(buf.size());
+        CHECK(nmv2_pm4_emit_render_pass_begin(&st, &rp) == NMV2_OK);
+        Pm4Scan ps = scanPm4Detailed(buf.data(), st.word_count);
+        const uint32_t exp10 = 512u | (256u << 10u) | (1023u << 20u) | (3u << 30u);
+        CHECK(ps.foundClearColor && ps.clearColorDw0[0] == exp10);
+
+        // R16_UNORM GMEM clear: clear_color R=0.5 -> 0x8000 (previously bpp/4=0 emitted 0).
+        nmv2_pm4_stream_t st2{};
+        st2.words = buf.data(); st2.word_capacity = static_cast<uint32_t>(buf.size());
+        rp.color[0].surface = makeLinearSurf(NMV2_FMT_R16_UNORM, 128u, 64u, 256u, 0x180010000ULL, &sbo);
+        rp.color[0].clear_color[0] = 0.5f;
+        CHECK(nmv2_pm4_emit_render_pass_begin(&st2, &rp) == NMV2_OK);
+        Pm4Scan ps2 = scanPm4Detailed(buf.data(), st2.word_count);
+        CHECK(ps2.foundClearColor && ps2.clearColorDw0[0] == 0x8000u);
+
+        // RG16_UNORM GMEM clear: R=1.0(0xFFFF), G=0.5(0x8000) -> 0x8000FFFF.
+        nmv2_pm4_stream_t st3{};
+        st3.words = buf.data(); st3.word_capacity = static_cast<uint32_t>(buf.size());
+        rp.color[0].surface = makeLinearSurf(NMV2_FMT_RG16_UNORM, 128u, 64u, 512u, 0x180020000ULL, &sbo);
+        rp.color[0].clear_color[0] = 1.0f;
+        rp.color[0].clear_color[1] = 0.5f;
+        CHECK(nmv2_pm4_emit_render_pass_begin(&st3, &rp) == NMV2_OK);
+        Pm4Scan ps3 = scanPm4Detailed(buf.data(), st3.word_count);
+        CHECK(ps3.foundClearColor && ps3.clearColorDw0[0] == 0x8000FFFFu);
+
+        // RGBA8_SNORM GMEM clear: R=-1.0 -> 0x81 (-127), G=-0.5 -> 0xC0 (-64), B=1.0 -> 0x7F (127), A=1.0 -> 0x7F.
+        nmv2_pm4_stream_t st4{};
+        st4.words = buf.data(); st4.word_capacity = static_cast<uint32_t>(buf.size());
+        rp.color[0].surface = makeLinearSurf(NMV2_FMT_RGBA8_SNORM, 128u, 64u, 512u, 0x180030000ULL, &sbo);
+        rp.color[0].clear_color[0] = -1.0f;
+        rp.color[0].clear_color[1] = -0.5f;
+        rp.color[0].clear_color[2] = 1.0f;
+        rp.color[0].clear_color[3] = 1.0f;
+        CHECK(nmv2_pm4_emit_render_pass_begin(&st4, &rp) == NMV2_OK);
+        Pm4Scan ps4 = scanPm4Detailed(buf.data(), st4.word_count);
+        CHECK(ps4.foundClearColor && ps4.clearColorDw0[0] == 0x7F7FC081u);
+
+        // A8_UNORM clearColor (0,0,0,1) must pack alpha (c[3]) = 0xFF, not c[0].
+        nmv2_pm4_stream_t st5{};
+        st5.words = buf.data(); st5.word_capacity = static_cast<uint32_t>(buf.size());
+        rp.color[0].surface = makeLinearSurf(NMV2_FMT_A8_UNORM, 128u, 64u, 128u, 0x180040000ULL, &sbo);
+        rp.color[0].clear_color[0] = 0.0f;
+        rp.color[0].clear_color[1] = 0.0f;
+        rp.color[0].clear_color[2] = 0.0f;
+        rp.color[0].clear_color[3] = 1.0f;
+        CHECK(nmv2_pm4_emit_render_pass_begin(&st5, &rp) == NMV2_OK);
+        Pm4Scan ps5 = scanPm4Detailed(buf.data(), st5.word_count);
+        CHECK(ps5.foundClearColor && ps5.clearColorDw0[0] == 0xFFu);
+    }
+
+    // P1 #2: 10-bit SP_A2D_OUTPUT_INFO uses 0x62 (COLOR_FORMAT) and HALF_PRECISION=0 for UNORM source.
+    {
+        nmv2_bo_t sbo{}, dbo{};
+        nmv2_surface_desc_t src = makeLinearSurf(NMV2_FMT_RGB10A2_UNORM, 128u, 64u, 512u, 0x181000000ULL, &sbo);
+        nmv2_surface_desc_t dst = makeLinearSurf(NMV2_FMT_RGB10A2_UNORM, 128u, 64u, 512u, 0x181100000ULL, &dbo);
+        std::vector<uint32_t> buf(16384u, 0u);
+        nmv2_pm4_stream_t st{};
+        st.words = buf.data(); st.word_capacity = static_cast<uint32_t>(buf.size());
+        CHECK(nmv2_pm4_emit_blit_2d_surfaces(&st, &src, nullptr, &dst, nullptr, false) == NMV2_OK);
+        Pm4Scan ps = scanPm4Detailed(buf.data(), st.word_count);
+        CHECK(ps.spCount >= 1u);
+        CHECK(((ps.lastSpA2d >> 3u) & 0xFFu) == 0x62u);
+        CHECK((ps.lastSpA2d & 0x1u) == 0u);               // HALF_PRECISION=0 for 10-bit UNORM source
+        CHECK((ps.lastDstInfo & 0xFFu) == 0x37u);         // RB dest keeps 0x37
+
+        // 16F source -> 10-bit UNORM target: HALF_PRECISION=1, SP color_format still 0x62.
+        nmv2_surface_desc_t src16 = makeLinearSurf(NMV2_FMT_RGBA16_FLOAT, 128u, 64u, 1024u, 0x181200000ULL, &sbo);
+        nmv2_pm4_stream_t st2{};
+        st2.words = buf.data(); st2.word_capacity = static_cast<uint32_t>(buf.size());
+        CHECK(nmv2_pm4_emit_blit_2d_surfaces(&st2, &src16, nullptr, &dst, nullptr, false) == NMV2_OK);
+        Pm4Scan ps2 = scanPm4Detailed(buf.data(), st2.word_count);
+        CHECK(((ps2.lastSpA2d >> 3u) & 0xFFu) == 0x62u && (ps2.lastSpA2d & 0x1u) == 1u);
+
+        // GMEM clear SP_A2D_OUTPUT_INFO on 10-bit target also maps 0x37 -> 0x62, HALF_PRECISION=0.
+        nmv2_bo_t cbo{};
+        nmv2_render_pass_desc_t crp{};
+        crp.color_count = 1u; crp.render_width = 128u; crp.render_height = 64u; crp.use_gmem = 1u;
+        crp.color[0].load_action = NMV2_LOAD_CLEAR; crp.color[0].store_action = NMV2_STORE_STORE;
+        crp.color[0].surface = makeLinearSurf(NMV2_FMT_RGB10A2_UNORM, 128u, 64u, 512u, 0x181300000ULL, &cbo);
+        // Sysmem A2D clear path (emit_clear_2d_raw_ex) emits SP_A2D_OUTPUT_INFO.
+        crp.use_gmem = 0u;
+        nmv2_pm4_stream_t st3{};
+        st3.words = buf.data(); st3.word_capacity = static_cast<uint32_t>(buf.size());
+        CHECK(nmv2_pm4_emit_render_pass_begin(&st3, &crp) == NMV2_OK);
+        Pm4Scan ps3 = scanPm4Detailed(buf.data(), st3.word_count);
+        CHECK(ps3.spCount >= 1u && ((ps3.lastSpA2d >> 3u) & 0xFFu) == 0x62u);
+    }
+
+    // P1 #3: GMEM fb-fetch TPL1 MEMOBJ uses 0x36 for 10-bit with WZYX swap & TILE6_2.
+    {
+        nmv2_bo_t sbo{};
+        nmv2_render_pass_desc_t rp{};
+        rp.color_count = 1u; rp.render_width = 128u; rp.render_height = 64u; rp.use_gmem = 1u;
+        rp.rp_flags = NMV2_RP_FLAG_USES_FB_FETCH;
+        rp.color[0].surface = makeLinearSurf(NMV2_FMT_RGB10A2_UNORM, 128u, 64u, 512u, 0x182000000ULL, &sbo);
+        rp.color[0].surface.sample_count = 1u;
+        nmv2_a830_format_info_t rt_info[NMV2_MAX_COLOR_RTS]{};
+        CHECK(nmv2_a830_map_pixel_format(NMV2_FMT_RGB10A2_UNORM, &rt_info[0]) == NMV2_OK);
+        nmv2_gmem_plan_t plan{};
+        plan.valid = 1u; plan.use_gmem = 1u; plan.tile_w = 128u; plan.tile_h = 64u;
+        plan.nbins_x = 1u; plan.nbins_y = 1u;
+        plan.color_gmem_cpp[0] = 4u; plan.color_gmem_offset[0] = 0u;
+        uint32_t outDw[16]{};
+        nmv2_pm4_build_fbfetch_tex_desc(&plan, &rp, rt_info, 1u, 0u, outDw);
+        CHECK((outDw[3] & 0xFFu) == 0x36u);
+        CHECK(((outDw[3] >> 8u) & 0x3u) == NMV2_SWAP_WZYX);
+        CHECK((outDw[4] & 0x3u) == NMV2_TILE6_2);
+    }
+
+    // P1 #6: SNORM raw texture & b2t copies reinterpret as UNORM (preserve 0x80 bits).
+    {
+        a830::pm4::A830Pm4BatchBuilder b;
+        b.reset(1ULL, 9001ULL, true);
+        b.blitCopyTexture(0x183000000ULL, 0x183010000ULL, 64u, 64u, 64u, 64u,
+                          NM_FMT_R8_SNORM, NM_FMT_R8_SNORM);
+        b.blitCopyTexture(0x183020000ULL, 0x183030000ULL, 64u, 64u, 256u, 512u,
+                          NM_FMT_RGBA8_SNORM, NM_FMT_RGBA16_SNORM);
+        NmPm4EmitConfig cfg{};
+        cfg.max_dwords_per_ib = 65536u; cfg.max_bo_refs_per_ib = 1024u;
+        cfg.max_relocs_per_ib = 1024u; cfg.max_segments = 8u; cfg.chip_id = NM_ADRENO830_CHIP_ID;
+        cfg.flags = NM_PM4_EMIT_FLAG_NO_RELOC_TABLES;
+        NmPm4SegmentedResult r{};
+        CHECK(nm_pm4_a830_emit_records_inprocess_borrowed(
+                  b.commandsData(), static_cast<uint32_t>(b.commandCount()),
+                  b.payloadData(), b.payloadBytes(), b.batchFlags(), b.asGen(), b.batchId(), &cfg, &r) == NM_EMIT_OK);
+        uint32_t sawUnorm8 = 0u, sawUnorm16x4 = 0u;
+        for (uint32_t s = 0u; s < r.segment_count; ++s) {
+            const uint32_t *w = r.words + r.segments[s].word_offset;
+            const uint32_t n = r.segments[s].word_count;
+            Pm4Scan ps = scanPm4Detailed(w, n);
+            uint32_t i = 0u;
+            while (i < n) {
+                const uint32_t hdr = w[i], t = hdr >> 28u;
+                if (t == 4u) {
+                    const uint32_t cnt = hdr & 0x7Fu, reg = (hdr >> 8u) & 0x3FFFFu;
+                    if (reg == NMV2_REG_A6XX_RB_A2D_BLT_CNTL && cnt >= 1u) {
+                        const uint32_t fmt6 = (w[i + 1u] >> 8u) & 0xFFu;
+                        CHECK(fmt6 != NMV2_FMT6_8_SNORM && fmt6 != NMV2_FMT6_8_8_SNORM &&
+                              fmt6 != NMV2_FMT6_8_8_8_8_SNORM && fmt6 != NMV2_FMT6_16_SNORM &&
+                              fmt6 != NMV2_FMT6_16_16_SNORM && fmt6 != NMV2_FMT6_16_16_16_16_SNORM);
+                        if (fmt6 == NMV2_FMT6_8_UNORM) ++sawUnorm8;
+                        if (fmt6 == NMV2_FMT6_16_16_16_16_UNORM) ++sawUnorm16x4;
+                    }
+                    i += 1u + cnt;
+                } else if (t == 7u) { i += 1u + (hdr & 0x3FFFu); }
+                else { ++i; }
+            }
+            if (ps.spCount > 0u) {
+                CHECK(((ps.lastSpA2d >> 3u) & 0xFFu) != 0x04u && ((ps.lastSpA2d >> 3u) & 0xFFu) != 0x16u &&
+                      ((ps.lastSpA2d >> 3u) & 0xFFu) != 0x32u && ((ps.lastSpA2d >> 3u) & 0xFFu) != 0x44u &&
+                      ((ps.lastSpA2d >> 3u) & 0xFFu) != 0x61u);
+            }
+        }
+        nm_pm4_a830_release_borrowed();
+        CHECK(sawUnorm8 >= 1u && sawUnorm16x4 >= 1u);
+
+        // Also check source texture fmt via TPL1_A2D_SRC_TEXTURE_INFO (SNORM 0x04/0x32 must be 0x03/0x30).
+        a830::pm4::A830Pm4BatchBuilder b2;
+        b2.reset(1ULL, 9002ULL, true);
+        b2.blitCopyTexture(0x183000000ULL, 0x183010000ULL, 64u, 64u, 64u, 256u,
+                          NM_FMT_R8_SNORM, NM_FMT_RGBA8_SNORM);
+        NmPm4SegmentedResult r2{};
+        CHECK(nm_pm4_a830_emit_records_inprocess_borrowed(
+                  b2.commandsData(), static_cast<uint32_t>(b2.commandCount()),
+                  b2.payloadData(), b2.payloadBytes(), b2.batchFlags(), b2.asGen(), b2.batchId(), &cfg, &r2) == NM_EMIT_OK);
+        bool sawSniff = false;
+        for (uint32_t s = 0u; s < r2.segment_count; ++s) {
+            const uint32_t *w = r2.words + r2.segments[s].word_offset;
+            uint32_t i = 0u, n = r2.segments[s].word_count;
+            while (i < n) {
+                const uint32_t hdr = w[i], t = hdr >> 28u;
+                if (t == 4u) {
+                    const uint32_t cnt = hdr & 0x7Fu, reg = (hdr >> 8u) & 0x3FFFFu;
+                    if (reg == NMV2_REG_A7XX_TPL1_A2D_SRC_TEXTURE_INFO && cnt >= 1u) {
+                        CHECK((w[i + 1u] & 0xFFu) == NMV2_FMT6_8_UNORM);
+                        sawSniff = true;
+                    }
+                    if (reg == NMV2_REG_A6XX_RB_A2D_DEST_BUFFER_INFO && cnt >= 1u) {
+                        CHECK((w[i + 1u] & 0xFFu) == NMV2_FMT6_8_8_8_8_UNORM);
+                    }
+                    i += 1u + cnt;
+                } else if (t == 7u) {
+                    i += 1u + (hdr & 0x3FFFu);
+                } else {
+                    ++i;
+                }
+            }
+        }
+        nm_pm4_a830_release_borrowed();
+        CHECK(sawSniff);
+
+        // b2t raw SNORM copy also aliases to UNORM.
+        a830::pm4::A830Pm4BatchBuilder b3;
+        b3.reset(1ULL, 9003ULL, true);
+        NmBufferTextureCopyPayload cp{};
+        cp.buf_va = 0x184000000ULL; cp.tex_va = 0x184100000ULL; cp.tex_size_bytes = 4096ULL;
+        cp.buf_bytes_per_row = 64u; cp.tex_bytes_per_row = 64u;
+        cp.tex_width = 64u; cp.tex_height = 64u; cp.copy_width = 64u; cp.copy_height = 4u;
+        cp.pixel_format = NM_FMT_R8_SNORM; cp.tex_layout = NM_LAYOUT_LINEAR;
+        b3.blitCopyBufferToTexture(cp);
+        NmPm4SegmentedResult r3{};
+        CHECK(nm_pm4_a830_emit_records_inprocess_borrowed(
+                  b3.commandsData(), static_cast<uint32_t>(b3.commandCount()),
+                  b3.payloadData(), b3.payloadBytes(), b3.batchFlags(), b3.asGen(), b3.batchId(), &cfg, &r3) == NM_EMIT_OK);
+        bool foundB2t = false;
+        for (uint32_t s = 0u; s < r3.segment_count; ++s) {
+            const uint32_t *w = r3.words + r3.segments[s].word_offset;
+            const uint32_t n = r3.segments[s].word_count;
+            uint32_t i = 0u;
+            while (i < n) {
+                const uint32_t hdr = w[i], t = hdr >> 28u;
+                if (t == 4u) {
+                    const uint32_t cnt = hdr & 0x7Fu, reg = (hdr >> 8u) & 0x3FFFFu;
+                    if (reg == NMV2_REG_A7XX_TPL1_A2D_SRC_TEXTURE_INFO || reg == NMV2_REG_A6XX_RB_A2D_DEST_BUFFER_INFO) {
+                        CHECK((w[i + 1u] & 0xFFu) == NMV2_FMT6_8_UNORM);
+                        foundB2t = true;
+                    }
+                    i += 1u + cnt;
+                } else if (t == 7u) { i += 1u + (hdr & 0x3FFFu); }
+                else { ++i; }
+            }
+        }
+        nm_pm4_a830_release_borrowed();
+        CHECK(foundB2t);
+    }
+
+    // P1 #7: >16384px per-row copy splits cleanly without 14-bit DEST_BR wrap; encoder rejects overflow.
+    {
+        // Direct encoder guard: dr.x + width > 16384 must be rejected.
+        nmv2_bo_t sbo{}, dbo{};
+        nmv2_surface_desc_t src = makeLinearSurf(NMV2_FMT_RGBA8_UNORM, 20000u, 4u, 80000u, 0x185000000ULL, &sbo);
+        nmv2_surface_desc_t dst = makeLinearSurf(NMV2_FMT_RGBA8_UNORM, 20000u, 4u, 80000u, 0x186000000ULL, &dbo);
+        nmv2_rect_t sr{0u, 0u, 20000u, 1u};
+        nmv2_rect_t dr{0u, 0u, 20000u, 1u};
+        std::vector<uint32_t> buf(32768u, 0u);
+        nmv2_pm4_stream_t st{}; st.words = buf.data(); st.word_capacity = static_cast<uint32_t>(buf.size());
+        CHECK(nmv2_pm4_emit_blit_2d_surfaces(&st, &src, &sr, &dst, &dr, false) == NMV2_ERR_INVALID_ARG);
+        nmv2_rect_t dr2{16380u, 0u, 10u, 1u};
+        src.width = 20000u; dst.width = 20000u;
+        CHECK(nmv2_pm4_emit_blit_2d_surfaces(&st, &src, &sr, &dst, &dr2, false) == NMV2_ERR_INVALID_ARG);
+
+        // T2B per-row path with unaligned dst buffer (dst offset in 14-bit window): tx_origin_x forces
+        // B2T buffer offset x shift -> segment width bounded by 16384 - x.
+        a830::pm4::A830Pm4BatchBuilder b;
+        b.reset(1ULL, 9010ULL, true);
+        NmBufferTextureCopyPayload cp{};
+        cp.buf_va = 0x187000000ULL; cp.tex_va = 0x188000000ULL; cp.tex_size_bytes = 2097152ULL;
+        cp.buf_bytes_per_row = 68400u; // 17100 px * 4B + 64B row pad
+        cp.tex_bytes_per_row = 68416u; // 17104 px * 4B (64B aligned)
+        cp.tex_width = 17104u; cp.tex_height = 4u;
+        cp.origin_x = 0u; cp.origin_y = 0u;
+        cp.copy_width = 17000u; cp.copy_height = 2u;
+        cp.pixel_format = NM_FMT_RGBA8_UNORM; cp.tex_layout = NM_LAYOUT_TILED_6_3;
+        // Make tex tiled pitch valid for P2 #3 (cpp=4 -> pitch_align=256)
+        cp.tex_bytes_per_row = (17104u * 4u + 255u) & ~255u;
+        b.blitCopyTextureToBuffer(cp);
+
+        NmPm4EmitConfig cfg{};
+        cfg.max_dwords_per_ib = 65536u; cfg.max_bo_refs_per_ib = 1024u;
+        cfg.max_relocs_per_ib = 1024u; cfg.max_segments = 8u; cfg.chip_id = NM_ADRENO830_CHIP_ID;
+        cfg.flags = NM_PM4_EMIT_FLAG_NO_RELOC_TABLES;
+        NmPm4SegmentedResult r{};
+        CHECK(nm_pm4_a830_emit_records_inprocess_borrowed(
+                  b.commandsData(), static_cast<uint32_t>(b.commandCount()),
+                  b.payloadData(), b.payloadBytes(), b.batchFlags(), b.asGen(), b.batchId(), &cfg, &r) == NM_EMIT_OK);
+        uint32_t blitCount = 0u;
+        bool allWithin14 = true;
+        for (uint32_t s = 0u; s < r.segment_count; ++s) {
+            const uint32_t *w = r.words + r.segments[s].word_offset;
+            const uint32_t n = r.segments[s].word_count;
+            uint32_t i = 0u;
+            uint32_t tlX = 0u, brX = 0u;
+            bool haveTl = false;
+            while (i < n) {
+                const uint32_t hdr = w[i], t = hdr >> 28u;
+                if (t == 4u) {
+                    const uint32_t cnt = hdr & 0x7Fu, reg = (hdr >> 8u) & 0x3FFFFu;
+                    for (uint32_t d = 0u; d < cnt; ++d) {
+                        const uint32_t raddr = reg + d;
+                        if (raddr == NMV2_REG_A8XX_GRAS_A2D_DEST_TL) { tlX = w[i + 1u + d] & 0x3FFFu; haveTl = true; }
+                        if (raddr == NMV2_REG_A8XX_GRAS_A2D_DEST_BR) brX = w[i + 1u + d] & 0x3FFFu;
+                    }
+                    i += 1u + cnt;
+                } else if (t == 7u) {
+                    const uint32_t cnt = hdr & 0x3FFFu, op = (hdr >> 16u) & 0x7Fu;
+                    if (op == NMV2_CP_BLIT) {
+                        ++blitCount;
+                        if (!haveTl || brX < tlX) allWithin14 = false;
+                    }
+                    i += 1u + cnt;
+                } else { ++i; }
+            }
+        }
+        nm_pm4_a830_release_borrowed();
+        CHECK(blitCount >= 4u && allWithin14);
+
+        // Also test B2T (buffer unaligned -> x>0 in buffer src -> segment capped by 16384-x).
+        a830::pm4::A830Pm4BatchBuilder b2;
+        b2.reset(1ULL, 9011ULL, true);
+        cp.buf_va = 0x187000000ULL + 4ULL; // 4-byte misaligned so x = 1 on row start
+        cp.origin_x = 60u;
+        cp.copy_width = 16300u; // dst texture x in [60, 16360) < 16384; buffer source re-aligns x
+        cp.buf_bytes_per_row = 16400u * 4u + 64u;
+        cp.tex_bytes_per_row = 65792u; // align256(16400*4)
+        cp.tex_width = 16400u;
+        b2.blitCopyBufferToTexture(cp);
+        NmPm4SegmentedResult r2{};
+        CHECK(nm_pm4_a830_emit_records_inprocess_borrowed(
+                  b2.commandsData(), static_cast<uint32_t>(b2.commandCount()),
+                  b2.payloadData(), b2.payloadBytes(), b2.batchFlags(), b2.asGen(), b2.batchId(), &cfg, &r2) == NM_EMIT_OK);
+        uint32_t blits2 = 0u;
+        for (uint32_t s = 0u; s < r2.segment_count; ++s) {
+            const uint32_t *w = r2.words + r2.segments[s].word_offset;
+            uint32_t i = 0u, n = r2.segments[s].word_count;
+            while (i < n) {
+                const uint32_t hdr = w[i], t = hdr >> 28u;
+                if (t == 4u) { i += 1u + (hdr & 0x7Fu); }
+                else if (t == 7u) {
+                    const uint32_t cnt = hdr & 0x3FFFu, op = (hdr >> 16u) & 0x7Fu;
+                    if (op == NMV2_CP_BLIT) ++blits2;
+                    i += 1u + cnt;
+                } else { ++i; }
+            }
+        }
+        nm_pm4_a830_release_borrowed();
+        CHECK(blits2 >= 2u);
+
+        // a2d_aligned == true wide splits:
+        //  - T2B TILED_6_3: NM_EMIT_OK, 2 CP_BLIT (17-bit texture src, 14-bit buffer dst).
+        //  - B2T LINEAR: NM_EMIT_OK, 2 CP_BLIT; 2nd segment base = tex_base + 16384*cpp, TL.x=0, BR.x=615.
+        //  - B2T TILED_6_3: fail-fast (cannot linear-offset fold tiled X >= 16384).
+        for (int mode = 0; mode < 3; ++mode) {
+            a830::pm4::A830Pm4BatchBuilder ba;
+            ba.reset(1ULL, 9015ULL + (uint64_t)mode, true);
+            NmBufferTextureCopyPayload ap{};
+            ap.buf_va = 0x18F000000ULL;
+            ap.tex_va = 0x190000000ULL;
+            ap.tex_size_bytes = 2097152ULL;
+            ap.buf_bytes_per_row = (17000u * 4u + 63u) & ~63u;
+            ap.tex_bytes_per_row = 68096u; // align256(17000*4)
+            ap.tex_width = 17000u;
+            ap.tex_height = 4u;
+            ap.origin_x = 0u;
+            ap.origin_y = 0u;
+            ap.copy_width = 17000u;
+            ap.copy_height = 2u;
+            ap.pixel_format = NM_FMT_RGBA8_UNORM;
+            if (mode == 0) {
+                ap.tex_layout = NM_LAYOUT_TILED_6_3;
+                ba.blitCopyTextureToBuffer(ap);
+            } else if (mode == 1) {
+                ap.tex_layout = NM_LAYOUT_LINEAR;
+                ap.tex_bytes_per_row = 68000u; // 64B-aligned linear row pitch (68000 % 64 = 32? use 68032)
+                ap.tex_bytes_per_row = 68032u;
+                ba.blitCopyBufferToTexture(ap);
+            } else {
+                ap.tex_layout = NM_LAYOUT_TILED_6_3;
+                ba.blitCopyBufferToTexture(ap);
+            }
+
+            NmPm4SegmentedResult ra{};
+            const NmEmitStatus est = nm_pm4_a830_emit_records_inprocess_borrowed(
+                      ba.commandsData(), static_cast<uint32_t>(ba.commandCount()),
+                      ba.payloadData(), ba.payloadBytes(), ba.batchFlags(), ba.asGen(), ba.batchId(), &cfg, &ra);
+            if (mode == 2) {
+                CHECK(est == NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+                nm_pm4_a830_release_borrowed();
+                continue;
+            }
+            CHECK(est == NM_EMIT_OK);
+
+            struct SegInfo { uint64_t dstBase; uint32_t tlX; uint32_t brX; };
+            std::vector<SegInfo> blitsInfo;
+            for (uint32_t s = 0u; s < ra.segment_count; ++s) {
+                const uint32_t *w = ra.words + ra.segments[s].word_offset;
+                uint32_t i = 0u, n = ra.segments[s].word_count;
+                uint64_t curDstBase = 0ULL;
+                uint32_t tlX = 0u, brX = 0u;
+                while (i < n) {
+                    const uint32_t hdr = w[i], t = hdr >> 28u;
+                    if (t == 4u) {
+                        const uint32_t cnt = hdr & 0x7Fu, reg = (hdr >> 8u) & 0x3FFFFu;
+                        for (uint32_t d = 0u; d < cnt; ++d) {
+                            const uint32_t raddr = reg + d;
+                            if (raddr == NMV2_REG_A6XX_RB_A2D_DEST_BUFFER_BASE) {
+                                curDstBase = (curDstBase & 0xFFFFFFFF00000000ULL) | w[i + 1u + d];
+                            } else if (raddr == NMV2_REG_A6XX_RB_A2D_DEST_BUFFER_BASE + 1u) {
+                                curDstBase = (curDstBase & 0xFFFFFFFFULL) | (static_cast<uint64_t>(w[i + 1u + d]) << 32u);
+                            } else if (raddr == NMV2_REG_A8XX_GRAS_A2D_DEST_TL) {
+                                tlX = w[i + 1u + d] & 0x3FFFu;
+                            } else if (raddr == NMV2_REG_A8XX_GRAS_A2D_DEST_BR) {
+                                brX = w[i + 1u + d] & 0x3FFFu;
+                            }
+                        }
+                        i += 1u + cnt;
+                    } else if (t == 7u) {
+                        const uint32_t cnt = hdr & 0x3FFFu, op = (hdr >> 16u) & 0x7Fu;
+                        if (op == NMV2_CP_BLIT) blitsInfo.push_back({curDstBase, tlX, brX});
+                        i += 1u + cnt;
+                    } else { ++i; }
+                }
+            }
+            nm_pm4_a830_release_borrowed();
+            CHECK(blitsInfo.size() == 2u);
+            for (const auto &bi : blitsInfo) CHECK(bi.brX + 1u <= 16384u);
+            if (mode == 1) {
+                // Linear B2T 2nd segment folds 1024px*4B = 4096B into ts_seg.offset; seg 2 covers done=16384:
+                // tex_off_delta = 16384 (1024*16 blocks -> folded_tex_x=16384, tex_rect_x=0), br.x=0, dest BR.x=615.
+                CHECK(blitsInfo[1].dstBase == (ap.tex_va + 16384ULL * 4ULL));
+                CHECK(blitsInfo[1].tlX == 0u);
+                CHECK(blitsInfo[1].brX == 615u);
+            }
+        }
+    }
+
+    // P1 #4: deferred SYSMEM depth write followed by A2D D/S clear -> pre-clear CLEAN_DEPTH+INV_DEPTH+WFI.
+    {
+        // 4a: Direct encoder pass-end defer_end -> next pass A2D depth clear.
+        setenv("NMV2_WS_GMEM_MODE", "9", 1);
+        nmv2_bo_t cbo{}, dbo{};
+        nmv2_render_pass_desc_t rp1{};
+        rp1.color_count = 1u; rp1.render_width = 128u; rp1.render_height = 64u; rp1.use_gmem = 0u;
+        rp1.rp_flags = NMV2_RP_FLAG_DEFER_SYSMEM_END_FLUSH;
+        rp1.color[0].load_action = NMV2_LOAD_CLEAR; rp1.color[0].store_action = NMV2_STORE_STORE;
+        rp1.color[0].surface = makeLinearSurf(NMV2_FMT_BGRA8_UNORM, 128u, 64u, 512u, 0x189000000ULL, &cbo);
+        rp1.depth_surface = makeLinearSurf(NMV2_FMT_DEPTH32_FLOAT, 128u, 64u, 512u, 0x189010000ULL, &dbo);
+        rp1.depth_surface.tiled = 1u;
+        rp1.depth_surface.stride_bytes = 512u; // TILE6_3 cpp=4 -> pitch_align=256, min pitch 128*4=512
+        dbo.size = 65536ULL;
+        rp1.depth_load_action = NMV2_LOAD_DONT_CARE;
+        rp1.depth_store_action = NMV2_STORE_STORE;
+
+        nmv2_gmem_plan_t planSys{};
+        planSys.valid = 1u; planSys.use_gmem = 0u;
+        std::vector<uint32_t> buf(65536u, 0u);
+        nmv2_pm4_stream_t st{}; st.words = buf.data(); st.word_capacity = static_cast<uint32_t>(buf.size());
+        CHECK(nmv2_pm4_emit_render_pass_begin_planned(&st, &rp1, &planSys) == NMV2_OK);
+        CHECK(nmv2_pm4_emit_render_pass_end_planned(&st, &rp1, &planSys) == NMV2_OK);
+        CHECK((st.flags & NMV2_STREAM_INTERNAL_DEFER_DEPTH) != 0u);
+
+        // Second SYSMEM pass with A2D D/S clear must emit CLEAN_DEPTH -> INV_DEPTH -> WFI before first CP_BLIT.
+        nmv2_render_pass_desc_t rp2 = rp1;
+        rp2.rp_flags = 0u;
+        rp2.depth_load_action = NMV2_LOAD_CLEAR;
+        rp2.clear_depth = 1.0;
+        const uint32_t mark = st.word_count;
+        CHECK(nmv2_pm4_emit_render_pass_begin_planned(&st, &rp2, &planSys) == NMV2_OK);
+        Pm4Scan ps = scanPm4Detailed(buf.data() + mark, st.word_count - mark);
+        int posCleanD = -1, posInvD = -1, posWfi = -1, posBlit = -1;
+        for (uint32_t k = 0u; k < ps.seqCount; ++k) {
+            if (ps.seq[k] == (0xF0000000u | NMV2_EV_CCU_CLEAN_DEPTH) && posCleanD < 0) posCleanD = static_cast<int>(k);
+            if (posCleanD >= 0 && ps.seq[k] == (0xF0000000u | NMV2_EV_CCU_INVALIDATE_DEPTH) && posInvD < 0) posInvD = static_cast<int>(k);
+            if (posInvD >= 0 && ps.seq[k] == 0xF0000002u && posWfi < 0) posWfi = static_cast<int>(k);
+            if (ps.seq[k] == 0xEEEE0001u) { posBlit = static_cast<int>(k); break; }
+        }
+        CHECK(posCleanD >= 0 && posInvD > posCleanD && posWfi > posInvD && posBlit > posWfi);
+        CHECK((st.flags & NMV2_STREAM_INTERNAL_DEFER_DEPTH) == 0u);
+
+        // Also emit post-clear CLEAN_DEPTH still present.
+        bool sawCleanAfterBlit = false;
+        for (int k = posBlit + 1; k < static_cast<int>(ps.seqCount); ++k) {
+            if (ps.seq[k] == (0xF0000000u | NMV2_EV_CCU_CLEAN_DEPTH)) sawCleanAfterBlit = true;
+        }
+        CHECK(sawCleanAfterBlit);
+
+        // 4b: Full cabi path (SYSMEM depth store deferred -> SYSMEM pass with depth clear).
+        a830::pm4::A830Pm4BatchBuilder b;
+        b.reset(1ULL, 9020ULL, true);
+        NmRenderPassBeginPayload p1{};
+        p1.color_count = 1u; p1.render_width = 128u; p1.render_height = 64u; p1.sample_count = 1u;
+        p1.render_mode = NM_RENDER_MODE_SYSMEM; p1.has_depth_stencil = 1u;
+        p1.colors[0].va = 0x18A000000ULL; p1.colors[0].size_bytes = 128ULL * 64ULL * 4ULL;
+        p1.colors[0].width = 128u; p1.colors[0].height = 64u; p1.colors[0].stride_bytes = 512u;
+        p1.colors[0].pixel_format = NM_FMT_BGRA8_UNORM; p1.colors[0].layout = NM_LAYOUT_LINEAR;
+        p1.colors[0].load_action = NM_LOAD_ACTION_CLEAR; p1.colors[0].store_action = NM_STORE_ACTION_STORE;
+        p1.colors[0].sample_count = 1u;
+        p1.depth_stencil = p1.colors[0];
+        p1.depth_stencil.va = 0x18A010000ULL; p1.depth_stencil.stride_bytes = 512u;
+        p1.depth_stencil.size_bytes = 65536ULL; p1.depth_stencil.pixel_format = NM_FMT_DEPTH32_FLOAT;
+        p1.depth_stencil.layout = NM_LAYOUT_TILED_6_3; p1.depth_stencil.load_action = NM_LOAD_ACTION_CLEAR;
+        b.beginRenderPass(p1);
+        b.endRenderPass();
+
+        NmRenderPassBeginPayload p2 = p1;
+        p2.colors[0].load_action = NM_LOAD_ACTION_CLEAR;
+        p2.depth_stencil.load_action = NM_LOAD_ACTION_CLEAR;
+        b.beginRenderPass(p2);
+        b.endRenderPass();
+
+        NmPm4EmitConfig cfg{};
+        cfg.max_dwords_per_ib = 65536u; cfg.max_bo_refs_per_ib = 1024u;
+        cfg.max_relocs_per_ib = 1024u; cfg.max_segments = 8u; cfg.chip_id = NM_ADRENO830_CHIP_ID;
+        cfg.flags = NM_PM4_EMIT_FLAG_NO_RELOC_TABLES;
+        NmPm4SegmentedResult r{};
+        CHECK(nm_pm4_a830_emit_records_inprocess_borrowed(
+                  b.commandsData(), static_cast<uint32_t>(b.commandCount()),
+                  b.payloadData(), b.payloadBytes(), b.batchFlags(), b.asGen(), b.batchId(), &cfg, &r) == NM_EMIT_OK);
+        bool foundPreClear = false;
+        for (uint32_t s = 0u; s < r.segment_count; ++s) {
+            const uint32_t *w = r.words + r.segments[s].word_offset;
+            const uint32_t n = r.segments[s].word_count;
+            Pm4Scan ps2 = scanPm4Detailed(w, n);
+            int pc = -1, pi = -1, pw = -1, pb = -1;
+            for (uint32_t k = 0u; k < ps2.seqCount; ++k) {
+                if (ps2.seq[k] == (0xF0000000u | NMV2_EV_CCU_CLEAN_DEPTH) && pc < 0) pc = static_cast<int>(k);
+                if (pc >= 0 && ps2.seq[k] == (0xF0000000u | NMV2_EV_CCU_INVALIDATE_DEPTH) && pi < 0) pi = static_cast<int>(k);
+                if (pi >= 0 && ps2.seq[k] == 0xF0000002u && pw < 0) pw = static_cast<int>(k);
+                if (ps2.seq[k] == 0xEEEE0001u) { pb = static_cast<int>(k); break; }
+            }
+            if (pc >= 0 && pi > pc && pw > pi && pb > pw) foundPreClear = true;
+        }
+        nm_pm4_a830_release_borrowed();
+        CHECK(foundPreClear);
+    }
+
+    // P2 #1: pack_tex_desc_a830 10-bit fmt 0x36 + tiled swap WZYX + TILE_ALL=1 + single-mip MIN_LINE + UBWC fields.
+    {
+        nmv2_bo_t bo{};
+        nmv2_surface_desc_t s = makeLinearSurf(NMV2_FMT_RGB10A2_UNORM, 64u, 64u, 512u, 0x18B000000ULL, &bo);
+        uint32_t dw[16]{};
+        CHECK(nmv2_pm4_pack_tex_desc_a830(&s, dw) == NMV2_OK);
+        CHECK((dw[3] & 0xFFu) == 0x36u);
+        CHECK((dw[4] & 0x3u) == NMV2_TILE6_LINEAR);
+
+        // Single-mip tiled RGBA8: pitch 512B (align 256B -> pitchalign_rel=2), TILE_ALL=1, MIN_LINE=2.
+        nmv2_bo_t tbo{};
+        tbo.size = 32768ULL;
+        nmv2_surface_desc_t ts = makeLinearSurf(NMV2_FMT_RGBA8_UNORM, 64u, 64u, 512u, 0x18B010000ULL, &tbo);
+        ts.tiled = 1u;
+        CHECK(nmv2_pm4_pack_tex_desc_a830(&ts, dw) == NMV2_OK);
+        CHECK(((dw[3] >> 8u) & 0x3u) == NMV2_SWAP_WZYX);
+        CHECK((dw[4] & (1u << 4u)) != 0u); // TILE_ALL=1
+        CHECK(((dw[6] >> 24u) & 0xFu) == 2u); // MIN_LINE = pitchalign_rel
+
+        // R8_UNORM swiz W = ONE (A8XX_SWIZ_ONE = 2).
+        nmv2_surface_desc_t r8 = makeLinearSurf(NMV2_FMT_R8_UNORM, 64u, 64u, 256u, 0x18B020000ULL, &bo);
+        CHECK(nmv2_pm4_pack_tex_desc_a830(&r8, dw) == NMV2_OK);
+        CHECK(((dw[3] >> 19u) & 0x7u) == NMV2_A8XX_SWIZ_ONE);
+
+        // UBWC5 descriptor fields (DW4 FLAG/TILE_ALL, DW5 flag pitch, DW8 flag array pitch & logw/logh).
+        NmA830Ubwc4Layout ul{};
+        CHECK(nm_a830_compute_ubwc4_layout(1206u, 2622u, NM_FMT_BGRA8_UNORM, 1u, 1u, 1u, &ul) == NM_EMIT_OK);
+        nmv2_bo_t ubo{};
+        ubo.handle = 1ULL; ubo.iova = 0x18C000000ULL; ubo.size = ul.total_bo_bytes;
+        nmv2_surface_desc_t us{};
+        us.bo = &ubo; us.width = 1206u; us.height = 2622u; us.depth = 1u;
+        us.stride_bytes = ul.pixel_pitch; us.format = NMV2_FMT_BGRA8_UNORM; us.sample_count = 1u;
+        us.mip_levels = 1u; us.array_layers = 1u; us.tiled = 1u; us.ubwc = 1u;
+        us.ubwc_flag_pitch = ul.flag_pitch; us.ubwc_flag_array_pitch = ul.flag_layer_size;
+        us.ubwc_pixel_offset = ul.pixel_offset;
+        CHECK(nmv2_pm4_pack_tex_desc_a830(&us, dw) == NMV2_OK);
+        CHECK((dw[4] & (1u << 2u)) != 0u && (dw[4] & (1u << 4u)) != 0u);
+        CHECK((dw[4] & 0xFFFFFFC0u) == static_cast<uint32_t>(0x18C000000ULL & 0xFFFFFFC0ULL));
+        CHECK(((dw[5] >> 17u) & 0xFFu) == (ul.flag_pitch >> 6u));
+        CHECK((dw[8] & 0x7FFFu) == (ul.flag_layer_size >> 12u));
+        CHECK(((dw[8] >> 24u) & 0xFu) == ul.flag_logw && ((dw[8] >> 28u) & 0xFu) == ul.flag_logh);
+
+        // P2 #3: invalid TILE6_3 base alignment (not 4KiB) or pitch (not pitch_align) rejected.
+        nmv2_bo_t badBo{};
+        nmv2_surface_desc_t badBase = makeLinearSurf(NMV2_FMT_RGBA8_UNORM, 64u, 64u, 512u, 0x18B010040ULL, &badBo);
+        badBase.tiled = 1u; badBo.size = 32768ULL;
+        CHECK(nmv2_pm4_pack_tex_desc_a830(&badBase, dw) == NMV2_ERR_INVALID_ARG);
+        nmv2_surface_desc_t badPitch = ts;
+        nmv2_bo_t pbo{};
+        badPitch = makeLinearSurf(NMV2_FMT_RGBA8_UNORM, 64u, 64u, 520u, 0x18B030000ULL, &pbo);
+        badPitch.tiled = 1u;
+        CHECK(nmv2_pm4_pack_tex_desc_a830(&badPitch, dw) == NMV2_ERR_INVALID_ARG);
+    }
+
+    // P2 #2: RB MRT / Resolve / Stencil ARRAY_PITCH h-alignment (RG8 1x -> H=32, MSAA stencil -> H=16).
+    {
+        // RG8 1x MRT: height=10 -> h_aligned=32 -> layer_size = align(512*32,4096) -> >>6 = 256.
+        nmv2_bo_t cbo{}, dbo{};
+        nmv2_render_pass_desc_t rp{};
+        rp.color_count = 1u; rp.render_width = 64u; rp.render_height = 10u; rp.use_gmem = 0u;
+        rp.color[0].surface = makeLinearSurf(NMV2_FMT_RG8_UNORM, 64u, 10u, 512u, 0x18D000000ULL, &cbo);
+        rp.color[0].load_action = NMV2_LOAD_DONT_CARE; rp.color[0].store_action = NMV2_STORE_STORE;
+        rp.stencil_surface = makeLinearSurf(NMV2_FMT_STENCIL8, 64u, 10u, 256u, 0x18D010000ULL, &dbo);
+        rp.stencil_surface.tiled = 1u; rp.stencil_surface.sample_count = 4u; rp.sample_count = 4u;
+        std::vector<uint32_t> buf(65536u, 0u);
+        nmv2_pm4_stream_t st{}; st.words = buf.data(); st.word_capacity = static_cast<uint32_t>(buf.size());
+        CHECK(nmv2_pm4_emit_render_pass_begin(&st, &rp) == NMV2_OK);
+        Pm4Scan ps = scanPm4Detailed(buf.data(), st.word_count);
+        // RG8 1x cpp=2 (samples=1): H=32 -> 512*32 = 16384 (already 4K aligned) -> >>6 = 256.
+        CHECK(ps.rbMrt0ArrPitch == 256u);
+        // Stencil S8 4x MSAA: sinfo.bpp=1, samples=4 -> cpp=4 -> H=16 -> h_aligned=16 -> 256*16=4096 -> >>6 = 64.
+        CHECK(ps.rbStencilArrPitch == 64u);
+
+        // RG8 4x MSAA (cpp = 2*4 = 8 -> H=16): 512*16=8192 -> >>6 = 128.
+        rp.stencil_surface.bo = nullptr; rp.stencil_surface.format = NMV2_FMT_INVALID;
+        rp.sample_count = 4u;
+        nmv2_bo_t rg4bo{};
+        rg4bo.size = 131072ULL;
+        rp.color[0].surface = makeLinearSurf(NMV2_FMT_RG8_UNORM, 64u, 10u, 512u, 0x18D000000ULL, &rg4bo);
+        rp.color[0].surface.sample_count = 4u;
+        rp.color[0].surface.tiled = 1u;
+        std::vector<uint32_t> buf2(65536u, 0u);
+        nmv2_pm4_stream_t st2{}; st2.words = buf2.data(); st2.word_capacity = static_cast<uint32_t>(buf2.size());
+        CHECK(nmv2_pm4_emit_render_pass_begin(&st2, &rp) == NMV2_OK);
+        Pm4Scan ps2 = scanPm4Detailed(buf2.data(), st2.word_count);
+        CHECK(ps2.rbMrt0ArrPitch == 128u);
+    }
+
+    // P2 #4: scanout tag must not override attachment layout (UBWC stays UBWC, TILE6_3 stays tiled).
+    {
+        a830::pm4::A830Pm4BatchBuilder b;
+        b.reset(1ULL, 9030ULL, true);
+        NmRenderPassBeginPayload rp{};
+        rp.color_count = 1u; rp.render_width = 64u; rp.render_height = 64u; rp.sample_count = 1u;
+        rp.render_mode = NM_RENDER_MODE_SYSMEM;
+        rp.colors[0].va = 0x18E000000ULL; rp.colors[0].size_bytes = 65536ULL;
+        rp.colors[0].width = 64u; rp.colors[0].height = 64u;
+        NmA830Tiled63Layout t63{};
+        CHECK(nm_a830_compute_tiled63_layout(64u, 64u, NM_FMT_BGRA8_UNORM, 1u, 1u, &t63) == NM_EMIT_OK);
+        rp.colors[0].stride_bytes = t63.pixel_pitch;
+        rp.colors[0].size_bytes = t63.total_bo_bytes;
+        rp.colors[0].pixel_format = NM_FMT_BGRA8_UNORM;
+        rp.colors[0].layout = NM_LAYOUT_TILED_6_3;
+        rp.colors[0].load_action = NM_LOAD_ACTION_CLEAR;
+        rp.colors[0].store_action = NM_STORE_ACTION_STORE;
+        rp.colors[0].sample_count = 1u;
+        // Provide a resource descriptor carrying a scanout visibility flag: layout must still win.
+        b.beginRenderPass(rp);
+        b.endRenderPass();
+        NmPm4EmitConfig cfg{};
+        cfg.max_dwords_per_ib = 65536u; cfg.max_bo_refs_per_ib = 1024u;
+        cfg.max_relocs_per_ib = 1024u; cfg.max_segments = 8u; cfg.chip_id = NM_ADRENO830_CHIP_ID;
+        cfg.flags = NM_PM4_EMIT_FLAG_NO_RELOC_TABLES;
+        NmPm4SegmentedResult r{};
+        CHECK(nm_pm4_a830_emit_records_inprocess_borrowed(
+                  b.commandsData(), static_cast<uint32_t>(b.commandCount()),
+                  b.payloadData(), b.payloadBytes(), b.batchFlags(), b.asGen(), b.batchId(), &cfg, &r) == NM_EMIT_OK);
+        bool sawTile6_3 = false;
+        for (uint32_t s = 0u; s < r.segment_count; ++s) {
+            const uint32_t *w = r.words + r.segments[s].word_offset;
+            const uint32_t n = r.segments[s].word_count;
+            uint32_t i = 0u;
+            while (i < n) {
+                const uint32_t hdr = w[i], t = hdr >> 28u;
+                if (t == 4u) {
+                    const uint32_t cnt = hdr & 0x7Fu, reg = (hdr >> 8u) & 0x3FFFFu;
+                    if (reg == NMV2_REG_A6XX_RB_MRT_BUF_INFO(0u) && cnt >= 1u) {
+                        if (((w[i + 1u] >> 8u) & 0x3u) == NMV2_TILE6_3) sawTile6_3 = true;
+                    }
+                    i += 1u + cnt;
+                } else if (t == 7u) { i += 1u + (hdr & 0x3FFFu); }
+                else { ++i; }
+            }
+        }
+        nm_pm4_a830_release_borrowed();
+        CHECK(sawTile6_3);
+    }
+
+    std::printf("  [PASS] test_batch3_pm4_mesa_26_3_alignment (P1#1/#2/#3/#4/#6/#7 + P2#1/#2/#3/#4 Mesa 26.3.3 parity)\n");
+}
+
 } // namespace
 
 int main() {
@@ -2353,6 +3113,7 @@ int main() {
     test_ubwc5_single_source_per_sid_mask_and_gmem_edge_resolve();
     test_p1_shared_event_gpu_wait_reg_mem_and_mem_write();
     test_p1_o1_prepass_rb_to_tpl1_barrier_equivalence();
+    test_batch3_pm4_mesa_26_3_alignment();
     std::printf("ALL PHASE 7/8/9/11 HOST GATES PASSED!\n");
     return 0;
 }

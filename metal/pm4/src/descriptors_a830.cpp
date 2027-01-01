@@ -704,6 +704,50 @@ NmEmitStatus nm_a830_compute_d32s8_stencil_plane(uint32_t width, uint32_t height
     return NM_EMIT_OK;
 }
 
+// Compute Mesa fd6_layout.c:255-343 slice.size0 progression for mip level `level`.
+// `min3dSize` carries the sticky min_3d_layer_size stop-shrinking state (in/out).
+static inline uint64_t a830MesaMipSliceSize(uint32_t pitch0, uint64_t pitchAlignBytes,
+                                           uint32_t height0, uint32_t heightAlign,
+                                           bool isBc, uint32_t bh,
+                                           uint32_t level, uint32_t mipLevels,
+                                           bool is3D, uint64_t *baseSize0, uint64_t *min3dSize) {
+    const uint64_t shPitch = (level < 32u) ? (static_cast<uint64_t>(pitch0) >> level) : 0ULL;
+    const uint64_t pitch = align_up_u64((shPitch > 0ULL) ? shPitch : 1ULL, pitchAlignBytes);
+    uint32_t h = height0 >> level;
+    if (h == 0u) h = 1u;
+    uint32_t nby = isBc ? ceil_div_u32(h, bh) : h;
+    if (heightAlign > 1u) nby = align_up_u32(nby, heightAlign);
+    if (level + 1u == mipLevels) nby = align_up_u32(nby, 4u);
+    const uint64_t rowBytes = static_cast<uint64_t>(nby) * pitch;
+    if (!is3D) return rowBytes;
+    if (level == 0u) {
+        const uint64_t sz0 = align_up_u64(rowBytes, 4096ULL);
+        *baseSize0 = sz0;
+        return sz0;
+    }
+    if (*min3dSize != 0ULL) return *min3dSize;
+
+    // fd6_layout.c:303-321: slice.size0 = u_minify(slices[0].size0, level * 2) (max(1, size0 >> (level*2)));
+    // stop shrinking on pitch halving / size / page-alignment floors.
+    uint64_t size0 = (*baseSize0 >> (level * 2u)) > 1ULL ? (*baseSize0 >> (level * 2u)) : 1ULL;
+    const uint64_t prevPitchShift = (level - 1u < 32u) ? (static_cast<uint64_t>(pitch0) >> (level - 1u)) : 0ULL;
+    const uint64_t prevPitch = align_up_u64((prevPitchShift > 0ULL) ? prevPitchShift : 1ULL, pitchAlignBytes);
+    if (pitch != prevPitch / 2ULL) {
+        size0 = rowBytes;
+        *min3dSize = size0;
+    }
+    if (size0 < rowBytes) {
+        size0 = rowBytes;
+        *min3dSize = size0;
+    }
+    const uint64_t alignedSize0 = align_up_u64(size0, 4096ULL);
+    if (alignedSize0 != size0) {
+        size0 = alignedSize0;
+        *min3dSize = size0;
+    }
+    return size0;
+}
+
 NmEmitStatus nm_a830_pack_texture_descriptor(const NmA830TextureDescParams *params,
                                              uint32_t out_dwords[16]) {
     return nm_a830_pack_texture_descriptor_ex(params, nullptr, 0.0f, out_dwords);
@@ -842,9 +886,32 @@ NmEmitStatus nm_a830_pack_texture_descriptor_ex(const NmA830TextureDescParams *p
         if (st != NM_EMIT_OK) return st;
         pitch = t63.pixel_pitch;
         pitchalign = t63.pitchalign_rel;
-        if (array_pitch == 0u) array_pitch = t63.layer_size;
-        /* Mesa fd6_view.cc:415-417: MIN_ARRAY_SLICE_OFFSET is only set for 3D views. */
-        min_slice_sz = (hw_type == NMV2_TEX_3D) ? 4096u : 0u;
+        const bool is3D = (hw_type == NMV2_TEX_3D);
+        const uint32_t heightAlign = ((fm.is_r8g8 && params->sample_count <= 1u) || t63.cpp == 1u) ? 32u : 16u;
+        uint64_t pyramidBytes = 0ULL;
+        uint64_t baseSize0 = 0ULL;
+        uint64_t min3dSize = 0ULL;
+        uint32_t firstSliceSize = t63.layer_size;
+        uint32_t lastSliceSize = t63.layer_size;
+        for (uint32_t lvl = 0u; lvl < params->mip_levels; ++lvl) {
+            const uint64_t sz = a830MesaMipSliceSize(t63.pixel_pitch, t63.pitch_align_bytes,
+                                                    static_cast<uint32_t>(params->height),
+                                                    heightAlign, fm.is_bc, fm.bh,
+                                                    lvl, params->mip_levels, is3D,
+                                                    &baseSize0, &min3dSize);
+            if (lvl == 0u) firstSliceSize = static_cast<uint32_t>(sz);
+            lastSliceSize = static_cast<uint32_t>(sz);
+            pyramidBytes += sz;
+            if (pyramidBytes > UINT32_MAX) return NM_EMIT_ERR_BOUNDS_OVERFLOW;
+        }
+        /* Mesa fd6_view.cc:234,435 (fdl_layer_stride): 2D layer_first array pitch =
+         * align(sum(mip size0), 4096); 3D non-layer_first array pitch = slices[0].size0. */
+        if (array_pitch == 0u) {
+            array_pitch = is3D ? firstSliceSize : static_cast<uint32_t>(align_up_u64(pyramidBytes, 4096ULL));
+        }
+        /* Mesa fd6_view.cc:443: MIN_ARRAY_SLIZE_OFFSET (DW7[27:24], shr=12) is only set for 3D,
+         * and takes the LAST mip level's slices[mip_levels - 1].size0 (never hardcoded 4096). */
+        min_slice_sz = is3D ? lastSliceSize : 0u;
     } else {
         if (pitch == 0u) {
             const uint32_t nbx = fm.is_bc ? ceil_div_u32(params->width, fm.bw) : params->width;
@@ -867,8 +934,20 @@ NmEmitStatus nm_a830_pack_texture_descriptor_ex(const NmA830TextureDescParams *p
                 array_pitch = align_up_u32(pitch * nby, 4096u);
             }
         }
-        /* Mesa fd6_view.cc:415-417: MIN_ARRAY_SLICE_OFFSET is only set for 3D views. */
-        min_slice_sz = (hw_type == NMV2_TEX_3D) ? 4096u : 0u;
+        min_slice_sz = 0u;
+        if (hw_type == NMV2_TEX_3D) {
+            uint64_t baseSize0 = 0ULL;
+            uint64_t min3dSize = 0ULL;
+            for (uint32_t lvl = 0u; lvl < params->mip_levels; ++lvl) {
+                const uint64_t sz = a830MesaMipSliceSize(pitch, 64ULL,
+                                                        static_cast<uint32_t>(params->height),
+                                                        1u, fm.is_bc, fm.bh,
+                                                        lvl, params->mip_levels, true,
+                                                        &baseSize0, &min3dSize);
+                if (lvl == 0u && array_pitch == 0u) array_pitch = static_cast<uint32_t>(sz);
+                if (lvl + 1u == params->mip_levels) min_slice_sz = static_cast<uint32_t>(sz);
+            }
+        }
     }
 
     /* Mesa fd6_format_table.c:392-397 (fd6_pipe2swap): CCU/A2D always uses WZYX when tiled,

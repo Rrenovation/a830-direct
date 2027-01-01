@@ -436,6 +436,13 @@ nmv2_status_t nmv2_pm4_emit_rb_to_tpl1_barrier(nmv2_pm4_stream_t *stream,
                                                bool clean_uche,
                                                bool inv_uche);
 
+/* Internal deferred-SYSMEM depth-write tracking (stream->flags bit 31, not an ABI field). */
+#define NMV2_STREAM_INTERNAL_DEFER_DEPTH (1u << 31u)
+
+/* Mesa 26.3.3 tu_cmd_buffer.cc:411-425: settle outstanding SYSMEM CCU depth writes via
+ * CCU_CLEAN_DEPTH -> CCU_INVALIDATE_DEPTH -> WFI before A2D D/S clear overwrites CCU lines. */
+nmv2_status_t nmv2_pm4_emit_ccu_depth_pre_clear_sync(nmv2_pm4_stream_t *stream);
+
 /* Gen8 A830 draw-between fb_fetch barrier:
  * - GMEM: native A8XX DEBUG_LABEL + SUBPASS_SLICE_FENCE (0x36) + DEBUG_LABEL
  *   (Mesa 26.3.3 tu_cmd_buffer.cc:441-496 — per-slice RB->FS sync + UCHE GMEM

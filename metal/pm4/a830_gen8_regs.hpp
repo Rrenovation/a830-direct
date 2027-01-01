@@ -79,20 +79,22 @@ inline constexpr uint32_t kSpModeCntl                = 0xab00u;
 inline constexpr uint32_t kSpUpdateCntl              = 0xab1fu; // A8XX: bits 0..5 = VS..CS_STATE
 
 // ---- A2D 2D Blit / UBWC 5.0 Engine (Silicon-verified on REDMI K90 Stage 4) ----
-inline constexpr uint32_t kGrasA2dBlitCntl           = 0x8400u;
-inline constexpr uint32_t kGrasA2dSrcXMin            = 0x8401u;
-inline constexpr uint32_t kGrasA2dSrcXMax            = 0x8402u;
-inline constexpr uint32_t kGrasA2dSrcYMin            = 0x8403u;
-inline constexpr uint32_t kGrasA2dSrcYMax            = 0x8404u;
-inline constexpr uint32_t kGrasA2dDestTl             = 0x8405u;
-inline constexpr uint32_t kGrasA2dDestBr             = 0x8406u;
-inline constexpr uint32_t kRbA2dBlitCntl             = 0x8c00u;
-inline constexpr uint32_t kRbA2dDestInfo             = 0x8c01u;
-inline constexpr uint32_t kRbA2dDestLo               = 0x8c02u;
-inline constexpr uint32_t kRbA2dDestStride           = 0x8c04u;
-inline constexpr uint32_t kRbA2dDestFlagLo           = 0x8c17u;
-inline constexpr uint32_t kRbA2dDestFlagPitch        = 0x8c19u;
-inline constexpr uint32_t kRbA2dSrcSolidC0           = 0x8c2cu; // 4 regs RGBA32
+inline constexpr uint32_t kGrasA2dBlitCntl           = 0x8500u; // A8XX GRAS_A2D_BLT_CNTL (was 0x8400 on A6XX)
+inline constexpr uint32_t kGrasA2dSrcXMin            = 0x8501u; // A8XX GRAS_A2D_SRC_XMIN..YMAX (0x8501..0x8504)
+inline constexpr uint32_t kGrasA2dSrcXMax            = 0x8502u;
+inline constexpr uint32_t kGrasA2dSrcYMin            = 0x8503u;
+inline constexpr uint32_t kGrasA2dSrcYMax            = 0x8504u;
+inline constexpr uint32_t kGrasA2dDestTl             = 0x8505u; // A8XX GRAS_A2D_DEST_TL
+inline constexpr uint32_t kGrasA2dDestBr             = 0x8506u; // A8XX GRAS_A2D_DEST_BR
+inline constexpr uint32_t kRbA2dBlitCntl             = 0x8c00u; // RB_A2D_BLT_CNTL (+0x1 PIXEL_CNTL)
+inline constexpr uint32_t kRbA2dDestInfo             = 0x8c17u; // RB_A2D_DEST_BUFFER_INFO (0x8c17..0x8c1a)
+inline constexpr uint32_t kRbA2dDestLo               = 0x8c18u; // RB_A2D_DEST_BUFFER_BASE lo
+inline constexpr uint32_t kRbA2dDestStride           = 0x8c1au; // RB_A2D_DEST_BUFFER_PITCH (bytes >> 6)
+inline constexpr uint32_t kRbA2dDestFlagLo           = 0x8c20u; // RB_A2D_DEST_FLAG_BUFFER_BASE lo
+inline constexpr uint32_t kRbA2dDestFlagPitch        = 0x8c22u; // RB_A2D_DEST_FLAG_BUFFER_PITCH
+inline constexpr uint32_t kRbA2dSrcSolidC0           = 0x8c2cu; // RB_A2D_CLEAR_COLOR_DW0 (4 regs per-channel)
+inline constexpr uint32_t kSpA2dOutputInfo           = 0xa9bfu; // A7XX/A8XX SP_A2D_OUTPUT_INFO
+inline constexpr uint32_t kTpl1A2dBlitCntl           = 0xb2d2u; // A7XX/A8XX TPL1_A2D_BLT_CNTL (TYPE bits 29..31)
 inline constexpr uint32_t kSpPs2dSrcInfo             = 0xb4c0u;
 inline constexpr uint32_t kSpPs2dSrcSize             = 0xb4c1u;
 inline constexpr uint32_t kSpPs2dSrcLo               = 0xb4c2u;
@@ -493,33 +495,67 @@ inline void emitA830A2dSolidColor(pm4::Pm4Writer &w,
                                   uint32_t dstPixOffset, uint32_t dstPixStride,
                                   uint32_t dstFlagStride, bool dstUbwc5,
                                   uint32_t rgba0, uint32_t rgba1, uint32_t rgba2, uint32_t rgba3) {
-    // Format = FMT6_8_8_8_8_UNORM (0x30), swap = WZYX (BGRA = 3)
-    const uint32_t fmt = 0x30u;
-    const uint32_t swap = 3u;
-    const uint32_t blitCntl = (fmt << 8) | (1u << 16) /*SOLID_COLOR*/ | (1u << 24) /*IFMT_UNORM8*/;
-    const uint32_t dstInfo = fmt | (swap << 8) | (dstUbwc5 ? ((3u << 10) | (1u << 12)) : 0u);
+    if (width == 0u || height == 0u || (dstPixStride & 63u) != 0u || !w.reserve(80u)) return;
+    // Mesa fd6_blitter.cc / nmv2_pm4_encoder.c emit_clear_2d_raw_ex (a6xx.xml:2170,2800-2827):
+    // FMT6_8_8_8_8_UNORM = 0x30; SOLID_COLOR = bit7; COLOR_FORMAT = [15:8]; MASK = [23:20] = 0xF;
+    // IFMT = [26:24] = R2D_UNORM8 (0). DEST_INFO: fmt | (tile << 8) | (swap << 10) | (flags << 12).
+    const uint32_t fmt  = 0x30u;
+    const uint32_t tile = dstUbwc5 ? 3u /* TILE6_3 */ : 0u /* TILE6_LINEAR */;
+    const uint32_t swap = dstUbwc5 ? 0u /* WZYX */ : 1u /* WXYZ */;
+    const uint32_t solidCntl = (1u << 7) | (fmt << 8) | (0xFu << 20); // 0x00F03080
+    const uint32_t dstInfo   = fmt | (tile << 8) | (swap << 10) | (dstUbwc5 ? (1u << 12) : 0u);
+    const uint64_t dstPixIova = dstIova + dstPixOffset;
+    const uint32_t flagPitchReg = dstUbwc5
+        ? ((dstFlagStride >> 6) | ((dstPixOffset >> 7) << 11))
+        : 0u;
 
-    w.emitSetMarker(pm4::kMarkerBlit2d);
-    w.emitReg(reg::kGrasA2dBlitCntl, blitCntl);
-    w.emitReg(reg::kRbA2dBlitCntl, blitCntl);
-    w.emitReg(reg::kRbA2dDestInfo, dstInfo);
-    w.emitReg64(reg::kRbA2dDestLo, dstIova + dstPixOffset);
-    w.emitReg(reg::kRbA2dDestStride, dstPixStride & 0xFFFFu);
-    if (dstUbwc5) {
-        w.emitReg64(reg::kRbA2dDestFlagLo, dstIova);
-        w.emitReg(reg::kRbA2dDestFlagPitch, dstFlagStride & 0xFFFFu);
-    }
+    // 1. CCU SYSMEM + window scissor/offsets (matches LinearToUbwc5 prologue for A8XX)
+    w.emitRaw(pm4::pkt7Header(0x17u /* CP_THREAD_CONTROL */, 1u));
+    w.emitRaw(1u /* BR */ | (1u << 27) /* CONCURRENT_BIN_DISABLE */);
+    w.emitWaitForIdle();
+    w.emitReg(0x88e5u /* RB_CCU_CACHE_CNTL */, (0xC0u << 16));
+    w.emitReg(0x8890u /* RB_WINDOW_OFFSET */, 0u);
+    w.emitReg(0xab07u /* SP_WINDOW_OFFSET */, 0u);
+    w.emitReg(0xb307u /* TPL1_WINDOW_OFFSET */, 0u);
+    w.emitReg(0xb2d1u /* TPL1_A2D_WINDOW_OFFSET */, 0u);
+
+    // 2. A2D control on GRAS (0x8500), RB (0x8c00), TPL1 (0xb2d2 TYPE=1), SP output (value 0xF180)
+    w.emitReg(reg::kGrasA2dBlitCntl, solidCntl);
+    w.emitReg(reg::kRbA2dBlitCntl, solidCntl);
+    w.emitReg(reg::kRbA2dBlitCntl + 1u, 0u); // RB_A2D_PIXEL_CNTL (0x8c01)
+    w.emitReg(reg::kTpl1A2dBlitCntl, (1u << 29)); // TPL1_A2D_BLT_CNTL.TYPE = A6XX_TEX_2D (1)
+    w.emitReg(reg::kSpA2dOutputInfo, 0xF180u);   // (0xF << 12) | (0x30 << 3), IFMT_TYPE=0, HALF=0
+
+    // 3. Destination buffer info (0x8c17) + flag buffer info (0x8c20)
+    const uint32_t dstRegs[4] = {
+        dstInfo,
+        static_cast<uint32_t>(dstPixIova & 0xFFFFFFFFu),
+        static_cast<uint32_t>(dstPixIova >> 32),
+        (dstPixStride >> 6) & 0xFFFFu,
+    };
+    w.emitRegs(reg::kRbA2dDestInfo, dstRegs, 4u);
+    const uint32_t dstFlagRegs[3] = {
+        dstUbwc5 ? static_cast<uint32_t>(dstIova & 0xFFFFFFFFu) : 0u,
+        dstUbwc5 ? static_cast<uint32_t>(dstIova >> 32) : 0u,
+        flagPitchReg,
+    };
+    w.emitRegs(reg::kRbA2dDestFlagLo, dstFlagRegs, 3u);
+
+    // 4. Clear color DW0..3 at 0x8c2c + destination TL/BR at 0x8505/0x8506 + CP_BLIT(SCALE=3)
     const uint32_t color[4] = { rgba0, rgba1, rgba2, rgba3 };
     w.emitRegs(reg::kRbA2dSrcSolidC0, color, 4u);
     w.emitReg(reg::kGrasA2dDestTl, 0u);
     w.emitReg(reg::kGrasA2dDestBr, ((width - 1u) & 0x3FFFu) | (((height - 1u) & 0x3FFFu) << 16));
     w.emitRaw(pm4::pkt7Header(pm4::kCpBlit, 1u));
-    w.emitRaw(0x00000001u); // BLIT_OP_SCALE
+    w.emitRaw(3u); // BLIT_OP_SCALE = 3 (adreno_pm4.xml:1752)
+
+    // 5. CCU color flush/clean + UCHE clean/invalidate + WFI so UBWC flags & pixels are visible
     w.emitWaitForIdle();
     w.emitRaw(pm4::pkt7Header(pm4::kCpEventWrite7, 1u));
     w.emitRaw(static_cast<uint32_t>(kA8EvCcuFlushColor));
     w.emitRaw(pm4::pkt7Header(pm4::kCpEventWrite7, 1u));
     w.emitRaw(static_cast<uint32_t>(kA8EvCacheClean));
+    w.emitRaw(pm4::pkt7Header(0x12u /* CP_WAIT_MEM_WRITES */, 0u));
     w.emitWaitForIdle();
 }
 
@@ -563,7 +599,7 @@ inline bool emitA830A2dLinearToUbwc5(pm4::Pm4Writer &w,
 
     // 4. Source: Linear BGRA8
     const uint32_t srcRegs[5] = {
-        0x30u | (0u << 8) | (0u << 10) | (1u << 20) | (1u << 22),
+        0x30u | (0u << 8) | (1u << 10) | (1u << 20) | (1u << 22), // linear BGRA8 swap = WXYZ (1)
         (width & 0x7FFFu) | ((height & 0x7FFFu) << 15),
         static_cast<uint32_t>(srcLinearIova & 0xFFFFFFFFULL),
         static_cast<uint32_t>(srcLinearIova >> 32),
