@@ -49,6 +49,7 @@ struct Pm4ScanStats {
     uint32_t wmwCount           = 0u;
     uint32_t ccuCntlWrites      = 0u;
     uint32_t evCcuCleanColor    = 0u;
+    uint32_t evCcuCleanDepth    = 0u;
     uint32_t evCcuInvColor      = 0u;
     uint32_t evCacheClean       = 0u;
     uint32_t evCacheInv7        = 0u;
@@ -218,6 +219,7 @@ static Pm4ScanStats scanPm4Stream(const uint32_t *words, uint32_t count) {
             if (op == NMV2_CP_EVENT_WRITE7 && n >= 1u) {
                 const uint32_t ev = words[i + 1u] & 0xFFu;
                 if (ev == NMV2_EV_CCU_CLEAN_COLOR) st.evCcuCleanColor++;
+                if (ev == NMV2_EV_CCU_CLEAN_DEPTH) st.evCcuCleanDepth++;
                 if (ev == NMV2_EV_CCU_INVALIDATE_COLOR) st.evCcuInvColor++;
                 if (ev == NMV2_EV_CACHE_CLEAN) st.evCacheClean++;
                 if (ev == NMV2_EV_CACHE_INVALIDATE7) st.evCacheInv7++;
@@ -555,16 +557,17 @@ static void test_47pass_app_library_compositor_sysmem_turbo() {
                 res.word_count, sc.ccuCntlWrites, sc.wfiCount, sc.wmwCount,
                 sc.evCcuCleanColor, sc.evCcuInvColor, sc.evCacheClean, sc.evCacheInv7);
 
-    // Hard Phase 7 + Phase 8 + Mesa tu_clear_blit.cc:5400 SYSMEM Turbo gates:
-    //   - RB_CCU_CACHE_CNTL programmed ONCE across all 47 passes (was 47+!)
-    //   - WFI <= 62 (16 base + 42 mandatory Mesa tu_clear_blit.cc:5400 post-clear WFIs; ZERO UCHE clean/inv on clears!)
-    //   - EV_CACHE_INVALIDATE7 <= 16 (only genuine RTT barriers + segment open/end; was 45+!)
-    //   - EV_CACHE_CLEAN <= 2 (Phase 8: 0 wasted UCHE writebacks on all 13 pure RB->TPL1 barriers; was 15!)
+    // P2 Batch B (Mesa tu_cmd_buffer.cc:5485-5505 + 5829-5861) tightened gates:
+    //   - Segment-end pure-render flush cleans CCU only (no UCHE clean/inv without cs_uche/cp_mem_write dirty)
+    //   - Segment preamble WFI 3 -> 2 (only SET_THREAD_BOTH + RB_CCU_CACHE_CNTL WFI remain)
+    //   - All 42 Mesa tu_clear_blit.cc:5400 post-clear CCU clean/inv + WFI pairs preserved untouched!
     CHECK(sc.ccuCntlWrites == 1u);
-    CHECK(sc.wfiCount <= 62u);
-    CHECK(sc.wmwCount <= 16u);
-    CHECK(sc.evCacheInv7 <= 16u);
-    CHECK(sc.evCacheClean <= 2u);
+    CHECK(sc.wfiCount == 58u);          // was 59 (Batch B segment-open WFI merge: -1)
+    CHECK(sc.wfiCount >= 42u);          // 42 mandatory post-clear WFIs never sacrificed
+    CHECK(sc.wmwCount == 14u);          // unchanged from pre-Batch-B baseline
+    CHECK(sc.evCacheInv7 == 14u);       // was 15 (segment-end UCHE_INV removed)
+    CHECK(sc.evCacheClean == 1u);       // was 2 (segment-end pure-render UCHE_CLEAN removed)
+    CHECK(res.word_count <= 25901u);
     nm_pm4_a830_release_borrowed();
 
     std::printf("  [PASS] test_47pass_app_library_compositor_sysmem_turbo (47 SYSMEM / 0 GMEM, 1 CCU setup, %u WFIs, %u UCHE clean, %u UCHE inv)\n",
@@ -2792,8 +2795,7 @@ static void test_batch3_pm4_mesa_26_3_alignment() {
                 ba.blitCopyTextureToBuffer(ap);
             } else if (mode == 1) {
                 ap.tex_layout = NM_LAYOUT_LINEAR;
-                ap.tex_bytes_per_row = 68000u; // 64B-aligned linear row pitch (68000 % 64 = 32? use 68032)
-                ap.tex_bytes_per_row = 68032u;
+                ap.tex_bytes_per_row = 68032u; // 64B-aligned linear row pitch (17000*4 rounded up to 64)
                 ba.blitCopyBufferToTexture(ap);
             } else {
                 ap.tex_layout = NM_LAYOUT_TILED_6_3;
@@ -3096,6 +3098,323 @@ static void test_batch3_pm4_mesa_26_3_alignment() {
     std::printf("  [PASS] test_batch3_pm4_mesa_26_3_alignment (P1#1/#2/#3/#4/#6/#7 + P2#1/#2/#3/#4 Mesa 26.3.3 parity)\n");
 }
 
+
+static void test_p2_batch_b_refined_wfi_ccu_uche_barriers() {
+    const char *oldModeEnv = std::getenv("NMV2_WS_GMEM_MODE");
+    char savedMode[32]{};
+    if (oldModeEnv) std::snprintf(savedMode, sizeof(savedMode), "%s", oldModeEnv);
+    setenv("NMV2_WS_GMEM_MODE", "9", 1);
+
+    NmPm4EmitConfig cfg{};
+    cfg.max_dwords_per_ib = 262144u; cfg.max_bo_refs_per_ib = 1024u;
+    cfg.max_relocs_per_ib = 1024u;   cfg.max_segments = 16u;
+    cfg.chip_id = NM_ADRENO830_CHIP_ID;
+    cfg.flags = NM_PM4_EMIT_FLAG_NO_RELOC_TABLES;
+
+    auto runBatch = [&](a830::pm4::A830Pm4BatchBuilder &b, NmPm4SegmentedResult &out) {
+        const NmEmitStatus rst = nm_pm4_a830_emit_records_inprocess_borrowed(
+                  b.commandsData(), static_cast<uint32_t>(b.commandCount()),
+                  b.payloadData(), b.payloadBytes(), b.batchFlags(), b.asGen(), b.batchId(),
+                  &cfg, &out);
+        if (rst != NM_EMIT_OK) {
+            std::fprintf(stderr, "runBatch fail rst=%d detail=%s\n", (int)rst, nm_pm4_a830_last_error_detail());
+        }
+        CHECK(rst == NM_EMIT_OK);
+    };
+
+    auto collectEvents = [](const uint32_t *w, uint32_t n) -> std::vector<int32_t> {
+        std::vector<int32_t> out;
+        for (uint32_t i = 0u; i < n;) {
+            const uint32_t hdr = w[i], t = hdr >> 28u;
+            if (t == 4u) { i += 1u + (hdr & 0x7Fu); continue; }
+            if (t == 7u) {
+                const uint32_t cnt = hdr & 0x3FFFu, op = (hdr >> 16u) & 0x7Fu;
+                if (op == NMV2_CP_WAIT_FOR_IDLE) out.push_back(-1);
+                else if (op == NMV2_CP_WAIT_MEM_WRITES) out.push_back(-2);
+                else if (op == NMV2_CP_EVENT_WRITE7 && cnt >= 1u) out.push_back(static_cast<int32_t>(w[i + 1u] & 0xFFu));
+                i += 1u + cnt;
+            } else ++i;
+        }
+        return out;
+    };
+
+    NmA830Ubwc4Layout lay{};
+    CHECK(nm_a830_compute_ubwc4_layout(320u, 320u, NM_FMT_BGRA8_UNORM, 1u, 1u, 1u, &lay) == NM_EMIT_OK);
+    NmRenderPassBeginPayload rp{};
+    rp.color_count = 1u; rp.render_width = 320u; rp.render_height = 320u; rp.sample_count = 1u;
+    rp.render_mode = NM_RENDER_MODE_GMEM;
+    rp.colors[0].va = 0x190000000ULL; rp.colors[0].size_bytes = lay.total_bo_bytes;
+    rp.colors[0].width = 320u; rp.colors[0].height = 320u; rp.colors[0].stride_bytes = lay.pixel_pitch;
+    rp.colors[0].pixel_format = NM_FMT_BGRA8_UNORM; rp.colors[0].layout = NM_LAYOUT_UBWC_4;
+    rp.colors[0].load_action = NM_LOAD_ACTION_LOAD; rp.colors[0].store_action = NM_STORE_ACTION_STORE;
+    rp.colors[0].sample_count = 1u;
+
+    // 1. Pure 3D render segment tail: 0 UCHE clean, 0 UCHE inv after final CCU clean, WFI preserved.
+    {
+        a830::pm4::A830Pm4BatchBuilder b;
+        b.reset(1ULL, 8801ULL, true);
+        b.beginRenderPass(rp);
+        b.bindRenderPipeline(makeDummyPipe());
+        b.drawPrimitives(NM_PRIM_TRIANGLE_LIST, 0u, 6u, 1u, 0u);
+        b.endRenderPass();
+        NmPm4SegmentedResult res{};
+        runBatch(b, res);
+        const auto ev = collectEvents(res.words, res.word_count);
+        int lastCcuCleanIdx = -1;
+        for (size_t i = 0; i < ev.size(); ++i) {
+            if (ev[i] == NMV2_EV_CCU_CLEAN_COLOR || ev[i] == NMV2_EV_CCU_CLEAN_DEPTH) lastCcuCleanIdx = static_cast<int>(i);
+        }
+        uint32_t ucC = 0, ucI = 0, wf = 0;
+        for (size_t i = static_cast<size_t>(lastCcuCleanIdx >= 0 ? lastCcuCleanIdx : 0); i < ev.size(); ++i) {
+            if (ev[i] == NMV2_EV_CACHE_CLEAN) ucC++;
+            if (ev[i] == NMV2_EV_CACHE_INVALIDATE7) ucI++;
+            if (ev[i] == -1) wf++;
+        }
+        CHECK(lastCcuCleanIdx >= 0);
+        CHECK(ucC == 0u);
+        CHECK(ucI == 0u);
+        CHECK(wf >= 1u);
+        nm_pm4_a830_release_borrowed();
+    }
+
+    // 1b. CP buffer write -> UCHE dirty: segment tail emits UCHE clean and 0 trailing UCHE inv after it.
+    for (int kind = 0; kind < 2; ++kind) {
+        a830::pm4::A830Pm4BatchBuilder b;
+        b.reset(1ULL, 8802ULL + static_cast<uint64_t>(kind), true);
+        if (kind == 0) b.blitFillBuffer(0x1A0000000ULL, 256u, 0x5Au);
+        else b.blitCopyBuffer(0x1A0000004ULL, 0x1A0001040ULL, 256u);
+        NmPm4SegmentedResult res{};
+        runBatch(b, res);
+        const auto ev = collectEvents(res.words, res.word_count);
+        int lastUcClean = -1;
+        for (size_t i = 0; i < ev.size(); ++i) if (ev[i] == NMV2_EV_CACHE_CLEAN) lastUcClean = static_cast<int>(i);
+        CHECK(lastUcClean >= 0);
+        uint32_t tailInv = 0, tailWfi = 0;
+        for (size_t i = static_cast<size_t>(lastUcClean + 1); i < ev.size(); ++i) {
+            if (ev[i] == NMV2_EV_CACHE_INVALIDATE7) tailInv++;
+            if (ev[i] == -1) tailWfi++;
+        }
+        CHECK(tailInv == 0u);
+        CHECK(tailWfi >= 1u);
+        nm_pm4_a830_release_borrowed();
+    }
+
+    // 2. Back-to-back duplicate barrierRbToTpl1: 2nd/3rd are O(1) skipped (bit-identical IB1).
+    {
+        a830::pm4::A830Pm4BatchBuilder b1, b2;
+        b1.reset(1ULL, 8803ULL, true); b2.reset(1ULL, 8803ULL, true);
+        for (auto *bb : {&b1, &b2}) {
+            bb->beginRenderPass(rp);
+            bb->bindRenderPipeline(makeDummyPipe());
+            bb->drawPrimitives(NM_PRIM_TRIANGLE_LIST, 0u, 6u, 1u, 0u);
+            bb->endRenderPass();
+        }
+        b1.barrierRbToTpl1(false);
+        b2.barrierRbToTpl1(false);
+        b2.barrierRbToTpl1(false);
+        b2.barrierRbToTpl1(false);
+        NmPm4SegmentedResult r1{}, r2{};
+        runBatch(b1, r1);
+        std::vector<uint32_t> w1(r1.words, r1.words + r1.word_count);
+        nm_pm4_a830_release_borrowed();
+        runBatch(b2, r2);
+        CHECK(r2.word_count == w1.size());
+        if (r2.word_count == w1.size()) {
+            CHECK(std::memcmp(r2.words, w1.data(), w1.size() * sizeof(uint32_t)) == 0);
+        }
+        nm_pm4_a830_release_borrowed();
+    }
+
+    // 3. Domain separation: color-only RB->TPL1 emits 0 depth CCU clean; depth-inclusive cleans depth when dirty.
+    {
+        NmRenderPassBeginPayload rpd = rp;
+        rpd.render_mode = NM_RENDER_MODE_SYSMEM;
+        rpd.has_depth_stencil = 1u;
+        NmA830Tiled63Layout dLay{};
+        CHECK(nm_a830_compute_tiled63_layout(320u, 320u, NM_FMT_DEPTH32_FLOAT, 1u, 1u, &dLay) == NM_EMIT_OK);
+        rpd.depth_stencil.va = 0x191400000ULL; rpd.depth_stencil.size_bytes = dLay.total_bo_bytes;
+        rpd.depth_stencil.width = 320u; rpd.depth_stencil.height = 320u; rpd.depth_stencil.stride_bytes = dLay.pixel_pitch;
+        rpd.depth_stencil.pixel_format = NM_FMT_DEPTH32_FLOAT; rpd.depth_stencil.layout = NM_LAYOUT_TILED_6_3;
+        rpd.depth_stencil.load_action = NM_LOAD_ACTION_LOAD; rpd.depth_stencil.store_action = NM_STORE_ACTION_STORE;
+        rpd.depth_stencil.sample_count = 1u;
+
+        auto emitPair = [&](bool depthOnly, std::vector<int32_t> &evOut) {
+            a830::pm4::A830Pm4BatchBuilder bb;
+            bb.reset(1ULL, 8806ULL, true);
+            bb.beginRenderPass(rpd);
+            bb.bindRenderPipeline(makeDummyPipe());
+            bb.drawPrimitives(NM_PRIM_TRIANGLE_LIST, 0u, 6u, 1u, 0u);
+            bb.endRenderPass();
+            std::vector<NmCommandRecord> recs(bb.commandsData(), bb.commandsData() + bb.commandCount());
+            NmCommandRecord bar{};
+            bar.opcode = NM_CMD_BARRIER;
+            bar.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT | NM_CMD_FLAG_REQUIRES_CACHE_FLUSH | NM_CMD_FLAG_REQUIRES_CACHE_INVALIDATE;
+            bar.pass_id = 0u;
+            bar.inline_args[0] = depthOnly ? static_cast<uint64_t>(NM_STAGE_DEPTH_STENCIL)
+                                           : static_cast<uint64_t>(NM_STAGE_COLOR_OUTPUT);
+            bar.inline_args[1] = static_cast<uint64_t>(NM_STAGE_FRAGMENT | NM_STAGE_VERTEX);
+            bar.inline_args[2] = 1u;
+            recs.push_back(bar);
+            NmPm4SegmentedResult r{};
+            CHECK(nm_pm4_a830_emit_records_inprocess_borrowed(
+                      recs.data(), static_cast<uint32_t>(recs.size()),
+                      bb.payloadData(), bb.payloadBytes(), bb.batchFlags(), bb.asGen(), bb.batchId(),
+                      &cfg, &r) == NM_EMIT_OK);
+            evOut = collectEvents(r.words, r.word_count);
+            nm_pm4_a830_release_borrowed();
+        };
+        // Find first WMW-bounded window with CCU_CLEAN but no CCU_INVALIDATE (that's barrierRbToTpl1,
+        // distinguishing it from pass-begin clears and segment-end clean+invalidate groups).
+        auto firstBarrierWindowCleans = [](const std::vector<int32_t> &ev) -> std::pair<int,int> {
+            for (size_t w = 0; w < ev.size(); ++w) {
+                if (ev[w] != -2) continue;
+                std::pair<int,int> res{0, 0};
+                bool hasInv = false;
+                int start = static_cast<int>(w) - 1;
+                for (int k = start; k >= 0; --k) {
+                    if (ev[k] == -2 || ev[k] == -1) break;
+                    if (ev[k] == NMV2_EV_CCU_INVALIDATE_COLOR || ev[k] == NMV2_EV_CCU_INVALIDATE_DEPTH) hasInv = true;
+                    if (ev[k] == NMV2_EV_CCU_CLEAN_COLOR) res.first++;
+                    if (ev[k] == NMV2_EV_CCU_CLEAN_DEPTH) res.second++;
+                }
+                if (!hasInv && (res.first > 0 || res.second > 0)) return res;
+            }
+            return {0, 0};
+        };
+        std::vector<int32_t> evColOnly, evDepOnly;
+        emitPair(false, evColOnly);
+        emitPair(true, evDepOnly);
+        const auto colW = firstBarrierWindowCleans(evColOnly);
+        const auto depW = firstBarrierWindowCleans(evDepOnly);
+        std::printf("  [INFO] P2-B domain split: colorOnly cleanC=%d cleanD=%d | depthOnly cleanC=%d cleanD=%d\n",
+                    colW.first, colW.second, depW.first, depW.second);
+        CHECK(colW.first >= 1);
+        CHECK(colW.second == 0); // color-only barrier: ZERO depth CCU clean
+        CHECK(depW.first == 0);  // depth-only barrier: ZERO color CCU clean
+        CHECK(depW.second >= 1); // depth-only barrier: depth CCU clean present
+    }
+
+    // 4. BLOCKER #1 regression: UCHE-only write (blitFillBuffer 64B -> CP_MEM_WRITE) then 2x barrierRbToTpl1(false).
+    //    Last UCHE write must be followed by EV_CACHE_INVALIDATE7 (51), and 2nd barrier must be O(1) eliminated.
+    {
+        a830::pm4::A830Pm4BatchBuilder bA, bB;
+        bA.reset(1ULL, 8807ULL, true); bB.reset(1ULL, 8807ULL, true);
+        bA.blitFillBuffer(0x1B0000000ULL, 64u, 0xA5u);
+        bB.blitFillBuffer(0x1B0000000ULL, 64u, 0xA5u);
+        bA.barrierRbToTpl1(false);
+        bB.barrierRbToTpl1(false);
+        bB.barrierRbToTpl1(false); // duplicate -> 0 packets
+        NmPm4SegmentedResult rA{}, rB{};
+        runBatch(bA, rA);
+        const std::vector<uint32_t> wA(rA.words, rA.words + rA.word_count);
+        nm_pm4_a830_release_borrowed();
+        runBatch(bB, rB);
+        CHECK(rB.word_count == wA.size());
+        if (rB.word_count == wA.size()) {
+            CHECK(std::memcmp(rB.words, wA.data(), wA.size() * sizeof(uint32_t)) == 0);
+        }
+        const auto ev = collectEvents(rB.words, rB.word_count);
+        nm_pm4_a830_release_borrowed();
+        int lastWmw = -1;
+        for (size_t i = 0; i < ev.size(); ++i) if (ev[i] == -2) lastWmw = static_cast<int>(i);
+        CHECK(lastWmw >= 0);
+        bool sawClean = false, sawInv = false;
+        for (int k = lastWmw - 1; k >= 0; --k) {
+            if (ev[k] == -2 || ev[k] == -1) break;
+            if (ev[k] == NMV2_EV_CACHE_CLEAN) sawClean = true;
+            if (ev[k] == NMV2_EV_CACHE_INVALIDATE7) sawInv = true;
+        }
+        CHECK(sawClean); // UCHE dirty flushed via EV_CACHE_CLEAN
+        CHECK(sawInv);   // and invalidated via EV_CACHE_INVALIDATE7 for TPL1 visibility!
+    }
+
+    // 5. BLOCKER #2 regression: color+depth SYSMEM pass -> color+depth barrierRbToTpl1(true) -> 64B blitFillBuffer.
+    //    Because color+depth barrier already cleaned both CCU domains and cleared ccu_or_a2d_dirty,
+    //    the subsequent ME write's flush_ccu_before_me_write must NOT emit extra CCU_CLEAN/INVALIDATE_COLOR.
+    {
+        auto runSeq = [&](int nBarriers) -> Pm4ScanStats {
+            NmRenderPassBeginPayload rpd = rp;
+            rpd.render_mode = NM_RENDER_MODE_SYSMEM;
+            rpd.has_depth_stencil = 1u;
+            NmA830Tiled63Layout dLay{};
+            CHECK(nm_a830_compute_tiled63_layout(320u, 320u, NM_FMT_DEPTH32_FLOAT, 1u, 1u, &dLay) == NM_EMIT_OK);
+            rpd.depth_stencil.va = 0x191400000ULL; rpd.depth_stencil.size_bytes = dLay.total_bo_bytes;
+            rpd.depth_stencil.width = 320u; rpd.depth_stencil.height = 320u; rpd.depth_stencil.stride_bytes = dLay.pixel_pitch;
+            rpd.depth_stencil.pixel_format = NM_FMT_DEPTH32_FLOAT; rpd.depth_stencil.layout = NM_LAYOUT_TILED_6_3;
+            rpd.depth_stencil.load_action = NM_LOAD_ACTION_CLEAR; rpd.depth_stencil.store_action = NM_STORE_ACTION_STORE;
+            rpd.depth_stencil.sample_count = 1u;
+            a830::pm4::A830Pm4BatchBuilder b;
+            b.reset(1ULL, 8808ULL, true);
+            b.beginRenderPass(rpd);
+            b.bindRenderPipeline(makeDummyPipe());
+            b.drawPrimitives(NM_PRIM_TRIANGLE_LIST, 0u, 6u, 1u, 0u);
+            b.endRenderPass();
+            for (int i = 0; i < nBarriers; ++i) b.barrierRbToTpl1(true);
+            b.blitFillBuffer(0x1B0010000ULL, 64u, 0x3Cu);
+            NmPm4SegmentedResult r{};
+            runBatch(b, r);
+            const Pm4ScanStats sc = scanPm4Stream(r.words, r.word_count);
+            nm_pm4_a830_release_borrowed();
+            return sc;
+        };
+        const Pm4ScanStats s1 = runSeq(1);
+        const Pm4ScanStats s2 = runSeq(2);
+        CHECK(s1.evCcuCleanColor == s2.evCcuCleanColor);
+        CHECK(s1.evCcuCleanDepth == s2.evCcuCleanDepth);
+        // Verify directly on stream [SYSMEM pass -> barrierRbToTpl1(true) -> 64B blitFillBuffer]:
+        // after the barrier's CCU clean, zero extra CCU_CLEAN_COLOR / CCU_INVALIDATE_COLOR are emitted
+        // (neither in flush_ccu_before_me_write nor in segment-end flush_segment).
+        {
+            NmRenderPassBeginPayload rpd = rp;
+            rpd.render_mode = NM_RENDER_MODE_SYSMEM;
+            rpd.has_depth_stencil = 1u;
+            NmA830Tiled63Layout dLay{};
+            CHECK(nm_a830_compute_tiled63_layout(320u, 320u, NM_FMT_DEPTH32_FLOAT, 1u, 1u, &dLay) == NM_EMIT_OK);
+            rpd.depth_stencil.va = 0x191400000ULL; rpd.depth_stencil.size_bytes = dLay.total_bo_bytes;
+            rpd.depth_stencil.width = 320u; rpd.depth_stencil.height = 320u; rpd.depth_stencil.stride_bytes = dLay.pixel_pitch;
+            rpd.depth_stencil.pixel_format = NM_FMT_DEPTH32_FLOAT; rpd.depth_stencil.layout = NM_LAYOUT_TILED_6_3;
+            rpd.depth_stencil.load_action = NM_LOAD_ACTION_CLEAR; rpd.depth_stencil.store_action = NM_STORE_ACTION_STORE;
+            rpd.depth_stencil.sample_count = 1u;
+            a830::pm4::A830Pm4BatchBuilder bb;
+            bb.reset(1ULL, 8809ULL, true);
+            bb.beginRenderPass(rpd);
+            bb.bindRenderPipeline(makeDummyPipe());
+            bb.drawPrimitives(NM_PRIM_TRIANGLE_LIST, 0u, 6u, 1u, 0u);
+            bb.endRenderPass();
+            bb.barrierRbToTpl1(true);
+            bb.blitFillBuffer(0x1B0010000ULL, 64u, 0x3Cu);
+            NmPm4SegmentedResult r{};
+            runBatch(bb, r);
+            const auto ev = collectEvents(r.words, r.word_count);
+            nm_pm4_a830_release_borrowed();
+            // Find the explicit barrier's WMW (first WMW after the pass-end RP bar sequence that carries CCU_CLEAN_COLOR without CCU_INV_COLOR)
+            int lastBarrierWmw = -1;
+            for (size_t i = 0; i < ev.size(); ++i) {
+                if (ev[i] != -2) continue;
+                bool hasColorClean = false, hasInvColor = false;
+                for (int k = static_cast<int>(i) - 1; k >= 0 && k >= static_cast<int>(i) - 6; --k) {
+                    if (ev[k] == -1 || ev[k] == -2) break;
+                    if (ev[k] == NMV2_EV_CCU_CLEAN_COLOR) hasColorClean = true;
+                    if (ev[k] == NMV2_EV_CCU_INVALIDATE_COLOR) hasInvColor = true;
+                }
+                if (hasColorClean && !hasInvColor) { lastBarrierWmw = static_cast<int>(i); break; }
+            }
+            CHECK(lastBarrierWmw >= 0);
+            uint32_t ccuCleanAfter = 0, ccuInvAfter = 0;
+            for (size_t i = static_cast<size_t>(lastBarrierWmw + 1); i < ev.size(); ++i) {
+                if (ev[i] == NMV2_EV_CCU_CLEAN_COLOR) ccuCleanAfter++;
+                if (ev[i] == NMV2_EV_CCU_INVALIDATE_COLOR) ccuInvAfter++;
+            }
+            CHECK(ccuCleanAfter == 0u);
+            CHECK(ccuInvAfter == 0u);
+        }
+    }
+
+    if (oldModeEnv) setenv("NMV2_WS_GMEM_MODE", savedMode, 1);
+    else unsetenv("NMV2_WS_GMEM_MODE");
+    std::printf("  [PASS] test_p2_batch_b_refined_wfi_ccu_uche_barriers\n");
+}
+
 } // namespace
 
 int main() {
@@ -3114,6 +3433,7 @@ int main() {
     test_p1_shared_event_gpu_wait_reg_mem_and_mem_write();
     test_p1_o1_prepass_rb_to_tpl1_barrier_equivalence();
     test_batch3_pm4_mesa_26_3_alignment();
+    test_p2_batch_b_refined_wfi_ccu_uche_barriers();
     std::printf("ALL PHASE 7/8/9/11 HOST GATES PASSED!\n");
     return 0;
 }

@@ -2267,25 +2267,37 @@ nmv2_status_t nmv2_pm4_emit_rb_to_tpl1_barrier(nmv2_pm4_stream_t *stream,
     if (!stream) {
         return NMV2_ERR_INVALID_ARG;
     }
+    if (!clean_color && !clean_depth && !clean_uche && !inv_uche) {
+        /* Pure ordering barrier (0 cache events): emit the trailing WFI only. */
+        st = nmv2_pm4_emit_pkt7(stream, NMV2_CP_WAIT_FOR_IDLE, NULL, 0u);
+        if (st == NMV2_OK) b6_on_wfi(stream);
+        return st;
+    }
     if (clean_color) {
         st = emit_event7(stream, NMV2_EV_CCU_CLEAN_COLOR);
         if (st != NMV2_OK) return st;
+        b6_on_ccu_clean(stream);
     }
     if (clean_depth) {
         st = emit_event7(stream, NMV2_EV_CCU_CLEAN_DEPTH);
         if (st != NMV2_OK) return st;
+        b6_on_ccu_clean(stream);
     }
     if (clean_uche) {
         st = emit_event7(stream, NMV2_EV_CACHE_CLEAN);
         if (st != NMV2_OK) return st;
+        b6_on_uche_clean(stream);
     }
     if (inv_uche) {
         st = emit_event7(stream, NMV2_EV_CACHE_INVALIDATE7);
         if (st != NMV2_OK) return st;
+        b6_on_uche_inv(stream);
     }
     st = nmv2_pm4_emit_pkt7(stream, NMV2_CP_WAIT_MEM_WRITES, NULL, 0u);
     if (st != NMV2_OK) return st;
-    return nmv2_pm4_emit_pkt7(stream, NMV2_CP_WAIT_FOR_IDLE, NULL, 0u);
+    st = nmv2_pm4_emit_pkt7(stream, NMV2_CP_WAIT_FOR_IDLE, NULL, 0u);
+    if (st == NMV2_OK) b6_on_wfi(stream);
+    return st;
 }
 
 nmv2_status_t nmv2_pm4_emit_ccu_depth_pre_clear_sync(nmv2_pm4_stream_t *stream) {
@@ -2331,10 +2343,11 @@ nmv2_status_t nmv2_pm4_emit_segment_end_clean(nmv2_pm4_stream_t *stream,
         if (st != NMV2_OK) return st;
     }
     if (clean_uche) {
+        /* Segment end has no subsequent TPL1 consumers in this segment: clean UCHE without
+         * UCHE_INV (Mesa tu_EndCommandBuffer tu_cmd_buffer.cc:5485-5505 clean-only parity). */
         st = emit_event7(stream, NMV2_EV_CACHE_CLEAN);
         if (st != NMV2_OK) return st;
-        st = emit_event7(stream, NMV2_EV_CACHE_INVALIDATE7);
-        if (st != NMV2_OK) return st;
+        b6_on_uche_clean(stream);
     }
     st = nmv2_pm4_emit_pkt7(stream, NMV2_CP_WAIT_MEM_WRITES, NULL, 0u);
     if (st != NMV2_OK) return st;

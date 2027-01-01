@@ -424,9 +424,10 @@ static nmv2_status_t emit_gen8_silicon_invariants(nmv2_pm4_stream_t *stream) {
     st = nmv2_pm4_emit_reg(stream, PM4_A830_REG_SP_CS_BINDLESS_INVALIDATE,
                            PM4_A830_BINDLESS_INVALIDATE_ALL_SLOTS);
     if (st != NMV2_OK) return st;
-    st = nmv2_pm4_emit_reg(stream, PM4_A830_REG_SP_UPDATE_CNTL, PM4_A830_SP_UPDATE_ALL);
-    if (st != NMV2_OK) return st;
-    return nmv2_pm4_emit_pkt7(stream, NMV2_CP_WAIT_FOR_IDLE, nullptr, 0u);
+    /* No RB_CCU_CNTL / RB_CCU_CACHE_CNTL write here (only static context registers), and the
+     * preamble's post-RB_CCU_CACHE_CNTL WFI (nmv2_pm4_encoder.c:2213) just drained CCU/VPC writes.
+     * Per Mesa tu_cmd_buffer.cc:796-817 only RB_CCU_CNTL changes need a dedicated WFI; emit 0 WFI here. */
+    return nmv2_pm4_emit_reg(stream, PM4_A830_REG_SP_UPDATE_CNTL, PM4_A830_SP_UPDATE_ALL);
 }
 
 static nmv2_status_t emit_bindless_slot_a830(nmv2_pm4_stream_t *stream,
@@ -900,6 +901,7 @@ struct EmitContext {
     bool skip_reloc_tables = false;
     bool cs_uche_dirty = false;
     bool ccu_or_a2d_dirty = false;
+    bool ccu_color_dirty = false;
     bool ccu_depth_dirty = false;
     /* MAPS-B5: dynamic clip state (NM_CMD_SET_VIEWPORT_SCISSOR flags + NM_CMD_SET_DEPTH_BIAS),
      * applied per draw over the PSO template; reset per pass in NM_CMD_BEGIN_PASS. */
@@ -970,6 +972,7 @@ struct EmitContext {
         skip_reloc_tables = false;
         cs_uche_dirty = false;
         ccu_or_a2d_dirty = false;
+        ccu_color_dirty = false;
         ccu_depth_dirty = false;
         dyn_neg1_to_1_valid = false;
         dyn_neg1_to_1 = 0u;
@@ -1067,6 +1070,7 @@ static nmv2_status_t begin_segment(EmitContext &ctx) {
     ctx.cur_seg_flags = NM_IB_SEG_REQUIRES_STATE_RESTORE;
     ctx.cs_uche_dirty = false;
     ctx.ccu_or_a2d_dirty = false;
+    ctx.ccu_color_dirty = false;
     ctx.ccu_depth_dirty = false;
     ctx.stream.flags &= ~NMV2_STREAM_INTERNAL_DEFER_DEPTH;
     ctx.cp_mem_write_dirty = false;
@@ -1110,28 +1114,32 @@ static NmEmitStatus flush_segment(EmitContext &ctx) {
      */
     const bool has_uncleaned_blit =
         ((ctx.cur_seg_flags & NM_IB_SEG_CONTAINS_BLIT) != 0u) && !ctx.barrier_ccu_cleaned && ctx.ccu_or_a2d_dirty;
-    const bool need_ccu_color = (ctx.ccu_or_a2d_dirty && !ctx.barrier_ccu_cleaned) || has_uncleaned_blit;
+    const bool need_ccu_color = (ctx.ccu_color_dirty && !ctx.barrier_ccu_cleaned) || has_uncleaned_blit;
     const bool need_ccu_depth = ctx.ccu_depth_dirty && !ctx.barrier_ccu_cleaned;
-    const bool need_uche = (ctx.cs_uche_dirty || ctx.cp_mem_write_dirty || ctx.has_gpu_writes ||
-                            need_ccu_color || need_ccu_depth) &&
-                           !ctx.barrier_uche_cleaned;
+    // Mesa tu_cmd_buffer.cc:5485-5505: segment end cleans UCHE only for genuine UCHE writes
+    // (cs_uche_dirty / cp_mem_write_dirty); CCU RB/A2D writes are cleaned via CCU_CLEAN_*, and no
+    // trailing UCHE invalidate is needed because this segment has no further TPL1 consumers.
+    const bool need_uche = (ctx.cs_uche_dirty || ctx.cp_mem_write_dirty) && !ctx.barrier_uche_cleaned;
     if (ctx.sysmem_end_flush_deferred &&
         ctx.stream.word_count + 24u <= ctx.max_dwords_per_ib &&
         ensure_stream_scratch_capacity(ctx, 24u)) {
         ctx.cur_seg_flags |= NM_IB_SEG_HAS_POST_BARRIER;
-        (void)nmv2_pm4_emit_rb_to_tpl1_barrier(&ctx.stream, need_ccu_color, need_ccu_depth, true, true);
+        const bool clean_c = ctx.ccu_color_dirty && !ctx.barrier_ccu_cleaned;
+        const bool clean_d = ctx.ccu_depth_dirty;
+        if (clean_c || clean_d || need_uche) {
+            (void)nmv2_pm4_emit_rb_to_tpl1_barrier(&ctx.stream, clean_c, clean_d, need_uche, false);
+        }
         ctx.cs_uche_dirty = false;
         ctx.cp_mem_write_dirty = false;
         ctx.ccu_or_a2d_dirty = false;
+        ctx.ccu_color_dirty = false;
         ctx.a2d_uche_sync_needed = false;
         ctx.ccu_depth_dirty = false;
         ctx.stream.flags &= ~NMV2_STREAM_INTERNAL_DEFER_DEPTH;
         ctx.has_gpu_writes = false;
         ctx.sysmem_end_flush_deferred = false;
         ctx.barrier_ccu_cleaned = true;
-        ctx.barrier_uche_cleaned = true;
-        ctx.barrier_uche_invalidated = true;
-        ctx.barrier_cche_invalidated = true;
+        ctx.barrier_uche_cleaned = ctx.barrier_uche_cleaned || need_uche;
         ctx.barrier_wfi_done = true;
     } else if (!ctx.sysmem_end_flush_deferred &&
                (need_ccu_color || need_ccu_depth || need_uche) &&
@@ -1142,14 +1150,13 @@ static NmEmitStatus flush_segment(EmitContext &ctx) {
         ctx.cs_uche_dirty = false;
         ctx.cp_mem_write_dirty = false;
         ctx.ccu_or_a2d_dirty = false;
+        ctx.ccu_color_dirty = false;
         ctx.a2d_uche_sync_needed = false;
         ctx.ccu_depth_dirty = false;
         ctx.stream.flags &= ~NMV2_STREAM_INTERNAL_DEFER_DEPTH;
         ctx.has_gpu_writes = false;
         ctx.barrier_ccu_cleaned = true;
-        ctx.barrier_uche_cleaned = true;
-        ctx.barrier_uche_invalidated = need_uche || ctx.barrier_uche_invalidated;
-        ctx.barrier_cche_invalidated = need_uche || ctx.barrier_cche_invalidated;
+        ctx.barrier_uche_cleaned = ctx.barrier_uche_cleaned || need_uche;
         ctx.barrier_wfi_done = true;
     }
     if (ctx.active_sds_va != 0ULL &&
@@ -1276,25 +1283,28 @@ static NmEmitStatus flush_deferred_sysmem_if_needed(EmitContext &ctx) {
         /* ensure_room_or_split already flushed the previous segment cleanly. */
         return NM_EMIT_OK;
     }
-    const bool clean_ccu_c = ctx.ccu_or_a2d_dirty || !ctx.barrier_ccu_cleaned;
+    const bool clean_ccu_c = ctx.ccu_color_dirty && !ctx.barrier_ccu_cleaned;
     const bool clean_ccu_d = ctx.ccu_depth_dirty;
-    const nmv2_status_t bst = nmv2_pm4_emit_rb_to_tpl1_barrier(
-        &ctx.stream, clean_ccu_c, clean_ccu_d, true, true);
-    if (bst != NMV2_OK) {
-        return map_nmv2_status(bst);
+    const bool clean_uche = (ctx.cs_uche_dirty || ctx.cp_mem_write_dirty) && !ctx.barrier_uche_cleaned;
+    if (clean_ccu_c || clean_ccu_d || clean_uche || !ctx.barrier_wfi_done) {
+        const nmv2_status_t bst = nmv2_pm4_emit_rb_to_tpl1_barrier(
+            &ctx.stream, clean_ccu_c, clean_ccu_d, clean_uche, false);
+        if (bst != NMV2_OK) {
+            return map_nmv2_status(bst);
+        }
     }
     ctx.cur_seg_flags |= NM_IB_SEG_HAS_POST_BARRIER;
     ctx.ccu_or_a2d_dirty = false;
+    ctx.ccu_color_dirty = false;
     ctx.a2d_uche_sync_needed = false;
     ctx.ccu_depth_dirty = false;
     ctx.stream.flags &= ~NMV2_STREAM_INTERNAL_DEFER_DEPTH;
     ctx.cs_uche_dirty = false;
+    ctx.cp_mem_write_dirty = false;
     ctx.has_gpu_writes = false;
     ctx.sysmem_end_flush_deferred = false;
     ctx.barrier_ccu_cleaned = true;
-    ctx.barrier_uche_cleaned = true;
-    ctx.barrier_uche_invalidated = true;
-    ctx.barrier_cche_invalidated = true;
+    ctx.barrier_uche_cleaned = ctx.barrier_uche_cleaned || clean_uche;
     ctx.barrier_wfi_done = true;
     return NM_EMIT_OK;
 }
@@ -1319,6 +1329,7 @@ static NmEmitStatus flush_ccu_before_me_write(EmitContext &ctx) {
     if (bst != NMV2_OK) return map_nmv2_status(bst);
     ctx.cur_seg_flags |= NM_IB_SEG_HAS_POST_BARRIER;
     ctx.ccu_or_a2d_dirty = false;
+    ctx.ccu_color_dirty = false;
     ctx.a2d_uche_sync_needed = false;
     ctx.ccu_depth_dirty = false;
     ctx.stream.flags &= ~NMV2_STREAM_INTERNAL_DEFER_DEPTH;
@@ -1403,6 +1414,7 @@ static NmEmitStatus emit_mem_write_u32_ctx(EmitContext &ctx,
             const nmv2_status_t cst = nmv2_pm4_emit_clear_2d(&ctx.stream, &surf, &rect, rgba);
             if (cst != NMV2_OK) return map_nmv2_status(cst);
             ctx.ccu_or_a2d_dirty = true;
+            ctx.ccu_color_dirty = true;
             ctx.a2d_uche_sync_needed = true;
             ctx.has_gpu_writes = true;
             ctx.in_compute_mode = false;
@@ -1523,6 +1535,7 @@ static NmEmitStatus emit_mem_copy_ctx(EmitContext &ctx,
             const nmv2_status_t ast = nmv2_pm4_emit_blit_2d_surfaces(&ctx.stream, &ss, &r, &ds, &r, false);
             if (ast != NMV2_OK) return map_nmv2_status(ast);
             ctx.ccu_or_a2d_dirty = true;
+            ctx.ccu_color_dirty = true;
             ctx.a2d_uche_sync_needed = true;
             ctx.has_gpu_writes = true;
             ctx.in_compute_mode = false;
@@ -1982,6 +1995,7 @@ static NmEmitStatus replay_pass_commands(EmitContext &ctx,
      * so callers gate this on sysmem. */
     auto split_sysmem_midpass = [&](uint32_t need_dwords, uint32_t at_ci) -> NmEmitStatus {
         const bool sv_ccu = ctx.ccu_or_a2d_dirty;
+        const bool sv_col = ctx.ccu_color_dirty;
         const bool sv_dep = ctx.ccu_depth_dirty;
         const bool sv_uche = ctx.cs_uche_dirty;
         const bool sv_gw = ctx.has_gpu_writes;
@@ -1991,6 +2005,7 @@ static NmEmitStatus replay_pass_commands(EmitContext &ctx,
         /* Mark the outgoing segment dirty so flush_segment's close-out clean runs
          * (EV_CCU_CLEAN_COLOR + DEPTH when DS + CACHE_CLEAN + WMW + WFI). */
         ctx.ccu_or_a2d_dirty = true;
+        ctx.ccu_color_dirty = true;
         ctx.has_gpu_writes = true;
         if (has_ds) ctx.ccu_depth_dirty = true;
         ctx.barrier_ccu_cleaned = false;
@@ -2004,6 +2019,7 @@ static NmEmitStatus replay_pass_commands(EmitContext &ctx,
         if (ctx.segments.size() == segs_before) {
             /* Room after all — undo the forced-clean marks. */
             ctx.ccu_or_a2d_dirty = sv_ccu;
+            ctx.ccu_color_dirty = sv_col;
             ctx.ccu_depth_dirty = sv_dep;
             ctx.cs_uche_dirty = sv_uche;
             ctx.has_gpu_writes = sv_gw;
@@ -3572,35 +3588,49 @@ static NmEmitStatus emit_records_core(const NmCommandBatchHeader &hdr,
                             return NM_EMIT_OK;
                         }
                         if ((dst_s & ~kGfxDst) == 0ULL) {
-                            const bool clean_d = ((src_s & NM_STAGE_DEPTH_STENCIL) != 0ULL) || ctx.ccu_depth_dirty;
-                            if (ctx.barrier_ccu_cleaned && ctx.barrier_uche_invalidated &&
-                                ctx.barrier_cche_invalidated && ctx.barrier_wfi_done &&
-                                !ctx.ccu_or_a2d_dirty && !ctx.cs_uche_dirty && !clean_d) {
+                            // Task 3: strict domain separation (Mesa tu_cmd_buffer.cc:5829-5861 SRC_FLUSH/DST_FLUSH).
+                            // Color-only RB->TPL1 never cleans depth CCU; depth-only never cleans color CCU.
+                            const bool want_c = (src_s & NM_STAGE_COLOR_OUTPUT) != 0ULL;
+                            const bool want_d = (src_s & NM_STAGE_DEPTH_STENCIL) != 0ULL;
+                            const bool clean_c = want_c && (ctx.ccu_color_dirty || (ctx.ccu_or_a2d_dirty && !ctx.barrier_ccu_cleaned));
+                            const bool clean_d = want_d && ctx.ccu_depth_dirty;
+                            // UCHE invalidate for TPL1 consumers is only needed when new RB/A2D writes
+                            // occurred since the last UCHE_INV (or WFI still pending after a barrier).
+                            // Pure back-to-back duplicate RB->TPL1 with clean domain -> 0 packets.
+                            const bool domain_pending = clean_c || clean_d;
+                            if (!domain_pending && !ctx.cs_uche_dirty && !ctx.cp_mem_write_dirty &&
+                                ctx.barrier_wfi_done && ctx.barrier_uche_invalidated) {
                                 return NM_EMIT_OK;
                             }
                             ctx.cur_seg_flags |= NM_IB_SEG_HAS_POST_BARRIER;
                             if (ensure_room_or_split(ctx, 24u, 0u) != NM_EMIT_OK) {
                                 return fail_at(NM_EMIT_ERR_OUT_OF_CAPACITY, __FILE__, __LINE__, ci, bar.opcode, "rb2tpl1 budget");
                             }
-                            const bool need_ccu_c = !ctx.barrier_ccu_cleaned || ctx.ccu_or_a2d_dirty;
-                            /* RB color/depth writes live in CCU (not UCHE); only clean UCHE if
-                             * compute/SSBO/imageStore actually dirtied UCHE! Eliminates 15 wasted
-                             * full-UCHE writebacks per 47-pass App Library frame. */
-                            const bool need_uche_c = ctx.cs_uche_dirty;
+                            const bool need_uche_c = ctx.cs_uche_dirty || ctx.cp_mem_write_dirty;
+                            const bool do_inv_u = need_uche_c ||
+                                                  ((domain_pending || !ctx.barrier_wfi_done) && !ctx.barrier_uche_invalidated);
                             const nmv2_status_t st = nmv2_pm4_emit_rb_to_tpl1_barrier(
-                                &ctx.stream, need_ccu_c, clean_d, need_uche_c, true);
+                                &ctx.stream, clean_c, clean_d, need_uche_c, do_inv_u);
                             if (st != NMV2_OK) return fail_at(map_nmv2_status(st), __FILE__, __LINE__, ci, bar.opcode, "rb2tpl1");
-                            ctx.ccu_or_a2d_dirty = false;
-                            ctx.a2d_uche_sync_needed = false;
-                            ctx.ccu_depth_dirty = false;
-                            ctx.stream.flags &= ~NMV2_STREAM_INTERNAL_DEFER_DEPTH;
+                            if (clean_c) {
+                                ctx.ccu_color_dirty = false;
+                                ctx.a2d_uche_sync_needed = false;
+                            }
+                            if (clean_d) {
+                                ctx.ccu_depth_dirty = false;
+                                ctx.stream.flags &= ~NMV2_STREAM_INTERNAL_DEFER_DEPTH;
+                            }
+                            ctx.ccu_or_a2d_dirty = ctx.ccu_color_dirty || ctx.ccu_depth_dirty;
+                            ctx.barrier_ccu_cleaned = !ctx.ccu_or_a2d_dirty;
                             if (need_uche_c) {
                                 ctx.cs_uche_dirty = false;
+                                ctx.cp_mem_write_dirty = false;
                                 ctx.barrier_uche_cleaned = true;
                             }
-                            ctx.barrier_ccu_cleaned = true;
-                            ctx.barrier_uche_invalidated = true;
-                            ctx.barrier_cche_invalidated = true;
+                            if (do_inv_u) {
+                                ctx.barrier_uche_invalidated = true;
+                                ctx.barrier_cche_invalidated = true;
+                            }
                             ctx.barrier_wfi_done = true;
                             ctx.sysmem_end_flush_deferred = false;
                             return NM_EMIT_OK;
@@ -3729,6 +3759,7 @@ static NmEmitStatus emit_records_core(const NmCommandBatchHeader &hdr,
                         ctx.cs_uche_dirty = false;
                         if (effective_inv || need_full_ccu_inv) ctx.cp_mem_write_dirty = false;
                         ctx.barrier_ccu_cleaned = true;
+                        ctx.ccu_color_dirty = false;
                         ctx.has_gpu_writes = false;
                         ctx.barrier_uche_cleaned = true;
                         ctx.barrier_uche_invalidated = effective_inv || need_full_ccu_inv; ctx.barrier_cche_invalidated = effective_inv || need_full_ccu_inv;
@@ -4025,6 +4056,7 @@ static NmEmitStatus emit_records_core(const NmCommandBatchHeader &hdr,
                     }
                     ctx.cur_seg_flags |= NM_IB_SEG_HAS_POST_BARRIER;
                     ctx.ccu_or_a2d_dirty = false;
+                    ctx.ccu_color_dirty = false;
                     ctx.ccu_depth_dirty = false;
                     ctx.stream.flags &= ~NMV2_STREAM_INTERNAL_DEFER_DEPTH;
                     ctx.cp_mem_write_dirty = false;
@@ -4088,6 +4120,7 @@ static NmEmitStatus emit_records_core(const NmCommandBatchHeader &hdr,
                     (void)nmv2_pm4_emit_pkt7(&ctx.stream, NMV2_CP_WAIT_FOR_ME, nullptr, 0u);
                     ctx.cur_seg_flags |= NM_IB_SEG_HAS_POST_BARRIER;
                     ctx.ccu_or_a2d_dirty = false;
+                    ctx.ccu_color_dirty = false;
                     ctx.ccu_depth_dirty = false;
                     ctx.stream.flags &= ~NMV2_STREAM_INTERNAL_DEFER_DEPTH;
                     ctx.cp_mem_write_dirty = false;
@@ -4806,6 +4839,7 @@ static NmEmitStatus emit_records_core(const NmCommandBatchHeader &hdr,
                         }
                         ctx.cur_seg_flags |= NM_IB_SEG_HAS_POST_BARRIER;
                         ctx.ccu_or_a2d_dirty = false;
+                        ctx.ccu_color_dirty = false;
                         ctx.a2d_uche_sync_needed = false;
                         ctx.ccu_depth_dirty = false;
                         ctx.stream.flags &= ~NMV2_STREAM_INTERNAL_DEFER_DEPTH;
@@ -5084,7 +5118,9 @@ static NmEmitStatus emit_records_core(const NmCommandBatchHeader &hdr,
                 }
                 if (defer_this_sysmem_end) {
                     const bool had_ds = (rp.depth_surface.bo != nullptr) || (rp.stencil_surface.bo != nullptr);
-                    ctx.ccu_or_a2d_dirty = true;
+                    const bool had_color = (rp.color_count > 0u);
+                    ctx.ccu_or_a2d_dirty = ctx.ccu_or_a2d_dirty || had_color;
+                    ctx.ccu_color_dirty = ctx.ccu_color_dirty || had_color;
                     ctx.ccu_depth_dirty = ctx.ccu_depth_dirty || had_ds;
                     ctx.has_gpu_writes = true;
                     ctx.sysmem_end_flush_deferred = true;
@@ -5098,6 +5134,7 @@ static NmEmitStatus emit_records_core(const NmCommandBatchHeader &hdr,
                 } else {
                     /* fix8: emit_rp_end_internal already emitted CCU_CLEAN_COLOR (+DEPTH) + EV_CACHE_CLEAN + EV_CACHE_INVALIDATE7 + WMW + WFI. */
                     ctx.ccu_or_a2d_dirty = false;
+                    ctx.ccu_color_dirty = false;
                     ctx.ccu_depth_dirty = false;
                     ctx.stream.flags &= ~NMV2_STREAM_INTERNAL_DEFER_DEPTH;
                     ctx.cs_uche_dirty = false;
@@ -5189,6 +5226,7 @@ static NmEmitStatus emit_records_core(const NmCommandBatchHeader &hdr,
                 const nmv2_status_t st = nmv2_pm4_emit_clear_2d(&ctx.stream, &surf, &rect, cf);
                 if (st != NMV2_OK) return fail_at(map_nmv2_status(st), __FILE__, __LINE__, ci, cmd.opcode, "clear_tex");
                 ctx.ccu_or_a2d_dirty = true;
+                ctx.ccu_color_dirty = true;
                 ctx.a2d_uche_sync_needed = true;
                 ctx.has_gpu_writes = true;
                 ctx.in_compute_mode = false;
@@ -5272,6 +5310,7 @@ static NmEmitStatus emit_records_core(const NmCommandBatchHeader &hdr,
                 const nmv2_status_t st = nmv2_pm4_emit_blit_2d_surfaces_rot(&ctx.stream, &ss, &sr, &ds, &dr, false, true, rot);
                 if (st != NMV2_OK) return fail_at(map_nmv2_status(st), __FILE__, __LINE__, ci, cmd.opcode, "copy_tex");
                 ctx.ccu_or_a2d_dirty = true;
+                ctx.ccu_color_dirty = true;
                 ctx.a2d_uche_sync_needed = true;
                 ctx.has_gpu_writes = true;
                 ctx.in_compute_mode = false;
@@ -5400,6 +5439,7 @@ static NmEmitStatus emit_records_core(const NmCommandBatchHeader &hdr,
                         }
                     }
                     ctx.ccu_or_a2d_dirty = true;
+                    ctx.ccu_color_dirty = true;
                     ctx.a2d_uche_sync_needed = true;
                     ctx.has_gpu_writes = true;
                     ctx.in_compute_mode = false;
@@ -5498,6 +5538,7 @@ static NmEmitStatus emit_records_core(const NmCommandBatchHeader &hdr,
                 }
                 if (st != NMV2_OK) return fail_at(map_nmv2_status(st), __FILE__, __LINE__, ci, cmd.opcode, "b2t/t2b");
                 ctx.ccu_or_a2d_dirty = true;
+                ctx.ccu_color_dirty = true;
                 ctx.a2d_uche_sync_needed = true;
                 ctx.has_gpu_writes = true;
                 ctx.in_compute_mode = false;
@@ -5559,6 +5600,7 @@ static NmEmitStatus emit_records_core(const NmCommandBatchHeader &hdr,
                     }
                 }
                 ctx.ccu_or_a2d_dirty = true;
+                ctx.ccu_color_dirty = true;
                 ctx.a2d_uche_sync_needed = true;
                 ctx.has_gpu_writes = true;
                 ctx.in_compute_mode = false;
@@ -5585,6 +5627,7 @@ static NmEmitStatus emit_records_core(const NmCommandBatchHeader &hdr,
                 };
                 const nmv2_status_t st = nmv2_pm4_emit_pkt7(&ctx.stream, PM4_A830_PKT_CP_REG_TO_MEM, pkt, 3u);
                 if (st != NMV2_OK) return fail_at(map_nmv2_status(st), __FILE__, __LINE__, ci, cmd.opcode, "timestamp");
+                ctx.cp_mem_write_dirty = true;
                 break;
             }
             case NM_CMD_SIGNAL_FENCE:
