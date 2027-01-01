@@ -1643,7 +1643,8 @@ static nmv2_status_t emit_configured_draw_a830(EmitContext &ctx,
                                                uint8_t skip_pso_immutable = 0u,
                                                uint8_t skip_sp_config = 0u,
                                                uint64_t desired_sds_va = 0ULL,
-                                               uint32_t desired_sds_dwords = 0u) {
+                                               uint32_t desired_sds_dwords = 0u,
+                                               bool gfx_bl_uche_write = false) {
     if (!ensure_stream_scratch_capacity(ctx, estimate_draw_ib_dwords(ctx, draw, vfd_st, fb_info) + 32u)) {
         return NMV2_ERR_CAPACITY;
     }
@@ -1823,8 +1824,12 @@ static nmv2_status_t emit_configured_draw_a830(EmitContext &ctx,
     draw.memory_barrier_mask = saved_barrier;
     /* fix14 §2 A4: a 3D draw re-programs SP_PS_WAVE_CNTL and the bindless SP_CS_{SAMPLER,TEXMEMOBJ}
      * bases, so the hoisted compute constants are no longer guaranteed to be current. */
-    if (st == NMV2_OK) ctx.sp_const_regs_emitted = false;
     if (st == NMV2_OK) {
+        ctx.sp_const_regs_emitted = false;
+        if (gfx_bl_uche_write) {
+            ctx.cs_uche_dirty = true;
+            ctx.barrier_uche_cleaned = false;
+        }
         if (fb_ntex > 0u && fb_base_patch_off != UINT32_MAX && fb_load_patch_off != UINT32_MAX) {
             const uint32_t ib2_cnt = fb_ntex * 16u;
             if (ctx.recording_gmem_ib2) {
@@ -2745,13 +2750,10 @@ static NmEmitStatus replay_pass_commands(EmitContext &ctx,
                 tile_pending_barrier_mask = 0u;
                 const nmv2_status_t st = emit_configured_draw_a830(
                     ctx, draw, fb_info, &pipe_st, &vfd_st, pass_idx, draw_idx,
-                    skip_imm, skip_sp, desired_sds_va, desired_sds_dwords);
+                    skip_imm, skip_sp, desired_sds_va, desired_sds_dwords,
+                    gfx_bl_uche_write_mask != 0u);
                 draw.memory_barrier_mask = saved_b;
                 if (st != NMV2_OK) return fail_at(map_nmv2_status(st), __FILE__, __LINE__, ci, c.opcode, "emit_draw");
-                if (gfx_bl_uche_write_mask != 0u) {
-                    ctx.cs_uche_dirty = true;
-                    ctx.barrier_uche_cleaned = false;
-                }
                 emitted_pso_ci = act_pso_ci;
                 emitted_vs_max_vec4 = std::max<uint32_t>(emitted_vs_max_vec4, ctx.gfx.vs_const.max_vec4);
                 emitted_fs_max_vec4 = std::max<uint32_t>(emitted_fs_max_vec4, ctx.gfx.fs_const.max_vec4);
@@ -2816,13 +2818,10 @@ static NmEmitStatus replay_pass_commands(EmitContext &ctx,
                 tile_pending_barrier_mask = 0u;
                 const nmv2_status_t st = emit_configured_draw_a830(
                     ctx, draw, fb_info, &pipe_st, &vfd_st, pass_idx, draw_idx,
-                    skip_imm, skip_sp, desired_sds_va, desired_sds_dwords);
+                    skip_imm, skip_sp, desired_sds_va, desired_sds_dwords,
+                    gfx_bl_uche_write_mask != 0u);
                 draw.memory_barrier_mask = saved_b;
                 if (st != NMV2_OK) return fail_at(map_nmv2_status(st), __FILE__, __LINE__, ci, c.opcode, "emit_draw_idx");
-                if (gfx_bl_uche_write_mask != 0u) {
-                    ctx.cs_uche_dirty = true;
-                    ctx.barrier_uche_cleaned = false;
-                }
                 emitted_pso_ci = act_pso_ci;
                 emitted_vs_max_vec4 = std::max<uint32_t>(emitted_vs_max_vec4, ctx.gfx.vs_const.max_vec4);
                 emitted_fs_max_vec4 = std::max<uint32_t>(emitted_fs_max_vec4, ctx.gfx.fs_const.max_vec4);
@@ -2900,13 +2899,10 @@ static NmEmitStatus replay_pass_commands(EmitContext &ctx,
                     tile_pending_barrier_mask = 0u;
                     const nmv2_status_t st = emit_configured_draw_a830(
                         ctx, draw, fb_info, &pipe_st, &vfd_st, pass_idx, draw_idx,
-                        skip_imm, skip_sp, desired_sds_va, desired_sds_dwords);
+                        skip_imm, skip_sp, desired_sds_va, desired_sds_dwords,
+                        gfx_bl_uche_write_mask != 0u);
                     draw.memory_barrier_mask = saved_b;
                     if (st != NMV2_OK) return fail_at(map_nmv2_status(st), __FILE__, __LINE__, ci, c.opcode, "emit_draw_ind");
-                    if (gfx_bl_uche_write_mask != 0u) {
-                        ctx.cs_uche_dirty = true;
-                        ctx.barrier_uche_cleaned = false;
-                    }
                     emitted_pso_ci = act_pso_ci;
                     emitted_vs_max_vec4 = std::max<uint32_t>(emitted_vs_max_vec4, ctx.gfx.vs_const.max_vec4);
                     emitted_fs_max_vec4 = std::max<uint32_t>(emitted_fs_max_vec4, ctx.gfx.fs_const.max_vec4);
@@ -3019,13 +3015,10 @@ static NmEmitStatus replay_pass_commands(EmitContext &ctx,
                     tile_pending_barrier_mask = 0u;
                     const nmv2_status_t st = emit_configured_draw_a830(
                         ctx, draw, fb_info, &pipe_st, &vfd_st, pass_idx, draw_idx,
-                        skip_imm, skip_sp, desired_sds_va, desired_sds_dwords);
+                        skip_imm, skip_sp, desired_sds_va, desired_sds_dwords,
+                        gfx_bl_uche_write_mask != 0u);
                     draw.memory_barrier_mask = saved_b;
                     if (st != NMV2_OK) return fail_at(map_nmv2_status(st), __FILE__, __LINE__, ci, c.opcode, "emit_draw_indi");
-                    if (gfx_bl_uche_write_mask != 0u) {
-                        ctx.cs_uche_dirty = true;
-                        ctx.barrier_uche_cleaned = false;
-                    }
                     emitted_pso_ci = act_pso_ci;
                     emitted_vs_max_vec4 = std::max<uint32_t>(emitted_vs_max_vec4, ctx.gfx.vs_const.max_vec4);
                     emitted_fs_max_vec4 = std::max<uint32_t>(emitted_fs_max_vec4, ctx.gfx.fs_const.max_vec4);

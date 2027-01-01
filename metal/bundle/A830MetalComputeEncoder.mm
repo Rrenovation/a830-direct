@@ -309,7 +309,7 @@
     }
 
     // Pack Adreno 830 Gen8 64B bindless descriptors for all active buffer/texture/sampler bindings!
-    if (_pipeline->_usesBindless && (!_pipeline->_bindings.empty() || !_pipeline->_inlineSamplers.empty() || needVaTable)) {
+    if (_pipeline->_usesBindless && (!_pipeline->_bindings.empty() || !_pipeline->_prebakedSamplers.empty() || needVaTable)) {
         const uint32_t minSlots = 32u;
         const uint32_t numSlots = ((_pipeline->_maxDescSlot + 1u) < minSlots)
                                       ? minSlots
@@ -382,20 +382,9 @@
                         defS.lod_max_clamp = 16.0f;
                         (void)nm_a830_pack_sampler_descriptor(&defS, dstDw);
                     }
-                } else if (b.kind == NM_AIR_BIND_TEX_MIP_TABLE && b.metal_index < 32u) {
-                    if (b.buffer_size > numSlots - b.desc_slot) {
-                        a830LogDiagOnce("[A830DirectMetal] CS FAIL-FAST: mip-table out of range fn=%s slot=%u cnt=%u numSlots=%u",
-                                        _pipeline->_kernelName ? [_pipeline->_kernelName UTF8String] : "?",
-                                        b.desc_slot, b.buffer_size, numSlots);
-                        [_cmdBuf markEncodingError:MTLCommandBufferErrorInvalidResource
-                                             detail:@"A830DirectMetal compute mip-table out of range"];
-                        return;
-                    }
+                } else if (b.kind == NM_AIR_BIND_TEX_MIP_TABLE) {
                     A830DirectMetalTexture *t = _csTextures[b.metal_index];
-                    uint32_t nullTexDw[16];
-                    if (!t || b.buffer_size > static_cast<uint32_t>(t->_mipmapLevelCount)) {
-                        (void)nm_a830_pack_null_texture_descriptor(nullTexDw);
-                    }
+                    const uint32_t *const nullTexDw = a830NullTextureDesc();
                     const uint32_t validMips = t ? std::min<uint32_t>(b.buffer_size, static_cast<uint32_t>(t->_mipmapLevelCount)) : 0u;
                     for (uint32_t m = 0u; m < b.buffer_size; ++m) {
                         uint32_t *mipDst = slots + (b.desc_slot + m) * 16u;
@@ -412,7 +401,7 @@
                                 return;
                             }
                         } else {
-                            std::memcpy(mipDst, nullTexDw, sizeof(nullTexDw));
+                            std::memcpy(mipDst, nullTexDw, sizeof(uint32_t) * 16u);
                         }
                     }
                 }
@@ -435,44 +424,9 @@
                     a830::gen8::packA830UboDescriptor(tblVa, sizeof(vaTbl), slots + 31u * 16u);
                 }
             }
-            for (const auto &is : _pipeline->_inlineSamplers) {
-                if (is.desc_set != 0u || is.desc_slot >= numSlots) continue;
-                auto mapAirAddr = [](uint32_t a) -> uint32_t {
-                    switch (a) {
-                    case 0u: return NM_A740_ADDR_CLAMP_TO_BORDER; // AIR clamp_to_zero
-                    case 1u: return NM_A740_ADDR_CLAMP_TO_EDGE;   // AIR clamp_to_edge
-                    case 2u: return NM_A740_ADDR_REPEAT;          // AIR repeat
-                    case 3u: return NM_A740_ADDR_MIRROR_REPEAT;   // AIR mirrored_repeat
-                    case 4u: return NM_A740_ADDR_CLAMP_TO_BORDER; // AIR clamp_to_border
-                    case 5u: return NM_A740_ADDR_MIRROR_CLAMP;    // AIR mirrored_clamp_to_edge
-                    default: return NM_A740_ADDR_CLAMP_TO_EDGE;
-                    }
-                };
-                auto mapAirCmp = [](uint32_t c) -> uint32_t {
-                    switch (c) {
-                    case 0u: return NM_COMPARE_NEVER;
-                    case 1u: return NM_COMPARE_LESS;
-                    case 2u: return NM_COMPARE_LESS_EQUAL;
-                    case 3u: return NM_COMPARE_GREATER;
-                    case 4u: return NM_COMPARE_GREATER_EQUAL;
-                    case 5u: return NM_COMPARE_EQUAL;
-                    case 6u: return NM_COMPARE_NOT_EQUAL;
-                    default: return NM_COMPARE_ALWAYS;
-                    }
-                };
-                const bool anyZeroBorder = (is.address_s == 0u || is.address_t == 0u || is.address_r == 0u);
-                NmA830SamplerDescParams sp{};
-                sp.min_filter = is.min_filter; sp.mag_filter = is.mag_filter; sp.mip_filter = is.mip_filter;
-                sp.max_anisotropy = is.max_anisotropy ? is.max_anisotropy : 1u;
-                sp.addr_s = mapAirAddr(is.address_s);
-                sp.addr_t = mapAirAddr(is.address_t);
-                sp.addr_r = mapAirAddr(is.address_r);
-                sp.compare_enable = (is.compare_func < 8u) ? 1u : 0u;
-                sp.compare_func = mapAirCmp(is.compare_func);
-                sp.unnormalized_coords = is.unnormalized_coords;
-                sp.border_color = anyZeroBorder ? NM_A740_BORDER_TRANSPARENT_BLACK : is.border_color;
-                sp.lod_min_clamp = is.lod_min; sp.lod_max_clamp = is.lod_max;
-                (void)nm_a830_pack_sampler_descriptor(&sp, slots + is.desc_slot * 16u);
+            for (const auto &ps : _pipeline->_prebakedSamplers) {
+                if (ps.descSlot >= numSlots) continue;
+                std::memcpy(slots + ps.descSlot * 16u, ps.hwDesc, sizeof(ps.hwDesc));
             }
             __atomic_thread_fence(__ATOMIC_SEQ_CST);
             a830::gen8::emitA830ComputeBindlessBase(_writer, 0u, slabIova);

@@ -22,18 +22,6 @@ static inline const uint32_t *a830DefaultSamplerDesc() {
     return box.words;
 }
 
-static inline const uint32_t *a830NullTextureDesc() {
-    struct A830NullTexBox {
-        uint32_t words[16];
-    };
-    static const A830NullTexBox box = []() {
-        A830NullTexBox b{};
-        (void)nm_a830_pack_null_texture_descriptor(b.words);
-        return b;
-    }();
-    return box.words;
-}
-
 static inline uint32_t a830RenderModeEnvOverride() {
     static const uint32_t sMode = []() -> uint32_t {
         const char *e = std::getenv("A830_RENDER_MODE");
@@ -1254,30 +1242,20 @@ static inline void a830MapRenderBarrier(MTLBarrierScope scope,
             } else if (b.kind == NM_AIR_BIND_SAMPLER && b.metal_index < 16u) {
                 A830DirectMetalSampler *s = samplers[b.metal_index];
                 std::memcpy(dstDw, s ? s->_hwDesc : defSmpDw, sizeof(uint32_t) * 16u);
-            } else if (b.kind == NM_AIR_BIND_TEX_MIP_TABLE && b.metal_index < 32u) {
-                if (b.buffer_size > numSlots - b.desc_slot) {
-                    a830LogDiagOnce("[A830DirectMetal] GFX FAIL-FAST: mip-table out of range set=%u slot=%u cnt=%u numSlots=%u",
-                                    descSet, b.desc_slot, b.buffer_size, numSlots);
-                    [_cmdBuf markEncodingError:MTLCommandBufferErrorInvalidResource
-                                         detail:@"A830DirectMetal graphics mip-table out of range"];
-                    packOk = NO;
-                    return;
-                }
+            } else if (b.kind == NM_AIR_BIND_TEX_MIP_TABLE) {
                 A830DirectMetalTexture *t = textures[b.metal_index];
                 if (t) {
                     [t a830NoteGpuWriteOnCommandBuffer:_cmdBuf];
                     const uint64_t writeIova = t->_backing->_bo.iova;
-                    if (writeIova != 0ULL) {
-                        bool seen = false;
-                        for (uint32_t k = 0u; k < _stibWriteCount; ++k) {
-                            if (_stibWriteIovas[k] == writeIova) { seen = true; break; }
-                        }
-                        if (!seen) {
-                            if (_stibWriteCount < 4u) {
-                                _stibWriteIovas[_stibWriteCount++] = writeIova;
-                            } else {
-                                _cmdBuf->_dirtyRtOverflow = true;
-                            }
+                    bool seen = false;
+                    for (uint32_t k = 0u; k < _stibWriteCount; ++k) {
+                        if (_stibWriteIovas[k] == writeIova) { seen = true; break; }
+                    }
+                    if (!seen) {
+                        if (_stibWriteCount < 4u) {
+                            _stibWriteIovas[_stibWriteCount++] = writeIova;
+                        } else {
+                            _cmdBuf->_dirtyRtOverflow = true;
                         }
                     }
                     hasUcheWrite = true;

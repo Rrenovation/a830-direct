@@ -205,6 +205,7 @@ extern A830_INTERNAL uint32_t gA830DbgMask;             // Plain zero-initialize
 extern A830_INTERNAL A830TraceFilter gA830TraceFilter;  // Plain zero-initialized BSS struct
 A830_INTERNAL void a830InitDebugConfig(void);
 A830_INTERNAL void a830LogDiagOnce(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+A830_INTERNAL const uint32_t *a830NullTextureDesc(void);
 A830_INTERNAL void a830DebugDumpEmitFail(int status, const void *cfg, uint32_t cfgBytes,
                                          const void *cmds, uint32_t cmdCount,
                                          const void *payload, uint32_t payloadBytes);
@@ -649,7 +650,7 @@ struct A830SharedEventWaiter {
     uint32_t                      _immConstOffsetVec4;
     std::vector<uint32_t>         _immWords;
     std::vector<NmAirBinding>     _bindings;
-    std::vector<NmAirInlineSamplerInfo> _inlineSamplers;
+    std::vector<A830PrebakedInlineSampler> _prebakedSamplers;
     uint32_t                      _maxDescSlot;
     BOOL                          _usesBindless;
     BOOL                          _usesSimdgroupMatrix;

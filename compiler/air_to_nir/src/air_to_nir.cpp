@@ -1559,15 +1559,19 @@ private:
         if (!opts_.enable_tex_mip_table && !s_enable_env) {
             return make_tex_bindless_handle(p);
         }
-        uint64_t lod_const = 0;
-        const bool lod_is_const = (lod != nullptr) && eval_const_u64(lod, lod_const);
-        if (!lod || (lod_is_const && lod_const == 0u)) {
+        if (!lod) {
             return make_tex_bindless_handle(p);
         }
-        if (lod_is_const && lod_const >= 16u) {
-            fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,
-                 "constant lod >= 16 for image write exceeds per-mip descriptor table (slots 232..247)");
-            return nullptr;
+        uint64_t lod_const = 0;
+        if (eval_const_u64(lod, lod_const)) {
+            if (lod_const == 0u) {
+                return make_tex_bindless_handle(p);
+            }
+            if (lod_const >= 16u) {
+                fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,
+                     "constant lod >= 16 for image write exceeds per-mip descriptor table (slots 232..247)");
+                return nullptr;
+            }
         }
         if (opts_.bindless && p.kind == PtrKind::Texture && p.metal_index < 128u) {
             if (mip_write_tex_index_ < 0) {
@@ -1619,8 +1623,7 @@ private:
             tex->texture_index = tex_ptr.metal_index;
         }
         if (has_lod) {
-            tex->src[si++] = nir_tex_src_for_ssa(
-                nir_tex_src_lod, lod ? lod : nir_imm_int(&b_, 0));
+            tex->src[si++] = nir_tex_src_for_ssa(nir_tex_src_lod, lod);
         }
         nir_def_init(&tex->instr, &tex->def, out_res_comps, 32);
         nir_builder_instr_insert(&b_, &tex->instr);
@@ -5081,10 +5084,13 @@ private:
             } else if (starts_with(name, "air.get_num_samples_")) {
                 op = nir_texop_texture_samples;
             }
-            const bool takes_lod_arg = (dim != GLSL_SAMPLER_DIM_MS && dim != GLSL_SAMPLER_DIM_BUF);
-            nir_def *lod = (op == nir_texop_txs && takes_lod_arg && args.size() >= 2 && args[1].ssa)
-                               ? as_u32(args[1].ssa)
-                               : nir_imm_int(&b_, 0);
+            nir_def *lod = nullptr;
+            if (op == nir_texop_txs) {
+                const bool takes_lod_arg = (dim != GLSL_SAMPLER_DIM_MS && dim != GLSL_SAMPLER_DIM_BUF);
+                lod = (takes_lod_arg && args.size() >= 2 && args[1].ssa)
+                          ? as_u32(args[1].ssa)
+                          : nir_imm_int(&b_, 0);
+            }
             uint32_t res_comps = 0u;
             nir_def *qdef = emit_tex_query(tex_ptr, eff_tex_dim, is_array, op, lod, res_comps);
             uint32_t comp = 0;
@@ -6049,10 +6055,13 @@ private:
         }
         if (starts_with(name, "air.is_null_texture_")) {
             auto eval_tex_is_null = [&](auto &self, const PointerRef &tp) -> nir_def * {
-                bool const_null = false;
-                const bool has_const_null = tp.null_tex_cond && eval_const_bool(tp.null_tex_cond, const_null);
-                if (has_const_null && const_null) {
-                    return nir_imm_true(&b_);
+                nir_def *dyn_null_cond = tp.null_tex_cond;
+                if (dyn_null_cond) {
+                    bool const_null = false;
+                    if (eval_const_bool(dyn_null_cond, const_null)) {
+                        if (const_null) return nir_imm_true(&b_);
+                        dyn_null_cond = nullptr;
+                    }
                 }
                 nir_def *leaf = nullptr;
                 if (tp.kind == PtrKind::Selected && tp.sel_cond && tp.sel_true && tp.sel_false) {
@@ -6073,10 +6082,7 @@ private:
                     nir_def *w = (res_comps > 1u) ? nir_channel(&b_, qdef, 0) : qdef;
                     leaf = nir_ieq_imm(&b_, w, 0);
                 }
-                if (tp.null_tex_cond && !has_const_null) {
-                    return nir_ior(&b_, tp.null_tex_cond, leaf);
-                }
-                return leaf;
+                return dyn_null_cond ? nir_ior(&b_, dyn_null_cond, leaf) : leaf;
             };
             if (!args.empty() && args[0].is_ptr) {
                 out.ssa = eval_tex_is_null(eval_tex_is_null, args[0].ptr);

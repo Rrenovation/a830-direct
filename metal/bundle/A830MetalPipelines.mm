@@ -774,10 +774,12 @@ static NSArray *a830BuildReflectionBindings(const NmAirReflection &r) {
         }
     }
     if (r.inline_samplers && r.inline_sampler_count > 0u) {
-        pso->_inlineSamplers.assign(r.inline_samplers, r.inline_samplers + r.inline_sampler_count);
-        for (const auto &is : pso->_inlineSamplers) {
-            uint32_t tmpDesc[16];
-            if (!a830BakeInlineSamplerDesc(is, tmpDesc)) {
+        pso->_prebakedSamplers.reserve(r.inline_sampler_count);
+        for (uint32_t i = 0u; i < r.inline_sampler_count; ++i) {
+            const NmAirInlineSamplerInfo &is = r.inline_samplers[i];
+            A830PrebakedInlineSampler ps{};
+            ps.descSlot = is.desc_slot;
+            if (!a830BakeInlineSamplerDesc(is, ps.hwDesc)) {
                 nm_air_shader_free(&compiled);
                 if (error) {
                     *error = [NSError errorWithDomain:@"A830DirectMetal" code:3
@@ -785,8 +787,11 @@ static NSArray *a830BuildReflectionBindings(const NmAirReflection &r) {
                 }
                 return nil;
             }
-            if (is.desc_set == 0u && is.desc_slot > pso->_maxDescSlot) {
-                pso->_maxDescSlot = is.desc_slot;
+            if (is.desc_set == 0u) {
+                pso->_prebakedSamplers.push_back(ps);
+                if (is.desc_slot > pso->_maxDescSlot) {
+                    pso->_maxDescSlot = is.desc_slot;
+                }
             }
         }
     }

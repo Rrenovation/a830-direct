@@ -6,6 +6,15 @@
 #include <errno.h>
 #include <sys/uio.h>
 
+A830_INTERNAL const uint32_t *a830NullTextureDesc(void) {
+    static uint32_t sNullTexDw[16];
+    static dispatch_once_t once = 0;
+    dispatch_once(&once, ^{
+        (void)nm_a830_pack_null_texture_descriptor(sNullTexDw);
+    });
+    return sNullTexDw;
+}
+
 A830_INTERNAL NSString *a830SafeNSString(const char *s, NSString *fallback) {
     NSString *fb = fallback ? fallback : @"";
     if (!s || s[0] == '\0') return fb;
