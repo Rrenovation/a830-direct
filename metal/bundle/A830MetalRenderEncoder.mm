@@ -1486,15 +1486,23 @@ static inline void a830MapRenderBarrier(MTLBarrierScope scope,
                     if (op == NM_CMD_DRAW_PRIMITIVES || op == NM_CMD_DRAW_INDEXED_PRIMITIVES ||
                         op == NM_CMD_DRAW_PRIMITIVES_INDIRECT || op == NM_CMD_DRAW_INDEXED_PRIMITIVES_INDIRECT) ++draws;
                 }
+                A830DirectMetalTexture *t0 = nil;
+                for (uint32_t i = 0u; i < 16u; ++i) { if (_fsTextures[i]) { t0 = _fsTextures[i]; break; } }
                 const uint16_t lay = att.layout;
-                a830LogDiag("[A830-RP] pid=%d rt=%ux%u fmt=%u tile=%u ubwc=%u pitch=%u sid=%u vp=(%.0f,%.0f,%.0f,%.0f) sc=(%u,%u,%u,%u) vs=%s fs=%s draws=%u",
+                a830LogDiag("[A830-RP] pid=%d rt=%ux%u fmt=%u tile=%u ubwc=%u pitch=%u sid=%u vp=(%.0f,%.0f,%.0f,%.0f) sc=(%u,%u,%u,%u) vs=%s fs=%s draws=%u t0=%ux%u(f=%u,lay=%u,m=%u,ty=%u) prog=%s",
                     static_cast<int>(getpid()), att.width, att.height, att.pixel_format,
                     lay == NM_LAYOUT_TILED_6_3 ? 1u : 0u, lay == NM_LAYOUT_UBWC_4 ? 1u : 0u, att.stride_bytes,
                     attSid, _vpScissor.origin_x, _vpScissor.origin_y, _vpScissor.width, _vpScissor.height,
                     static_cast<unsigned>(_vpScissor.scissor_x), static_cast<unsigned>(_vpScissor.scissor_y),
                     static_cast<unsigned>(_vpScissor.scissor_w), static_cast<unsigned>(_vpScissor.scissor_h),
                     (_pipeline && _pipeline->_vsName) ? [_pipeline->_vsName UTF8String] : "?",
-                    (_pipeline && _pipeline->_fsName) ? [_pipeline->_fsName UTF8String] : "?", draws);
+                    (_pipeline && _pipeline->_fsName) ? [_pipeline->_fsName UTF8String] : "?", draws,
+                    t0 ? static_cast<unsigned>(t0->_width) : 0u, t0 ? static_cast<unsigned>(t0->_height) : 0u,
+                    t0 ? static_cast<unsigned>(t0->_nmPixelFormat) : 0u,
+                    t0 ? static_cast<unsigned>([t0 a830EffectiveLayout]) : 0u,
+                    t0 ? static_cast<unsigned>(t0->_mipmapLevelCount) : 0u,
+                    t0 ? static_cast<unsigned>(t0->_textureType) : 0u,
+                    getprogname());
             }
         }
         _cmdBuf->_batch.endRenderPass();

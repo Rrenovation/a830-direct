@@ -36,6 +36,13 @@ A830_INTERNAL void a830InitDebugConfig(void) {
                 if (std::strstr(env, "all"))     mask = 0x3Fu;
             }
         }
+        if (mask == 0u) {
+            uint32_t kmask = 0u;
+            size_t klen = sizeof(kmask);
+            if (sysctlbyname("kern.a830_dbg_mask", &kmask, &klen, nullptr, 0) == 0) {
+                mask = (kmask >> 16) & 0x3Fu; // Bits 16..21 mirror A830_DBG_PASS..A830_DBG_BO
+            }
+        }
         A830TraceFilter tf = { 0u, 0u, 0u, false };
         if (const char *sidEnv = std::getenv("A830_TRACE_SID")) tf.sid = static_cast<uint32_t>(std::strtoul(sidEnv, nullptr, 10));
         if (const char *szEnv = std::getenv("A830_TRACE_SIZE")) {
