@@ -504,7 +504,7 @@ static NSArray *a830BuildReflectionBindings(const NmAirReflection &r) {
 }
 
 - (id<MTLDevice>)device { return reinterpret_cast<id<MTLDevice>>(_device); }
-- (NSUInteger)maxTotalThreadsPerThreadgroup { return 1024; }
+- (NSUInteger)maxTotalThreadsPerThreadgroup { return _maxTotalThreadsPerThreadgroup; }
 - (NSUInteger)threadExecutionWidth { return _usesSimdgroupMatrix ? 32 : 64; } // Adreno 830 native wave64 (virtual 32-lane for simdgroup_matrix)
 - (NSUInteger)staticThreadgroupMemoryLength { return _sharedBytes; }
 - (NSUInteger)imageblockMemoryLengthForDimensions:(MTLSize)dims {
@@ -668,6 +668,32 @@ static NSArray *a830BuildReflectionBindings(const NmAirReflection &r) {
         return nil;
     }
     const NmAirReflection &r = compiled.reflection;
+    // Adreno 830 occupancy: wave64 register budget (96 regs * 2 waves per reg file half).
+    const uint32_t fReg = (r.max_full_reg >= 0) ? static_cast<uint32_t>(r.max_full_reg + 1) : 0u;
+    const uint32_t hReg = (r.max_half_reg >= 0) ? static_cast<uint32_t>(r.max_half_reg + 1) : 0u;
+    const bool merged   = (r.flags & NM_AIR_REFL_MERGED_REGS) != 0u;
+    const uint32_t rRegs = merged ? fReg : (fReg + ((hReg + 1u) >> 1));
+    const uint32_t wReg  = rRegs ? ((96u / rRegs) * 2u) : 16u;
+    const uint32_t wBranch = r.branchstack ? (512u / r.branchstack) : 16u;
+    const uint32_t wCapReg = (wReg < 16u) ? wReg : 16u;
+    const uint32_t wCapBr  = (wBranch < 16u) ? wBranch : 16u;
+    const uint32_t wCalc   = (wCapReg < wCapBr) ? wCapReg : wCapBr;
+    const uint32_t w       = (r.max_waves > 0u && r.max_waves < wCalc) ? r.max_waves : wCalc;
+    if (w == 0u) {
+        a830LogDiagOnce("[A830DirectMetal] CS zero occupancy waves fn=%s freg=%d hreg=%d branch=%u max_waves=%u",
+                        csPubName.empty() ? "(null)" : csPubName.c_str(),
+                        r.max_full_reg, r.max_half_reg, r.branchstack, r.max_waves);
+        nm_air_shader_free(&compiled);
+        if (error) {
+            *error = [NSError errorWithDomain:@"A830DirectMetal" code:3
+                                     userInfo:@{NSLocalizedDescriptionKey: @"Compute kernel has zero wave occupancy"}];
+        }
+        return nil;
+    }
+    uint32_t maxTg = (w >= 2u) ? ((w >> 1) * 128u) : 64u;
+    if (maxTg > 1024u) maxTg = 1024u;
+    pso->_maxWaves                       = w;
+    pso->_maxTotalThreadsPerThreadgroup  = static_cast<NSUInteger>(maxTg);
     pso->_device                 = self;
     pso->_conn                   = _boConn;
     pso->_ctxHandle              = _boCtxHandle;

@@ -90,9 +90,28 @@ static void test_gen8_a830_compute_and_a2d_pm4() {
 
 } // namespace
 
+static void test_sp_cs_cntl1_shared_size_encoding() {
+    // Mesa tu_shader.cc:2456 & a6xx.xml:4127-4130: HW size = (SHARED_SIZE + 1) KiB, SHARED_SIZE==0 means 32 KiB.
+    auto field = [](uint32_t sharedBytes) -> uint32_t {
+        return packSpCsCntl1(sharedBytes, 0u) & 0x1Fu;
+    };
+    assert(field(0u) == 1u);
+    assert(field(1u) == 1u);
+    assert(field(2048u) == 1u);
+    assert(field(2049u) == 2u);
+    assert(field(3072u) == 2u);   // 3072-1 / 1024 = 2 -> 3 KiB
+    assert(field(4096u) == 3u);
+    assert(field(4097u) == 4u);
+    assert(field(16384u) == 15u);
+    assert(field(32768u) == 31u);
+    assert(field(65536u) == 31u); // clamp <= 31, never wraps to 0 (=32 KiB marker semantics collision avoided by explicit 31)
+    std::printf("  [PASS] test_sp_cs_cntl1_shared_size_encoding (0->1, 2048->1, 2049->2, 4096->3, 32768->31)\n");
+}
+
 int main() {
     std::printf("Running Gen8 A830v2 Hardware PM4 tests...\n");
     test_gen8_a830_compute_and_a2d_pm4();
+    test_sp_cs_cntl1_shared_size_encoding();
     std::printf("ALL GEN8 PM4 TESTS PASSED!\n");
     return 0;
 }

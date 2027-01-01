@@ -654,6 +654,8 @@ struct A830SharedEventWaiter {
     BOOL                          _usesSimdgroupMatrix;
     BOOL                          _cacheHit;
     NSString                     *_kernelName;
+    NSUInteger                    _maxTotalThreadsPerThreadgroup; // Cold-path occupancy limit (<= 1024)
+    uint32_t                      _maxWaves;                      // Computed hardware max waves per SP
 }
 - (id<MTLDevice>)device;
 - (NSUInteger)maxTotalThreadsPerThreadgroup;
@@ -834,6 +836,8 @@ struct A830SharedEventWaiter {
     os_unfair_lock                 _cbLock;
     MTLCommandBufferStatus         _status;
     NSError                       *_error;
+    NSInteger                      _encodingErrorCode;   // Cold-path encoding failure (0 = none); never written to _status
+    NSString                      *_encodingErrorDetail; // First encoding error detail for commit-time NSError
     uint64_t                       _submittedFence;
     uint64_t                       _commitNs;
     uint64_t                       _completeNs;
@@ -895,6 +899,7 @@ struct A830SharedEventWaiter {
 - (void)noteWriteIOSurface:(IOSurfaceRef)surf trackLayout:(BOOL)trackLayout isUbwc5Now:(BOOL)isUbwc5Now;
 - (void)noteReadIOSurface:(IOSurfaceRef)surf;
 - (void)noteBackingCpuWriteback:(A830TextureBacking *)backing;
+- (void)markEncodingError:(NSInteger)code detail:(NSString *)detail;
 - (void)markDirtyRtIova:(uint64_t)iova isDepth:(BOOL)isDepth;
 - (BOOL)isDirtyRtIova:(uint64_t)iova;
 - (void)clearDirtyRts;

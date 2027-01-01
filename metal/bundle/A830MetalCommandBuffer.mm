@@ -151,6 +151,8 @@ static bool a830EmitPm4BatchToCommandBuffer(const a830::pm4::A830Pm4BatchBuilder
     _retainedPtrs.clear();
     _cbLock                 = OS_UNFAIR_LOCK_INIT;
     _status                 = MTLCommandBufferStatusNotEnqueued;
+    _encodingErrorCode      = 0;
+    _encodingErrorDetail    = nil;
     _writeIOSurfaceCount    = 0u;
     _batchFlushedCmdCount   = 0u;
     _readIOSurfaceCount     = 0u;
@@ -369,6 +371,14 @@ static bool a830EmitPm4BatchToCommandBuffer(const a830::pm4::A830Pm4BatchBuilder
     } else {
         _readIOSurfaceOverflow = YES;
     }
+}
+
+- (void)markEncodingError:(NSInteger)code detail:(NSString *)detail {
+    // Record first encoding error ONLY — never touch _status during encoding so commit's
+    // >= Committed guard never trips and cleanup/handlers/_submitReady always run.
+    if (_encodingErrorCode != 0) return;
+    _encodingErrorCode = code;
+    _encodingErrorDetail = detail;
 }
 
 - (void)noteBackingCpuWriteback:(A830TextureBacking *)backing {
@@ -604,11 +614,13 @@ static bool a830EmitPm4BatchToCommandBuffer(const a830::pm4::A830Pm4BatchBuilder
 
 - (void)a830FailCommitWithCode:(MTLCommandBufferError)code {
     _writeOverflowSurfs.clear();
+    NSString *desc = _encodingErrorDetail ? _encodingErrorDetail :
+        ((code == MTLCommandBufferErrorTimeout)
+            ? @"A830DirectMetal deferred MTLSharedEvent wait timed out"
+            : @"A830DirectMetal failed to emit event wait packets");
     NSError *err = [NSError errorWithDomain:MTLCommandBufferErrorDomain
                                        code:code
-                                   userInfo:@{ NSLocalizedDescriptionKey: (code == MTLCommandBufferErrorTimeout
-                                       ? @"A830DirectMetal deferred MTLSharedEvent wait timed out"
-                                       : @"A830DirectMetal failed to emit event wait packets") }];
+                                   userInfo:@{ NSLocalizedDescriptionKey: desc }];
     NSArray<MTLCommandBufferHandler> *schedCopy = nil;
     NSArray<MTLCommandBufferHandler> *compCopy = nil;
     os_unfair_lock_lock(&_cbLock);
@@ -944,8 +956,15 @@ static inline void a830ReleaseEventSignals(std::vector<A830PendingEventSignal> &
         os_unfair_lock_unlock(&_cbLock);
         return;
     }
+    const NSInteger encErrCode = _encodingErrorCode;
     _status = MTLCommandBufferStatusCommitted;
     os_unfair_lock_unlock(&_cbLock);
+
+    if (encErrCode != 0) {
+        // Encoding failed earlier: never submit partial commands; run unified failure cleanup.
+        [self a830FailCommitWithCode:static_cast<MTLCommandBufferError>(encErrCode)];
+        return;
+    }
 
     A830DirectMetalCommandQueue *pq = [_queue canonicalPrimaryQueue];
     const uintptr_t pqKey = reinterpret_cast<uintptr_t>(pq);

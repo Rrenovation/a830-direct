@@ -459,7 +459,12 @@ NmEmitStatus nm_a830_compute_linear_mip_layout_ex(uint32_t width0, uint32_t heig
     uint32_t w = width0;
     uint32_t h = height0;
     for (uint32_t lvl = 0u; lvl < mip_levels; ++lvl) {
-        const uint32_t nby = fm.is_bc ? ceil_div_u32(h, fm.bh) : h;
+        uint32_t nby = fm.is_bc ? ceil_div_u32(h, fm.bh) : h;
+        // Mesa fd6_layout.c:280-288, 322: only the last linear mip level aligns nblocksy to 4
+        // rows to tolerate 16x4 blit over-fetch; earlier levels keep exact nblocksy.
+        if (lvl + 1u == mip_levels) {
+            nby = (nby + 3u) & ~3u;
+        }
         const uint64_t shifted = (lvl < 64u) ? (pitch0 >> lvl) : 0ULL;
         const uint64_t minified_pitch = (shifted > 0ULL) ? shifted : 1ULL;
         const uint64_t pitch = align_up_u64(minified_pitch, 64ULL);

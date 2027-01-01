@@ -407,18 +407,24 @@ static inline uint8_t mtlSwizzleToNm(MTLTextureSwizzle s) {
                 : a830AllocBo(conn, ctxHandle, tmpTiled.total_bo_bytes, boFlags, bk->_bo);
             if (!ok) return nil;
         } else {
-            uint64_t sz = static_cast<uint64_t>(plan.plannedBpr) * _height * layers;
-            if (nm_a830_compute_linear_mip_layout_ex(static_cast<uint32_t>(_width),
-                                                     static_cast<uint32_t>(_height),
-                                                     _nmPixelFormat,
-                                                     static_cast<uint32_t>(_mipmapLevelCount),
-                                                     layers ? layers : 1u,
-                                                     plan.plannedBpr,
-                                                     &bk->_mipLayout) == NM_EMIT_OK &&
-                bk->_mipLayout.total_bo_bytes > 0ULL) {
-                bk->_hasMipLayout = YES;
-                sz = bk->_mipLayout.total_bo_bytes;
+            const NmEmitStatus mipSt = nm_a830_compute_linear_mip_layout_ex(static_cast<uint32_t>(_width),
+                                                                            static_cast<uint32_t>(_height),
+                                                                            _nmPixelFormat,
+                                                                            static_cast<uint32_t>(_mipmapLevelCount),
+                                                                            layers ? layers : 1u,
+                                                                            plan.plannedBpr,
+                                                                            &bk->_mipLayout);
+            if (mipSt != NM_EMIT_OK || bk->_mipLayout.total_bo_bytes == 0ULL) {
+                a830LogDiagOnce("[A830DirectMetal] linear mip layout FAIL-FAST %lux%lu fmt=%lu nmFmt=%u levels=%u layers=%u pitch=%u st=%d total=%llu",
+                    static_cast<unsigned long>(_width), static_cast<unsigned long>(_height),
+                    static_cast<unsigned long>(_pixelFormat), static_cast<unsigned>(_nmPixelFormat),
+                    static_cast<unsigned>(_mipmapLevelCount), static_cast<unsigned>(layers ? layers : 1u),
+                    static_cast<unsigned>(plan.plannedBpr), static_cast<int>(mipSt),
+                    static_cast<unsigned long long>(bk->_mipLayout.total_bo_bytes));
+                return nil;
             }
+            bk->_hasMipLayout = YES;
+            uint64_t sz = bk->_mipLayout.total_bo_bytes;
             if (sampleCount > 1) sz *= sampleCount;
             if (a830ProfEnabled() && sm == MTLStorageModePrivate && (_usage & MTLTextureUsageRenderTarget)) {
                 gA830Prof.linearPrivateRtAllocs.fetch_add(1ULL, std::memory_order_relaxed);

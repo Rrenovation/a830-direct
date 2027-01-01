@@ -80,6 +80,53 @@ int main() {
     assert((t63_f16.pixel_pitch % t63_f16.pitch_align_bytes) == 0u);
     assert((t63_f16.layer_size & 4095u) == 0u);
 
+    // Case 5: Mesa fd6_layout.c:280-288 last linear mip nby aligned up to 4 rows (odd last level heights).
+    //   13x5 BGRA8 3 levels:
+    //     lvl 0: h=5,  nby=5 (NOT last level -> exact), pitch=64 -> size=320,  off=0
+    //     lvl 1: h=2,  nby=2 (NOT last level -> exact), pitch=64 -> size=128,  off=320
+    //     lvl 2: h=1,  nby=(1+3)&~3=4 (last level -> 4-row align), pitch=64 -> size=256, off=448
+    NmA830LinearMipLayout ml5{};
+    assert(nm_a830_compute_linear_mip_layout_ex(
+               13u, 5u, NM_FMT_BGRA8_UNORM, 3u, 1u, 0u, &ml5) == NM_EMIT_OK);
+    assert(ml5.level_pitch[0] == 64u && ml5.level_pitch[1] == 64u && ml5.level_pitch[2] == 64u);
+    assert(ml5.level_size[0] == 64u * 5u);
+    assert(ml5.level_offset[0] == 0u);
+    assert(ml5.level_size[1] == 64u * 2u);
+    assert(ml5.level_offset[1] == 64u * 5u);
+    assert(ml5.level_size[2] == 64u * 4u);
+    assert(ml5.level_offset[2] == 64u * 7u);
+    assert(ml5.total_bo_bytes == 64u * 11u);
+
+    //   13x5 single level (lvl 0 is also last level -> nby aligned to 4): h=5 -> nby=8
+    NmA830LinearMipLayout ml5s{};
+    assert(nm_a830_compute_linear_mip_layout_ex(
+               13u, 5u, NM_FMT_BGRA8_UNORM, 1u, 1u, 0u, &ml5s) == NM_EMIT_OK);
+    assert(ml5s.level_offset[0] == 0u && ml5s.level_pitch[0] == 64u);
+    assert(ml5s.level_size[0] == 64u * 8u && ml5s.total_bo_bytes == 64u * 8u);
+
+    //   Full mip chain 603x1311 BGRA8 (11 levels):
+    //     verify pitch(lvl) formula unchanged for every level and exact nby for levels 0..9, 4-row align at level 10.
+    NmA830LinearMipLayout mlFull{};
+    assert(nm_a830_compute_linear_mip_layout_ex(
+               603u, 1311u, NM_FMT_BGRA8_UNORM, 11u, 1u, 0u, &mlFull) == NM_EMIT_OK);
+    uint64_t expectedOff = 0ULL;
+    uint32_t expW = 603u, expH = 1311u;
+    for (uint32_t l = 0u; l < 11u; ++l) {
+        uint32_t expPitch = (l < 64u) ? (2432u >> l) : 0u;
+        if (expPitch == 0u) expPitch = 1u;
+        expPitch = (expPitch + 63u) & ~63u;
+        assert(mlFull.level_pitch[l] == expPitch);
+        uint32_t expNby = expH;
+        if (l == 10u) expNby = (expNby + 3u) & ~3u; // 1311>>10 = 1 -> 4
+        else assert((mlFull.level_size[l] / expPitch) == expNby); // earlier levels exact nby
+        assert(mlFull.level_offset[l] == expectedOff);
+        assert(mlFull.level_size[l] == static_cast<uint64_t>(expPitch) * expNby);
+        expectedOff += static_cast<uint64_t>(expPitch) * expNby;
+        if (expW > 1u) expW >>= 1u;
+        expH = expH ? (expH >> 1u) : 1u;
+    }
+    assert(mlFull.total_bo_bytes == expectedOff);
+
     std::printf("  [PASS] test_a830_mip_layout (352x1328x3 total=0x%llx, 33x33x3 p1=%u, TILE6_3 bgra=%uB f16=%uB)\n",
                 static_cast<unsigned long long>(ml.total_bo_bytes), ml2.level_pitch[1],
                 t63_bgra.layer_size, t63_f16.layer_size);

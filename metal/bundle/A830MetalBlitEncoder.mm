@@ -295,14 +295,20 @@ static void a830DbgLogBlitOp(const char *op, A830DirectMetalTexture *st, A830Dir
         sBase = [st a830BaseIova] + [st a830OffsetForLevel:srcLevel slice:srcSlice outPitch:&sPitch];
     }
 
-    if ([_cmdBuf isDirtyRtIova:sbk->_bo.iova] || [_cmdBuf isDirtyRtIova:sBase]) {
-        _cmdBuf->_batch.barrierRbToTpl1(_cmdBuf->_dirtyRtHasDepth);
-        [_cmdBuf clearDirtyRts];
+    const BOOL alignedForA2d = ((sBase & 63ULL) == 0ULL && (dBase & 63ULL) == 0ULL &&
+                                (sPitch & 63u) == 0u && (dPitch & 63u) == 0u);
+    const BOOL cbCleanForCpuCopy = (_cmdBuf->_batch.commandCount() == 0u && _cmdBuf->_ibs.empty() &&
+                                    !_cmdBuf->_hasGpuBufferWrites && _cmdBuf->_dirtyRtCount == 0u &&
+                                    !_cmdBuf->_dirtyRtOverflow);
+    if (alignedForA2d) {
+        if ([_cmdBuf isDirtyRtIova:sbk->_bo.iova] || [_cmdBuf isDirtyRtIova:sBase]) {
+            _cmdBuf->_batch.barrierRbToTpl1(_cmdBuf->_dirtyRtHasDepth);
+            [_cmdBuf clearDirtyRts];
+        }
     }
 
     A830_BLIT_TRACE("T2T", st, dt, static_cast<uint32_t>(srcOrig.x), static_cast<uint32_t>(srcOrig.y), static_cast<uint32_t>(size.width), static_cast<uint32_t>(size.height));
-    if ((sBase & 63ULL) == 0ULL && (dBase & 63ULL) == 0ULL &&
-        (sPitch & 63u) == 0u && (dPitch & 63u) == 0u) {
+    if (alignedForA2d) {
         if (sLayout != NM_LAYOUT_LINEAR || dLayout != NM_LAYOUT_LINEAR ||
             srcOrig.x != 0 || srcOrig.y != 0 || dstOrig.x != 0 || dstOrig.y != 0) {
             _cmdBuf->_batch.blitCopyTextureRect(sBase, dBase,
@@ -324,7 +330,16 @@ static void a830DbgLogBlitOp(const char *op, A830DirectMetalTexture *st, A830Dir
         if ([dt a830IsGpuRotated]) {
             [dbk emitGpuRotateStoreOnCommandBuffer:_cmdBuf];
         }
-    } else if (sLayout == NM_LAYOUT_LINEAR && dLayout == NM_LAYOUT_LINEAR && [st a830BaseCpuPtr] && [dt a830BaseCpuPtr]) {
+    } else if (sLayout == NM_LAYOUT_LINEAR && dLayout == NM_LAYOUT_LINEAR &&
+               [st a830BaseCpuPtr] && [dt a830BaseCpuPtr] &&
+               ![st a830IsGpuRotated] && ![dt a830IsGpuRotated] && cbCleanForCpuCopy) {
+        // CPU linear memcpy fallback for sub-64B-aligned copy: wait for prior in-flight GPU work on
+        // this queue to retire first (zero syscall when queue is already idle).
+        A830DirectMetalCommandQueue *cq = [_cmdBuf->_queue canonicalPrimaryQueue];
+        const uint64_t lastF = [cq lastSubmittedFence];
+        if (lastF > 0ULL && __atomic_load_n(&cq->_stat->done_fence, __ATOMIC_ACQUIRE) < lastF) {
+            [cq waitForFenceSeq:lastF scheduledOnly:NO];
+        }
         const uint32_t sbpp = pixelFormatBytesPerPixel(st->_pixelFormat);
         const uint32_t dbpp = pixelFormatBytesPerPixel(dt->_pixelFormat);
         const uint8_t *sp = reinterpret_cast<const uint8_t *>([st a830BaseCpuPtr]) +
@@ -338,6 +353,19 @@ static void a830DbgLogBlitOp(const char *op, A830DirectMetalTexture *st, A830Dir
                         rowBytes);
         }
         __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        [_cmdBuf noteBackingCpuWriteback:dbk];
+    } else {
+        // Never silently drop an unsupported unaligned T2T copy.
+        a830LogDiagOnce("[A830DirectMetal] T2T copy FAIL-FAST unhandled: sBase=0x%llx dBase=0x%llx sPitch=%u dPitch=%u sLay=%u dLay=%u sFmt=%u dFmt=%u src=(%u,%u %ux%u) dst=(%u,%u %ux%u)",
+            static_cast<unsigned long long>(sBase), static_cast<unsigned long long>(dBase), sPitch, dPitch,
+            static_cast<unsigned>(sLayout), static_cast<unsigned>(dLayout),
+            static_cast<unsigned>(st->_nmPixelFormat), static_cast<unsigned>(dt->_nmPixelFormat),
+            static_cast<unsigned>(srcOrig.x), static_cast<unsigned>(srcOrig.y),
+            static_cast<unsigned>(size.width), static_cast<unsigned>(size.height),
+            static_cast<unsigned>(dstOrig.x), static_cast<unsigned>(dstOrig.y),
+            static_cast<unsigned>(size.width), static_cast<unsigned>(size.height));
+        [_cmdBuf markEncodingError:MTLCommandBufferErrorInvalidResource
+                             detail:@"A830DirectMetal unhandled unaligned T2T blit"];
     }
 }
 

@@ -486,7 +486,7 @@ static a830::dispatch::SurfaceFenceTable          gSurfaceFences{};    // Owned 
 static uint32_t                                   gDoorbellEvent = 0u;
 static uint32_t                                   gDoorbellPending = 0u;
 static uint32_t                                   gFeederStarted = 0u;
-static uint64_t                                   gAdaptivePollNs = 5000000ULL; // 5 ms active zero-syscall window (tuned on K90 silicon: 100% 0-syscall, P99 < 50 us)
+static uint64_t                                   gAdaptivePollNs = 10000000ULL; // 10 ms active zero-syscall window (covers full 120Hz 8.33ms frame + jitter, eliminating micro-sleeps during active scrolling; a830_poll_us overrides)
 static uint32_t                                   gBootCapMask =
     A830_CAP_LLCC_OUTER_WB | A830_CAP_SPLIT_TTBR1 | A830_CAP_UBWC5;
 

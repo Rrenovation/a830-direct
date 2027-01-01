@@ -3897,12 +3897,11 @@ static NmEmitStatus emit_records_core(const NmCommandBatchHeader &hdr,
                         return fail_at(NM_EMIT_ERR_INVALID_ARGUMENT, __FILE__, __LINE__, ci, cmd.opcode, "cs shared > 32KiB");
                     }
                     next_cs.shared_size_bytes = refl.shared_size_bytes;
-                    /* fix14 §2 A3: Mesa fd6/fd6_program semantics - the SP_CS_CNTL_1 shared size is
-                     * ceil(total_shared_bytes / 1024) 1 KiB blocks and MUST be 0 when the kernel
-                     * declares no shared memory (the old `<= 2048 -> 1` floor wasted a 1 KiB block
-                     * and under-reported every 2 KiB threadgroup, limiting wave residency). */
-                    next_cs.shared_size_blocks = refl.shared_size_bytes
-                        ? ((refl.shared_size_bytes + 1023u) >> 10) : 0u;
+                    /* Mesa tu_shader.cc:2456 & a6xx.xml:4127-4130: SP_CS_CNTL_1.SHARED_SIZE encodes
+                     * (SHARED_SIZE + 1) KiB (0 means 32 KiB); 0..2048B -> 1, otherwise (bytes-1)/1024,
+                     * clamped to 31 (32 KiB), matching packSpCsCntl1 & nmv2_pm4_encoder.c. */
+                    next_cs.shared_size_blocks = (refl.shared_size_bytes > 2048u)
+                        ? ((refl.shared_size_bytes - 1u) / 1024u) : 1u;
                     next_cs.early_preamble = (refl.flags & kA830CsReflectEarlyPreamble) != 0u;
                     next_cs.bindless_mask =
                         ((refl.flags & kA830CsReflectBindlessTex)  ? (1u << 0) : 0u) |

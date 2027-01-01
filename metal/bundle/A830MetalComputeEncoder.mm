@@ -146,6 +146,18 @@
                      gridY:(uint32_t)gridY
                      gridZ:(uint32_t)gridZ {
     if (_ended || !_pipeline || !_ibSlice.valid()) return;
+    // Validate threadgroup size against occupancy-derived limit before emitting any PM4.
+    const uint64_t tgThreads = static_cast<uint64_t>(lx) * static_cast<uint64_t>(ly) * static_cast<uint64_t>(lz);
+    if (tgThreads > static_cast<uint64_t>(_pipeline->_maxTotalThreadsPerThreadgroup)) {
+        a830LogDiagOnce("[A830DirectMetal] CS threadgroup exceeds maxTotalThreads fn=%s tg=%ux%ux%u (%llu) maxTg=%lu maxWaves=%u",
+                        _pipeline->_kernelName ? [_pipeline->_kernelName UTF8String] : "?",
+                        lx, ly, lz, static_cast<unsigned long long>(tgThreads),
+                        static_cast<unsigned long>(_pipeline->_maxTotalThreadsPerThreadgroup),
+                        _pipeline->_maxWaves);
+        [_cmdBuf markEncodingError:MTLCommandBufferErrorInvalidResource
+                             detail:@"A830DirectMetal compute threadgroup exceeds maxTotalThreadsPerThreadgroup"];
+        return;
+    }
     _cmdBuf->_hasGpuBufferWrites = YES;
 
     if (!_ctxInited) {
@@ -453,11 +465,16 @@
         }
         if (bt || !gA830TraceFilter.active) {
             A830TextureBacking *bk = bt ? bt->_backing : nil;
-            a830LogDiag("[A830-CS] pid=%d fn=%s grid=%ux%ux%u tg=%ux%ux%u tex=%ux%u fmt=%u tile=%u ubwc=%u sid=%u",
+            a830LogDiag("[A830-CS] pid=%d fn=%s grid=%ux%ux%u tg=%ux%ux%u tex=%ux%u fmt=%u tile=%u ubwc=%u sid=%u maxTg=%lu mw=%u fr=%d hr=%d br=%u sh=%u/%u",
                 static_cast<int>(getpid()), _pipeline->_kernelName ? [_pipeline->_kernelName UTF8String] : "?",
                 gx, gy, gz, lx, ly, lz, bt ? (unsigned)bt->_width : 0u, bt ? (unsigned)bt->_height : 0u,
                 bt ? (unsigned)bt->_pixelFormat : 0u, (bk && bk->_layout.tile_mode == A830_TILE_6_3) ? 1u : 0u,
-                (bk && bk->_layout.ubwc) ? 1u : 0u, (bk && bk->_iosurface) ? IOSurfaceGetID(bk->_iosurface) : 0u);
+                (bk && bk->_layout.ubwc) ? 1u : 0u, (bk && bk->_iosurface) ? IOSurfaceGetID(bk->_iosurface) : 0u,
+                static_cast<unsigned long>(_pipeline->_maxTotalThreadsPerThreadgroup), _pipeline->_maxWaves,
+                static_cast<int>(static_cast<int32_t>(_pipeline->_hwDesc.maxFullReg)),
+                static_cast<int>(static_cast<int32_t>(_pipeline->_hwDesc.maxHalfReg)),
+                static_cast<unsigned>(_pipeline->_hwDesc.branchstack),
+                static_cast<unsigned>(_pipeline->_sharedBytes), static_cast<unsigned>(effSharedBytes));
         }
     }
     if (indirectIova != 0ULL) {

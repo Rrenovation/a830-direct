@@ -237,8 +237,9 @@ inline constexpr uint32_t packSpCsCntl0(const ComputePipelineHwDesc &d) {
 }
 
 inline constexpr uint32_t packSpCsCntl1(uint32_t sharedBytes, uint32_t constlenVec4s) {
-    // Mesa fd6/fd6_program semantics: ceil(sharedBytes / 1024) 1 KiB blocks, 0 when unused.
-    const uint32_t rawKb    = sharedBytes ? ((sharedBytes + 1023u) >> 10) : 0u;
+    // Mesa tu_shader.cc:2456 & a6xx.xml:4127-4130: HW enables (SHARED_SIZE + 1) KiB (0 means 32 KiB),
+    // so 0..2048B encodes to 1 (2 KiB) and (sharedBytes - 1) / 1024 KiB above 2 KiB, clamped to 31 (32 KiB).
+    const uint32_t rawKb    = (sharedBytes > 2048u) ? ((sharedBytes - 1u) / 1024u) : 1u;
     const uint32_t sharedKb = (rawKb > 31u) ? 31u : rawKb;
     const uint32_t constMode =
         (constlenVec4s > 256u) ? 3u :

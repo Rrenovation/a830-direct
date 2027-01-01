@@ -1486,10 +1486,26 @@ static inline void a830MapRenderBarrier(MTLBarrierScope scope,
                     if (op == NM_CMD_DRAW_PRIMITIVES || op == NM_CMD_DRAW_INDEXED_PRIMITIVES ||
                         op == NM_CMD_DRAW_PRIMITIVES_INDIRECT || op == NM_CMD_DRAW_INDEXED_PRIMITIVES_INDIRECT) ++draws;
                 }
-                A830DirectMetalTexture *t0 = nil;
-                for (uint32_t i = 0u; i < 16u; ++i) { if (_fsTextures[i]) { t0 = _fsTextures[i]; break; } }
+                char texBuf[384];
+                size_t texOff = 0u;
+                texBuf[0] = '\0';
+                for (uint32_t ti = 0u; ti < 4u; ++ti) {
+                    A830DirectMetalTexture *tx = _fsTextures[ti];
+                    if (!tx) continue;
+                    if (texOff < sizeof(texBuf)) {
+                        const int n = std::snprintf(texBuf + texOff, sizeof(texBuf) - texOff,
+                            " t%u=%ux%u(f=%u,lay=%u,m=%u,p=%u,ty=%u)", ti,
+                            static_cast<unsigned>(tx->_width), static_cast<unsigned>(tx->_height),
+                            static_cast<unsigned>(tx->_nmPixelFormat),
+                            static_cast<unsigned>([tx a830EffectiveLayout]),
+                            static_cast<unsigned>(tx->_mipmapLevelCount),
+                            static_cast<unsigned>([tx a830BasePitch]),
+                            static_cast<unsigned>(tx->_textureType));
+                        if (n > 0) texOff += static_cast<size_t>(n < static_cast<int>(sizeof(texBuf) - texOff) ? n : static_cast<int>(sizeof(texBuf) - texOff) - 1);
+                    }
+                }
                 const uint16_t lay = att.layout;
-                a830LogDiag("[A830-RP] pid=%d rt=%ux%u fmt=%u tile=%u ubwc=%u pitch=%u sid=%u vp=(%.0f,%.0f,%.0f,%.0f) sc=(%u,%u,%u,%u) vs=%s fs=%s draws=%u t0=%ux%u(f=%u,lay=%u,m=%u,ty=%u) prog=%s",
+                a830LogDiag("[A830-RP] pid=%d rt=%ux%u fmt=%u tile=%u ubwc=%u pitch=%u sid=%u vp=(%.0f,%.0f,%.0f,%.0f) sc=(%u,%u,%u,%u) vs=%s fs=%s draws=%u%s prog=%s",
                     static_cast<int>(getpid()), att.width, att.height, att.pixel_format,
                     lay == NM_LAYOUT_TILED_6_3 ? 1u : 0u, lay == NM_LAYOUT_UBWC_4 ? 1u : 0u, att.stride_bytes,
                     attSid, _vpScissor.origin_x, _vpScissor.origin_y, _vpScissor.width, _vpScissor.height,
@@ -1497,12 +1513,7 @@ static inline void a830MapRenderBarrier(MTLBarrierScope scope,
                     static_cast<unsigned>(_vpScissor.scissor_w), static_cast<unsigned>(_vpScissor.scissor_h),
                     (_pipeline && _pipeline->_vsName) ? [_pipeline->_vsName UTF8String] : "?",
                     (_pipeline && _pipeline->_fsName) ? [_pipeline->_fsName UTF8String] : "?", draws,
-                    t0 ? static_cast<unsigned>(t0->_width) : 0u, t0 ? static_cast<unsigned>(t0->_height) : 0u,
-                    t0 ? static_cast<unsigned>(t0->_nmPixelFormat) : 0u,
-                    t0 ? static_cast<unsigned>([t0 a830EffectiveLayout]) : 0u,
-                    t0 ? static_cast<unsigned>(t0->_mipmapLevelCount) : 0u,
-                    t0 ? static_cast<unsigned>(t0->_textureType) : 0u,
-                    getprogname());
+                    texBuf, getprogname());
             }
         }
         _cmdBuf->_batch.endRenderPass();
