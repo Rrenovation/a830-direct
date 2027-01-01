@@ -2,6 +2,9 @@
 // Diagnostic logging, BO helpers, and singleton profiling counters.
 #include "A830MetalInternal.h"
 #include "a830_func_constants.hpp"
+#include <fcntl.h>
+#include <errno.h>
+#include <sys/uio.h>
 
 A830_INTERNAL NSString *a830SafeNSString(const char *s, NSString *fallback) {
     NSString *fb = fallback ? fallback : @"";
@@ -12,8 +15,45 @@ A830_INTERNAL NSString *a830SafeNSString(const char *s, NSString *fallback) {
     return ns ? ns : fb;
 }
 
+A830_INTERNAL uint32_t gA830DbgMask = 0u;
+A830_INTERNAL A830TraceFilter gA830TraceFilter = { 0u, 0u, 0u, false };
+
+A830_INTERNAL void a830InitDebugConfig(void) {
+    static dispatch_once_t once = 0;
+    dispatch_once(&once, ^{
+        const char *env = std::getenv("A830_DEBUG");
+        uint32_t mask = 0u;
+        if (env && *env) {
+            if (*env == '0' || (*env >= '1' && *env <= '9')) {
+                mask = static_cast<uint32_t>(std::strtoul(env, nullptr, 0));
+            } else {
+                if (std::strstr(env, "pass"))    mask |= A830_DBG_PASS;
+                if (std::strstr(env, "layout"))  mask |= A830_DBG_LAYOUT;
+                if (std::strstr(env, "blit"))    mask |= A830_DBG_BLIT;
+                if (std::strstr(env, "compute")) mask |= A830_DBG_COMPUTE;
+                if (std::strstr(env, "shader"))  mask |= A830_DBG_SHADER;
+                if (std::strstr(env, "bo"))      mask |= A830_DBG_BO;
+                if (std::strstr(env, "all"))     mask = 0x3Fu;
+            }
+        }
+        A830TraceFilter tf = { 0u, 0u, 0u, false };
+        if (const char *sidEnv = std::getenv("A830_TRACE_SID")) tf.sid = static_cast<uint32_t>(std::strtoul(sidEnv, nullptr, 10));
+        if (const char *szEnv = std::getenv("A830_TRACE_SIZE")) {
+            const unsigned long w = std::strtoul(szEnv, nullptr, 10);
+            const char *sep = std::strchr(szEnv, 'x');
+            if (!sep) sep = std::strchr(szEnv, 'X');
+            tf.width  = static_cast<uint32_t>(w);
+            tf.height = sep ? static_cast<uint32_t>(std::strtoul(sep + 1, nullptr, 10)) : 0u;
+        }
+        tf.active = (tf.sid != 0u || tf.width != 0u);
+        gA830DbgMask = mask;
+        gA830TraceFilter = tf; // Written once before hooks read the scalar globals.
+    });
+}
+
 A830_INTERNAL void a830LogDiag(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 A830_INTERNAL void a830LogDiag(const char *fmt, ...) {
+    a830InitDebugConfig(); // Cheap dispatch_once after first call; keeps A830_DEBUG ready on first error.
     char raw[1024]{};
     va_list ap;
     va_start(ap, fmt);
@@ -48,6 +88,85 @@ A830_INTERNAL void a830LogDiag(const char *fmt, ...) {
             }
         }
     }
+}
+
+A830_INTERNAL void a830LogDiagOnce(const char *fmt, ...) {
+    char raw[1024]{};
+    va_list ap;
+    va_start(ap, fmt);
+    std::vsnprintf(raw, sizeof(raw), fmt, ap);
+    va_end(ap);
+    // FNV-1a 64 over formatted message content.
+    uint64_t h = 14695981039346656037ULL;
+    for (const char *p = raw; *p; ++p) {
+        h ^= static_cast<uint8_t>(*p);
+        h *= 1099511628211ULL;
+    }
+    if (h == 0ULL) h = 1ULL;
+    static std::atomic<uint64_t> sSeen[256]{}; // Zero-init BSS; constant-init -> 0 __GLOBAL__sub_I.
+    uint32_t slot = static_cast<uint32_t>(h) & 255u;
+    for (uint32_t probe = 0u; probe < 256u; ++probe, slot = (slot + 1u) & 255u) {
+        const uint64_t seen = sSeen[slot].load(std::memory_order_relaxed);
+        if (seen == h) return; // Already logged this exact message content.
+        if (seen == 0ULL) {
+            uint64_t expected = 0ULL;
+            if (sSeen[slot].compare_exchange_strong(expected, h, std::memory_order_relaxed)) {
+                a830LogDiag("%s", raw);
+            }
+            return;
+        }
+    }
+}
+
+A830_INTERNAL void a830DebugDumpEmitFail(int status, const void *cfg, uint32_t cfgBytes,
+                                         const void *cmds, uint32_t cmdCount,
+                                         const void *payload, uint32_t payloadBytes) {
+    static char sDumpDir[512]; // Zero-init BSS
+    static std::atomic<uint32_t> sDumpSeq{0u};
+    static std::atomic<int> sDumpDenied{0};
+    static dispatch_once_t once = 0;
+    dispatch_once(&once, ^{
+        if (const char *d = std::getenv("A830_DUMP_DIR")) {
+            std::snprintf(sDumpDir, sizeof(sDumpDir), "%s", d);
+        }
+    });
+    if (sDumpDir[0] == '\0' || sDumpDenied.load(std::memory_order_relaxed) != 0) return;
+    const uint32_t seq = sDumpSeq.fetch_add(1u, std::memory_order_relaxed);
+    if (seq >= 8u) return; // At most 8 dumps per process.
+    char path[600];
+    std::snprintf(path, sizeof(path), "%s/emit-fail-%d-%u.nmcb", sDumpDir, static_cast<int>(getpid()), seq);
+    const int fd = open(path, O_WRONLY | O_CREAT | O_EXCL, 0600);
+    if (fd < 0) {
+        if (errno == EPERM || errno == EACCES || errno == EROFS) sDumpDenied.store(1, std::memory_order_relaxed);
+        return;
+    }
+    struct { char magic[8]; int32_t status; uint32_t cmdCount; uint32_t payloadBytes; } hdr{};
+    std::memcpy(hdr.magic, "A830CB01", 8u);
+    hdr.status = static_cast<int32_t>(status);
+    hdr.cmdCount = cmdCount;
+    hdr.payloadBytes = payloadBytes;
+    struct WriteSeg { const void *data; size_t bytes; } segs[4] = {
+        { &hdr, sizeof(hdr) },
+        { cfg, static_cast<size_t>(cfgBytes) },
+        { cmds, static_cast<size_t>(cmdCount) * sizeof(NmCommandRecord) },
+        { payload, static_cast<size_t>(payloadBytes) },
+    };
+    for (uint32_t s = 0u; s < 4u; ++s) {
+        const char *p = static_cast<const char *>(segs[s].data);
+        size_t left = segs[s].bytes;
+        while (left > 0u) {
+            ssize_t wr = write(fd, p, left);
+            if (wr < 0 && errno == EINTR) continue;
+            if (wr <= 0) {
+                close(fd);
+                unlink(path); // Remove partial file on write failure.
+                return;
+            }
+            p += wr;
+            left -= static_cast<size_t>(wr);
+        }
+    }
+    close(fd);
 }
 
 A830_INTERNAL bool a830AllocBo(io_connect_t conn, uint32_t ctxHandle, uint64_t sizeBytes, uint32_t flags, A830BoAllocation &out) {

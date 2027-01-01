@@ -2,9 +2,33 @@
 // A830DirectMetalBlitEncoder buffer/texture copies, mipmaps and UBWC compression.
 #include "A830MetalInternal.h"
 
+static void a830DbgLogBlitOp(const char *op, A830DirectMetalTexture *st, A830DirectMetalTexture *dt,
+                             uint32_t sx, uint32_t sy, uint32_t w, uint32_t h) {
+    const A830DirectMetalTexture *ft = dt ? dt : st;
+    const A830TextureBacking *fbk = ft ? ft->_backing : nil;
+    const uint32_t sid = (fbk && fbk->_iosurface) ? IOSurfaceGetID(fbk->_iosurface) : 0u;
+    if (ft && !a830DbgMatchFilter(static_cast<uint32_t>(ft->_width), static_cast<uint32_t>(ft->_height), sid)) return;
+    auto info = [](A830DirectMetalTexture *t, uint32_t &fmt, uint32_t &tile, uint32_t &ubwc, uint32_t &wsid) {
+        fmt = tile = ubwc = wsid = 0u;
+        if (!t) return;
+        fmt = static_cast<uint32_t>(t->_pixelFormat);
+        tile = (t->_backing->_layout.tile_mode == A830_TILE_6_3) ? 1u : 0u;
+        ubwc = t->_backing->_layout.ubwc ? 1u : 0u;
+        wsid = t->_backing->_iosurface ? IOSurfaceGetID(t->_backing->_iosurface) : 0u;
+    };
+    uint32_t sf, stl, sub, ssid, df, dtl, dub, dsid;
+    info(st, sf, stl, sub, ssid); info(dt, df, dtl, dub, dsid);
+    a830LogDiag("[A830-BLIT] pid=%d op=%s src=%ux%u/f%u/t%u/u%u/s%u dst=%ux%u/f%u/t%u/u%u/s%u region=(%u,%u %ux%u)",
+        static_cast<int>(getpid()), op,
+        st ? (unsigned)st->_width : 0u, st ? (unsigned)st->_height : 0u, sf, stl, sub, ssid,
+        dt ? (unsigned)dt->_width : 0u, dt ? (unsigned)dt->_height : 0u, df, dtl, dub, dsid, sx, sy, w, h);
+}
+#define A830_BLIT_TRACE(...) do { if (__builtin_expect(gA830TraceFilter.active || (gA830DbgMask & A830_DBG_BLIT) != 0u, 0)) a830DbgLogBlitOp(__VA_ARGS__); } while (0)
+
 @implementation A830DirectMetalBlitEncoder
 
 + (void)initialize {
+    a830InitDebugConfig();
     if (self == [A830DirectMetalBlitEncoder class]) {
         attachProtocolIfPresent(self, "MTLBlitCommandEncoder");
         attachProtocolIfPresent(self, "MTLCommandEncoder");
@@ -152,6 +176,7 @@
     cp.copy_height       = static_cast<uint32_t>(size.height);
     cp.pixel_format      = dt->_nmPixelFormat;
     cp.tex_layout        = [dt a830EffectiveLayout];
+    A830_BLIT_TRACE("B2T", nil, dt, static_cast<uint32_t>(dstOrig.x), static_cast<uint32_t>(dstOrig.y), static_cast<uint32_t>(size.width), static_cast<uint32_t>(size.height));
     _cmdBuf->_batch.blitCopyBufferToTexture(cp);
     [_cmdBuf markDirtyRtIova:dbk->_bo.iova isDepth:NO];
     if ([dt a830IsGpuRotated]) {
@@ -216,6 +241,7 @@
     cp.copy_height       = static_cast<uint32_t>(size.height);
     cp.pixel_format      = st->_nmPixelFormat;
     cp.tex_layout        = [st a830EffectiveLayout];
+    A830_BLIT_TRACE("T2B", st, nil, static_cast<uint32_t>(srcOrig.x), static_cast<uint32_t>(srcOrig.y), static_cast<uint32_t>(size.width), static_cast<uint32_t>(size.height));
     _cmdBuf->_batch.blitCopyTextureToBuffer(cp);
     _cmdBuf->_hasGpuBufferWrites = YES;
 }
@@ -274,6 +300,7 @@
         [_cmdBuf clearDirtyRts];
     }
 
+    A830_BLIT_TRACE("T2T", st, dt, static_cast<uint32_t>(srcOrig.x), static_cast<uint32_t>(srcOrig.y), static_cast<uint32_t>(size.width), static_cast<uint32_t>(size.height));
     if ((sBase & 63ULL) == 0ULL && (dBase & 63ULL) == 0ULL &&
         (sPitch & 63u) == 0u && (dPitch & 63u) == 0u) {
         if (sLayout != NM_LAYOUT_LINEAR || dLayout != NM_LAYOUT_LINEAR ||

@@ -113,6 +113,11 @@ static bool a830EmitRawPm4RangeToCommandBuffer(const NmCommandRecord *cmds, uint
         const char *detail = nm_pm4_a830_last_error_detail() ? nm_pm4_a830_last_error_detail() : "(null)";
         fprintf(stderr, "[A830DirectMetal] pm4-a830 emit failed st=%d detail=%s cmds=%u payload=%zu\n",
                 static_cast<int>(st), detail, cmdCount, payloadByteCount);
+        // Optional replay dump: does nothing unless A830_DUMP_DIR is explicitly set in environment.
+        if (std::getenv("A830_DUMP_DIR") != nullptr) {
+            a830DebugDumpEmitFail(static_cast<int>(st), &cfg, sizeof(cfg), cmds, cmdCount,
+                                  payloadBytesPtr, static_cast<uint32_t>(payloadByteCount));
+        }
     }
     nm_pm4_a830_release_borrowed();
     return st == NM_EMIT_OK && slicesOk;

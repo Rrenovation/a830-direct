@@ -2,6 +2,8 @@
 // A830DirectMetalRenderEncoder 3D/GMEM/SYSMEM pass recording and draw hot path.
 #include "A830MetalInternal.h"
 
+static char sA830DbgDsSidKey;
+
 static inline const uint32_t *a830DefaultSamplerDesc() {
     struct A830DefaultSamplerBox {
         uint32_t words[16];
@@ -46,6 +48,7 @@ static inline uint32_t a830RenderModeEnvOverride() {
 @implementation A830DirectMetalRenderEncoder
 
 + (void)initialize {
+    a830InitDebugConfig();
     if (self == [A830DirectMetalRenderEncoder class]) {
         attachProtocolIfPresent(self, "MTLRenderCommandEncoder");
         attachProtocolIfPresent(self, "MTLRenderCommandEncoderSPI");
@@ -119,6 +122,7 @@ static inline uint32_t a830RenderModeEnvOverride() {
         if (!ca || !ca.texture) continue;
         A830DirectMetalTexture *t = reinterpret_cast<A830DirectMetalTexture *>(ca.texture);
         A830TextureBacking *tbk = t->_backing;
+        if (i == 0u) _dbgRt0Sid = tbk->_iosurface ? IOSurfaceGetID(tbk->_iosurface) : 0u;
         const BOOL tMemless = (tbk->_bo.iova == 0ULL);
         const NSUInteger lvl = ca.level;
         const NSUInteger slc = ca.slice;
@@ -233,6 +237,10 @@ static inline uint32_t a830RenderModeEnvOverride() {
     if (desc.depthAttachment && desc.depthAttachment.texture) {
         A830DirectMetalTexture *dt = reinterpret_cast<A830DirectMetalTexture *>(desc.depthAttachment.texture);
         A830TextureBacking *dbk = dt->_backing;
+        if (__builtin_expect(gA830TraceFilter.active, 0)) {
+            const uint32_t dsid = dbk->_iosurface ? IOSurfaceGetID(dbk->_iosurface) : 0u;
+            objc_setAssociatedObject(self, &sA830DbgDsSidKey, @(dsid), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
         const BOOL dMemless = (dbk->_bo.iova == 0ULL);
         const NSUInteger lvl = desc.depthAttachment.level;
         const NSUInteger slc = desc.depthAttachment.slice;
@@ -330,6 +338,10 @@ static inline uint32_t a830RenderModeEnvOverride() {
     } else if (desc.stencilAttachment && desc.stencilAttachment.texture) {
         A830DirectMetalTexture *st = reinterpret_cast<A830DirectMetalTexture *>(desc.stencilAttachment.texture);
         A830TextureBacking *sbk = st->_backing;
+        if (__builtin_expect(gA830TraceFilter.active, 0)) {
+            const uint32_t ssid = sbk->_iosurface ? IOSurfaceGetID(sbk->_iosurface) : 0u;
+            objc_setAssociatedObject(self, &sA830DbgDsSidKey, @(ssid), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        }
         const BOOL sMemless = (sbk->_bo.iova == 0ULL);
         const NSUInteger lvl = desc.stencilAttachment.level;
         const NSUInteger slc = desc.stencilAttachment.slice;
@@ -1199,7 +1211,7 @@ static inline void a830MapRenderBarrier(MTLBarrierScope scope,
                     }
                     const NmEmitStatus pst = nm_a830_pack_ubo_descriptor(va, sz, dstDw);
                     if (pst != NM_EMIT_OK) {
-                        a830LogDiag("[A830DirectMetal] GFX FAIL-FAST: UBO pack failed set=%u slot=%u va=0x%llx sz=%llu st=%d",
+                        a830LogDiagOnce("[A830DirectMetal] GFX FAIL-FAST: UBO pack failed set=%u slot=%u va=0x%llx sz=%llu st=%d",
                                     descSet, b.metal_index, (unsigned long long)va, (unsigned long long)sz, (int)pst);
                         packOk = NO;
                         return;
@@ -1214,7 +1226,7 @@ static inline void a830MapRenderBarrier(MTLBarrierScope scope,
                     if (sz == 0ULL) sz = b.buffer_size ? b.buffer_size : 16ULL;
                     const NmEmitStatus pst = nm_a830_pack_buffer_descriptor(va, sz, dstDw);
                     if (pst != NM_EMIT_OK) {
-                        a830LogDiag("[A830DirectMetal] GFX FAIL-FAST: SSBO pack failed set=%u slot=%u va=0x%llx sz=%llu st=%d",
+                        a830LogDiagOnce("[A830DirectMetal] GFX FAIL-FAST: SSBO pack failed set=%u slot=%u va=0x%llx sz=%llu st=%d",
                                     descSet, b.metal_index, (unsigned long long)va, (unsigned long long)sz, (int)pst);
                         packOk = NO;
                         return;
@@ -1228,7 +1240,7 @@ static inline void a830MapRenderBarrier(MTLBarrierScope scope,
                     if (![t a830NeedsCpuSync] && t->_hwTexDescValid && t->_hwTexDescLayoutGen == t->_backing->_layoutGen) {
                         std::memcpy(dstDw, t->_hwTexDesc, sizeof(uint32_t) * 16u);
                     } else if (![t a830PackTextureDescriptor:dstDw]) {
-                        a830LogDiag("[A830DirectMetal] GFX FAIL-FAST: texture desc pack failed set=%u slot=%u %lux%lu fmt=%lu",
+                        a830LogDiagOnce("[A830DirectMetal] GFX FAIL-FAST: texture desc pack failed set=%u slot=%u %lux%lu fmt=%lu",
                                     descSet, b.metal_index, (unsigned long)t->_width, (unsigned long)t->_height,
                                     (unsigned long)t->_pixelFormat);
                         packOk = NO;
@@ -1460,6 +1472,31 @@ static inline void a830MapRenderBarrier(MTLBarrierScope scope,
         // even with subpass scissors (GRAS_SC_WINDOW_SCISSOR vs GRAS_SC_SCREEN_SCISSOR).
         _cmdBuf->_batch.updateRenderPassBegin(_rp);
         if (_hasSepStencil) _cmdBuf->_batch.updateRenderPassSepStencil(_sepStencil);
+        if (__builtin_expect(gA830TraceFilter.active || (gA830DbgMask & A830_DBG_PASS) != 0u, 0)) {
+            NSNumber *dsSidObj = objc_getAssociatedObject(self, &sA830DbgDsSidKey);
+            const uint32_t dsSid = dsSidObj ? dsSidObj.unsignedIntValue : 0u;
+            const BOOL hasColor0 = (_rp.color_count > 0u && _rp.colors[0].pixel_format != NM_FMT_NONE);
+            const NmRenderPassAttachmentDesc &att = hasColor0 ? _rp.colors[0] : _rp.depth_stencil;
+            const uint32_t attSid = hasColor0 ? _dbgRt0Sid : dsSid;
+            if (a830DbgMatchFilter(att.width, att.height, attSid) || a830DbgMatchFilter(_rp.depth_stencil.width, _rp.depth_stencil.height, dsSid)) {
+                uint32_t draws = 0u;
+                const NmCommandRecord *cs = _cmdBuf->_batch.commandsData();
+                for (size_t ci = _beginPassCmdIdx + 1u; ci < _cmdBuf->_batch.commandCount(); ++ci) {
+                    const uint32_t op = cs[ci].opcode;
+                    if (op == NM_CMD_DRAW_PRIMITIVES || op == NM_CMD_DRAW_INDEXED_PRIMITIVES ||
+                        op == NM_CMD_DRAW_PRIMITIVES_INDIRECT || op == NM_CMD_DRAW_INDEXED_PRIMITIVES_INDIRECT) ++draws;
+                }
+                const uint16_t lay = att.layout;
+                a830LogDiag("[A830-RP] pid=%d rt=%ux%u fmt=%u tile=%u ubwc=%u pitch=%u sid=%u vp=(%.0f,%.0f,%.0f,%.0f) sc=(%u,%u,%u,%u) vs=%s fs=%s draws=%u",
+                    static_cast<int>(getpid()), att.width, att.height, att.pixel_format,
+                    lay == NM_LAYOUT_TILED_6_3 ? 1u : 0u, lay == NM_LAYOUT_UBWC_4 ? 1u : 0u, att.stride_bytes,
+                    attSid, _vpScissor.origin_x, _vpScissor.origin_y, _vpScissor.width, _vpScissor.height,
+                    static_cast<unsigned>(_vpScissor.scissor_x), static_cast<unsigned>(_vpScissor.scissor_y),
+                    static_cast<unsigned>(_vpScissor.scissor_w), static_cast<unsigned>(_vpScissor.scissor_h),
+                    (_pipeline && _pipeline->_vsName) ? [_pipeline->_vsName UTF8String] : "?",
+                    (_pipeline && _pipeline->_fsName) ? [_pipeline->_fsName UTF8String] : "?", draws);
+            }
+        }
         _cmdBuf->_batch.endRenderPass();
         for (uint32_t i = 0u; i < _ownRtCount; ++i) {
             if (_ownRtIovas[i] != 0ULL && _ownRtStore[i]) {

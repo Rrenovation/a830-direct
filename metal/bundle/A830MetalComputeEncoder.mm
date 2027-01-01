@@ -5,6 +5,7 @@
 @implementation A830DirectMetalComputeEncoder
 
 + (void)initialize {
+    a830InitDebugConfig();
     if (self == [A830DirectMetalComputeEncoder class]) {
         attachProtocolIfPresent(self, "MTLComputeCommandEncoder");
         attachProtocolIfPresent(self, "MTLCommandEncoder");
@@ -185,7 +186,7 @@
     const uint32_t ibDataSz = _pipeline->_imageblockDataSize;
     const uint64_t ibBytes64 = ibDataSz ? (((static_cast<uint64_t>(ibW) * ibH * ibDataSz) + 15ULL) & ~15ULL) : 0ULL;
     if (ibBase64 > 32768ULL || ibBase64 + ibBytes64 > 32768ULL) {
-        a830LogDiag("[A830DirectMetal] CS SLM exceeds 32 KiB limit: ibBase=%llu ibBytes=%llu shader=%s",
+        a830LogDiagOnce("[A830DirectMetal] CS SLM exceeds 32 KiB limit: ibBase=%llu ibBytes=%llu shader=%s",
                     static_cast<unsigned long long>(ibBase64),
                     static_cast<unsigned long long>(ibBytes64),
                     _pipeline->_kernelName ? [_pipeline->_kernelName UTF8String] : "?");
@@ -234,7 +235,7 @@
                                                              zeroInit:YES
                                                            forCmdBuf:_cmdBuf];
             if (slabIova == 0ULL) {
-                a830LogDiag("[A830DirectMetal] CS indirect driver-param slab alloc failed iova=0x%llx", (unsigned long long)slabIova);
+                a830LogDiagOnce("[A830DirectMetal] CS indirect driver-param slab alloc failed iova=0x%llx", (unsigned long long)slabIova);
                 return;
             }
             // slab[0..11] = { 0,0,0, 3u, 0,0,0, 64u, lx,ly,lz, 6u } (dp[0..2] filled by GPU below).
@@ -327,7 +328,7 @@
                             if (staged) { va = staged; sz = copyLen; }
                         }
                         if (!a830::gen8::packA830UboDescriptor(va, sz, dstDw)) {
-                            a830LogDiag("[A830DirectMetal] CS FAIL-FAST: UBO pack failed fn=%s slot=%u va=0x%llx sz=%llu",
+                            a830LogDiagOnce("[A830DirectMetal] CS FAIL-FAST: UBO pack failed fn=%s slot=%u va=0x%llx sz=%llu",
                                         _pipeline->_kernelName ? [_pipeline->_kernelName UTF8String] : "?",
                                         b.metal_index, (unsigned long long)va, (unsigned long long)sz);
                             return;
@@ -339,7 +340,7 @@
                     if (va) {
                         if (sz == 0ULL) sz = b.buffer_size ? b.buffer_size : 16ULL;
                         if (!a830::gen8::packA830SsboDescriptor(va, sz, dstDw)) {
-                            a830LogDiag("[A830DirectMetal] CS FAIL-FAST: SSBO pack failed fn=%s slot=%u va=0x%llx sz=%llu",
+                            a830LogDiagOnce("[A830DirectMetal] CS FAIL-FAST: SSBO pack failed fn=%s slot=%u va=0x%llx sz=%llu",
                                         _pipeline->_kernelName ? [_pipeline->_kernelName UTF8String] : "?",
                                         b.metal_index, (unsigned long long)va, (unsigned long long)sz);
                             return;
@@ -350,7 +351,7 @@
                     if (!t) {
                         (void)nm_a830_pack_null_texture_descriptor(dstDw);
                     } else if (![t a830PackTextureDescriptor:dstDw]) {
-                        a830LogDiag("[A830DirectMetal] CS FAIL-FAST: texture desc pack failed fn=%s slot=%u %lux%lu fmt=%lu",
+                        a830LogDiagOnce("[A830DirectMetal] CS FAIL-FAST: texture desc pack failed fn=%s slot=%u %lux%lu fmt=%lu",
                                     _pipeline->_kernelName ? [_pipeline->_kernelName UTF8String] : "?",
                                     b.metal_index, (unsigned long)t->_width, (unsigned long)t->_height,
                                     (unsigned long)t->_pixelFormat);
@@ -443,6 +444,22 @@
         }
     }
 
+    if (__builtin_expect(gA830TraceFilter.active || (gA830DbgMask & A830_DBG_COMPUTE) != 0u, 0)) {
+        A830DirectMetalTexture *bt = nil;
+        for (uint32_t i = 0u; i < 32u; ++i) {
+            A830DirectMetalTexture *t = _csTextures[i];
+            if (t && a830DbgMatchFilter(static_cast<uint32_t>(t->_width), static_cast<uint32_t>(t->_height),
+                                        t->_backing->_iosurface ? IOSurfaceGetID(t->_backing->_iosurface) : 0u)) { bt = t; break; }
+        }
+        if (bt || !gA830TraceFilter.active) {
+            A830TextureBacking *bk = bt ? bt->_backing : nil;
+            a830LogDiag("[A830-CS] pid=%d fn=%s grid=%ux%ux%u tg=%ux%ux%u tex=%ux%u fmt=%u tile=%u ubwc=%u sid=%u",
+                static_cast<int>(getpid()), _pipeline->_kernelName ? [_pipeline->_kernelName UTF8String] : "?",
+                gx, gy, gz, lx, ly, lz, bt ? (unsigned)bt->_width : 0u, bt ? (unsigned)bt->_height : 0u,
+                bt ? (unsigned)bt->_pixelFormat : 0u, (bk && bk->_layout.tile_mode == A830_TILE_6_3) ? 1u : 0u,
+                (bk && bk->_layout.ubwc) ? 1u : 0u, (bk && bk->_iosurface) ? IOSurfaceGetID(bk->_iosurface) : 0u);
+        }
+    }
     if (indirectIova != 0ULL) {
         a830::gen8::emitA830ComputeDispatchIndirect(_writer, indirectIova, lx, ly, lz, indirectPreFlushed);
     } else {

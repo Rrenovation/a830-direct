@@ -204,7 +204,7 @@ A830_INTERNAL void a830ResolveFuncConstants(id baseFn,
                         std::snprintf(hex + i * 2u, 3u, "%02x", b[i]);
                     }
                     NSString *bn = [baseFn respondsToSelector:@selector(name)] ? [baseFn name] : @"?";
-                    a830LogDiag("[A830DirectMetal] FC box empty but serialized=%lu fn=%s hex=%s",
+                    a830LogDiagOnce("[A830DirectMetal] FC box empty but serialized=%lu fn=%s hex=%s",
                                 static_cast<unsigned long>(serSize),
                                 bn ? [bn UTF8String] : "?", hex);
                 }
@@ -397,7 +397,7 @@ id a830SpecializeFromLibrary(id lib,
     if (applyConstants && missingReq) {
         NSString *msg = [NSString stringWithFormat:@"Required function constant '%s' missing for '%@'",
                          missingName.empty() ? "?" : missingName.c_str(), name];
-        a830LogDiag("[A830DirectMetal] specialize FAIL fn=%s: %s",
+        a830LogDiagOnce("[A830DirectMetal] specialize FAIL fn=%s: %s",
                     [name UTF8String], [msg UTF8String]);
         if (error) {
             *error = [NSError errorWithDomain:@"MTLLibraryErrorDomain"

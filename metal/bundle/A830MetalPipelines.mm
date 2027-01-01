@@ -576,7 +576,7 @@ static NSArray *a830BuildReflectionBindings(const NmAirReflection &r) {
         csPubName = csEntryName;
     }
     if (!isStitchedEntry && (!bc || bc.length < 4)) {
-        a830LogDiag("[A830DirectMetal] CS missing bitcode fn=%s cls=%s",
+        a830LogDiagOnce("[A830DirectMetal] CS missing bitcode fn=%s cls=%s",
                     csPubName.empty() ? "(null)" : csPubName.c_str(),
                     class_getName(object_getClass(computeFunction)));
         if (error) {
@@ -604,7 +604,7 @@ static NSArray *a830BuildReflectionBindings(const NmAirReflection &r) {
         const NmAirStatus st = a830CompileAirPooled(self, &req, &compiled, &cacheHit);
         if (st != NM_AIR_OK || !compiled.ir3_bytes || compiled.ir3_byte_count == 0u) {
             NSString *detail = a830SafeNSString(compiled.error_detail_utf8, @"a830CompileAirPooled failed");
-            a830LogDiag("[A830DirectMetal] CS compile FAIL fn=%s entry=%s cls=%s st=%d fc=%u bc=%lu: %s",
+            a830LogDiagOnce("[A830DirectMetal] CS compile FAIL fn=%s entry=%s cls=%s st=%d fc=%u bc=%lu: %s",
                         csPubName.empty() ? "(null)" : csPubName.c_str(),
                         csEntryName.empty() ? "(null)" : csEntryName.c_str(),
                         class_getName(object_getClass(computeFunction)),
@@ -645,7 +645,7 @@ static NSArray *a830BuildReflectionBindings(const NmAirReflection &r) {
         char errBuf[256]{};
         if (nm_air_gen8_verify_shader_errata(&edesc, errBuf, sizeof(errBuf)) != 0) {
             NSString *detail = a830SafeNSString(errBuf, @"Gen8 errata verification failed");
-            a830LogDiag("[A830DirectMetal] CS errata FAIL fn=%s: %s",
+            a830LogDiagOnce("[A830DirectMetal] CS errata FAIL fn=%s: %s",
                         csPubName.empty() ? "(null)" : csPubName.c_str(), errBuf);
             nm_air_shader_free(&compiled);
             if (error) {
@@ -720,7 +720,7 @@ static NSArray *a830BuildReflectionBindings(const NmAirReflection &r) {
     // Upload 128B-aligned Adreno 830v2 Gen8 ISA into GPU BO
     if (!a830AllocBo(_boConn, _boCtxHandle, compiled.ir3_byte_count, A830_BO_CPU_MAP, pso->_shaderBo) ||
         !a830AllocBo(_boConn, _boCtxHandle, 4096ULL, A830_BO_CPU_MAP | A830_BO_IB1, pso->_pm4Bo)) {
-        a830LogDiag("[A830DirectMetal] CS BO alloc FAIL fn=%s ir3=%zu",
+        a830LogDiagOnce("[A830DirectMetal] CS BO alloc FAIL fn=%s ir3=%zu",
                     csPubName.empty() ? "(null)" : csPubName.c_str(), compiled.ir3_byte_count);
         nm_air_shader_free(&compiled);
         if (error) {
@@ -943,7 +943,7 @@ static NSArray *a830BuildReflectionBindings(const NmAirReflection &r) {
         if (wantVs) {
             if (vsSt != NM_AIR_OK || !vsShader.ir3_bytes || vsShader.ir3_byte_count == 0u) {
                 NSString *detail = a830SafeNSString(vsShader.error_detail_utf8, @"VS a830CompileAirPooled failed");
-                a830LogDiag("[A830DirectMetal] VS compile FAIL fn=%s entry=%s st=%d fc=%u: %s",
+                a830LogDiagOnce("[A830DirectMetal] VS compile FAIL fn=%s entry=%s st=%d fc=%u: %s",
                             vsPubName.empty() ? "(null)" : vsPubName.c_str(),
                             vsEntryName.empty() ? "(null)" : vsEntryName.c_str(),
                             static_cast<int>(vsSt), vsFcCount,
@@ -961,7 +961,7 @@ static NSArray *a830BuildReflectionBindings(const NmAirReflection &r) {
         if (wantFs) {
             if (fsSt != NM_AIR_OK || !fsShader.ir3_bytes || fsShader.ir3_byte_count == 0u) {
                 NSString *detail = a830SafeNSString(fsShader.error_detail_utf8, @"FS a830CompileAirPooled failed");
-                a830LogDiag("[A830DirectMetal] FS compile FAIL fn=%s entry=%s st=%d fc=%u: %s",
+                a830LogDiagOnce("[A830DirectMetal] FS compile FAIL fn=%s entry=%s st=%d fc=%u: %s",
                             fsPubName.empty() ? "(null)" : fsPubName.c_str(),
                             fsEntryName.empty() ? "(null)" : fsEntryName.c_str(),
                             static_cast<int>(fsSt), fsFcCount,

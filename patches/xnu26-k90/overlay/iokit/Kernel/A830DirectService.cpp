@@ -31,6 +31,7 @@
 #include <pexpert/pexpert.h>
 #include <sys/proc.h>
 #include <sys/systm.h>
+#include <sys/sysctl.h>
 
 #include "MiniIOSurface.h"
 #include "a830/a830_xnu_io_adapter.hpp"
@@ -122,6 +123,18 @@ uint32_t a830_k90_slot_publish_nodb(uint32_t slot,
 void     a830_k90_ring_doorbell(uint32_t doorbell_mask);
 uint64_t a830_k90_read_ao_ts(void);
 }
+
+enum : uint32_t {
+    kA830DbgDcvs   = 1u << 0,
+    kA830DbgFeeder = 1u << 1,
+    kA830DbgLayout = 1u << 2,
+    kA830DbgFault  = 1u << 3,
+};
+static uint32_t gA830DbgMask = 0u;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wmissing-designated-field-initializers"
+SYSCTL_UINT(_kern, OID_AUTO, a830_dbg_mask, CTLFLAG_RW | CTLFLAG_LOCKED, &gA830DbgMask, 0, "A830Direct debug mask");
+#pragma clang diagnostic pop
 
 namespace {
 
@@ -425,6 +438,45 @@ static IOLock                                    *gKernelBlitLock = nullptr; // 
 static IOSimpleLock                              *gUbwc5SidecarLock = nullptr; // Non-preemptible writer spinlock for gUbwc5Sidecar seqlock (prevents fb_pri=92 reader livelock)
 static FeederSlot                                 gFeederSlots[kMaxFeederSlots]{};
 static uint64_t                                   gActiveSlotMask = 0ULL; // atomic bitmask of slots ever published active
+
+// Single-thread feeder debug counters (touched in feeder thread only; zero atomics, zero cost when mask==0).
+static uint64_t gDbgDcvsDrainCalls = 0ULL;
+static uint64_t gDbgDcvsDrainTotalUs = 0ULL;
+static uint64_t gDbgDcvsDrainMaxUs = 0ULL;
+static uint64_t gDbgDcvsDrainTimeouts = 0ULL;
+static uint64_t gDbgDcvsGateBlocked = 0ULL;
+static uint64_t gDbgFeederSleeps = 0ULL;
+static uint64_t gDbgFeederWakes = 0ULL;
+
+static void a830LogActiveSlotsSnapshot(const char *reason) {
+    IOLog("a830: dbg active slots snapshot (%s):\n", reason);
+    uint64_t m = __atomic_load_n(&gActiveSlotMask, __ATOMIC_ACQUIRE);
+    uint32_t shown = 0u;
+    while (m != 0ULL && shown < 8u) {
+        const uint32_t i = static_cast<uint32_t>(__builtin_ctzll(m));
+        m &= (m - 1ULL);
+        FeederSlot &st = gFeederSlots[i];
+        if (__atomic_load_n(&st.active, __ATOMIC_ACQUIRE) == 0u) continue;
+        __atomic_fetch_add(&st.readers, 1u, __ATOMIC_ACQ_REL);
+        if (__atomic_load_n(&st.active, __ATOMIC_ACQUIRE) == 0u) {
+            __atomic_fetch_sub(&st.readers, 1u, __ATOMIC_RELEASE);
+            continue;
+        }
+        A830StatPage *sp = __atomic_load_n(&st.statPage, __ATOMIC_ACQUIRE);
+        uint32_t inflight = 0u;
+        for (uint32_t k = 0; k < 16u; ++k) if (st.inflight[k].active) inflight++;
+        const uint32_t hwTs = st.lastHwTs;
+        const uint32_t k90Slot = st.k90Slot;
+        const uint32_t hwCtx = st.hwCtxId;
+        const bool hasStashed = st.hasStashed;
+        const uint64_t done = sp ? __atomic_load_n(&sp->done_fence, __ATOMIC_ACQUIRE) : 0ULL;
+        __atomic_fetch_sub(&st.readers, 1u, __ATOMIC_RELEASE);
+        // Release readers before slow IOLog so clientClose/destroyContextLocked never stalls on us.
+        IOLog("a830: dbg slot vslot=%u hw=%u hw_ctx=%u lastHwTs=%#x lastFence=%llu inflight=%u stashed=%d\n",
+              i, k90Slot, hwCtx, hwTs, static_cast<unsigned long long>(done), inflight, hasStashed ? 1 : 0);
+        ++shown;
+    }
+}
 static uint32_t                                   gHwSlotRefCount[kMaxHwSlots]{};
 static pid_t                                      gRb0OwnerPid = 0;
 static uint32_t                                   gHwSlotLastHwTs[kMaxHwSlots]{};
@@ -920,6 +972,10 @@ static void drainFeederSlot(uint32_t slotIdx,
             if (s.fence_seq > best) best = s.fence_seq;
             st.statPage->fault_count++;
         }
+        if (st.statPage->fault_count != 0u &&
+            __builtin_expect((__atomic_load_n(&gA830DbgMask, __ATOMIC_RELAXED) & kA830DbgFault) != 0u, 0)) {
+            a830LogActiveSlotsSnapshot("slot-fault-breaker");
+        }
         const uint32_t curRead = __atomic_load_n(&st.submitRing->hdr.read_idx, __ATOMIC_ACQUIRE);
         __atomic_store_n(&st.retiredReadIdx, curRead, __ATOMIC_RELEASE);
         if (best != st.statPage->done_fence) {
@@ -1055,15 +1111,46 @@ static void a830_feeder_thread(void *, wait_result_t) {
     uint64_t dcvsDrainStartNs = 0ULL;
     uint64_t aoCache = 0ULL;
     uint64_t lastAoReadNs = 0ULL;
+    uint64_t dbgWindowStartNs = 0ULL;
+    bool dbgWindowActive = false;
 
     for (;;) {
         const uint64_t curNs = nowNs();
+
+        // 5s debug summary: gated by runtime hot-switch mask; default gA830DbgMask==0 skips entirely.
+        if (__builtin_expect((__atomic_load_n(&gA830DbgMask, __ATOMIC_RELAXED) & (kA830DbgDcvs | kA830DbgFeeder)) != 0u, 0)) {
+            if (dbgWindowStartNs == 0ULL) dbgWindowStartNs = curNs;
+            if ((curNs - dbgWindowStartNs) >= 5000000000ULL) {
+                if (dbgWindowActive) {
+                    IOLog("a830: dbg stats(5s): dcvsDrain=%llu(max=%lluus,tot=%lluus,to=%llu) gateBlk=%llu sleeps=%llu wakes=%llu\n",
+                          static_cast<unsigned long long>(gDbgDcvsDrainCalls),
+                          static_cast<unsigned long long>(gDbgDcvsDrainMaxUs),
+                          static_cast<unsigned long long>(gDbgDcvsDrainTotalUs),
+                          static_cast<unsigned long long>(gDbgDcvsDrainTimeouts),
+                          static_cast<unsigned long long>(gDbgDcvsGateBlocked),
+                          static_cast<unsigned long long>(gDbgFeederSleeps),
+                          static_cast<unsigned long long>(gDbgFeederWakes));
+                }
+                gDbgDcvsDrainCalls = 0ULL; gDbgDcvsDrainTotalUs = 0ULL; gDbgDcvsDrainMaxUs = 0ULL;
+                gDbgDcvsDrainTimeouts = 0ULL; gDbgDcvsGateBlocked = 0ULL;
+                gDbgFeederSleeps = 0ULL; gDbgFeederWakes = 0ULL;
+                dbgWindowStartNs = curNs;
+                dbgWindowActive = false;
+            }
+        } else if (dbgWindowStartNs != 0ULL) {
+            dbgWindowStartNs = 0ULL;
+            dbgWindowActive = false;
+        }
 
         if (__atomic_exchange_n(&gDoorbellPending, 0u, __ATOMIC_ACQ_REL) != 0u) {
             lastActivityNs = curNs;
             if (sleeping) {
                 sleeping = false;
                 broadcastFeederState(A830_KMD_POLLING);
+                if (__builtin_expect((__atomic_load_n(&gA830DbgMask, __ATOMIC_RELAXED) & kA830DbgFeeder) != 0u, 0)) {
+                    gDbgFeederWakes++;
+                    dbgWindowActive = true;
+                }
             }
         }
 
@@ -1155,11 +1242,26 @@ static void a830_feeder_thread(void *, wait_result_t) {
                         lastFreqReadNs = curNs;
                         lastSpeedTickNs = curNs;
                         pendingDcvsFence = 0u;
+                        if (__builtin_expect((__atomic_load_n(&gA830DbgMask, __ATOMIC_RELAXED) & kA830DbgDcvs) != 0u, 0)) {
+                            const uint64_t us = (curNs >= dcvsDrainStartNs) ? ((curNs - dcvsDrainStartNs) / 1000ULL) : 0ULL;
+                            gDbgDcvsDrainTotalUs += us;
+                            if (us > gDbgDcvsDrainMaxUs) gDbgDcvsDrainMaxUs = us;
+                            gDbgDcvsDrainCalls++;
+                            dbgWindowActive = true;
+                        }
                         dcvsDrainStartNs = 0ULL;
                     } else if ((curNs - dcvsDrainStartNs) < 18000000ULL) {
                         holdDrainForDcvs = true;
                     } else {
                         pendingDcvsFence = 0u;
+                        if (__builtin_expect((__atomic_load_n(&gA830DbgMask, __ATOMIC_RELAXED) & kA830DbgDcvs) != 0u, 0)) {
+                            const uint64_t us = (curNs >= dcvsDrainStartNs) ? ((curNs - dcvsDrainStartNs) / 1000ULL) : 0ULL;
+                            gDbgDcvsDrainTotalUs += us;
+                            if (us > gDbgDcvsDrainMaxUs) gDbgDcvsDrainMaxUs = us;
+                            gDbgDcvsDrainTimeouts++;
+                            gDbgDcvsDrainCalls++;
+                            dbgWindowActive = true;
+                        }
                         dcvsDrainStartNs = 0ULL;
                         lastSpeedTickNs = curNs;
                     }
@@ -1167,6 +1269,14 @@ static void a830_feeder_thread(void *, wait_result_t) {
                     holdDrainForDcvs = true;
                 } else {
                     pendingDcvsFence = 0u;
+                    if (__builtin_expect((__atomic_load_n(&gA830DbgMask, __ATOMIC_RELAXED) & kA830DbgDcvs) != 0u, 0)) {
+                        const uint64_t us = (curNs >= dcvsDrainStartNs) ? ((curNs - dcvsDrainStartNs) / 1000ULL) : 0ULL;
+                        gDbgDcvsDrainTotalUs += us;
+                        if (us > gDbgDcvsDrainMaxUs) gDbgDcvsDrainMaxUs = us;
+                        gDbgDcvsDrainTimeouts++;
+                        gDbgDcvsDrainCalls++;
+                        dbgWindowActive = true;
+                    }
                     dcvsDrainStartNs = 0ULL;
                     lastSpeedTickNs = curNs;
                 }
@@ -1211,6 +1321,12 @@ static void a830_feeder_thread(void *, wait_result_t) {
                                        kBlitStateNow == kKernelBlitDone);
         const uint32_t blockedSid = kernelBlitActive ? gKernelBlitReq.targetSid : 0u;
 
+        if (anyWork && holdDrainForDcvs) {
+            if (__builtin_expect((__atomic_load_n(&gA830DbgMask, __ATOMIC_RELAXED) & kA830DbgDcvs) != 0u, 0)) {
+                gDbgDcvsGateBlocked++;
+                dbgWindowActive = true;
+            }
+        }
         if (anyWork && !holdDrainForDcvs) {
             // Per-SID precision kernel A2D UBWC5->Linear decompress:
             // Only wait for in-flight work touching `blockedSid` (never pause unrelated RB0/RB1
@@ -1319,6 +1435,10 @@ static void a830_feeder_thread(void *, wait_result_t) {
             if (sleeping) {
                 sleeping = false;
                 broadcastFeederState(A830_KMD_POLLING);
+                if (__builtin_expect((__atomic_load_n(&gA830DbgMask, __ATOMIC_RELAXED) & kA830DbgFeeder) != 0u, 0)) {
+                    gDbgFeederWakes++;
+                    dbgWindowActive = true;
+                }
             }
             continue;
         }
@@ -1341,6 +1461,10 @@ static void a830_feeder_thread(void *, wait_result_t) {
                 continue;
             }
             sleeping = true;
+            if (__builtin_expect((__atomic_load_n(&gA830DbgMask, __ATOMIC_RELAXED) & kA830DbgFeeder) != 0u, 0)) {
+                gDbgFeederSleeps++;
+                dbgWindowActive = true;
+            }
         }
 
         // Single-owner idle downclock / bus rest / RSCC sleep on a830_feeder_thread:
@@ -2877,6 +3001,10 @@ extern "C" bool A830DirectServiceStart(void) {
     if (argVal != 0u) {
         gBootCapMask |= A830_CAP_UBWC5;
     }
+    uint32_t dbgMask = 0u;
+    if (PE_parse_boot_argn("a830_dbg_mask", &dbgMask, sizeof(dbgMask))) {
+        __atomic_store_n(&gA830DbgMask, dbgMask, __ATOMIC_RELAXED);
+    }
     uint32_t pollUs = 0u;
     if (PE_parse_boot_argn("a830_poll_us", &pollUs, sizeof(pollUs)) && pollUs >= 50u && pollUs <= 50000u) {
         gAdaptivePollNs = static_cast<uint64_t>(pollUs) * 1000ULL;
@@ -3115,6 +3243,9 @@ extern "C" bool a830_ubwc5_decompress_surface(MiniIOSurface *s) {
     const uint64_t t0 = nowNs();
     // Wait for any in-flight GPU renders targeting this IOSurface before acquiring gKernelBlitLock
     if (!a830_surface_wait_pending(s->sid, 250u)) {
+        if (__builtin_expect((__atomic_load_n(&gA830DbgMask, __ATOMIC_RELAXED) & kA830DbgFault) != 0u, 0)) {
+            a830LogActiveSlotsSnapshot("ubwc5-wait-pending-timeout");
+        }
         return false;
     }
 
@@ -3295,6 +3426,9 @@ extern "C" bool a830_ubwc5_decompress_surface(MiniIOSurface *s) {
     } else {
         IOLog("a830: ubwc5 A2D decompress FAILED sid=%u %ux%u state=%u\n",
               s->sid, w, h, __atomic_load_n(&gKernelBlitReq.state, __ATOMIC_ACQUIRE));
+        if (__builtin_expect((__atomic_load_n(&gA830DbgMask, __ATOMIC_RELAXED) & kA830DbgFault) != 0u, 0)) {
+            a830LogActiveSlotsSnapshot("ubwc5-decompress-failed");
+        }
     }
 
     IOLockUnlock(gKernelBlitLock);
