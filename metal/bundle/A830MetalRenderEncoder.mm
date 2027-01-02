@@ -84,7 +84,20 @@ static inline uint32_t a830RenderModeEnvOverride() {
     BOOL hasSepStencil = NO;
     uint32_t resolveCount = 0u;
     uint32_t colorCount = 0u;
-    uint32_t rtW = 0u, rtH = 0u;
+    uint32_t rtW = static_cast<uint32_t>(desc.renderTargetWidth);
+    uint32_t rtH = static_cast<uint32_t>(desc.renderTargetHeight);
+    auto clampRtToAtt = [&](MTLRenderPassAttachmentDescriptor *att) {
+        if (!att || !att.texture) return;
+        A830DirectMetalTexture *tex = reinterpret_cast<A830DirectMetalTexture *>(att.texture);
+        const NSUInteger lvl = att.level;
+        const uint32_t w = (tex->_width >> lvl) ? static_cast<uint32_t>(tex->_width >> lvl) : 1u;
+        const uint32_t h = (tex->_height >> lvl) ? static_cast<uint32_t>(tex->_height >> lvl) : 1u;
+        rtW = (rtW == 0u || w < rtW) ? w : rtW;
+        rtH = (rtH == 0u || h < rtH) ? h : rtH;
+    };
+    for (NSUInteger i = 0; i < 8; ++i) clampRtToAtt(desc.colorAttachments[i]);
+    clampRtToAtt(desc.depthAttachment);
+    clampRtToAtt(desc.stencilAttachment);
     uint32_t sampleCount = 1u;
 
     for (NSUInteger i = 0; i < 8; ++i) {
@@ -98,14 +111,8 @@ static inline uint32_t a830RenderModeEnvOverride() {
         const NSUInteger slc = ca.slice;
         const uint32_t attW = (t->_width >> lvl) ? static_cast<uint32_t>(t->_width >> lvl) : 1u;
         const uint32_t attH = (t->_height >> lvl) ? static_cast<uint32_t>(t->_height >> lvl) : 1u;
-        if (rtW == 0u) {
-            rtW = attW;
-            rtH = attH;
-        }
-        const uint32_t descRtW = static_cast<uint32_t>(desc.renderTargetWidth);
-        const uint32_t descRtH = static_cast<uint32_t>(desc.renderTargetHeight);
-        const uint32_t effRtW  = (descRtW > 0u) ? descRtW : rtW;
-        const uint32_t effRtH  = (descRtH > 0u) ? descRtH : rtH;
+        const uint32_t effRtW = rtW;
+        const uint32_t effRtH = rtH;
         const BOOL fullSurface =
             (lvl == 0) && (slc == 0) &&
             (effRtW == tbk->_width) && (effRtH == tbk->_height) &&
@@ -215,10 +222,6 @@ static inline uint32_t a830RenderModeEnvOverride() {
         const NSUInteger slc = desc.depthAttachment.slice;
         const uint32_t attW = (dt->_width >> lvl) ? static_cast<uint32_t>(dt->_width >> lvl) : 1u;
         const uint32_t attH = (dt->_height >> lvl) ? static_cast<uint32_t>(dt->_height >> lvl) : 1u;
-        if (rtW == 0u) {
-            rtW = attW;
-            rtH = attH;
-        }
         const uint32_t dSamples = dbk->_sampleCount ? static_cast<uint32_t>(dbk->_sampleCount) : 1u;
         if (dSamples > sampleCount) sampleCount = dSamples;
         uint32_t pitch = [dt a830BasePitch];
@@ -315,10 +318,6 @@ static inline uint32_t a830RenderModeEnvOverride() {
         const NSUInteger slc = desc.stencilAttachment.slice;
         const uint32_t attW = (st->_width >> lvl) ? static_cast<uint32_t>(st->_width >> lvl) : 1u;
         const uint32_t attH = (st->_height >> lvl) ? static_cast<uint32_t>(st->_height >> lvl) : 1u;
-        if (rtW == 0u) {
-            rtW = attW;
-            rtH = attH;
-        }
         const uint32_t sSamples = sbk->_sampleCount ? static_cast<uint32_t>(sbk->_sampleCount) : 1u;
         if (sSamples > sampleCount) sampleCount = sSamples;
         uint32_t pitch = [st a830BasePitch];

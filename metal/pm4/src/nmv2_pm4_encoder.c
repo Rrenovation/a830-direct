@@ -6771,7 +6771,42 @@ nmv2_status_t nmv2_pm4_emit_draw_with_cabi_state(nmv2_pm4_stream_t *stream, cons
     };
     st = nmv2_pm4_emit_pkt4(stream, NMV2_REG_A8XX_GRAS_SC_SCREEN_SCISSOR(0), sc_regs, 2u);
     if (st != NMV2_OK) return st;
-    st = nmv2_pm4_emit_pkt4(stream, NMV2_REG_A8XX_GRAS_SC_VIEWPORT_SCISSOR(0), sc_regs, 2u);
+
+    /* Mesa 26.3.3 tu_pipeline.cc:2636-2666 (tu6_emit_viewport): GRAS_SC_VIEWPORT_SCISSOR(0)
+     * MUST be derived independently from draw->viewport (GRAS_CL_CNTL sets VP_CLIP_CODE_IGNORE),
+     * supporting negative width/height and emitting inverted empty (1,1)..(0,0) when degenerate. */
+    const float vp_ox = (float)draw->viewport.origin_x;
+    const float vp_oy = (float)draw->viewport.origin_y;
+    const float vp_w  = (float)draw->viewport.width;
+    const float vp_h  = (float)draw->viewport.height;
+    const float vp_x0 = (vp_w >= 0.0f) ? vp_ox : (vp_ox + vp_w);
+    const float vp_x1 = (vp_w >= 0.0f) ? (vp_ox + vp_w) : vp_ox;
+    const float vp_y0 = (vp_h >= 0.0f) ? vp_oy : (vp_oy + vp_h);
+    const float vp_y1 = (vp_h >= 0.0f) ? (vp_oy + vp_h) : vp_oy;
+    uint32_t vp_min_x = 1u, vp_min_y = 1u, vp_max_x = 0u, vp_max_y = 0u;
+    if (vp_w != 0.0f && vp_h != 0.0f &&
+        ceilf(vp_x1) > 0.0f && ceilf(vp_y1) > 0.0f &&
+        floorf(vp_x0) <= 32767.0f && floorf(vp_y0) <= 32767.0f) {
+        const float fx0 = floorf(vp_x0);
+        const float fy0 = floorf(vp_y0);
+        const float cx1 = ceilf(vp_x1);
+        const float cy1 = ceilf(vp_y1);
+        const uint32_t min_x = (fx0 <= 0.0f) ? 0u : (uint32_t)fx0;
+        const uint32_t min_y = (fy0 <= 0.0f) ? 0u : (uint32_t)fy0;
+        const uint32_t max_x = ((cx1 >= 32768.0f) ? 32768u : (uint32_t)cx1) - 1u;
+        const uint32_t max_y = ((cy1 >= 32768.0f) ? 32768u : (uint32_t)cy1) - 1u;
+        if (max_x >= min_x && max_y >= min_y) {
+            vp_min_x = min_x;
+            vp_min_y = min_y;
+            vp_max_x = max_x;
+            vp_max_y = max_y;
+        }
+    }
+    uint32_t vp_sc_regs[2] = {
+        nmv2_a8xx_pack_xy16(vp_min_x, vp_min_y),
+        nmv2_a8xx_pack_xy16(vp_max_x, vp_max_y)
+    };
+    st = nmv2_pm4_emit_pkt4(stream, NMV2_REG_A8XX_GRAS_SC_VIEWPORT_SCISSOR(0), vp_sc_regs, 2u);
     if (st != NMV2_OK) return st;
 
     /* fix9 (4 Carbon Q2): preserve pass MSAA sample count instead of clobbering to 1x per draw */

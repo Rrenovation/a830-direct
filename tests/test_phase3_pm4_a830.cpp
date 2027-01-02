@@ -602,6 +602,239 @@ void test_write_timestamp_and_take_last_failure() {
     std::printf("  [PASS] test_write_timestamp_and_take_last_failure (0x08E7|CNT2|64b + take_last_failure site/ci/op)\n");
 }
 
+void test_partial_render_area_and_viewport_scissor() {
+    auto find_last_reg = [](const uint32_t *words, uint32_t count, uint32_t target, uint32_t *out) -> bool {
+        bool found = false;
+        uint32_t i = 0u;
+        while (i < count) {
+            const uint32_t hdr = words[i];
+            if ((hdr >> 28) == 4u) {
+                const uint32_t reg = (hdr >> 8) & 0x3FFFFu;
+                const uint32_t cnt = hdr & 0x7Fu;
+                if (target >= reg && target < reg + cnt && i + 1u + (target - reg) < count) {
+                    *out = words[i + 1u + (target - reg)];
+                    found = true;
+                }
+                i += 1u + cnt;
+            } else if ((hdr >> 28) == 7u) {
+                i += 1u + (hdr & 0x7FFFu);
+            } else {
+                ++i;
+            }
+        }
+        return found;
+    };
+
+    auto find_first_reg = [](const uint32_t *words, uint32_t count, uint32_t target, uint32_t *out) -> bool {
+        uint32_t i = 0u;
+        while (i < count) {
+            const uint32_t hdr = words[i];
+            if ((hdr >> 28) == 4u) {
+                const uint32_t reg = (hdr >> 8) & 0x3FFFFu;
+                const uint32_t cnt = hdr & 0x7Fu;
+                if (target >= reg && target < reg + cnt && i + 1u + (target - reg) < count) {
+                    *out = words[i + 1u + (target - reg)];
+                    return true;
+                }
+                i += 1u + cnt;
+            } else if ((hdr >> 28) == 7u) {
+                i += 1u + (hdr & 0x7FFFu);
+            } else {
+                ++i;
+            }
+        }
+        return false;
+    };
+
+    auto unpack_x = [](uint32_t xy) { return xy & 0xFFFFu; };
+    auto unpack_y = [](uint32_t xy) { return (xy >> 16) & 0xFFFFu; };
+
+    // 1. Partial render_width/height: 31x29 on 64x64 BGRA8 (SYSMEM batch + direct GMEM tile path)
+    {
+        a830::pm4::A830Pm4BatchBuilder b;
+        b.reset(1ULL, 400ULL, false);
+
+        NmRenderPassBeginPayload rp{};
+        rp.color_count            = 1u;
+        rp.render_width           = 31u;
+        rp.render_height          = 29u;
+        rp.sample_count           = 1u;
+        rp.render_mode            = NM_RENDER_MODE_SYSMEM;
+        rp.colors[0].va           = 0x83000000ULL;
+        rp.colors[0].size_bytes   = 64ULL * 64ULL * 4ULL;
+        rp.colors[0].width        = 64u;
+        rp.colors[0].height       = 64u;
+        rp.colors[0].stride_bytes = 256u; // 64 px * 4 Bpp
+        rp.colors[0].pixel_format = NM_FMT_BGRA8_UNORM;
+        rp.colors[0].layout       = NM_LAYOUT_LINEAR;
+        rp.colors[0].load_action  = NM_LOAD_ACTION_CLEAR;
+        rp.colors[0].store_action = NM_STORE_ACTION_STORE;
+        rp.colors[0].sample_count = 1u;
+
+        NmAirReflection vs{}, fs{};
+        vs.instrlen_blocks = 1u; vs.constlen_vec4s = 4u; vs.full_reg_footprint = 4u;
+        vs.branchstack = 2u; vs.vs_vertex_id_regid = 0u;
+        vs.vs_instance_id_regid = NM_AIR_INVALID_REGID; vs.vs_pos_regid = 0u;
+        fs.instrlen_blocks = 1u; fs.constlen_vec4s = 4u; fs.full_reg_footprint = 4u;
+        fs.branchstack = 2u; fs.fs_mrt_regid[0] = 0u; fs.fs_mrt_written_mask = 1u;
+        fs.fs_depth_regid = NM_AIR_INVALID_REGID; fs.fs_smask_out_regid = NM_AIR_INVALID_REGID;
+        fs.fs_face_regid = NM_AIR_INVALID_REGID; fs.fs_sample_id_regid = NM_AIR_INVALID_REGID;
+        fs.fs_sample_mask_in_regid = NM_AIR_INVALID_REGID;
+        fs.fs_coord_xy_regid = NM_AIR_INVALID_REGID; fs.fs_coord_zw_regid = NM_AIR_INVALID_REGID;
+        fs.fs_stencilref_regid = NM_AIR_INVALID_REGID;
+        for (int k = 0; k < 7; ++k) fs.fs_ij_regid[k] = NM_AIR_INVALID_REGID;
+
+        NmAirVsFsLinkage link{};
+        link.stride_in_vpc = 4u; link.pos_loc = 0u;
+        link.psize_loc = 0xFFu; link.layer_loc = 0xFFu; link.viewport_loc = 0xFFu;
+        link.primid_loc = 0xFFu; link.viewid_loc = 0xFFu;
+        link.clip_dist_03_loc = 0xFFu; link.clip_dist_47_loc = 0xFFu;
+        link.vs_out_count = 1u; link.sp_out_reg_count = 1u; link.sp_vpc_dst_count = 1u;
+        link.vs_out_reg[0] = (0u) | (0xFu << 8); link.vs_vpc_dst[0] = 0u;
+
+        auto pipe = a830::pm4::buildNmRenderPipelineBundle(
+            0x84000000ULL, vs, 0x84001000ULL, &fs, &link, 1u, 1u, nullptr);
+        NmViewportScissorPayload vp{};
+        vp.width = 31.0f; vp.height = 29.0f; vp.znear = 0.0f; vp.zfar = 1.0f;
+        vp.scissor_w = 31u; vp.scissor_h = 29u; vp.viewport_count = 1u;
+
+        b.beginRenderPass(rp);
+        b.bindRenderPipeline(pipe);
+        b.setViewportScissor(vp);
+        b.drawPrimitives(NM_PRIM_TRIANGLE_LIST, 0u, 3u, 1u, 0u);
+        b.endRenderPass();
+
+        NmPm4EmitConfig cfg{};
+        cfg.max_dwords_per_ib  = 65536u;
+        cfg.max_bo_refs_per_ib = 512u;
+        cfg.max_relocs_per_ib  = 512u;
+        cfg.max_segments       = 16u;
+        cfg.chip_id            = NM_ADRENO830_CHIP_ID;
+        cfg.flags              = NM_PM4_EMIT_FLAG_GMEM_IB2 | NM_PM4_EMIT_FLAG_NO_RELOC_TABLES;
+        NmPm4SegmentedResult res{};
+        assert(nm_pm4_a830_emit_records_inprocess_borrowed(
+                   b.commandsData(), static_cast<uint32_t>(b.commandCount()),
+                   b.payloadData(), b.payloadBytes(),
+                   b.batchFlags(), b.asGen(), b.batchId(), &cfg, &res) == NM_EMIT_OK);
+
+        uint32_t mrtPitch = 0u, winTl = 0u, winBr = 0u, a2dTl = 0u, a2dBr = 0u;
+        assert(find_last_reg(res.words, res.word_count, NMV2_REG_A6XX_RB_MRT_BUF_INFO(0) + 1u, &mrtPitch));
+        assert((mrtPitch & 0xFFFFu) == (256u >> 6u)); // physical 64x64 pitch preserved
+        assert(find_first_reg(res.words, res.word_count, NMV2_REG_A8XX_GRAS_A2D_DEST_TL, &a2dTl));
+        assert(find_first_reg(res.words, res.word_count, NMV2_REG_A8XX_GRAS_A2D_DEST_BR, &a2dBr));
+        assert(unpack_x(a2dTl) == 0u && unpack_y(a2dTl) == 0u);
+        assert(unpack_x(a2dBr) == 30u && unpack_y(a2dBr) == 28u);
+        assert(find_first_reg(res.words, res.word_count, NMV2_REG_A8XX_GRAS_SC_WINDOW_SCISSOR_TL, &winTl));
+        assert(find_first_reg(res.words, res.word_count, NMV2_REG_A8XX_GRAS_SC_WINDOW_SCISSOR_BR, &winBr));
+        assert(unpack_x(winTl) == 0u && unpack_y(winTl) == 0u);
+        assert(unpack_x(winBr) == 63u && unpack_y(winBr) == 63u);
+        nm_pm4_a830_release_borrowed();
+
+        // Direct GMEM tile path with use_gmem=1 (64x64 linear would otherwise be demoted to SYSMEM)
+        nmv2_bo_t rtBo{ 1ULL, 0x83000000ULL, 64ULL * 64ULL * 4ULL, nullptr, 0u, 0u, 0ULL };
+        nmv2_render_pass_desc_t grp{};
+        grp.color_count              = 1u;
+        grp.render_width             = 31u;
+        grp.render_height            = 29u;
+        grp.sample_count             = 1u;
+        grp.use_gmem                 = 1u;
+        grp.color[0].surface.bo      = &rtBo;
+        grp.color[0].surface.width   = 64u;
+        grp.color[0].surface.height  = 64u;
+        grp.color[0].surface.depth   = 1u;
+        grp.color[0].surface.stride_bytes = 256u;
+        grp.color[0].surface.format       = NMV2_FMT_BGRA8_UNORM;
+        grp.color[0].surface.sample_count = 1u;
+        grp.color[0].surface.mip_levels   = 1u;
+        grp.color[0].surface.array_layers = 1u;
+        grp.color[0].load_action          = NMV2_LOAD_CLEAR;
+        grp.color[0].store_action         = NMV2_STORE_STORE;
+        nmv2_gmem_plan_t plan{};
+        plan.valid             = 1u;
+        plan.use_gmem          = 1u;
+        plan.tile_w            = 64u;
+        plan.tile_h            = 64u;
+        plan.nbins_x           = 1u;
+        plan.nbins_y           = 1u;
+        plan.color_gmem_cpp[0] = 4u;
+        uint32_t gwords[2048]{};
+        nmv2_pm4_stream_t gst{};
+        assert(nmv2_pm4_init(&gst, gwords, 2048u, nullptr, 0x80000000ULL) == NMV2_OK);
+        assert(nmv2_pm4_emit_gmem_tile_begin(&gst, &grp, &plan, 0u, 0u) == NMV2_OK);
+        const uint32_t beginWords = gst.word_count;
+        assert(nmv2_pm4_emit_gmem_tile_end(&gst, &grp, &plan, 0u, 0u) == NMV2_OK);
+        uint32_t gMrtPitch = 0u, gClrTl = 0u, gClrBr = 0u, gStoreTl = 0u, gStoreBr = 0u, gEndResTl = 0u;
+        assert(find_last_reg(gwords, beginWords, NMV2_REG_A6XX_RB_MRT_BUF_INFO(0) + 1u, &gMrtPitch));
+        assert((gMrtPitch & 0xFFFFu) == (256u >> 6u));
+        // GMEM CLEAR rounds up to 16x4 alignment inside on-chip GMEM: (0,0)..(31,31).
+        assert(find_last_reg(gwords, beginWords, NMV2_REG_A6XX_RB_RESOLVE_CNTL_1, &gClrTl));
+        assert(find_last_reg(gwords, beginWords, NMV2_REG_A6XX_RB_RESOLVE_CNTL_2, &gClrBr));
+        assert(unpack_x(gClrTl) == 0u && unpack_y(gClrTl) == 0u);
+        assert(unpack_x(gClrBr) == 31u && unpack_y(gClrBr) == 31u);
+        // Unaligned linear GMEM STORE takes A2D CP_BLIT with exact (0,0)..(30,28) bounds (no DRAM halo overwrite).
+        assert(!find_last_reg(gwords + beginWords, gst.word_count - beginWords,
+                              NMV2_REG_A6XX_RB_RESOLVE_CNTL_1, &gEndResTl));
+        assert(find_last_reg(gwords + beginWords, gst.word_count - beginWords,
+                             NMV2_REG_A8XX_GRAS_A2D_DEST_TL, &gStoreTl));
+        assert(find_last_reg(gwords + beginWords, gst.word_count - beginWords,
+                             NMV2_REG_A8XX_GRAS_A2D_DEST_BR, &gStoreBr));
+        assert(unpack_x(gStoreTl) == 0u && unpack_y(gStoreTl) == 0u);
+        assert(unpack_x(gStoreBr) == 30u && unpack_y(gStoreBr) == 28u);
+    }
+
+    // 2. GRAS_SC_VIEWPORT_SCISSOR(0) independence from GRAS_SC_SCREEN_SCISSOR(0)
+    struct VpCase {
+        double ox, oy, w, h;
+        uint32_t sc_x, sc_y, sc_w, sc_h;
+        uint32_t exp_sc_x0, exp_sc_y0, exp_sc_x1, exp_sc_y1;
+        uint32_t exp_vp_x0, exp_vp_y0, exp_vp_x1, exp_vp_y1;
+    };
+    const VpCase cases[] = {
+        {  30.0,  28.0, 31.0,  29.0, 0u, 0u, 61u, 57u, 0u, 0u, 60u, 56u, 30u, 28u, 60u, 56u },
+        {  10.0,  40.0, 20.0, -15.0, 0u, 0u, 61u, 57u, 0u, 0u, 60u, 56u, 10u, 25u, 29u, 39u },
+        {  10.0,  10.0,  0.0,   5.0, 0u, 0u, 61u, 57u, 0u, 0u, 60u, 56u,  1u,  1u,  0u,  0u },
+        { -10.0, -10.0,  5.0,   5.0, 0u, 0u, 61u, 57u, 0u, 0u, 60u, 56u,  1u,  1u,  0u,  0u },
+        {   1.5,   2.2,  3.4,   4.1, 0u, 0u, 61u, 57u, 0u, 0u, 60u, 56u,  1u,  2u,  4u,  6u },
+    };
+
+    nmv2_ir3_shader_t vs{}, fs{};
+    vs.stage = NMV2_STAGE_VERTEX;   vs.instrlen = 1u; vs.constlen_vec4 = 4u; vs.max_full_reg = 4; vs.max_half_reg = -1; vs.branchstack = 2u; vs.merged_regs = true;
+    fs.stage = NMV2_STAGE_FRAGMENT; fs.instrlen = 1u; fs.constlen_vec4 = 4u; fs.max_full_reg = 4; fs.max_half_reg = -1; fs.branchstack = 2u; fs.merged_regs = true;
+    for (const VpCase &tc : cases) {
+        uint32_t words[512]{};
+        nmv2_pm4_stream_t st{};
+        assert(nmv2_pm4_init(&st, words, 512u, nullptr, 0x80000000ULL) == NMV2_OK);
+        nmv2_draw_desc_t draw{};
+        draw.vs = &vs; draw.vs_iova = 0x84000000ULL;
+        draw.fs = &fs; draw.fs_iova = 0x84001000ULL;
+        draw.primitive_type = NMV2_PRIM_TRIANGLE;
+        draw.vertex_count   = 3u;
+        draw.instance_count = 1u;
+        draw.viewport.origin_x = tc.ox;
+        draw.viewport.origin_y = tc.oy;
+        draw.viewport.width    = tc.w;
+        draw.viewport.height   = tc.h;
+        draw.viewport.znear    = 0.0;
+        draw.viewport.zfar     = 1.0;
+        draw.scissor.x         = tc.sc_x;
+        draw.scissor.y         = tc.sc_y;
+        draw.scissor.width     = tc.sc_w;
+        draw.scissor.height    = tc.sc_h;
+        assert(nmv2_pm4_emit_draw(&st, &draw) == NMV2_OK);
+
+        uint32_t scTl = 0u, scBr = 0u, vpTl = 0u, vpBr = 0u;
+        assert(find_last_reg(words, st.word_count, NMV2_REG_A8XX_GRAS_SC_SCREEN_SCISSOR(0), &scTl));
+        assert(find_last_reg(words, st.word_count, NMV2_REG_A8XX_GRAS_SC_SCREEN_SCISSOR(0) + 1u, &scBr));
+        assert(find_last_reg(words, st.word_count, NMV2_REG_A8XX_GRAS_SC_VIEWPORT_SCISSOR(0), &vpTl));
+        assert(find_last_reg(words, st.word_count, NMV2_REG_A8XX_GRAS_SC_VIEWPORT_SCISSOR(0) + 1u, &vpBr));
+        assert(unpack_x(scTl) == tc.exp_sc_x0 && unpack_y(scTl) == tc.exp_sc_y0);
+        assert(unpack_x(scBr) == tc.exp_sc_x1 && unpack_y(scBr) == tc.exp_sc_y1);
+        assert(unpack_x(vpTl) == tc.exp_vp_x0 && unpack_y(vpTl) == tc.exp_vp_y0);
+        assert(unpack_x(vpBr) == tc.exp_vp_x1 && unpack_y(vpBr) == tc.exp_vp_y1);
+    }
+    std::printf("  [PASS] test_partial_render_area_and_viewport_scissor (31x29/64x64 SYSMEM+GMEM, 5 vp cases)\n");
+}
+
 void test_a2d_linear_to_ubwc5_emitter() {
     auto lay = a830::pm4::computeA830Ubwc5Layout(1206u, 2622u, a830::pm4::Ubwc5Format::Bgra8Unorm);
     assert(lay.valid);
@@ -765,6 +998,7 @@ int main() {
     test_gfx_bindless_uche_dirty_clean();
     test_const_tail_zero_and_pkt4_range_guard();
     test_write_timestamp_and_take_last_failure();
+    test_partial_render_area_and_viewport_scissor();
     test_a2d_linear_to_ubwc5_emitter();
     test_k90_1206x2622_4tile_gmem_ib2_fbfetch();
     std::printf("ALL PHASE 3 PM4-A830 HOST TESTS PASSED!\n");
