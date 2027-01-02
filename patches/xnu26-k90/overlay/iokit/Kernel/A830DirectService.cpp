@@ -136,6 +136,7 @@ enum : uint32_t {
     kA830DbgFault  = 1u << 3,
 };
 static uint32_t gA830DbgMask = 0u;
+static uint32_t gA830WbIb = 0u;
 
 namespace {
 
@@ -495,6 +496,27 @@ SYSCTL_PROC(_kern, OID_AUTO, a830_dbg_mask,
             CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
             nullptr, 0, a830_dbg_mask_sysctl, "IU",
             "A830Direct debug and runtime control mask");
+#pragma clang diagnostic pop
+
+static int a830_wb_ib_sysctl(struct sysctl_oid *oidp __unused,
+                             void *arg1 __unused,
+                             int arg2 __unused,
+                             struct sysctl_req *req) {
+    uint32_t cur = __atomic_load_n(&gA830WbIb, __ATOMIC_RELAXED);
+    uint32_t next = cur;
+    int changed = 0;
+    int err = sysctl_io_number(req, cur, sizeof(next), &next, &changed);
+    if (err == 0 && changed) {
+        __atomic_store_n(&gA830WbIb, next ? 1u : 0u, __ATOMIC_RELEASE);
+    }
+    return err;
+}
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wmissing-designated-field-initializers"
+SYSCTL_PROC(_kern, OID_AUTO, a830_wb_ib,
+            CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+            nullptr, 0, a830_wb_ib_sysctl, "IU",
+            "A830Direct WB-cached IB/scratch CPU mapping opt-in");
 #pragma clang diagnostic pop
 
 static void a830LogActiveSlotsSnapshot(const char *reason) {
@@ -2578,9 +2600,15 @@ IOReturn A830DirectUserClient::handleBoAlloc(IOExternalMethodArguments *args) {
         return kIOReturnBadArgument;
     }
 
+    const bool useWb = adreno8_gpu_coherent &&
+                       (__atomic_load_n(&gA830WbIb, __ATOMIC_RELAXED) != 0u) &&
+                       ((req->flags & (A830_BO_IB1 | A830_BO_WB_CACHED)) != 0u);
+    const IOOptionBits boOpts =
+        kIODirectionInOut | kIOMemoryPageable | kIOMemoryPurgeable |
+        (useWb ? 0 : kIOMapWriteCombineCache);
     IOBufferMemoryDescriptor *mem = IOBufferMemoryDescriptor::inTaskWithOptions(
         TASK_NULL,
-        kIODirectionInOut | kIOMemoryPageable | kIOMemoryPurgeable | kIOMapWriteCombineCache,
+        boOpts,
         static_cast<vm_size_t>(size), PAGE_SIZE);
     if (!mem) {
         return kIOReturnNoMemory;
@@ -3058,6 +3086,10 @@ extern "C" bool A830DirectServiceStart(void) {
     uint32_t dbgMask = 0u;
     if (PE_parse_boot_argn("a830_dbg_mask", &dbgMask, sizeof(dbgMask))) {
         __atomic_store_n(&gA830DbgMask, dbgMask, __ATOMIC_RELAXED);
+    }
+    uint32_t wbIb = 0u;
+    if (PE_parse_boot_argn("a830_wb_ib", &wbIb, sizeof(wbIb))) {
+        __atomic_store_n(&gA830WbIb, wbIb ? 1u : 0u, __ATOMIC_RELAXED);
     }
     uint32_t pollUs = 0u;
     if (PE_parse_boot_argn("a830_poll_us", &pollUs, sizeof(pollUs)) && pollUs >= 50u && pollUs <= 50000u) {

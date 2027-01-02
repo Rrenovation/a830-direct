@@ -163,7 +163,7 @@
     _epochPool = std::make_unique<a830::runtime::EpochReclaimPool<const void *, 8192u>>();
     _epochLastFence = 0ULL;
     if (!a830AllocBo(_conn, _ctxHandle, initIbBytes, A830_BO_CPU_MAP | A830_BO_IB1, _ibArenaBo) ||
-        !a830AllocBo(_conn, _ctxHandle, initScratchBytes, A830_BO_CPU_MAP, _scratchBo) ||
+        !a830AllocBo(_conn, _ctxHandle, initScratchBytes, A830_BO_CPU_MAP | A830_BO_WB_CACHED, _scratchBo) ||
         !a830AllocBo(_conn, _ctxHandle, 4096ULL, A830_BO_CPU_MAP | A830_BO_IB1, _staticNopBo)) {
         a830NoteErrorOnce("queue-bo", -3, "CommandQueue IB/scratch/nop BO alloc failed");
         a830FreeBo(_conn, _ctxHandle, _ibArenaBo);
@@ -639,7 +639,7 @@
         }
         if (tryGrowTo > 0ULL) {
             A830BoAllocation newBo{};
-            const bool ok = a830AllocBo(_conn, _ctxHandle, tryGrowTo, A830_BO_CPU_MAP, newBo);
+            const bool ok = a830AllocBo(_conn, _ctxHandle, tryGrowTo, A830_BO_CPU_MAP | A830_BO_WB_CACHED, newBo);
             A830BoAllocation oldBo{};
             uint64_t retireFence = 0ULL;
             {

@@ -83,6 +83,7 @@ enum A830BoFlags {
     A830_BO_CPU_MAP                 = (1u << 4), /* Return cpu_map_token for immediate mapping */
     A830_BO_ALLOW_2M                = (1u << 5), /* Request 2 MiB VA/PA alignment when >= 2 MiB */
     A830_IMPORT_REQUIRE_LINEAR      = (1u << 6), /* IMPORT_IOSURFACE: decompress active UBWC5 -> LINEAR in kernel */
+    A830_BO_WB_CACHED               = (1u << 7), /* Eligible for WB-cached CPU map when gpu_coherent=1 && a830_wb_ib=1 (IB/scratch only) */
 };
 
 /* Submit slot flags */
