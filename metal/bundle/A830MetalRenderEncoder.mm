@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: MIT
 // A830DirectMetalRenderEncoder 3D/GMEM/SYSMEM pass recording and draw hot path.
-#include "A830MetalInternal.h"
+#include "A830MetalResources.h"
+#include "A830MetalPipelines.h"
+#include "A830MetalQueue.h"
+#include "A830MetalEncoders.h"
 
 static inline uint32_t a830RenderModeEnvOverride() {
     static const uint32_t sMode = []() -> uint32_t {

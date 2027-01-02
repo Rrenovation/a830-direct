@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: MIT
 // A830DirectMetalDevice principal class implementation and resource factories.
 #include "A830MetalCompileInternal.h"
+#include "A830MetalResources.h"
+#include "A830MetalQueue.h"
+#include <malloc/malloc.h>
 #include "a830_ir3_mesa_bridge.h"
 
 static uint64_t a830QueryProcessMemoryLimitBytes() {

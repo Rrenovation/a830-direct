@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 // Descriptor, string, BO, and profiling helpers (diagnostics moved to A830MetalDiagnostics.mm).
-#include "A830MetalInternal.h"
+#include "A830MetalTypes.h"
+#include <os/log.h>
+#include <sys/sysctl.h>
 #include "a830_func_constants.hpp"
 
 A830_INTERNAL const uint32_t *a830NullTextureDesc(void) {

@@ -24,9 +24,10 @@ a830-direct/
 │   ├── mesa-ir3/            # 固定版本 Mesa 纯静态编译器 (libnir.a + libfreedreno_ir3.a + A830 补丁)
 │   └── pso-baker/           # A830 PSO PM4 预烘焙 + 沙箱安全持久化缓存 (MetalPackStore)
 ├── metal/                   # 单一 ObjC++/C++20 Metal Bundle（零 FFI / 零 PAC 蹦床）
-│   ├── pm4/                 # 专用 Gen8 pm4_a830.hpp (12MiB GMEM / 6 CCU / CCHE / UBWC 5.0)
-│   ├── runtime/             # _MTLDevice / InlineEncoder / Epoch 批量回收
-│   └── bundle/              # Bundle Info.plist 与 arm64e 链接配置
+│   ├── pm4/                 # 专用 Gen8 pm4_a830 / 描述符打包 / GMEM 分块 / 布局（零 air_to_nir 依赖）
+│   ├── bridge/              # 冷路径单向桥接层（a830_air_pm4_bridge.hpp：air_to_nir → pm4）
+│   ├── runtime/             # 零 pm4 依赖的纯 C++ 运行时原语（编译池 / PackCache / func_constants / mps_dag）
+│   └── bundle/              # A830DirectMetal.bundle 源码、Info.plist 与 arm64e 链接配置
 ├── tests/                   # 宿主单元测试（ASan/UBSan，零设备依赖）
 ├── bench/                   # 性能与真机回归探针（CPU 录制 µs / sop-sub / UBWC 5.0 切缝 / 像素回归）
 ├── tools/                   # 独立工具（a830-gpubench / a830-emit-replay / a830-screenshot）

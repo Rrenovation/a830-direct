@@ -2,6 +2,8 @@
 // Cold-path AIR compilation, function specialization, stitching & reflection internals.
 #pragma once
 
+#include <deque>
+
 #include "A830MetalDeviceClass.h"
 #include "air_to_nir/air_to_nir_cabi.h"
 #include "a830_func_constants.hpp"

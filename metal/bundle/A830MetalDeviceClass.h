@@ -2,7 +2,9 @@
 // A830DirectMetalDevice principal class interface and PSO factory categories.
 #pragma once
 
-#include "A830MetalInternal.h"
+#include "A830MetalTypes.h"
+#include "a830_gen8_regs.hpp"
+#include "air_to_nir/air_to_nir_cabi.h"
 #include "A830AirCompilerPool.hpp"
 
 @interface A830DirectMetalDevice : _MTLDevice {

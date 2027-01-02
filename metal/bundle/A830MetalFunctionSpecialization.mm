@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // MTLFunctionConstantValues / _MTLLibrary specialization hooks and proxy function.
 #include "A830MetalCompileInternal.h"
+#include <os/lock.h>
 
 static char kA830FcBoxAssocKey = 0;
 

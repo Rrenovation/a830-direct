@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: MIT
 // A830DirectMetalCommandBuffer recording, coalesced commit and completion delivery.
 #include "A830MetalDeviceClass.h"
+#include "A830MetalResources.h"
+#include "A830MetalQueue.h"
+#include "A830MetalEncoders.h"
+#include "a830_pm4/pm4_a830_regs_ext.h"
 
 static dispatch_semaphore_t a830QueueSemaphore(id queue) {
     static Ivar ivar = nullptr;

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Heap, SharedEvent, Buffer, Sampler and DepthStencilState implementations.
 #include "A830MetalDeviceClass.h"
+#include "A830MetalResources.h"
 #include <chrono>
 
 static inline uint64_t a830AtomicMaxU64(volatile uint64_t *ptr, uint64_t val) {

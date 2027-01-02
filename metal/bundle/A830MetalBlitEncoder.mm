@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: MIT
 // A830DirectMetalBlitEncoder buffer/texture copies, mipmaps and UBWC compression.
-#include "A830MetalInternal.h"
+#include "A830MetalResources.h"
+#include "A830MetalQueue.h"
+#include "A830MetalEncoders.h"
+#include "a830_gen8_regs.hpp"
 
 static void a830DbgLogBlitOp(const char *op, A830DirectMetalTexture *st, A830DirectMetalTexture *dt,
                              uint32_t sx, uint32_t sy, uint32_t w, uint32_t h) {

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 // A830DirectMetalCommandQueue SPSC ring, arena slices, and epoch reclamation.
 #include "A830MetalDeviceClass.h"
+#include "A830MetalResources.h"
+#include "A830MetalQueue.h"
 
 @interface A830RetiredBoHolder : NSObject {
 @public

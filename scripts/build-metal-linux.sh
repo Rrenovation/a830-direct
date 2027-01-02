@@ -230,11 +230,11 @@ if [ "$SKIP_HOST" = 0 ]; then
     -Iabi -Imetal/pm4 -I"$NM_AIR_DIR/include" -I"$NM_AIR_DIR/gen8/include" \
     -c tests/test_air_compiler_gen8.cpp -o "$OUT_DIR/test_air_compiler_gen8_host.o"
   clang++ -std=c++20 -O2 -Wall -Wextra -Werror \
-    -Iabi -Imetal/pm4 -I"$NM_AIR_DIR/include" \
+    -Iabi -Imetal/pm4 -Imetal/bridge -I"$NM_AIR_DIR/include" \
     -I"$NM_PM4_DIR/include" \
     -c tests/test_pm4_encoder_a830.cpp -o "$OUT_DIR/test_pm4_encoder_a830_host.o"
   clang++ -std=c++20 -O2 -Wall -Wextra -Werror \
-    -Iabi -Imetal/pm4 -I"$NM_AIR_DIR/include" \
+    -Iabi -Imetal/pm4 -Imetal/bridge -I"$NM_AIR_DIR/include" \
     -I"$NM_PM4_DIR/include" \
     -c tests/test_pm4_ubwc5_compositor.cpp -o "$OUT_DIR/test_pm4_ubwc5_compositor_host.o"
   clang++ -std=c++20 -O2 -Wall -Wextra -Werror \
@@ -348,7 +348,7 @@ for SRC_NAME in "${BUNDLE_SOURCES[@]}"; do
   BUNDLE_OBJS+=("$OBJ_PATH")
   "$IOS_CXX" "${IOS_BASE_FLAGS[@]}" \
     -x objective-c++ -fobjc-arc -std=c++20 -O3 -fPIC -Wall -Wextra -Wno-unused-parameter -Werror \
-    -Iabi -Imetal/pm4 -Imetal/runtime -Icompiler/mesa-ir3 \
+    -Iabi -Imetal/pm4 -Imetal/bridge -Imetal/runtime -Icompiler/mesa-ir3 \
     -I"$NM_AIR_DIR/include" -I"$NM_AIR_DIR/gen8/include" \
     -I"$NM_PM4_DIR/include" \
     -c "metal/bundle/$SRC_NAME" -o "$OBJ_PATH" &

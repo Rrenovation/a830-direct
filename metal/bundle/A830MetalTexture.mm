@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 // A830DirectMetalTexture views, TPL1 descriptors and MTLTextureLayout helpers.
 #include "A830MetalDeviceClass.h"
+#include "A830MetalResources.h"
+#include "A830MetalQueue.h"
 
 static inline uint32_t a830ComputeLrzBytes(uint32_t width, uint32_t height, uint32_t sampleCount) {
     if (width < 32u || height < 32u || sampleCount > 1u) return 0u;

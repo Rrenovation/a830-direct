@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: MIT
 // A830DirectMetalComputeEncoder direct PM4 compute encoding.
-#include "A830MetalInternal.h"
+#include "A830MetalResources.h"
+#include "A830MetalPipelines.h"
+#include "A830MetalQueue.h"
+#include "A830MetalEncoders.h"
 
 @implementation A830DirectMetalComputeEncoder
 

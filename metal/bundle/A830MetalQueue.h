@@ -1,0 +1,299 @@
+// SPDX-License-Identifier: MIT
+// Command queue and command buffer interfaces plus per-CB hot inline helpers.
+#pragma once
+
+#include <condition_variable>
+#include <deque>
+#include <memory>
+#include <os/lock.h>
+
+#include "A830MetalTypes.h"
+#include "ib_arena.hpp"
+#include "epoch_pool.hpp"
+#include "a830_pm4_batch_builder.hpp"
+
+@interface A830DirectMetalCommandQueue : _MTLCommandQueue {
+@public
+    A830DirectMetalDevice        *_device;
+    io_connect_t                  _conn;       // Shared A830DirectUserClient from device
+    uint32_t                      _ctxHandle;
+    uint32_t                      _hwCtxId;
+    uint32_t                      _asid;
+    uint32_t                      _ringToken;
+    uint32_t                      _hwTsToken;
+    uint32_t                      _statToken;
+    A830SubmitRing               *_ring;
+    const A830HwTimestamps       *_hwTs;
+    const A830StatPage           *_stat;
+    A830BoAllocation              _ibArenaBo;  // Demand-scaled 4-slice fenced IB1 ring BO
+    A830BoAllocation              _scratchBo;  // Demand-scaled 8-slice fenced staging ring BO
+    uint64_t                      _ibArenaMaxBytes;
+    uint64_t                      _scratchArenaMaxBytes;
+    uint32_t                      _ibArenaPressure;
+    uint32_t                      _scratchArenaPressure;
+    BOOL                          _ibArenaGrowing;
+    BOOL                          _scratchArenaGrowing;
+    uint32_t                      _ibCursorDw;
+    uint64_t                      _ibSliceFence[4];
+    uint32_t                      _ibSliceActive[4];
+    uint32_t                      _scratchCursor;
+    uint64_t                      _scratchSliceFence[8];
+    uint32_t                      _scratchSliceActive[8];
+    std::atomic<uint64_t>         _nextFence;
+    std::atomic<uint64_t>         _lastSubmittedFence;
+    std::atomic<uint64_t>         _totalDoorbells;
+    std::atomic<uint64_t>         _totalCommits;
+    std::mutex                    _arenaLock;  // Per-queue IB/scratch arena lock (NEVER global!)
+    std::mutex                    _submitRingLock; // Decoupled SPSC ring push lock
+    std::mutex                    _retireLock;
+    std::vector<const void *>     _reapScratch; // Reused reap batch buffer (protected by _retireLock)
+    std::unique_ptr<a830::runtime::EpochReclaimPool<const void *, 8192u>> _epochPool;
+    std::deque<A830EpochOverflowEntry> _epochOverflow;
+    uint64_t                      _epochLastFence;
+    std::mutex                    _batchPoolLock;
+    std::vector<a830::pm4::A830Pm4BatchBuilder> _batchPool;
+    std::vector<std::vector<const void *>>      _retVecPool;
+    dispatch_queue_t              _fenceWaitQueue; // Private driver serial queue for GPU EOP waits (NEVER caller's queue!)
+    dispatch_queue_t              _handlerQueue;   // Caller's setCompletionQueue: (or private serial); NEVER blocks on GPU!
+    NSUInteger                    _gpuPriority;
+    NSUInteger                    _backgroundGpuPriority;
+    BOOL                          _ownsContext;
+    A830DirectMetalCommandQueue  *_sharedTarget; // Shares process primary HW slot
+    dispatch_queue_t              _deferredCommitQueue; // Per-queue serial deferred commit queue (never forwarded to _sharedTarget)
+    std::atomic<uint32_t>         _deferredInFlight;
+}
+- (instancetype)initWithA830Device:(A830DirectMetalDevice *)dev
+                        descriptor:(MTLCommandQueueDescriptor *)desc;
+- (uint64_t)lastSubmittedFence;
+- (A830DirectMetalCommandQueue *)canonicalPrimaryQueue;
+- (void)retainResources:(NSArray *)resources untilFence:(uint64_t)fence;
+- (void)deferRetainedPtrs:(std::vector<const void *> &)ptrs untilFence:(uint64_t)fence;
+- (uint32_t)reapRetiredResources;
+- (void)borrowBatch:(a830::pm4::A830Pm4BatchBuilder &)outBatch retVec:(std::vector<const void *> &)outRet;
+- (void)returnBatch:(a830::pm4::A830Pm4BatchBuilder &)batch retVec:(std::vector<const void *> &)ret;
+- (void)finishCommandBufferSlices:(A830DirectMetalCommandBuffer *)cb fence:(uint64_t)fence;
+- (a830::runtime::IbSlice)allocIbSlice:(uint32_t)dwords forCmdBuf:(A830DirectMetalCommandBuffer *)cb;
+- (a830::runtime::IbSlice)allocIbSlice:(uint32_t)dwords;
+- (uint64_t)stageInlineBytes:(const void *)bytes length:(NSUInteger)length forCmdBuf:(A830DirectMetalCommandBuffer *)cb;
+- (uint64_t)stageInlineBytes:(const void *)bytes length:(NSUInteger)length;
+- (uint64_t)allocScratchSlab:(uint32_t)bytes outCpuPtr:(void **)outCpu;
+- (uint64_t)allocScratchSlab:(uint32_t)bytes outCpuPtr:(void **)outCpu zeroInit:(BOOL)zeroInit forCmdBuf:(A830DirectMetalCommandBuffer *)cb;
+- (a830::runtime::CommitResult)submitIb1:(uint64_t)ib1Iova
+                                  dwords:(uint32_t)ib1Dwords
+                                 ib2Iova:(uint64_t)ib2Iova
+                               ib2Dwords:(uint32_t)ib2Dwords
+                                   flags:(uint32_t)flags;
+- (a830::runtime::CommitResult)submitIb1:(uint64_t)ib1Iova
+                                  dwords:(uint32_t)ib1Dwords
+                                 ib2Iova:(uint64_t)ib2Iova
+                               ib2Dwords:(uint32_t)ib2Dwords
+                                   flags:(uint32_t)flags
+                           targetSurface:(uint32_t)targetSurfId
+                             waitSurface:(uint32_t)waitSurfId;
+- (a830::runtime::CommitResult)submitIb1:(uint64_t)ib1Iova
+                                  dwords:(uint32_t)ib1Dwords
+                                 ib2Iova:(uint64_t)ib2Iova
+                               ib2Dwords:(uint32_t)ib2Dwords
+                                   flags:(uint32_t)flags
+                                surfaces:(const A830SlotSurfaces *)surfs;
+- (void)waitForFenceSeq:(uint64_t)fenceSeq scheduledOnly:(BOOL)scheduledOnly;
+- (id<MTLDevice>)device;
+- (id<MTLCommandBuffer>)commandBuffer;
+- (id<MTLCommandBuffer>)commandBufferWithUnretainedReferences;
+- (id<MTLCommandBuffer>)commandBufferWithDescriptor:(MTLCommandBufferDescriptor *)descriptor;
+- (void)insertDebugCaptureBoundary;
+- (BOOL)setGPUPriority:(NSUInteger)priority;
+- (BOOL)setGPUPriority:(NSUInteger)priority offset:(unsigned short)offset;
+- (BOOL)setBackgroundGPUPriority:(NSUInteger)priority;
+- (BOOL)setBackgroundGPUPriority:(NSUInteger)priority offset:(unsigned short)offset;
+- (NSUInteger)getGPUPriority;
+- (NSUInteger)getBackgroundGPUPriority;
+- (void)setCompletionQueue:(dispatch_queue_t)queue;
+- (uint32_t)a830GpuFreqMhz;
+@end
+
+@interface A830DirectMetalCommandBuffer : _MTLCommandBuffer {
+@public
+    A830DirectMetalCommandQueue   *_queue;
+    a830::pm4::A830Pm4BatchBuilder _batch;
+    std::vector<A830RecordedIb>    _ibs;
+    std::vector<A830PendingEventSignal> _pendingWaits;
+    std::vector<A830PendingEventSignal> _pendingSignals;
+    NSMutableArray<id<MTLDrawable>> *_presentDrawables;
+    NSMutableArray<MTLCommandBufferHandler> *_scheduledHandlers;
+    NSMutableArray<MTLCommandBufferHandler> *_completedHandlers;
+    os_unfair_lock                 _cbLock;
+    MTLCommandBufferStatus         _status;
+    NSError                       *_error;
+    NSInteger                      _encodingErrorCode;   // Cold-path encoding failure (0 = none); never written to _status
+    NSString                      *_encodingErrorDetail; // First encoding error detail for commit-time NSError
+    uint64_t                       _submittedFence;
+    uint64_t                       _commitNs;
+    uint64_t                       _completeNs;
+    double                         _gpuStartTime;
+    double                         _gpuEndTime;
+    uint64_t                      *_gpuTsCpuPtr;
+    uint64_t                       _gpuTsGpuVa;
+    uint32_t                       _gpuTsSlotId;
+    BOOL                           _hasGpuBufferWrites;
+    uint32_t                       _writeIOSurfaces[A830_SLOT_MAX_WRITE_SURFS];
+    uint8_t                        _writeIOSurfaceLayout[A830_SLOT_MAX_WRITE_SURFS]; // 0=none, 1=UBWC5, 2=LINEAR
+    uint8_t                        _writeIOSurfaceCount;
+    struct A830OverflowWriteSurf {
+        uint32_t sid;
+        uint8_t layoutTag; // 0=none, 1=UBWC5, 2=LINEAR
+    };
+    std::vector<A830OverflowWriteSurf> _writeOverflowSurfs;
+    size_t                         _batchFlushedCmdCount; // unflushed _batch records live at [_batchFlushedCmdCount, commandCount())
+    uint32_t                       _readIOSurfaces[A830_SLOT_MAX_WAIT_SURFS];
+    uint8_t                        _readIOSurfaceCount;
+    BOOL                           _readIOSurfaceOverflow;
+    BOOL                           _writeUbwc5;
+    BOOL                           _writeLinear;
+    uint8_t                        _scratchSliceMask;
+    uint8_t                        _ibSliceMask;
+    NSMutableArray<A830TextureBacking *> *_cpuWritebackBackings;
+    NSUInteger                     _protectionOptions;
+    BOOL                           _retainedReferences;
+    // 64-slot open-addressing dirty-RT set with epoch tags (overflow at 48 distinct RTs).
+    uint64_t                       _dirtyRtKeys[64];
+    uint8_t                        _dirtyRtDepth[64];
+    uint32_t                       _dirtyRtGen[64];
+    uint32_t                       _dirtyRtEpoch;
+    uint16_t                       _dirtyRtCount;
+    bool                           _dirtyRtOverflow;
+    bool                           _dirtyRtHasDepth;
+    // Per-CB zero-ObjC resource retention filter (128-slot open-addressing + epoch) + deferred vector
+    std::vector<const void *>      _retainedPtrs;
+    void                          *_retFilterKeys[128];
+    uint32_t                       _retFilterGen[128];
+    uint32_t                       _retFilterEpoch;
+    uint16_t                       _retFilterCount;
+    // Per-CB lock-free bump scratch sub-allocator (shared across all 47+ render passes -> ~2 locks/CB!)
+    uint64_t                       _localScratchIova;
+    uint8_t                       *_localScratchCpu;
+    uint32_t                       _localScratchRem;
+    std::atomic<bool>              _owesSlot;
+    std::atomic<bool>              _schedDispatched;
+    std::atomic<bool>              _schedFinished;
+    std::atomic<bool>              _compDispatched;
+    std::atomic<bool>              _compFinished;
+    std::atomic<bool>              _submitReady;
+    std::mutex                     _submitLock;
+    std::condition_variable        _submitCond;
+}
+- (instancetype)initWithA830Queue:(A830DirectMetalCommandQueue *)queue
+               retainedReferences:(BOOL)retained;
+- (BOOL)flushPendingBatch;
+- (BOOL)flushBatchRange:(NSRange)range;
+- (NSUInteger)batchFlushedCmdCount;
+- (void)appendIb:(const A830RecordedIb &)ib;
+- (void)retainResourceIfNeeded:(id)res;
+- (void)noteWriteIOSurface:(IOSurfaceRef)surf;
+- (void)noteWriteIOSurface:(IOSurfaceRef)surf trackLayout:(BOOL)trackLayout isUbwc5Now:(BOOL)isUbwc5Now;
+- (void)noteReadIOSurface:(IOSurfaceRef)surf;
+- (void)noteBackingCpuWriteback:(A830TextureBacking *)backing;
+- (void)markEncodingError:(NSInteger)code detail:(NSString *)detail;
+- (void)markDirtyRtIova:(uint64_t)iova isDepth:(BOOL)isDepth;
+- (BOOL)isDirtyRtIova:(uint64_t)iova;
+- (void)clearDirtyRts;
+- (void)a830ReturnQueueSlot;
+- (id<MTLDevice>)device;
+- (id<MTLCommandQueue>)commandQueue;
+- (MTLCommandBufferStatus)status;
+- (NSError *)error;
+- (BOOL)retainedReferences;
+- (CFTimeInterval)kernelStartTime;
+- (CFTimeInterval)kernelEndTime;
+- (CFTimeInterval)GPUStartTime;
+- (CFTimeInterval)GPUEndTime;
+- (void)setResponsibleTaskIDs:(const unsigned int *)taskIDs count:(unsigned int)count;
+- (void)setProtectionOptions:(NSUInteger)options;
+- (NSUInteger)protectionOptions;
+- (void)pushDebugGroup:(NSString *)string;
+- (void)popDebugGroup;
+- (id<MTLComputeCommandEncoder>)computeCommandEncoder;
+- (id<MTLComputeCommandEncoder>)computeCommandEncoderWithDispatchType:(MTLDispatchType)type;
+- (id<MTLBlitCommandEncoder>)blitCommandEncoder;
+- (id<MTLRenderCommandEncoder>)renderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)desc;
+- (id<MTLParallelRenderCommandEncoder>)parallelRenderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)desc;
+- (id<MTLResourceStateCommandEncoder>)resourceStateCommandEncoder;
+- (id)accelerationStructureCommandEncoder;
+- (void)presentDrawable:(id<MTLDrawable>)drawable;
+- (void)presentDrawable:(id<MTLDrawable>)drawable atTime:(CFTimeInterval)presentationTime;
+- (void)presentDrawable:(id<MTLDrawable>)drawable afterMinimumDuration:(CFTimeInterval)duration;
+- (void)encodeSignalEvent:(id<MTLEvent>)event value:(uint64_t)value;
+- (void)encodeWaitForEvent:(id<MTLEvent>)event value:(uint64_t)value;
+- (void)addScheduledHandler:(MTLCommandBufferHandler)block;
+- (void)addCompletedHandler:(MTLCommandBufferHandler)block;
+- (void)enqueue;
+- (void)commit;
+- (void)commitWithDeadline:(NSUInteger)deadline;
+- (void)commitAndHold;
+- (void)commitWithOptions:(NSDictionary *)options;
+- (void)addPurgedResource:(id<MTLResource>)resource;
+- (void)addPurgedHeap:(id<MTLHeap>)heap;
+- (void)a830FinishOnFenceThread:(dispatch_queue_t)handlerQ;
+- (void)waitUntilScheduled;
+- (void)waitUntilCompleted;
+@end
+
+// Hot-path per-CB inline helpers (zero indirect call).
+inline void a830RetainResourceFast(A830DirectMetalCommandBuffer *cb, id res) {
+    if (!res || !cb) return;
+    const uint64_t rt0 = a830ProfEnabled() ? nowNs() : 0ULL;
+    const void *p = (__bridge const void *)res;
+    const uintptr_t h = (reinterpret_cast<uintptr_t>(p) >> 4) * 0x9E3779B97F4A7C15ULL;
+    uint32_t idx = static_cast<uint32_t>(h >> 57); // top 7 bits -> 0..127
+    const uint32_t gen = cb->_retFilterEpoch;
+    for (uint32_t probe = 0u; probe < 128u; ++probe, idx = (idx + 1u) & 127u) {
+        if (cb->_retFilterGen[idx] != gen) {
+            // Empty slot: insert unless load limit reached (overflow falls back to retaining directly).
+            if (cb->_retFilterCount < 96u) {
+                cb->_retFilterKeys[idx] = const_cast<void *>(p);
+                cb->_retFilterGen[idx] = gen;
+                cb->_retFilterCount++;
+            }
+            break;
+        }
+        if (cb->_retFilterKeys[idx] == p) {
+            if (rt0) {
+                gA830Prof.retainCalls.fetch_add(1ULL, std::memory_order_relaxed);
+                gA830Prof.retainNs.fetch_add(nowNs() - rt0, std::memory_order_relaxed);
+            }
+            return; // Already retained in this CB epoch
+        }
+    }
+    cb->_retainedPtrs.push_back(CFRetain((__bridge CFTypeRef)res));
+    if (rt0) {
+        gA830Prof.retainCalls.fetch_add(1ULL, std::memory_order_relaxed);
+        gA830Prof.retainNs.fetch_add(nowNs() - rt0, std::memory_order_relaxed);
+    }
+}
+
+inline uint64_t a830AllocCmdBufScratch(A830DirectMetalCommandBuffer *cb,
+                                       uint32_t bytes,
+                                       void **outCpu) {
+    const uint32_t aligned = (bytes + 63u) & ~63u;
+    if (aligned <= cb->_localScratchRem) {
+        const uint64_t va = cb->_localScratchIova;
+        if (outCpu) *outCpu = cb->_localScratchCpu;
+        cb->_localScratchIova += aligned;
+        cb->_localScratchCpu  += aligned;
+        cb->_localScratchRem  -= aligned;
+        return va;
+    }
+    const uint32_t minChunk = (cb->_queue && cb->_queue->_scratchBo.sizeBytes >= (16ULL << 20)) ? 262144u : 65536u;
+    const uint32_t chunkSz = (aligned > minChunk) ? aligned : minChunk;
+    void *chunkCpu = nullptr;
+    const uint64_t chunkVa = [cb->_queue allocScratchSlab:chunkSz outCpuPtr:&chunkCpu zeroInit:NO forCmdBuf:cb];
+    if (!chunkVa || !chunkCpu) {
+        if (outCpu) *outCpu = nullptr;
+        return 0ULL;
+    }
+    if (outCpu) *outCpu = chunkCpu;
+    cb->_localScratchIova = chunkVa + aligned;
+    cb->_localScratchCpu  = reinterpret_cast<uint8_t *>(chunkCpu) + aligned;
+    cb->_localScratchRem  = chunkSz - aligned;
+    return chunkVa;
+}

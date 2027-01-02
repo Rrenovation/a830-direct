@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: MIT
 // A830TextureBacking physical storage, layout, and IOSurface adapter implementation.
 #include "A830MetalDeviceClass.h"
+#include "A830MetalResources.h"
+#include "A830MetalQueue.h"
 
 @implementation A830TextureBacking
 

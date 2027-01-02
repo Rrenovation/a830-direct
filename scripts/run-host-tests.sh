@@ -46,6 +46,7 @@ clang++ -std=c++20 -Wall -Wextra -Werror -O2 -fsanitize=address,undefined \
   -I"$ROOT/kernel/dispatch" \
   -I"$ROOT/metal/pm4" \
   -I"$ROOT/metal/runtime" \
+  -I"$ROOT/bench" \
   "$ROOT/tests/test_runtime_inline_encoder.cpp" \
   -o "$OUT/test_runtime_inline_encoder"
 "$OUT/test_runtime_inline_encoder"
@@ -91,6 +92,7 @@ clang++ -std=c++20 -Wall -Wextra -Werror -O2 -fsanitize=address,undefined \
   -I"$ROOT/abi" \
   -I"$ROOT/metal/pm4" \
   -I"$ROOT/metal/runtime" \
+  -I"$ROOT/bench" \
   -I"$ROOT/kernel/smmu" \
   -I"$ROOT/kernel/dispatch" \
   -I"$ROOT/kernel/scanout" \
@@ -136,6 +138,7 @@ clang++ -std=c++20 -Wall -Wextra -Werror -O3 \
   -I"$ROOT/kernel/dispatch" \
   -I"$ROOT/metal/pm4" \
   -I"$ROOT/metal/runtime" \
+  -I"$ROOT/bench" \
   "$ROOT/bench/draw_overhead_bench.cpp" \
   -o "$OUT/draw_overhead_bench"
 "$OUT/draw_overhead_bench"
@@ -174,7 +177,7 @@ clang -std=c11 -O2 -fsanitize=address,undefined -DNDEBUG -Wall -Wextra -Wno-unus
   -I"$ROOT/metal/pm4/include" \
   -c "$ROOT/metal/pm4/src/nmv2_pm4_encoder.c" -o "$OUT/nmv2_pm4_encoder_asan.o"
 clang++ -std=c++20 -O2 -fsanitize=address,undefined -DNM_V2_HOST_TEST=1 -Wall -Wextra -Wno-unused-parameter -Werror \
-  -I"$ROOT/abi" -I"$ROOT/metal/pm4" -I"$ROOT/metal/pm4/include" -I"$ROOT/compiler/air_to_nir/include" \
+  -I"$ROOT/abi" -I"$ROOT/metal/pm4" -I"$ROOT/metal/pm4/include" -I"$ROOT/metal/bridge" -I"$ROOT/compiler/air_to_nir/include" \
   "$OUT/nmv2_pm4_encoder_asan.o" \
   "$ROOT/metal/pm4/src/descriptors_a830.cpp" \
   "$ROOT/metal/pm4/src/gmem_a830.cpp" \
@@ -187,14 +190,14 @@ clang++ -std=c++20 -O2 -fsanitize=address,undefined -DNM_V2_HOST_TEST=1 -Wall -W
 echo "==> [16/21] C++20 Function Constant Values & Diag Sanitization suite (ASan + UBSan)"
 clang++ -std=c++20 -Wall -Wextra -Werror -O2 -fsanitize=address,undefined \
   -I"$ROOT/compiler/air_to_nir/include" \
-  -I"$ROOT/metal/bundle" \
+  -I"$ROOT/metal/runtime" \
   "$ROOT/tests/test_a830_func_constants.cpp" \
   -o "$OUT/test_a830_func_constants"
 "$OUT/test_a830_func_constants"
 
 echo "==> [17/21] C++20 MPSKernelDAG Stitch Script Parser suite (ASan + UBSan)"
 clang++ -std=c++20 -Wall -Wextra -Werror -O2 -fsanitize=address,undefined \
-  -I"$ROOT/metal/bundle" \
+  -I"$ROOT/metal/runtime" \
   "$ROOT/tests/test_a830_mps_dag.cpp" \
   -o "$OUT/test_a830_mps_dag"
 "$OUT/test_a830_mps_dag"

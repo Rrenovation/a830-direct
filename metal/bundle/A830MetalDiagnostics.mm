@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: MIT
 // Unified sandbox-penetrating os_log diagnostics, lock-free FNV-1a dedup,
 // runtime control flags, and A830CB02 / A830TX01 offline replay dumpers.
-#include "A830MetalInternal.h"
+#include "A830MetalTypes.h"
+#include <os/log.h>
+#include <sys/sysctl.h>
 #include "a830_func_constants.hpp"
 #include "a830_pm4/a830_emit_dump.h"
 #include <cstdarg>
