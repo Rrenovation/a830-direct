@@ -4,6 +4,7 @@
 // `pm4-a830` 3D/GMEM/SYSMEM/Descriptors/YCbCr/UBWC5 core (ZERO Rust!).
 
 #include "a830_pm4_batch_builder.hpp"
+#include "a830_pm4/a830_typed_batch.hpp"
 #include "a830_air_pm4_bridge.hpp"
 #include "a830_gen8_regs.hpp"
 #include "a830_pm4/a830_hw_regs.h"
@@ -1312,6 +1313,525 @@ void test_sink_bit_exact_equivalence() {
                 sinkSegCnt, refIb2.size(), smallSegCnt);
 }
 
+void test_typed_batch_bit_exact_equivalence() {
+    constexpr uint64_t kMockIb1Base = 0x80000000ULL;
+    constexpr uint64_t kMockIb2Base = 0x90000000ULL;
+    struct MockArenaSink {
+        uint64_t ib1Base = 0ULL;
+        uint64_t ib2Base = 0ULL;
+        uint32_t ib1ChunkCap = 0u;
+        uint32_t ib1Cursor = 0u;
+        uint32_t ib2Cursor = 0u;
+        std::vector<uint32_t> ib1Backing;
+        std::vector<uint32_t> ib2Backing;
+        struct Seg {
+            uint32_t off;
+            uint32_t cnt;
+            uint32_t flags;
+        };
+        std::vector<Seg> segs;
+
+        void reset(uint32_t cap) {
+            ib1ChunkCap = cap;
+            ib1Cursor = 0u;
+            ib2Cursor = 0u;
+            ib1Backing.assign(262144u, 0xDEADBEEFu);
+            ib2Backing.assign(262144u, 0xCAFEBABEu);
+            segs.clear();
+        }
+        static uint32_t *allocIb1(void *u, uint32_t minDw, uint32_t *outCap, uint64_t *outIova) {
+            auto *s = static_cast<MockArenaSink *>(u);
+            s->ib1Cursor = (s->ib1Cursor + 15u) & ~15u;
+            const uint32_t cap = (s->ib1ChunkCap > 0u) ? s->ib1ChunkCap : std::max<uint32_t>(minDw, 2048u);
+            if (s->ib1Cursor + cap > s->ib1Backing.size()) return nullptr;
+            *outCap = cap;
+            *outIova = s->ib1Base + static_cast<uint64_t>(s->ib1Cursor) * 4ULL;
+            return s->ib1Backing.data() + s->ib1Cursor;
+        }
+        static int commitIb1(void *u, uint32_t *ptr, uint64_t, uint32_t usedDw, uint32_t flags) {
+            auto *s = static_cast<MockArenaSink *>(u);
+            if (usedDw == 0u) return 0;
+            const uint32_t off = static_cast<uint32_t>(ptr - s->ib1Backing.data());
+            assert(off == s->ib1Cursor);
+            s->segs.push_back(Seg{off, usedDw, flags});
+            s->ib1Cursor += (usedDw + 15u) & ~15u;
+            return 0;
+        }
+        static uint32_t *allocIb2(void *u, uint32_t minDw, uint32_t *outCap, uint64_t *outIova) {
+            auto *s = static_cast<MockArenaSink *>(u);
+            s->ib2Cursor = (s->ib2Cursor + 15u) & ~15u;
+            const uint32_t cap = std::max<uint32_t>(minDw, 256u);
+            if (s->ib2Cursor + cap > s->ib2Backing.size()) return nullptr;
+            *outCap = cap;
+            *outIova = s->ib2Base + static_cast<uint64_t>(s->ib2Cursor) * 4ULL;
+            return s->ib2Backing.data() + s->ib2Cursor;
+        }
+        static int commitIb2(void *u, uint32_t *ptr, uint64_t, uint32_t usedDw) {
+            auto *s = static_cast<MockArenaSink *>(u);
+            if (usedDw == 0u) return 0;
+            const uint32_t off = static_cast<uint32_t>(ptr - s->ib2Backing.data());
+            assert(off == s->ib2Cursor);
+            s->ib2Cursor += (usedDw + 15u) & ~15u;
+            return 0;
+        }
+    };
+
+    A830AirReflection vs{}, fs{};
+    vs.instrlen_blocks = 1u; vs.constlen_vec4s = 8u; vs.full_reg_footprint = 4u; vs.branchstack = 2u;
+    vs.vs_vertex_id_regid = 0u; vs.vs_instance_id_regid = A830_AIR_INVALID_REGID; vs.vs_pos_regid = 0u;
+    fs.instrlen_blocks = 1u; fs.constlen_vec4s = 8u; fs.full_reg_footprint = 4u; fs.branchstack = 2u;
+    fs.fs_mrt_regid[0] = 0u; fs.fs_mrt_regid[1] = 4u;
+    fs.fs_mrt_written_mask = 3u; fs.fb_fetch_mask = 1u;
+    fs.fs_depth_regid = A830_AIR_INVALID_REGID; fs.fs_smask_out_regid = A830_AIR_INVALID_REGID;
+    fs.fs_face_regid = A830_AIR_INVALID_REGID; fs.fs_sample_id_regid = A830_AIR_INVALID_REGID;
+    fs.fs_sample_mask_in_regid = A830_AIR_INVALID_REGID; fs.fs_coord_xy_regid = A830_AIR_INVALID_REGID;
+    fs.fs_coord_zw_regid = A830_AIR_INVALID_REGID; fs.fs_stencilref_regid = A830_AIR_INVALID_REGID;
+    for (int i = 0; i < 7; ++i) fs.fs_ij_regid[i] = A830_AIR_INVALID_REGID;
+
+    A830AirVsFsLinkage link{};
+    link.stride_in_vpc = 4u; link.pos_loc = 0u;
+    link.psize_loc = link.layer_loc = link.viewport_loc = link.primid_loc = link.viewid_loc = 0xFFu;
+    link.clip_dist_03_loc = link.clip_dist_47_loc = 0xFFu;
+    link.vs_out_count = link.sp_out_reg_count = link.sp_vpc_dst_count = 1u;
+    link.vs_out_reg[0] = 0u | (0xFu << 8); link.vs_vpc_dst[0] = 0u;
+
+    A830RenderPipelineMrtState mrts[2]{};
+    mrts[0].pixel_format = A830_CB_FMT_BGRA8_UNORM; mrts[0].color_write_mask = 0xFu; mrts[0].ps_output_regid = 0u;
+    mrts[1].pixel_format = A830_CB_FMT_RGBA16_FLOAT; mrts[1].color_write_mask = 0xFu; mrts[1].ps_output_regid = 4u;
+    auto pipeFb = a830::pm4::buildNmRenderPipelineBundle(
+        0x84000000ULL, vs, 0x84001000ULL, &fs, &link, 1u, 2u, mrts);
+    A830AirReflection fsPlain = fs;
+    fsPlain.fb_fetch_mask = 0u;
+    fsPlain.fs_mrt_written_mask = 1u;
+    auto pipePlain = a830::pm4::buildNmRenderPipelineBundle(
+        0x84002000ULL, vs, 0x84003000ULL, &fsPlain, &link, 1u, 1u, mrts);
+    A830AirReflection fsAlt = fsPlain;
+    fsAlt.full_reg_footprint = 6u;
+    auto pipeAlt = a830::pm4::buildNmRenderPipelineBundle(
+        0x84004000ULL, vs, 0x84005000ULL, &fsAlt, &link, 1u, 1u, mrts);
+
+    const uint32_t immVsWords[8] = { 1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u };
+    const uint32_t copyFsWords[5] = { 0x11111111u, 0x22222222u, 0x33333333u, 0x44444444u, 0x55555555u }; // non-vec4 tail
+
+    A830RenderPassBeginPayload rp1{};
+    rp1.color_count = 1u; rp1.render_width = 64u; rp1.render_height = 64u; rp1.sample_count = 1u;
+    rp1.render_mode = A830_RENDER_MODE_SYSMEM;
+    rp1.colors[0].va = 0x81000000ULL; rp1.colors[0].size_bytes = 64u * 256u;
+    rp1.colors[0].width = 64u; rp1.colors[0].height = 64u; rp1.colors[0].stride_bytes = 256u;
+    rp1.colors[0].pixel_format = A830_CB_FMT_BGRA8_UNORM; rp1.colors[0].layout = A830_LAYOUT_LINEAR;
+    rp1.colors[0].load_action = A830_LOAD_ACTION_CLEAR; rp1.colors[0].store_action = A830_STORE_ACTION_DONT_CARE;
+    rp1.colors[0].sample_count = 1u;
+    const float clearRgba1[4] = { 0.25f, 0.5f, 0.75f, 1.0f };
+    std::memcpy(rp1.colors[0].clear_value, clearRgba1, sizeof(clearRgba1));
+    rp1.has_depth_stencil = 1u;
+    rp1.depth_stencil.va = 0x81100000ULL; rp1.depth_stencil.size_bytes = 64u * 256u;
+    rp1.depth_stencil.width = 64u; rp1.depth_stencil.height = 64u; rp1.depth_stencil.stride_bytes = 256u;
+    rp1.depth_stencil.pixel_format = A830_CB_FMT_DEPTH32_FLOAT; rp1.depth_stencil.layout = A830_LAYOUT_LINEAR;
+    rp1.depth_stencil.load_action = A830_LOAD_ACTION_CLEAR; rp1.depth_stencil.store_action = A830_STORE_ACTION_STORE;
+    rp1.depth_stencil.sample_count = 1u;
+    rp1.depth_stencil.flags = A830_ATT_FLAG_HAS_SEPARATE_STENCIL;
+    const float clearDepth = 1.0f;
+    std::memcpy(&rp1.depth_stencil.clear_value[0], &clearDepth, 4u);
+    rp1.stencil_clear_value = 0x5Au;
+
+    A830RenderPassAttachmentDesc sepSt{};
+    sepSt.va = 0x81200000ULL; sepSt.size_bytes = 64u * 64u;
+    sepSt.width = 64u; sepSt.height = 64u; sepSt.stride_bytes = 64u;
+    sepSt.pixel_format = A830_CB_FMT_STENCIL8; sepSt.layout = A830_LAYOUT_LINEAR;
+    sepSt.load_action = A830_LOAD_ACTION_CLEAR; sepSt.store_action = A830_STORE_ACTION_DONT_CARE;
+    sepSt.sample_count = 1u;
+
+    A830ViewportScissorPayload vp1{};
+    vp1.origin_x = 1.0f; vp1.origin_y = 2.0f; vp1.width = 62.0f; vp1.height = 60.0f; vp1.zfar = 1.0f;
+    vp1.scissor_x = 0u; vp1.scissor_y = 0u; vp1.scissor_w = 64u; vp1.scissor_h = 64u; vp1.viewport_count = 1u;
+
+    A830DepthStencilPayload ds1{};
+    ds1.depth_test_enable = 1u; ds1.depth_write_enable = 1u; ds1.depth_compare_func = A830_CB_COMPARE_LESS;
+    ds1.stencil_enable = 1u;
+    ds1.stencil_front_word = a830::pm4::packNmStencilWord(A830_CB_COMPARE_ALWAYS, 0u, 2u, 0u);
+    ds1.stencil_back_word = a830::pm4::packNmStencilWord(A830_CB_COMPARE_EQUAL, 0u, 0u, 0u);
+    ds1.stencil_read_write_mask = 0xFFFFFFFFu;
+    ds1.stencil_ref = 0x3412u;
+
+    A830VertexInputPayload vi1{};
+    vi1.binding_count = 1u; vi1.attr_count = 1u;
+    vi1.bindings[0].va = 0x81300000ULL; vi1.bindings[0].size_bytes = 4096u; vi1.bindings[0].stride = 16u;
+    vi1.attrs[0].buffer_index = 0u; vi1.attrs[0].offset = 0u;
+    vi1.attrs[0].vertex_format = A830_VTX_FMT_FLOAT4; vi1.attrs[0].dst_regid = (0u) | (0xFu << 8u);
+
+    A830RenderPassBeginPayload rp2{};
+    rp2.color_count = 2u; rp2.render_width = 1206u; rp2.render_height = 2622u; rp2.sample_count = 1u;
+    rp2.render_mode = A830_RENDER_MODE_GMEM;
+    rp2.colors[0].va = 0x83000000ULL; rp2.colors[0].size_bytes = 4864ULL * 2624ULL;
+    rp2.colors[0].width = 1206u; rp2.colors[0].height = 2622u; rp2.colors[0].stride_bytes = 4864u;
+    rp2.colors[0].pixel_format = A830_CB_FMT_BGRA8_UNORM; rp2.colors[0].layout = A830_LAYOUT_LINEAR;
+    rp2.colors[0].load_action = A830_LOAD_ACTION_LOAD; rp2.colors[0].store_action = A830_STORE_ACTION_STORE;
+    rp2.colors[0].sample_count = 1u;
+    rp2.colors[1].va = 0ULL; rp2.colors[1].width = 1206u; rp2.colors[1].height = 2622u;
+    rp2.colors[1].pixel_format = A830_CB_FMT_RGBA16_FLOAT; rp2.colors[1].layout = A830_LAYOUT_LINEAR;
+    rp2.colors[1].load_action = A830_LOAD_ACTION_DONT_CARE; rp2.colors[1].store_action = A830_STORE_ACTION_DONT_CARE;
+    rp2.colors[1].sample_count = 1u; rp2.colors[1].flags = A830_ATT_FLAG_MEMORYLESS;
+    A830ViewportScissorPayload vp2{};
+    vp2.width = 1206.0f; vp2.height = 2622.0f; vp2.zfar = 1.0f;
+    vp2.scissor_x = 100u; vp2.scissor_y = 200u; vp2.scissor_w = 230u; vp2.scissor_h = 230u;
+    vp2.viewport_count = 1u;
+
+    // MSAA 4x pass with resolve target
+    A830RenderPassBeginPayload rpMsaa{};
+    rpMsaa.color_count = 1u; rpMsaa.render_width = 128u; rpMsaa.render_height = 128u; rpMsaa.sample_count = 4u;
+    rpMsaa.render_mode = A830_RENDER_MODE_GMEM;
+    rpMsaa.colors[0].va = 0ULL; rpMsaa.colors[0].width = 128u; rpMsaa.colors[0].height = 128u;
+    rpMsaa.colors[0].pixel_format = A830_CB_FMT_BGRA8_UNORM; rpMsaa.colors[0].layout = A830_LAYOUT_LINEAR;
+    rpMsaa.colors[0].load_action = A830_LOAD_ACTION_CLEAR;
+    rpMsaa.colors[0].store_action = A830_STORE_ACTION_MULTISAMPLE_RESOLVE;
+    rpMsaa.colors[0].sample_count = 4u;
+    rpMsaa.colors[0].flags = A830_ATT_FLAG_MEMORYLESS | A830_ATT_FLAG_HAS_RESOLVE_TARGET;
+    A830RenderPassAttachmentDesc resolve0{};
+    resolve0.va = 0x83500000ULL; resolve0.size_bytes = 128u * 512u;
+    resolve0.width = 128u; resolve0.height = 128u; resolve0.stride_bytes = 512u;
+    resolve0.pixel_format = A830_CB_FMT_BGRA8_UNORM; resolve0.layout = A830_LAYOUT_LINEAR;
+    resolve0.sample_count = 1u;
+    A830ViewportScissorPayload vpMsaa{};
+    vpMsaa.width = 128.0f; vpMsaa.height = 128.0f; vpMsaa.zfar = 1.0f;
+    vpMsaa.scissor_w = 128u; vpMsaa.scissor_h = 128u; vpMsaa.viewport_count = 1u;
+
+    A830BufferTextureCopyPayload b2t{};
+    b2t.buf_va = 0x86000000ULL; b2t.tex_va = 0x86100000ULL; b2t.tex_size_bytes = 64u * 256u;
+    b2t.buf_bytes_per_row = 256u; b2t.tex_bytes_per_row = 256u;
+    b2t.tex_width = 64u; b2t.tex_height = 64u;
+    b2t.copy_width = 32u; b2t.copy_height = 32u;
+    b2t.pixel_format = A830_CB_FMT_BGRA8_UNORM; b2t.tex_layout = A830_LAYOUT_LINEAR;
+
+    A830BufferTextureCopyPayload t2b = b2t;
+    t2b.buf_va = 0x86200000ULL;
+
+    A830MipmapGenPayload mip{};
+    mip.base_va = 0x86300000ULL; mip.total_size_bytes = 65536u;
+    mip.width0 = 64u; mip.height0 = 64u; mip.pitch0 = 256u;
+    mip.pixel_format = A830_CB_FMT_BGRA8_UNORM; mip.layout = A830_LAYOUT_LINEAR;
+    mip.mip_levels = 4u; mip.array_layers = 1u; mip.pitchalign_shift = 6u;
+
+    const float clearTexRgba[4] = { 0.1f, 0.2f, 0.3f, 1.0f };
+
+    // Build identical stream with BOTH A830Pm4BatchBuilder and A830TypedBatch.
+    a830::pm4::A830Pm4BatchBuilder ref;
+    ref.reset(1ULL, 9001ULL, true);
+    a830::pm4::A830TypedBatch typed;
+    typed.reset(1ULL, 9001ULL, true);
+
+    // Pass 1 (SYSMEM + Depth + SepStencil + all render states + all 4 draw kinds + in-pass barrier + mutation)
+    const size_t refP1Idx = ref.commandCount();
+    ref.beginRenderPass(rp1, nullptr, 0u, &sepSt);
+    const uint32_t p1 = typed.beginRenderPass(rp1, nullptr, 0u, &sepSt);
+
+    ref.bindRenderPipeline(pipePlain);
+    typed.bindRenderPipeline(&pipePlain);
+    ref.setViewportScissor(vp1);
+    typed.setViewportScissor(vp1);
+    ref.setDepthStencilState(ds1);
+    typed.setDepthStencilState(ds1);
+    A830DepthStencilPayload ds1Ref = ds1;
+    ds1Ref.stencil_ref = 0x7799u;
+    ref.setDepthStencilState(ds1Ref);
+    typed.setStencilRef(0x99u, 0x77u);
+    ref.setBlendColor(0.2f, 0.4f, 0.6f, 0.8f);
+    typed.setBlendColor(0.2f, 0.4f, 0.6f, 0.8f);
+    ref.setCullAndFrontFace(2u, true, 1.5f, 2.0f, 0.25f, true, false, true);
+    typed.setCullAndFrontFace(2u, true, 1.5f, 2.0f, 0.25f, true, false, true);
+    {
+        A830CommandRecord dbRec{};
+        dbRec.opcode = A830_CMD_SET_DEPTH_BIAS;
+        dbRec.flags = A830_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+        const float b0 = 0.5f, s0 = 1.0f, c0 = 0.0f;
+        uint32_t bu = 0u, su = 0u, cu = 0u;
+        std::memcpy(&bu, &b0, 4u); std::memcpy(&su, &s0, 4u); std::memcpy(&cu, &c0, 4u);
+        dbRec.inline_args[0] = static_cast<uint64_t>(bu) | (static_cast<uint64_t>(su) << 32u);
+        dbRec.inline_args[1] = static_cast<uint64_t>(cu);
+        dbRec.inline_args[2] = A830_DEPTH_BIAS_FLAG_POLY_OFFSET_EN;
+        ref.appendRawCommand(dbRec);
+        typed.setDepthBias(0.5f, 1.0f, 0.0f, false);
+    }
+    ref.setVertexBuffers(vi1);
+    typed.setVertexBuffers(vi1);
+    ref.setGraphicsBindless(0u, 0x81400000ULL, false);
+    typed.setGraphicsBindless(0u, 0x81400000ULL, false);
+    ref.setGraphicsBindless(1u, 0x81410000ULL, true);
+    typed.setGraphicsBindless(1u, 0x81410000ULL, true);
+    ref.setGraphicsConstants(0u, 0u, immVsWords, 8u);
+    typed.setGraphicsConstantsRef(0u, 0u, immVsWords, 8u);
+    ref.setGraphicsConstants(4u, 1u, copyFsWords, 5u);
+    typed.setGraphicsConstantsCopy(4u, 1u, copyFsWords, 5u);
+    {
+        A830CommandRecord indC{};
+        indC.opcode = A830_CMD_SET_GRAPHICS_CONSTANTS;
+        indC.flags = A830_CMD_FLAG_IN_UNSPLITTABLE_PASS;
+        indC.inline_args[0] = 0u; indC.inline_args[1] = 4u;
+        indC.inline_args[2] = 0x81500000ULL; indC.inline_args[3] = 4u;
+        ref.appendRawCommand(indC);
+        typed.setGraphicsConstantsIndirect(0u, 4u, 0x81500000ULL, 4u);
+    }
+    ref.setShaderUbo(0u, 0u, 0x81600000ULL, 256u);
+    typed.setShaderUbo(0u, 0u, 0x81600000ULL, 256u);
+    ref.setShaderUbo(4u, 1u, 0x81610000ULL, 512u);
+    typed.setShaderUbo(4u, 1u, 0x81610000ULL, 512u);
+
+    ref.drawPrimitives(A830_CB_PRIM_TRIANGLE_LIST, 0u, 3u, 1u, 0u);
+    typed.drawPrimitives(A830_CB_PRIM_TRIANGLE_LIST, 0u, 3u, 1u, 0u);
+    ref.drawIndexedPrimitives(0x81700000ULL, 1024u, A830_CB_PRIM_TRIANGLE_STRIP, A830_INDEX_TYPE_UINT16,
+                              6u, 1u, 0, 0u, A830_CB_PRIM_RESTART_FLAG_CUSTOM_INDEX, 0xFFFFu);
+    typed.drawIndexedPrimitives(0x81700000ULL, 1024u, A830_CB_PRIM_TRIANGLE_STRIP, A830_INDEX_TYPE_UINT16,
+                                6u, 1u, 0, 0u, A830_CB_PRIM_RESTART_FLAG_CUSTOM_INDEX, 0xFFFFu);
+    ref.barrier(0xFu);
+    typed.barrier(0xFu);
+    ref.drawPrimitivesIndirect(0x81800000ULL, A830_CB_PRIM_TRIANGLE_LIST, 2u, 16u);
+    typed.drawPrimitivesIndirect(0x81800000ULL, A830_CB_PRIM_TRIANGLE_LIST, 2u, 16u);
+    ref.drawIndexedPrimitivesIndirect(0x81700000ULL, 1024u, 0x81810000ULL,
+                                      A830_CB_PRIM_TRIANGLE_LIST, A830_INDEX_TYPE_UINT32,
+                                      1u, 20u, A830_CB_PRIM_RESTART_FLAG_DISABLE, 0u);
+    typed.drawIndexedPrimitivesIndirect(0x81700000ULL, 1024u, 0x81810000ULL,
+                                        A830_CB_PRIM_TRIANGLE_LIST, A830_INDEX_TYPE_UINT32,
+                                        1u, 20u, A830_CB_PRIM_RESTART_FLAG_DISABLE, 0u);
+
+    // Mutate pass 1 in place (store actions + pre-pass barrier)
+    rp1.colors[0].store_action = A830_STORE_ACTION_STORE;
+    sepSt.store_action = A830_STORE_ACTION_STORE;
+    ref.updateRenderPassBegin(rp1);
+    ref.updateRenderPassSepStencil(sepSt);
+    ref.insertPrePassRbToTpl1Barrier(refP1Idx, true);
+    ref.endRenderPass();
+    auto &p1Mut = typed.renderPassMut(p1);
+    p1Mut.rp.colors[0].store_action = A830_STORE_ACTION_STORE;
+    p1Mut.sepStencil.store_action = A830_STORE_ACTION_STORE;
+    typed.insertPrePassRbToTpl1BarrierForPass(p1, true);
+    assert(p1Mut.drawCount == 4u);
+    typed.endRenderPass(p1);
+
+    // Record subrange start for flushBatchRange parity check
+    const uint32_t subBegin = static_cast<uint32_t>(typed.commandCount());
+    assert(subBegin == static_cast<uint32_t>(ref.commandCount()));
+
+    // Pass 2: GMEM 4-tile IB2 + fb_fetch + PSO switch
+    ref.beginRenderPass(rp2);
+    const uint32_t p2 = typed.beginRenderPass(rp2);
+    ref.bindRenderPipeline(pipeFb);
+    typed.bindRenderPipeline(&pipeFb);
+    ref.setViewportScissor(vp2);
+    typed.setViewportScissor(vp2);
+    ref.drawPrimitives(A830_CB_PRIM_TRIANGLE_LIST, 0u, 3u, 1u, 0u);
+    typed.drawPrimitives(A830_CB_PRIM_TRIANGLE_LIST, 0u, 3u, 1u, 0u);
+    ref.bindRenderPipeline(pipeAlt);
+    typed.bindRenderPipeline(&pipeAlt);
+    ref.drawPrimitives(A830_CB_PRIM_TRIANGLE_LIST, 0u, 3u, 1u, 0u);
+    typed.drawPrimitives(A830_CB_PRIM_TRIANGLE_LIST, 0u, 3u, 1u, 0u);
+    assert(typed.renderPass(p2).drawCount == 2u);
+    ref.endRenderPass();
+    typed.endRenderPass(p2);
+
+    // Pass 2b: MSAA 4x resolve pass
+    ref.beginRenderPass(rpMsaa, &resolve0, 1u);
+    const uint32_t pMsaa = typed.beginRenderPass(rpMsaa, &resolve0, 1u);
+    ref.bindRenderPipeline(pipePlain);
+    typed.bindRenderPipeline(&pipePlain);
+    ref.setViewportScissor(vpMsaa);
+    typed.setViewportScissor(vpMsaa);
+    ref.drawPrimitives(A830_CB_PRIM_TRIANGLE_LIST, 0u, 3u, 1u, 0u);
+    typed.drawPrimitives(A830_CB_PRIM_TRIANGLE_LIST, 0u, 3u, 1u, 0u);
+    ref.endRenderPass();
+    typed.endRenderPass(pMsaa);
+
+    // Blits + barriers
+    ref.blitFillBuffer(0x86400000ULL, 1024u, 0xABu);
+    typed.blitFillBuffer(0x86400000ULL, 1024u, 0xABu);
+    ref.blitCopyBuffer(0x86400000ULL, 0x86410000ULL, 1024u);
+    typed.blitCopyBuffer(0x86400000ULL, 0x86410000ULL, 1024u);
+    ref.blitClearTexture(0x86500000ULL, 64u, 64u, 256u, A830_CB_FMT_BGRA8_UNORM, A830_LAYOUT_LINEAR, clearTexRgba);
+    typed.blitClearTexture(0x86500000ULL, 64u, 64u, 256u, A830_CB_FMT_BGRA8_UNORM, A830_LAYOUT_LINEAR, clearTexRgba);
+    ref.blitCopyTexture(0x81000000ULL, 0x82000000ULL, 64u, 64u, 256u, 256u,
+                        A830_CB_FMT_BGRA8_UNORM, A830_CB_FMT_BGRA8_UNORM);
+    typed.blitCopyTexture(0x81000000ULL, 0x82000000ULL, 64u, 64u, 256u, 256u,
+                          A830_CB_FMT_BGRA8_UNORM, A830_CB_FMT_BGRA8_UNORM);
+    ref.blitCopyTextureRect(0x81000000ULL, 0x82000000ULL, 4u, 4u, 64u, 64u, 8u, 8u, 64u, 64u, 16u, 16u,
+                            256u, 256u, A830_CB_FMT_BGRA8_UNORM, A830_CB_FMT_BGRA8_UNORM,
+                            A830_LAYOUT_LINEAR, A830_LAYOUT_LINEAR);
+    typed.blitCopyTextureRect(0x81000000ULL, 0x82000000ULL, 4u, 4u, 64u, 64u, 8u, 8u, 64u, 64u, 16u, 16u,
+                              256u, 256u, A830_CB_FMT_BGRA8_UNORM, A830_CB_FMT_BGRA8_UNORM,
+                              A830_LAYOUT_LINEAR, A830_LAYOUT_LINEAR);
+    ref.blitCopyTextureRotated(0x81000000ULL, 0x82000000ULL, 0u, 0u, 64u, 64u, 64u, 64u,
+                               0u, 0u, 64u, 64u, 64u, 64u, 256u, 256u,
+                               A830_CB_FMT_BGRA8_UNORM, A830_CB_FMT_BGRA8_UNORM,
+                               A830_LAYOUT_LINEAR, A830_LAYOUT_LINEAR, 1u);
+    typed.blitCopyTextureRotated(0x81000000ULL, 0x82000000ULL, 0u, 0u, 64u, 64u, 64u, 64u,
+                                 0u, 0u, 64u, 64u, 64u, 64u, 256u, 256u,
+                                 A830_CB_FMT_BGRA8_UNORM, A830_CB_FMT_BGRA8_UNORM,
+                                 A830_LAYOUT_LINEAR, A830_LAYOUT_LINEAR, 1u);
+    ref.blitCopyBufferToTexture(b2t);
+    typed.blitCopyBufferToTexture(b2t);
+    ref.blitCopyTextureToBuffer(t2b);
+    typed.blitCopyTextureToBuffer(t2b);
+    ref.blitGenerateMipmaps(mip);
+    typed.blitGenerateMipmaps(mip);
+    ref.barrierRbToTpl1(true);
+    typed.barrierRbToTpl1(true);
+    const uint32_t subEnd = static_cast<uint32_t>(typed.commandCount());
+
+    // Extra SYSMEM Turbo passes to force segment splitting
+    for (uint32_t pi = 0u; pi < 5u; ++pi) {
+        A830RenderPassBeginPayload rpn = rp1;
+        rpn.has_depth_stencil = 0u;
+        rpn.depth_stencil = A830RenderPassAttachmentDesc{};
+        rpn.colors[0].va = 0x82000000ULL;
+        rpn.colors[0].load_action = A830_LOAD_ACTION_LOAD;
+        rpn.colors[0].store_action = A830_STORE_ACTION_STORE;
+        ref.beginRenderPass(rpn);
+        const uint32_t p = typed.beginRenderPass(rpn);
+        ref.bindRenderPipeline(pipePlain);
+        typed.bindRenderPipeline(&pipePlain);
+        ref.setViewportScissor(vp1);
+        typed.setViewportScissor(vp1);
+        ref.drawPrimitives(A830_CB_PRIM_TRIANGLE_LIST, 0u, 3u, 1u, 0u);
+        typed.drawPrimitives(A830_CB_PRIM_TRIANGLE_LIST, 0u, 3u, 1u, 0u);
+        ref.endRenderPass();
+        typed.endRenderPass(p);
+    }
+
+    // Timestamp + Fences + Present
+    ref.writeTimestamp(0x87000000ULL);
+    typed.writeTimestamp(0x87000000ULL);
+    ref.waitFence(0ULL, 0ULL);
+    typed.waitFence(0ULL, 0ULL);
+    ref.waitFence(0x87000100ULL, 7ULL);
+    typed.waitFence(0x87000100ULL, 7ULL);
+    ref.signalFence(0x87000100ULL, 8ULL);
+    typed.signalFence(0x87000100ULL, 8ULL);
+    {
+        A830CommandRecord pr{};
+        pr.opcode = A830_CMD_PRESENT_SCANOUT;
+        pr.flags = A830_CMD_FLAG_SAFE_SPLIT_POINT;
+        ref.appendRawCommand(pr);
+        typed.presentScanout();
+    }
+
+    A830Pm4EmitConfig cfg{};
+    cfg.max_dwords_per_ib  = 3072u;
+    cfg.max_bo_refs_per_ib = 512u;
+    cfg.max_relocs_per_ib  = 512u;
+    cfg.max_segments       = 16u;
+    cfg.chip_id            = A830_ADRENO830_CHIP_ID;
+    cfg.flags              = A830_PM4_EMIT_FLAG_GMEM_IB2 | A830_PM4_EMIT_FLAG_NO_RELOC_TABLES;
+
+    auto compareSinks = [](const char *label, const MockArenaSink &a, const MockArenaSink &b) {
+        assert(a.segs.size() == b.segs.size());
+        for (size_t s = 0u; s < a.segs.size(); ++s) {
+            if (a.segs[s].flags != b.segs[s].flags || a.segs[s].cnt != b.segs[s].cnt) {
+                std::fprintf(stderr, "%s SEG MISMATCH s=%zu flags=%u/%u cnt=%u/%u\n",
+                             label, s, a.segs[s].flags, b.segs[s].flags, a.segs[s].cnt, b.segs[s].cnt);
+                assert(false);
+            }
+            for (uint32_t w = 0u; w < a.segs[s].cnt; ++w) {
+                const uint32_t va = a.ib1Backing[a.segs[s].off + w];
+                const uint32_t vb = b.ib1Backing[b.segs[s].off + w];
+                if (va != vb) {
+                    std::fprintf(stderr, "%s IB1 MISMATCH seg=%zu word=%u a=0x%08x b=0x%08x\n",
+                                 label, s, w, va, vb);
+                    assert(false);
+                }
+            }
+        }
+        assert(a.ib2Cursor == b.ib2Cursor);
+        for (uint32_t w = 0u; w < a.ib2Cursor; ++w) {
+            if (a.ib2Backing[w] != b.ib2Backing[w]) {
+                std::fprintf(stderr, "%s IB2 MISMATCH word=%u a=0x%08x b=0x%08x\n",
+                             label, w, a.ib2Backing[w], b.ib2Backing[w]);
+                assert(false);
+            }
+        }
+    };
+
+    MockArenaSink sRef{}, sTyped{}, sSer{};
+    sRef.ib1Base = sTyped.ib1Base = sSer.ib1Base = kMockIb1Base;
+    sRef.ib2Base = sTyped.ib2Base = sSer.ib2Base = kMockIb2Base;
+    sRef.reset(cfg.max_dwords_per_ib);
+    sTyped.reset(cfg.max_dwords_per_ib);
+    sSer.reset(cfg.max_dwords_per_ib);
+    A830Pm4OutputSink sink{ nullptr, &MockArenaSink::allocIb1, &MockArenaSink::commitIb1,
+                            &MockArenaSink::allocIb2, &MockArenaSink::commitIb2 };
+
+    uint32_t refSegs = 0u, typedSegs = 0u, serSegs = 0u;
+    sink.user_ctx = &sRef;
+    {
+        const A830EmitStatus st = a830_pm4_emit_records_to_sink(
+            ref.commandsData(), static_cast<uint32_t>(ref.commandCount()),
+            ref.payloadData(), static_cast<uint32_t>(ref.payloadBytes()),
+            ref.batchFlags(), ref.batchId(), ref.asGen(), &cfg, &sink, &refSegs);
+        if (st != A830_EMIT_OK) {
+            char site[192]{}; uint32_t fci = 0u, fop = 0u;
+            a830_pm4_take_last_failure(site, sizeof(site), &fci, &fop);
+            std::fprintf(stderr, "REF EMIT FAIL st=%d site=%s ci=%u op=%u\n", (int)st, site, fci, fop);
+            assert(false);
+        }
+    }
+    assert(refSegs >= 2u);
+    assert(sRef.ib2Cursor > 128u);
+
+    sink.user_ctx = &sTyped;
+    assert(a830_pm4_emit_typed_batch_to_sink(
+               typed, typed.asGen(), &cfg, &sink, &typedSegs) == A830_EMIT_OK);
+    assert(typedSegs == refSegs);
+    compareSinks("typed-vs-ref", sTyped, sRef);
+
+    a830::pm4::A830Pm4BatchBuilder roundtrip;
+    a830::pm4::a830SerializeTypedBatchToBatchBuilder(typed, roundtrip);
+    sink.user_ctx = &sSer;
+    assert(a830_pm4_emit_records_to_sink(
+               roundtrip.commandsData(), static_cast<uint32_t>(roundtrip.commandCount()),
+               roundtrip.payloadData(), static_cast<uint32_t>(roundtrip.payloadBytes()),
+               roundtrip.batchFlags(), roundtrip.batchId(), roundtrip.asGen(), &cfg, &sink, &serSegs) == A830_EMIT_OK);
+    assert(serSegs == refSegs);
+    compareSinks("serialized-vs-ref", sSer, sRef);
+
+    // Subrange flush parity check (Pass 2 + MSAA + Blits slice)
+    sRef.reset(cfg.max_dwords_per_ib);
+    sTyped.reset(cfg.max_dwords_per_ib);
+    sink.user_ctx = &sRef;
+    assert(a830_pm4_emit_records_to_sink(
+               ref.commandsData() + subBegin, subEnd - subBegin,
+               ref.payloadData(), static_cast<uint32_t>(ref.payloadBytes()),
+               ref.batchFlags(), ref.batchId(), ref.asGen(), &cfg, &sink, &refSegs) == A830_EMIT_OK);
+    sink.user_ctx = &sTyped;
+    assert(a830_pm4_emit_typed_batch_to_sink(
+               typed, subBegin, subEnd, typed.asGen(), &cfg, &sink, &typedSegs) == A830_EMIT_OK);
+    assert(typedSegs == refSegs);
+    compareSinks("subrange-vs-ref", sTyped, sRef);
+
+    // Direct fence helper checks (wait null, wait 32b, signal 64b, fail-fast wait >32b)
+    MockArenaSink sFence{};
+    sFence.ib1Base = kMockIb1Base;
+    sFence.reset(64u);
+    sink.user_ctx = &sFence;
+    assert(a830_pm4_emit_fence_direct_to_sink(1, 0ULL, 0ULL, &sink) == A830_EMIT_OK);
+    assert(a830_pm4_emit_fence_direct_to_sink(1, 0x87000100ULL, 42u, &sink) == A830_EMIT_OK);
+    assert(a830_pm4_emit_fence_direct_to_sink(0, 0x87000100ULL, 0x10000002BULL, &sink) == A830_EMIT_OK);
+    assert(a830_pm4_emit_fence_direct_to_sink(1, 0x87000100ULL, 0x100000000ULL, &sink) == A830_EMIT_ERR_UNSUPPORTED_FEATURE);
+    assert(sFence.segs.size() == 3u);
+    // Seg 1 must start with CP_WAIT_REG_MEM (0x3C) and contain target va/val.
+    assert((sFence.ib1Backing[sFence.segs[1].off] >> 16u & 0x7Fu) == A830_CP_WAIT_REG_MEM);
+    assert(sFence.ib1Backing[sFence.segs[1].off + 2u] == 0x87000100u);
+    assert(sFence.ib1Backing[sFence.segs[1].off + 4u] == 42u);
+    // Seg 2 must end with CP_MEM_WRITE + CP_WAIT_MEM_WRITES.
+    const uint32_t s2off = sFence.segs[2].off, s2cnt = sFence.segs[2].cnt;
+    assert((sFence.ib1Backing[s2off + s2cnt - 1u] >> 16u & 0x7Fu) == A830_CP_WAIT_MEM_WRITES);
+    assert((sFence.ib1Backing[s2off + s2cnt - 6u] >> 16u & 0x7Fu) == A830_CP_MEM_WRITE);
+    assert(sFence.ib1Backing[s2off + s2cnt - 3u] == 0x0000002Bu);
+    assert(sFence.ib1Backing[s2off + s2cnt - 2u] == 0x00000001u);
+
+    // Steady-state clear() keeps capacity
+    typed.clear();
+    assert(typed.empty() && typed.passCount() == 0u);
+
+    std::printf("  [PASS] test_typed_batch_bit_exact_equivalence (sizeofCmd=%zuB, segs=%u, ib2=%u dw, roundtrip+subrange+fence 100%% bit-exact!)\n",
+                sizeof(a830::pm4::A830TypedCmd), typedSegs, sTyped.ib2Cursor);
+}
+
 } // namespace
 
 int main() {
@@ -1326,6 +1846,7 @@ int main() {
     test_a2d_linear_to_ubwc5_emitter();
     test_k90_1206x2622_4tile_gmem_ib2_fbfetch();
     test_sink_bit_exact_equivalence();
+    test_typed_batch_bit_exact_equivalence();
     std::printf("ALL PHASE 3 PM4-A830 HOST TESTS PASSED!\n");
     return 0;
 }

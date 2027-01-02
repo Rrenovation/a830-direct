@@ -359,7 +359,7 @@ static inline uint32_t a830RenderModeEnvOverride() {
     rp.sample_count  = sampleCount;
 
     const uint32_t envMode = a830RenderModeEnvOverride();
-    const uint32_t ctrl = a830RuntimeCtrlFlags(_cmdBuf->_queue->_stat);
+    const uint32_t ctrl = a830RuntimeCtrlFlags(a830QueueStat(a830CmdBufQueue(_cmdBuf)));
     const bool forceSysmem = (ctrl & A830_CTRL_FORCE_SYSMEM) != 0u;
     const bool forceGmem   = (envMode == 2u);
     rp.render_mode = (resolveCount > 0u || sampleCount > 1u) ? A830_RENDER_MODE_GMEM :
@@ -385,8 +385,9 @@ static inline uint32_t a830RenderModeEnvOverride() {
     if (_hasRenderPass) {
         std::memcpy(_rpResolveDescs, resolveDescs, sizeof(resolveDescs));
         _rpResolveCount = resolveCount;
-        _beginPassCmdIdx = _cmdBuf->_batch.commandCount();
-        _cmdBuf->_batch.beginRenderPass(_rp, resolveDescs, resolveCount, _hasSepStencil ? &_sepStencil : nullptr);
+        _passIdx = a830CmdBufBatch(_cmdBuf).beginRenderPass(_rp, resolveDescs, resolveCount, _hasSepStencil ? &_sepStencil : nullptr);
+    } else {
+        _passIdx = UINT32_MAX;
     }
     return self;
 }
@@ -455,7 +456,7 @@ static inline uint32_t a830RenderModeEnvOverride() {
 }
 
 - (void)emitCullBiasClipState:(BOOL)applyBiasClip {
-    _cmdBuf->_batch.setCullAndFrontFace(_cullMode, _frontCw ? true : false,
+    a830CmdBufBatch(_cmdBuf).setCullAndFrontFace(_cullMode, _frontCw ? true : false,
                                _depthBias, _depthSlopeScale, _depthBiasClamp,
                                _depthClamp ? true : false,
                                _vpXformDisable ? true : false,
@@ -628,7 +629,7 @@ static inline void a830MapRenderBarrier(MTLBarrierScope scope,
     uint64_t src = 0ULL, dst = 0ULL;
     uint32_t hints = 0u;
     a830MapRenderBarrier(scope, after, before, src, dst, hints);
-    _cmdBuf->_batch.barrierScoped(src, dst, hints);
+    a830CmdBufBatch(_cmdBuf).barrierScoped(src, dst, hints);
 }
 - (void)memoryBarrierWithResources:(const id<MTLResource> *)res count:(NSUInteger)cnt afterStages:(MTLRenderStages)after beforeStages:(MTLRenderStages)before {
     if (_ended) return;
@@ -648,7 +649,7 @@ static inline void a830MapRenderBarrier(MTLBarrierScope scope,
     uint64_t src = 0ULL, dst = 0ULL;
     uint32_t hints = 0u;
     a830MapRenderBarrier(static_cast<MTLBarrierScope>(scope), after, before, src, dst, hints);
-    _cmdBuf->_batch.barrierScoped(src, dst, hints);
+    a830CmdBufBatch(_cmdBuf).barrierScoped(src, dst, hints);
 }
 - (void)updateFence:(id<MTLFence>)fence afterStages:(MTLRenderStages)stages { (void)fence; (void)stages; }
 - (void)waitForFence:(id<MTLFence>)fence beforeStages:(MTLRenderStages)stages { (void)fence; (void)stages; }
@@ -731,7 +732,7 @@ static inline void a830MapRenderBarrier(MTLBarrierScope scope,
     if (_hasDsState && std::memcmp(&next, &_dsPayload, sizeof(next)) == 0) return;
     _dsPayload = next;
     _hasDsState = YES;
-    _cmdBuf->_batch.setDepthStencilState(_dsPayload);
+    a830CmdBufBatch(_cmdBuf).setDepthStencilState(_dsPayload);
     [_cmdBuf retainResourceIfNeeded:ds];
 }
 
@@ -749,7 +750,7 @@ static inline void a830MapRenderBarrier(MTLBarrierScope scope,
     _stencilRefBack  = b;
     if (_hasDsState) {
         _dsPayload.stencil_ref = _stencilRefFront | (_stencilRefBack << 8u);
-        _cmdBuf->_batch.setDepthStencilState(_dsPayload);
+        a830CmdBufBatch(_cmdBuf).setDepthStencilState(_dsPayload);
     }
 }
 
@@ -758,7 +759,7 @@ static inline void a830MapRenderBarrier(MTLBarrierScope scope,
     if (_hasBlendColor && r == _blendR && g == _blendG && b == _blendB && a == _blendA) return;
     _blendR = r; _blendG = g; _blendB = b; _blendA = a;
     _hasBlendColor = YES;
-    _cmdBuf->_batch.setBlendColor(r, g, b, a);
+    a830CmdBufBatch(_cmdBuf).setBlendColor(r, g, b, a);
 }
 
 - (void)setVertexBuffer:(id<MTLBuffer>)buf offset:(NSUInteger)off atIndex:(NSUInteger)idx {
@@ -894,7 +895,7 @@ static inline void a830MapRenderBarrier(MTLBarrierScope scope,
         if (_ownRtIovas[k] == tva) return; // Self-RT read uses fb-fetch path
     }
     if ([_cmdBuf isDirtyRtIova:tva]) {
-        _cmdBuf->_batch.insertPrePassRbToTpl1Barrier(_beginPassCmdIdx, _cmdBuf->_dirtyRtHasDepth);
+        a830CmdBufBatch(_cmdBuf).insertPrePassRbToTpl1BarrierForPass(_passIdx, _cmdBuf->_dirtyRtHasDepth);
         _prePassBarrierInserted = YES;
         [_cmdBuf clearDirtyRts];
     }
@@ -928,17 +929,22 @@ static inline void a830MapRenderBarrier(MTLBarrierScope scope,
     if (_hasSepStencil && _sepStencil.store_action == A830_STORE_ACTION_DONT_CARE) {
         _sepStencil.store_action = A830_STORE_ACTION_STORE;
     }
-    _cmdBuf->_batch.updateRenderPassBegin(_rp);
-    _cmdBuf->_batch.updateRenderPassSepStencil(_sepStencil);
-    _cmdBuf->_batch.endRenderPass();
+    {
+        auto &pass = a830CmdBufBatch(_cmdBuf).renderPassMut(_passIdx);
+        pass.rp = _rp;
+        if (_hasSepStencil) {
+            pass.sepStencil = _sepStencil;
+            pass.hasSepStencil = 1u;
+        }
+    }
+    a830CmdBufBatch(_cmdBuf).endRenderPass(_passIdx);
     if (![_cmdBuf flushPendingBatch]) {
         // Emission failed (records stay unflushed in _batch): restore pass records and re-open
         // so BEGIN_PASS/END_PASS pairing stays intact; fall back to non-split path.
         _rp = _savedSplitRp;
         _sepStencil = _savedSplitSepStencil;
-        _cmdBuf->_batch.beginRenderPass(_rp, _rpResolveDescs, _rpResolveCount,
-                                       _hasSepStencil ? &_sepStencil : nullptr);
-        _beginPassCmdIdx = _cmdBuf->_batch.commandCount() - 1u;
+        _passIdx = a830CmdBufBatch(_cmdBuf).beginRenderPass(_rp, _rpResolveDescs, _rpResolveCount,
+                                                            _hasSepStencil ? &_sepStencil : nullptr);
         return NO;
     }
     _rp = _savedSplitRp;
@@ -961,9 +967,8 @@ static inline void a830MapRenderBarrier(MTLBarrierScope scope,
     if (_hasSepStencil) {
         _sepStencil.load_action = A830_LOAD_ACTION_LOAD;
     }
-    _cmdBuf->_batch.beginRenderPass(_rp, _rpResolveDescs, _rpResolveCount,
-                                   _hasSepStencil ? &_sepStencil : nullptr);
-    _beginPassCmdIdx = _cmdBuf->_batch.commandCount() - 1u;
+    _passIdx = a830CmdBufBatch(_cmdBuf).beginRenderPass(_rp, _rpResolveDescs, _rpResolveCount,
+                                                        _hasSepStencil ? &_sepStencil : nullptr);
     _prePassBarrierInserted = NO;
 
     // Force draw state to re-emit PSO / viewport / bindless / VFD into the continuation pass.
@@ -972,16 +977,16 @@ static inline void a830MapRenderBarrier(MTLBarrierScope scope,
     _vsBindlessDirty = YES;
     _fsBindlessDirty = YES;
     _vfdDirty = (_pipeline != nil) && !_pipeline->_vfdAttrs.empty();
-    if (_hasDsState) _cmdBuf->_batch.setDepthStencilState(_dsPayload);
-    if (_hasBlendColor) _cmdBuf->_batch.setBlendColor(_blendR, _blendG, _blendB, _blendA);
+    if (_hasDsState) a830CmdBufBatch(_cmdBuf).setDepthStencilState(_dsPayload);
+    if (_hasBlendColor) a830CmdBufBatch(_cmdBuf).setBlendColor(_blendR, _blendG, _blendB, _blendA);
     [self emitCullBiasClipState:NO];
 }
 
 - (void)prepareTextureForShaderRead:(A830DirectMetalTexture *)t isVertexStage:(BOOL)isVs {
-    A830TextureBacking *bk = t->_backing;
+    A830TextureBacking *bk = a830TexBacking(t);
     if (bk->_adapterKind == A830TextureAdapterGpuYuvToRgb) {
         // isGpuYuvToRgb guarantees bk->_iosurface is non-null. Check seed in O(1) so unchanged YUV never locks.
-        if (IOSurfaceGetSeed(bk->_iosurface) != bk->_lastSeed) {
+        if (IOSurfaceGetSeed(a830BackingIOSurface(bk)) != bk->_lastSeed) {
             if (!_hasRenderPass || _ended) {
                 [bk emitGpuYuvToRgbOnCommandBuffer:_cmdBuf flushBatch:YES];
             } else if ([self beginSplitPassForExternalComputeIb]) {
@@ -989,21 +994,22 @@ static inline void a830MapRenderBarrier(MTLBarrierScope scope,
                 [self finishSplitPassForExternalComputeIb];
             } else {
                 // Current pass has memoryless attachments: flush ONLY complete passes preceding this pass
-                // ([flushed, _beginPassCmdIdx)), leaving the open memoryless pass [_beginPassCmdIdx, n) intact
+                // ([flushed, beginCmdIdx)), leaving the open memoryless pass [beginCmdIdx, n) intact
                 // in _batch so its final commit lands AFTER this YUV compute IB in _ibs.
                 const NSUInteger flushedBefore = [_cmdBuf batchFlushedCmdCount];
-                if (_beginPassCmdIdx > flushedBefore) {
-                    [_cmdBuf flushBatchRange:NSMakeRange(flushedBefore, _beginPassCmdIdx - flushedBefore)];
+                const size_t beginCmdIdx = a830CmdBufBatch(_cmdBuf).renderPass(_passIdx).beginCmdIdx;
+                if (beginCmdIdx > flushedBefore) {
+                    [_cmdBuf flushBatchRange:NSMakeRange(flushedBefore, beginCmdIdx - flushedBefore)];
                 }
                 [bk emitGpuYuvToRgbOnCommandBuffer:_cmdBuf flushBatch:NO];
             }
         }
-        [_cmdBuf noteReadIOSurface:bk->_iosurface];
-    } else if (bk->_iosurface != nullptr) {
-        const A830StatPage *st = _cmdBuf->_queue->_stat;
+        [_cmdBuf noteReadIOSurface:a830BackingIOSurface(bk)];
+    } else if (a830BackingIOSurface(bk) != nullptr) {
+        const A830StatPage *st = a830QueueStat(a830CmdBufQueue(_cmdBuf));
         [bk syncIOSurfaceLayoutFromKernel:st];
         if ([bk needsCpuSync]) [bk syncFromIOSurface];
-        [_cmdBuf noteReadIOSurface:bk->_iosurface];
+        [_cmdBuf noteReadIOSurface:a830BackingIOSurface(bk)];
     }
 
     if (t->_hwTexDescLayoutGen != bk->_layoutGen) {
@@ -1074,40 +1080,41 @@ static inline void a830MapRenderBarrier(MTLBarrierScope scope,
 }
 
 - (void)textureBarrier {
-    if (!_ended) _cmdBuf->_batch.barrier(0xFu);
+    if (!_ended) a830CmdBufBatch(_cmdBuf).barrier(0xFu);
 }
 
 - (BOOL)prepareDrawState {
     if (!_pipeline || !_pipeline->_hasRealShaders) return NO;
     const uint64_t dp0 = a830ProfEnabled() ? nowNs() : 0ULL;
     if (!_pipeBound) {
-        _cmdBuf->_batch.bindRenderPipeline(_pipeline->_pipeBundle,
-                                           _pipeline->_sdsIova,
-                                           _pipeline->_sdsDwords);
+        // _pipeline is retained unconditionally by setRenderPipelineState: -> a830RetainResourceFast.
+        a830CmdBufBatch(_cmdBuf).bindRenderPipeline(&_pipeline->_pipeBundle,
+                                                    _pipeline->_sdsIova,
+                                                    _pipeline->_sdsDwords);
         if (_pipeline->_vsConstsUboIdx >= 0 && _pipeline->_vsConstDataSize > 0u) {
-            _cmdBuf->_batch.setShaderUbo(0u /* VS */, static_cast<uint32_t>(_pipeline->_vsConstsUboIdx),
-                                _pipeline->_vsBo.iova + _pipeline->_vsConstDataOffset,
-                                _pipeline->_vsConstDataSize);
+            a830CmdBufBatch(_cmdBuf).setShaderUbo(0u /* VS */, static_cast<uint32_t>(_pipeline->_vsConstsUboIdx),
+                                                  _pipeline->_vsBo.iova + _pipeline->_vsConstDataOffset,
+                                                  _pipeline->_vsConstDataSize);
         }
         if (!_pipeline->_vsImmWords.empty()) {
-            _cmdBuf->_batch.setGraphicsConstants(0u /* VS */, _pipeline->_vsImmOffsetVec4,
-                                        _pipeline->_vsImmWords.data(),
-                                        static_cast<uint32_t>(_pipeline->_vsImmWords.size()));
+            a830CmdBufBatch(_cmdBuf).setGraphicsConstantsRef(0u /* VS */, _pipeline->_vsImmOffsetVec4,
+                                                             _pipeline->_vsImmWords.data(),
+                                                             static_cast<uint32_t>(_pipeline->_vsImmWords.size()));
         }
         if (_pipeline->_fsConstsUboIdx >= 0 && _pipeline->_fsConstDataSize > 0u) {
-            _cmdBuf->_batch.setShaderUbo(4u /* FS */, static_cast<uint32_t>(_pipeline->_fsConstsUboIdx),
-                                _pipeline->_fsBo.iova + _pipeline->_fsConstDataOffset,
-                                _pipeline->_fsConstDataSize);
+            a830CmdBufBatch(_cmdBuf).setShaderUbo(4u /* FS */, static_cast<uint32_t>(_pipeline->_fsConstsUboIdx),
+                                                  _pipeline->_fsBo.iova + _pipeline->_fsConstDataOffset,
+                                                  _pipeline->_fsConstDataSize);
         }
         if (!_pipeline->_fsImmWords.empty()) {
-            _cmdBuf->_batch.setGraphicsConstants(4u /* FS */, _pipeline->_fsImmOffsetVec4,
-                                        _pipeline->_fsImmWords.data(),
-                                        static_cast<uint32_t>(_pipeline->_fsImmWords.size()));
+            a830CmdBufBatch(_cmdBuf).setGraphicsConstantsRef(4u /* FS */, _pipeline->_fsImmOffsetVec4,
+                                                             _pipeline->_fsImmWords.data(),
+                                                             static_cast<uint32_t>(_pipeline->_fsImmWords.size()));
         }
         _pipeBound = YES;
     }
     if (_vpDirty) {
-        _cmdBuf->_batch.setViewportScissor(_vpScissor);
+        a830CmdBufBatch(_cmdBuf).setViewportScissor(_vpScissor);
         _vpDirty = NO;
     }
 
@@ -1271,7 +1278,7 @@ static inline void a830MapRenderBarrier(MTLBarrierScope scope,
             if (ps.descSlot >= numSlots) continue;
             std::memcpy(slots + ps.descSlot * 16u, ps.hwDesc, sizeof(uint32_t) * 16u);
         }
-        _cmdBuf->_batch.setGraphicsBindless(descSet, slabIova, hasUcheWrite);
+        a830CmdBufBatch(_cmdBuf).setGraphicsBindless(descSet, slabIova, hasUcheWrite);
     };
 
     if (_vsBindlessDirty || _fsBindlessDirty) {
@@ -1319,7 +1326,7 @@ static inline void a830MapRenderBarrier(MTLBarrierScope scope,
                 vi.attrs[i].vertex_format = as.nmFormat;
                 vi.attrs[i].dst_regid     = as.dstRegid;
             }
-            _cmdBuf->_batch.setVertexBuffers(vi);
+            a830CmdBufBatch(_cmdBuf).setVertexBuffers(vi);
             _vfdDirty = NO;
         }
     }
@@ -1370,7 +1377,7 @@ static inline void a830MapRenderBarrier(MTLBarrierScope scope,
 - (void)drawPrimitives:(MTLPrimitiveType)type vertexStart:(NSUInteger)start vertexCount:(NSUInteger)count instanceCount:(NSUInteger)instCount baseInstance:(NSUInteger)baseInst {
     if (_ended || !_pipeline || !_pipeline->_hasRealShaders || count == 0 || instCount == 0) return;
     if (![self prepareDrawState]) return;
-    _cmdBuf->_batch.drawPrimitives(a830::pm4::mtlPrimTypeToNm(static_cast<uint32_t>(type)),
+    a830CmdBufBatch(_cmdBuf).drawPrimitives(a830::pm4::mtlPrimTypeToNm(static_cast<uint32_t>(type)),
                           static_cast<uint32_t>(start),
                           static_cast<uint32_t>(count),
                           static_cast<uint32_t>(instCount),
@@ -1408,7 +1415,7 @@ static inline void a830MapRenderBarrier(MTLBarrierScope scope,
     if (indVa == 0ULL || (indVa & 3ULL) != 0ULL) return;
     [_cmdBuf retainResourceIfNeeded:indb];
     if (![self prepareDrawState]) return;
-    _cmdBuf->_batch.drawPrimitivesIndirect(indVa,
+    a830CmdBufBatch(_cmdBuf).drawPrimitivesIndirect(indVa,
                                            a830::pm4::mtlPrimTypeToNm(static_cast<uint32_t>(type)),
                                            1u, 16u);
     _hasDraws = YES;
@@ -1450,7 +1457,7 @@ static inline void a830MapRenderBarrier(MTLBarrierScope scope,
     if (![self prepareDrawState]) return;
     uint32_t prFlags = 0u, prIdx = 0u;
     [self a830ResolvePrimRestartForIndexType:nmIdxType outFlags:&prFlags outIndex:&prIdx];
-    _cmdBuf->_batch.drawIndexedPrimitivesIndirect(idxVa, idxSz, indVa,
+    a830CmdBufBatch(_cmdBuf).drawIndexedPrimitivesIndirect(idxVa, idxSz, indVa,
                                                   a830::pm4::mtlPrimTypeToNm(static_cast<uint32_t>(type)),
                                                   nmIdxType, 1u, 20u, prFlags, prIdx);
     _hasDraws = YES;
@@ -1473,7 +1480,7 @@ static inline void a830MapRenderBarrier(MTLBarrierScope scope,
     const uint32_t nmIdxType = (indexType == MTLIndexTypeUInt32) ? A830_INDEX_TYPE_UINT32 : A830_INDEX_TYPE_UINT16;
     uint32_t prFlags = 0u, prIdx = 0u;
     [self a830ResolvePrimRestartForIndexType:nmIdxType outFlags:&prFlags outIndex:&prIdx];
-    _cmdBuf->_batch.drawIndexedPrimitives(va, sz,
+    a830CmdBufBatch(_cmdBuf).drawIndexedPrimitives(va, sz,
                                  a830::pm4::mtlPrimTypeToNm(static_cast<uint32_t>(type)),
                                  nmIdxType,
                                  static_cast<uint32_t>(indexCount),
@@ -1491,22 +1498,20 @@ static inline void a830MapRenderBarrier(MTLBarrierScope scope,
     if (_hasRenderPass) {
         // Adreno 830 12 MiB GMEM uses 2-tile (1344x1312) + single-record IB2 natively,
         // even with subpass scissors (GRAS_SC_WINDOW_SCISSOR vs GRAS_SC_SCREEN_SCISSOR).
-        _cmdBuf->_batch.updateRenderPassBegin(_rp);
-        if (_hasSepStencil) _cmdBuf->_batch.updateRenderPassSepStencil(_sepStencil);
+        auto &pass = a830CmdBufBatch(_cmdBuf).renderPassMut(_passIdx);
+        pass.rp = _rp;
+        if (_hasSepStencil) {
+            pass.sepStencil = _sepStencil;
+            pass.hasSepStencil = 1u;
+        }
         if (__builtin_expect(gA830TraceFilter.active ||
-                               ((a830RuntimeCtrlFlags(_cmdBuf->_queue->_stat) & A830_CTRL_LOG_PASS) != 0u), 0)) {
+                               ((a830RuntimeCtrlFlags(a830QueueStat(a830CmdBufQueue(_cmdBuf))) & A830_CTRL_LOG_PASS) != 0u), 0)) {
             const uint32_t dsSid = _dbgDsSid;
             const BOOL hasColor0 = (_rp.color_count > 0u && _rp.colors[0].pixel_format != A830_CB_FMT_NONE);
             const A830RenderPassAttachmentDesc &att = hasColor0 ? _rp.colors[0] : _rp.depth_stencil;
             const uint32_t attSid = hasColor0 ? _dbgRt0Sid : dsSid;
             if (a830DbgMatchFilter(att.width, att.height, attSid) || a830DbgMatchFilter(_rp.depth_stencil.width, _rp.depth_stencil.height, dsSid)) {
-                uint32_t draws = 0u;
-                const A830CommandRecord *cs = _cmdBuf->_batch.commandsData();
-                for (size_t ci = _beginPassCmdIdx + 1u; ci < _cmdBuf->_batch.commandCount(); ++ci) {
-                    const uint32_t op = cs[ci].opcode;
-                    if (op == A830_CMD_DRAW_PRIMITIVES || op == A830_CMD_DRAW_INDEXED_PRIMITIVES ||
-                        op == A830_CMD_DRAW_PRIMITIVES_INDIRECT || op == A830_CMD_DRAW_INDEXED_PRIMITIVES_INDIRECT) ++draws;
-                }
+                const uint32_t draws = pass.drawCount;
                 char texBuf[768];
                 size_t texOff = 0u;
                 texBuf[0] = '\0';
@@ -1517,7 +1522,7 @@ static inline void a830MapRenderBarrier(MTLBarrierScope scope,
                         const size_t rem = sizeof(texBuf) - texOff;
                         const int n = std::snprintf(texBuf + texOff, rem,
                             " t%u=%ux%u(f=%u,lay=%u,m=%u,p=%u,ty=%u)", ti,
-                            static_cast<unsigned>(tx->_width), static_cast<unsigned>(tx->_height),
+                            static_cast<unsigned>(a830TexWidth(tx)), static_cast<unsigned>(a830TexHeight(tx)),
                             static_cast<unsigned>(tx->_nmPixelFormat),
                             static_cast<unsigned>([tx a830EffectiveLayout]),
                             static_cast<unsigned>(tx->_mipmapLevelCount),
@@ -1551,7 +1556,7 @@ static inline void a830MapRenderBarrier(MTLBarrierScope scope,
                     texBuf, getprogname());
             }
         }
-        _cmdBuf->_batch.endRenderPass();
+        a830CmdBufBatch(_cmdBuf).endRenderPass(_passIdx);
         for (uint32_t i = 0u; i < _ownRtCount; ++i) {
             if (_ownRtIovas[i] != 0ULL && _ownRtStore[i]) {
                 [_cmdBuf markDirtyRtIova:_ownRtIovas[i] isDepth:NO];
@@ -1576,7 +1581,7 @@ static inline void a830MapRenderBarrier(MTLBarrierScope scope,
         _rotStoreCount = 0u;
     }
     if (rpe0) gA830Prof.rpEndNs.fetch_add(nowNs() - rpe0, std::memory_order_relaxed);
-    if (a830DebugQcEnabledForStat(_cmdBuf->_queue->_stat)) {
+    if (a830DebugQcEnabledForStat(a830QueueStat(a830CmdBufQueue(_cmdBuf)))) {
         static std::atomic<uint32_t> sPassCnt{0u};
         const uint32_t pn = sPassCnt.fetch_add(1u, std::memory_order_relaxed);
         if (pn < 4u) {

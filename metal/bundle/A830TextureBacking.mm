@@ -297,7 +297,7 @@
     // QuartzCore rotation N maps logical -> physical by N*90 deg CW (1=90CW, 2=180, 3=270CW).
     // Load (physical -> logical) applies the inverse rotation: 1<->3, 2<->2.
     const uint32_t invRot = (_rotation == 1u) ? 3u : (_rotation == 3u) ? 1u : static_cast<uint32_t>(_rotation);
-    cb->_batch.blitCopyTextureRotated(
+    a830CmdBufBatch(cb).blitCopyTextureRotated(
         _physBo.iova, _bo.iova,
         0u, 0u, static_cast<uint32_t>(_physWidth), static_cast<uint32_t>(_physHeight),
         static_cast<uint32_t>(_physWidth), static_cast<uint32_t>(_physHeight),
@@ -307,14 +307,14 @@
         _nmPixelFormat, _nmPixelFormat,
         A830_LAYOUT_LINEAR, A830_LAYOUT_LINEAR,
         invRot);
-    cb->_batch.barrierRbToTpl1(false);
+    a830CmdBufBatch(cb).barrierRbToTpl1(false);
     [cb retainResourceIfNeeded:self];
 }
 
 - (void)emitGpuRotateStoreOnCommandBuffer:(A830DirectMetalCommandBuffer *)cb {
     if (![self isGpuRotated] || !cb) return;
-    cb->_batch.barrierRbToTpl1(false);
-    cb->_batch.blitCopyTextureRotated(
+    a830CmdBufBatch(cb).barrierRbToTpl1(false);
+    a830CmdBufBatch(cb).blitCopyTextureRotated(
         _bo.iova, _physBo.iova,
         0u, 0u, static_cast<uint32_t>(_width), static_cast<uint32_t>(_height),
         static_cast<uint32_t>(_width), static_cast<uint32_t>(_height),
@@ -473,7 +473,7 @@
     if (!fullOverwrite && cb && _bo.iova != 0ULL && _layout.valid) {
         static const float kZeroRgba[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
         const uint16_t nmFmt = (_nmPixelFormat != A830_CB_FMT_NONE) ? _nmPixelFormat : A830_CB_FMT_BGRA8_UNORM;
-        cb->_batch.blitClearTexture(_bo.iova, _layout.width, _layout.height,
+        a830CmdBufBatch(cb).blitClearTexture(_bo.iova, _layout.width, _layout.height,
                                     _layout.pitch, nmFmt, A830_LAYOUT_UBWC_4, kZeroRgba);
     }
 }

@@ -391,6 +391,14 @@ struct A830SharedEventWaiter {
 // Cross-TU texture layout helper (defined in A830MetalTexture.mm).
 A830_INTERNAL A830DirectMetalTextureLayout *a830CreateTextureLayout(MTLTextureDescriptor *desc);
 
+// Zero-overhead inline accessors for highest-frequency backing/texture fields.
+static inline A830TextureBacking *a830TexBacking(A830DirectMetalTexture *t) { return t->_backing; }
+static inline NSUInteger a830TexWidth(A830DirectMetalTexture *t) { return t->_width; }
+static inline NSUInteger a830TexHeight(A830DirectMetalTexture *t) { return t->_height; }
+static inline A830BoAllocation &a830BackingBo(A830TextureBacking *bk) { return bk->_bo; }
+static inline const a830_surface_layout &a830BackingLayout(A830TextureBacking *bk) { return bk->_layout; }
+static inline IOSurfaceRef a830BackingIOSurface(A830TextureBacking *bk) { return bk->_iosurface; }
+
 // Hot-path inline texture format & layout helpers.
 inline uint32_t pixelFormatBytesPerPixel(MTLPixelFormat fmt) {
     return a830::pm4::lookupA830Format(static_cast<uint32_t>(fmt)).bpp;

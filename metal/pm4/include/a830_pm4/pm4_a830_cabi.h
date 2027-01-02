@@ -139,6 +139,14 @@ A830EmitStatus a830_pm4_emit_records_to_sink(
     const A830Pm4EmitConfig *cfg,
     const A830Pm4OutputSink *sink,
     uint32_t *out_segment_count);
+/* Single-shot direct fence emitter skipping batch/EmitContext setup (for encodeSignalEvent /
+ * encodeWaitForEvent). is_wait != 0 emits optional CP_WAIT_REG_MEM + gmem_sysmem_barrier;
+ * is_wait == 0 emits gmem_sysmem_barrier + optional CP_MEM_WRITE + CP_WAIT_MEM_WRITES. */
+A830EmitStatus a830_pm4_emit_fence_direct_to_sink(
+    int is_wait,
+    uint64_t event_iova,
+    uint64_t value,
+    const A830Pm4OutputSink *sink);
 void a830_pm4_release_borrowed(void);
 const char *a830_pm4_last_error_detail(void);
 int a830_pm4_take_last_failure(char *site, uint32_t cap, uint32_t *out_ci, uint32_t *out_op);

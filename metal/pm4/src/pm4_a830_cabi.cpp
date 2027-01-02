@@ -11,6 +11,7 @@
  */
 
 #include "a830_pm4/pm4_a830_cabi.h"
+#include "a830_pm4/a830_typed_batch.hpp"
 #include "a830_pm4/descriptors_a830.h"
 #include "a830_pm4/gmem_a830.h"
 #include "a830_pm4/layout_a830.h"
@@ -1950,31 +1951,700 @@ static a830_status_t emit_configured_draw_a830(EmitContext &ctx,
     return st;
 }
 
-static A830EmitStatus replay_pass_commands(EmitContext &ctx,
-                                         const A830RenderPassBeginPayload &rp_pl,
-                                         const a830_render_pass_desc_t &a830_rp,
-                                         const A830CommandRecord *commands,
-                                         uint32_t pass_begin_ci,
-                                         uint32_t pass_end_ci,
-                                         const uint8_t *payload_base,
-                                         const A830ResourceDescriptor *resources,
-                                         uint32_t res_count,
-                                         const A830RelocEntry *relocs,
-                                         uint32_t reloc_count,
-                                         const PassFbFetchInfo *fb_info,
-                                         uint32_t pass_idx,
-                                         const TileClipRect *tile_clip) {
+static inline uint32_t typed_op_to_cb_opcode(a830::pm4::A830TypedOp op) {
+    using a830::pm4::A830TypedOp;
+    switch (op) {
+    case A830TypedOp::Nop:                          return A830_CMD_NOP;
+    case A830TypedOp::BeginPass:                    return A830_CMD_BEGIN_PASS;
+    case A830TypedOp::EndPass:                      return A830_CMD_END_PASS;
+    case A830TypedOp::BindRenderPipeline:           return A830_CMD_BIND_RENDER_PIPELINE;
+    case A830TypedOp::SetViewportScissor:           return A830_CMD_SET_VIEWPORT_SCISSOR;
+    case A830TypedOp::SetVertexBuffers:             return A830_CMD_SET_VERTEX_BUFFERS;
+    case A830TypedOp::SetDepthStencilState:         return A830_CMD_SET_DEPTH_STENCIL_STATE;
+    case A830TypedOp::SetBlendColor:                return A830_CMD_SET_BLEND_COLOR;
+    case A830TypedOp::SetDepthBias:                 return A830_CMD_SET_DEPTH_BIAS;
+    case A830TypedOp::SetGraphicsBindless:          return A830_CMD_SET_GRAPHICS_BINDLESS;
+    case A830TypedOp::SetGraphicsConstantsRef:
+    case A830TypedOp::SetGraphicsConstantsCopy:
+    case A830TypedOp::SetGraphicsConstantsIndirect: return A830_CMD_SET_GRAPHICS_CONSTANTS;
+    case A830TypedOp::SetShaderUbo:                 return A830_CMD_SET_SHADER_UBO;
+    case A830TypedOp::DrawPrimitives:               return A830_CMD_DRAW_PRIMITIVES;
+    case A830TypedOp::DrawIndexedPrimitives:        return A830_CMD_DRAW_INDEXED_PRIMITIVES;
+    case A830TypedOp::DrawPrimitivesIndirect:       return A830_CMD_DRAW_PRIMITIVES_INDIRECT;
+    case A830TypedOp::DrawIndexedPrimitivesIndirect:return A830_CMD_DRAW_INDEXED_PRIMITIVES_INDIRECT;
+    case A830TypedOp::Barrier:                      return A830_CMD_BARRIER;
+    case A830TypedOp::BlitFillBuffer:               return A830_CMD_BLIT_FILL_BUFFER;
+    case A830TypedOp::BlitCopyBuffer:               return A830_CMD_BLIT_COPY_BUFFER;
+    case A830TypedOp::BlitClearTexture:             return A830_CMD_BLIT_CLEAR_TEXTURE;
+    case A830TypedOp::BlitCopyTexture:              return A830_CMD_BLIT_COPY_TEXTURE;
+    case A830TypedOp::BlitCopyBufferToTexture:      return A830_CMD_BLIT_COPY_BUFFER_TO_TEXTURE;
+    case A830TypedOp::BlitCopyTextureToBuffer:      return A830_CMD_BLIT_COPY_TEXTURE_TO_BUFFER;
+    case A830TypedOp::BlitGenerateMipmaps:          return A830_CMD_BLIT_GENERATE_MIPMAPS;
+    case A830TypedOp::WriteTimestamp:               return A830_CMD_WRITE_TIMESTAMP;
+    case A830TypedOp::WaitFence:                    return A830_CMD_WAIT_FENCE;
+    case A830TypedOp::SignalFence:                  return A830_CMD_SIGNAL_FENCE;
+    case A830TypedOp::PresentScanout:               return A830_CMD_PRESENT_SCANOUT;
+    }
+    return A830_CMD_NOP;
+}
+
+struct RecordBatchSource {
+    static constexpr bool kTyped = false;
+    const A830CommandRecord *commands;
+    const uint8_t *payload_base;
+    const A830ResourceDescriptor *resources;
+    uint32_t res_count;
+    uint32_t cmd_count;
+
+    uint32_t begin_ci() const { return 0u; }
+    uint32_t end_ci() const { return cmd_count; }
+    uint32_t opcode(uint32_t ci) const { return commands[ci].opcode; }
+    const uint8_t *payload_ptr(uint32_t off) const { return payload_base + off; }
+    void add_refs(EmitContext &ctx, uint32_t ci) const {
+        if (!ctx.skip_reloc_tables) add_cmd_refs(ctx, commands[ci], resources, res_count);
+    }
+    const A830ResourceDescriptor *find_res(uint64_t va) const {
+        return find_resource_by_va(resources, res_count, va);
+    }
+    uint32_t resource_count() const { return res_count; }
+    const A830ResourceDescriptor *resource_at(uint32_t i) const { return &resources[i]; }
+    uint64_t begin_pass_flags(uint32_t ci) const { return commands[ci].inline_args[2]; }
+    bool load_rp_begin(uint32_t ci, A830RenderPassBeginPayload &out) const {
+        if (commands[ci].payload_bytes < sizeof(A830RenderPassBeginPayload)) return false;
+        std::memcpy(&out, payload_base + commands[ci].payload_offset, sizeof(out));
+        return true;
+    }
+    uint32_t find_pass_end(uint32_t ci, A830EmitStatus &out_err, uint32_t &err_ci, const char *&err_msg) const {
+        uint32_t eci = ci + 1u;
+        while (eci < cmd_count && commands[eci].opcode != A830_CMD_END_PASS) {
+            if (commands[eci].opcode == A830_CMD_BEGIN_PASS) {
+                out_err = A830_EMIT_ERR_INVALID_ARGUMENT;
+                err_ci = eci;
+                err_msg = "nested pass";
+                return cmd_count;
+            }
+            ++eci;
+        }
+        if (eci >= cmd_count) {
+            out_err = A830_EMIT_ERR_INVALID_ARGUMENT;
+            err_ci = ci;
+            err_msg = "unclosed pass";
+        }
+        return eci;
+    }
+    bool load_rp_resolve(uint32_t ci, uint32_t /*r_idx*/, size_t &resolve_off,
+                         A830RenderPassAttachmentDesc &out) const {
+        if (resolve_off + sizeof(A830RenderPassAttachmentDesc) > commands[ci].payload_bytes) return false;
+        std::memcpy(&out, payload_base + commands[ci].payload_offset + resolve_off, sizeof(out));
+        resolve_off += sizeof(A830RenderPassAttachmentDesc);
+        return true;
+    }
+    bool load_rp_sep_stencil(uint32_t ci, size_t resolve_off,
+                             A830RenderPassAttachmentDesc &out) const {
+        if (resolve_off + sizeof(A830RenderPassAttachmentDesc) > commands[ci].payload_bytes) return false;
+        std::memcpy(&out, payload_base + commands[ci].payload_offset + resolve_off, sizeof(out));
+        return true;
+    }
+    uint64_t scan_cmd_words_upper(uint32_t scan) const {
+        return (static_cast<uint64_t>(commands[scan].payload_bytes) + 3ULL) / 4ULL + 32ULL;
+    }
+    void scan_pso(uint32_t scan, bool &pass_uses_fb_fetch, uint32_t &pass_fb_fetch_mask,
+                  bool &pass_uses_blend, uint32_t &cur_pso_write_mask) const {
+        if (commands[scan].payload_bytes < sizeof(A830RenderPipelinePayload)) return;
+        A830RenderPipelinePayload spl{};
+        const uint8_t *pptr = payload_base + commands[scan].payload_offset;
+        std::memcpy(&spl, pptr, sizeof(spl));
+        const uint32_t fbm = (spl.fs_flags >> 8u) & 0xFFu;
+        if (fbm != 0u) {
+            pass_uses_fb_fetch = true;
+            pass_fb_fetch_mask |= fbm;
+        }
+        if (spl.blend_enable != 0u) pass_uses_blend = true;
+        const size_t off_mrt_ext = sizeof(A830RenderPipelinePayload);
+        const size_t off_link_ext = off_mrt_ext + sizeof(A830RenderPipelineMrtExtPayload);
+        const size_t off_ext2 = off_link_ext + sizeof(A830RenderPipelineLinkageExtPayload);
+        uint32_t raw_cm = 0u;
+        if (commands[scan].payload_bytes >= off_ext2 + sizeof(A830RenderPipelineExt2Payload)) {
+            A830RenderPipelineExt2Payload sext2{};
+            std::memcpy(&sext2, pptr + off_ext2, sizeof(sext2));
+            raw_cm = sext2.reserved0;
+        }
+        if (commands[scan].payload_bytes >= off_link_ext) {
+            A830RenderPipelineMrtExtPayload smrt{};
+            std::memcpy(&smrt, pptr + off_mrt_ext, sizeof(smrt));
+            const uint32_t mc = std::min<uint32_t>(smrt.mrt_count, 8u);
+            for (uint32_t mi = 0u; mi < mc; ++mi) {
+                if (smrt.mrts[mi].blend_enable != 0u) pass_uses_blend = true;
+                const uint32_t cm_i = (raw_cm >> (mi * 4u)) & 0xFu;
+                if (smrt.mrts[mi].pixel_format != A830_CB_FMT_NONE &&
+                    (smrt.mrts[mi].color_write_mask & 0xFu) != 0u &&
+                    (smrt.mrts[mi].ps_output_regid != 0xFCu || cm_i != 0u)) {
+                    cur_pso_write_mask |= (1u << mi);
+                }
+            }
+        } else if ((spl.color_write_mask & 0xFu) != 0u &&
+                   ((spl.ps_output_regid & 0xFFu) != 0xFCu || (raw_cm & 0xFu) != 0u)) {
+            cur_pso_write_mask |= 1u;
+        }
+    }
+    uint32_t scan_draw_count(uint32_t scan, uint32_t sop) const {
+        uint32_t cmd_draws = 1u;
+        if (sop == A830_CMD_DRAW_PRIMITIVES_INDIRECT) {
+            cmd_draws = static_cast<uint32_t>(commands[scan].inline_args[1] >> 32u);
+        } else if (sop == A830_CMD_DRAW_INDEXED_PRIMITIVES_INDIRECT) {
+            cmd_draws = static_cast<uint32_t>(commands[scan].inline_args[3] >> 32u);
+        }
+        return cmd_draws ? cmd_draws : 1u;
+    }
+    bool load_pso(uint32_t ci, A830RenderPipelinePayload &pl_tmp,
+                  A830RenderPipelineMrtExtPayload &mrt_tmp,
+                  A830RenderPipelineLinkageExtPayload &link_tmp,
+                  A830RenderPipelineExt2Payload &ext2_tmp,
+                  const A830RenderPipelinePayload *&pl_ptr,
+                  const A830RenderPipelineMrtExtPayload *&mrt_ptr,
+                  const A830RenderPipelineLinkageExtPayload *&link_ptr,
+                  const A830RenderPipelineExt2Payload *&ext2_ptr,
+                  uint64_t &sds_va, uint32_t &sds_dwords) const {
+        const A830CommandRecord &c = commands[ci];
+        if (c.payload_bytes < sizeof(A830RenderPipelinePayload)) return false;
+        const uint8_t *cur_ptr = payload_base + c.payload_offset;
+        std::memcpy(&pl_tmp, cur_ptr, sizeof(pl_tmp));
+        pl_ptr = &pl_tmp;
+        mrt_ptr = nullptr;
+        link_ptr = nullptr;
+        ext2_ptr = nullptr;
+        const uint32_t off_mrt = static_cast<uint32_t>(sizeof(A830RenderPipelinePayload));
+        const uint32_t off_link = off_mrt + static_cast<uint32_t>(sizeof(A830RenderPipelineMrtExtPayload));
+        const uint32_t off_ext2 = off_link + static_cast<uint32_t>(sizeof(A830RenderPipelineLinkageExtPayload));
+        if (c.payload_bytes >= off_link) {
+            std::memcpy(&mrt_tmp, cur_ptr + off_mrt, sizeof(mrt_tmp));
+            mrt_ptr = &mrt_tmp;
+        }
+        if (c.payload_bytes >= off_ext2) {
+            std::memcpy(&link_tmp, cur_ptr + off_link, sizeof(link_tmp));
+            link_ptr = &link_tmp;
+        }
+        if (c.payload_bytes >= off_ext2 + sizeof(A830RenderPipelineExt2Payload)) {
+            std::memcpy(&ext2_tmp, cur_ptr + off_ext2, sizeof(ext2_tmp));
+            ext2_ptr = &ext2_tmp;
+        }
+        sds_va = c.inline_args[2];
+        sds_dwords = static_cast<uint32_t>(c.inline_args[3] & 0xFFFFu);
+        return true;
+    }
+    const A830ViewportScissorPayload *load_vp(uint32_t ci, A830ViewportScissorPayload &tmp) const {
+        if (commands[ci].payload_bytes < sizeof(tmp)) return nullptr;
+        std::memcpy(&tmp, payload_base + commands[ci].payload_offset, sizeof(tmp));
+        return &tmp;
+    }
+    const A830DepthStencilPayload *load_ds(uint32_t ci, A830DepthStencilPayload &tmp) const {
+        if (commands[ci].payload_bytes < sizeof(tmp)) return nullptr;
+        std::memcpy(&tmp, payload_base + commands[ci].payload_offset, sizeof(tmp));
+        return &tmp;
+    }
+    const A830VertexInputPayload *load_vtx(uint32_t ci, A830VertexInputPayload &tmp) const {
+        if (commands[ci].payload_bytes < sizeof(tmp)) return nullptr;
+        std::memcpy(&tmp, payload_base + commands[ci].payload_offset, sizeof(tmp));
+        return &tmp;
+    }
+    void get_blend_color(uint32_t ci, float out[4]) const {
+        const A830CommandRecord &c = commands[ci];
+        const uint32_t r = static_cast<uint32_t>(c.inline_args[0] & 0xFFFFFFFFu);
+        const uint32_t g = static_cast<uint32_t>(c.inline_args[0] >> 32u);
+        const uint32_t b = static_cast<uint32_t>(c.inline_args[1] & 0xFFFFFFFFu);
+        const uint32_t a = static_cast<uint32_t>(c.inline_args[1] >> 32u);
+        std::memcpy(&out[0], &r, 4u);
+        std::memcpy(&out[1], &g, 4u);
+        std::memcpy(&out[2], &b, 4u);
+        std::memcpy(&out[3], &a, 4u);
+    }
+    void get_gfx_bindless(uint32_t ci, uint32_t &slot, uint64_t &va, bool &uche_write) const {
+        const A830CommandRecord &c = commands[ci];
+        slot = static_cast<uint32_t>(c.inline_args[0]);
+        va = c.inline_args[1];
+        uche_write = (c.flags & A830_CMD_FLAG_REQUIRES_CACHE_FLUSH) != 0u;
+    }
+    void get_gfx_consts(uint32_t ci, uint32_t &stage, uint32_t &dst_off, bool &is_indirect,
+                        uint64_t &src_va, uint32_t &num_vec4s,
+                        const uint8_t *&data_ptr, uint32_t &data_bytes) const {
+        const A830CommandRecord &c = commands[ci];
+        stage = static_cast<uint32_t>(c.inline_args[0]);
+        dst_off = static_cast<uint32_t>(c.inline_args[1]);
+        is_indirect = (c.payload_bytes == 0u && c.inline_args[2] != 0ULL && c.inline_args[3] != 0ULL);
+        src_va = c.inline_args[2];
+        num_vec4s = static_cast<uint32_t>(c.inline_args[3]);
+        data_ptr = payload_base + c.payload_offset;
+        data_bytes = c.payload_bytes;
+    }
+    void get_shader_ubo(uint32_t ci, uint32_t &stage, uint32_t &idx, uint64_t &va, uint64_t &sz) const {
+        const A830CommandRecord &c = commands[ci];
+        stage = static_cast<uint32_t>(c.inline_args[0]);
+        idx = static_cast<uint32_t>(c.inline_args[1]);
+        va = c.inline_args[2];
+        sz = c.inline_args[3];
+    }
+    void get_depth_bias(uint32_t ci, float &bias, float &slope, float &clamp,
+                        uint32_t &clip_clamp, uint32_t &db_flags) const {
+        const A830CommandRecord &c = commands[ci];
+        const uint32_t bias_u = static_cast<uint32_t>(c.inline_args[0] & 0xFFFFFFFFu);
+        const uint32_t slope_u = static_cast<uint32_t>(c.inline_args[0] >> 32u);
+        const uint32_t clamp_u = static_cast<uint32_t>(c.inline_args[1] & 0xFFFFFFFFu);
+        clip_clamp = static_cast<uint32_t>(c.inline_args[1] >> 32u);
+        db_flags = static_cast<uint32_t>(c.inline_args[2] & 0xFFFFFFFFu);
+        std::memcpy(&bias, &bias_u, sizeof(bias));
+        std::memcpy(&slope, &slope_u, sizeof(slope));
+        std::memcpy(&clamp, &clamp_u, sizeof(clamp));
+    }
+    void get_draw_prim(uint32_t ci, uint32_t &prim, uint32_t &vstart, uint32_t &vcnt,
+                       uint32_t &icnt, uint32_t &binst) const {
+        const A830CommandRecord &c = commands[ci];
+        prim = static_cast<uint32_t>(c.inline_args[0]);
+        vstart = static_cast<uint32_t>(c.inline_args[1] & 0xFFFFFFFFu);
+        vcnt = static_cast<uint32_t>(c.inline_args[1] >> 32u);
+        icnt = static_cast<uint32_t>(c.inline_args[2] & 0xFFFFFFFFu);
+        binst = static_cast<uint32_t>(c.inline_args[2] >> 32u);
+    }
+    void get_draw_idx(uint32_t ci, uint64_t &idx_va, uint64_t &idx_sz, uint32_t &prim,
+                      uint32_t &idx_type, uint32_t &cnt, uint32_t &icnt, int32_t &bvert,
+                      uint32_t &binst, bool &has_pr, uint32_t &pr_flags, uint32_t &pr_idx) const {
+        const A830CommandRecord &c = commands[ci];
+        idx_va = c.inline_args[0];
+        idx_sz = c.inline_args[4];
+        prim = static_cast<uint32_t>(c.inline_args[1] & 0xFFFFFFFFu);
+        idx_type = static_cast<uint32_t>(c.inline_args[1] >> 32u);
+        cnt = static_cast<uint32_t>(c.inline_args[2] & 0xFFFFFFFFu);
+        icnt = static_cast<uint32_t>(c.inline_args[2] >> 32u);
+        bvert = static_cast<int32_t>(c.inline_args[3] & 0xFFFFFFFFu);
+        binst = static_cast<uint32_t>(c.inline_args[3] >> 32u);
+        has_pr = c.payload_bytes >= 8u;
+        if (has_pr) {
+            uint32_t pr_words[2]{};
+            std::memcpy(pr_words, payload_base + c.payload_offset, 8u);
+            pr_flags = pr_words[0];
+            pr_idx = pr_words[1];
+        } else {
+            pr_flags = 0u;
+            pr_idx = 0u;
+        }
+    }
+    void get_draw_ind(uint32_t ci, uint64_t &ind_va, uint32_t &prim,
+                      uint32_t &draw_cnt, uint32_t &stride) const {
+        const A830CommandRecord &c = commands[ci];
+        ind_va = c.inline_args[0];
+        prim = static_cast<uint32_t>(c.inline_args[1] & 0xFFFFFFFFu);
+        draw_cnt = static_cast<uint32_t>(c.inline_args[1] >> 32u);
+        stride = static_cast<uint32_t>(c.inline_args[2] & 0xFFFFFFFFu);
+    }
+    void get_draw_idx_ind(uint32_t ci, uint64_t &idx_va, uint64_t &ind_va, uint32_t &prim,
+                          uint32_t &idx_type, uint32_t &max_idx, uint32_t &draw_cnt, uint32_t &stride,
+                          bool &has_pr, uint32_t &pr_flags, uint32_t &pr_idx) const {
+        const A830CommandRecord &c = commands[ci];
+        idx_va = c.inline_args[0];
+        ind_va = c.inline_args[1];
+        prim = static_cast<uint32_t>(c.inline_args[2] & 0xFFFFFFFFu);
+        idx_type = static_cast<uint32_t>(c.inline_args[2] >> 32u);
+        max_idx = static_cast<uint32_t>(c.inline_args[3] & 0xFFFFFFFFu);
+        draw_cnt = static_cast<uint32_t>(c.inline_args[3] >> 32u);
+        stride = static_cast<uint32_t>(c.inline_args[4] & 0xFFFFFFFFu);
+        has_pr = c.payload_bytes >= 8u;
+        if (has_pr) {
+            uint32_t pr_words[2]{};
+            std::memcpy(pr_words, payload_base + c.payload_offset, 8u);
+            pr_flags = pr_words[0];
+            pr_idx = pr_words[1];
+        } else {
+            pr_flags = 0u;
+            pr_idx = 0u;
+        }
+    }
+    void get_barrier(uint32_t ci, uint32_t &flags, uint32_t &pass_id,
+                     uint64_t &src_s, uint64_t &dst_s, uint32_t &res_hints) const {
+        const A830CommandRecord &c = commands[ci];
+        flags = c.flags;
+        pass_id = c.pass_id;
+        src_s = c.inline_args[0];
+        dst_s = c.inline_args[1];
+        res_hints = static_cast<uint32_t>(c.inline_args[2] & 0xFFFFFFFFu);
+    }
+    void get_fill_buf(uint32_t ci, uint64_t &dst_va, uint64_t &size_bytes, uint32_t &fill_dw) const {
+        const A830CommandRecord &c = commands[ci];
+        dst_va = c.inline_args[0];
+        size_bytes = c.inline_args[1];
+        fill_dw = static_cast<uint32_t>(c.inline_args[2]);
+    }
+    void get_copy_buf(uint32_t ci, uint64_t &src_va, uint64_t &dst_va, uint64_t &size_bytes) const {
+        const A830CommandRecord &c = commands[ci];
+        src_va = c.inline_args[0];
+        dst_va = c.inline_args[1];
+        size_bytes = c.inline_args[2];
+    }
+    void get_clear_tex(uint32_t ci, uint64_t &dst_va, uint32_t &w, uint32_t &h,
+                       uint32_t &stride, uint16_t &fmt, uint16_t &layout, float cf[4]) const {
+        const A830CommandRecord &c = commands[ci];
+        dst_va = c.inline_args[0];
+        w = static_cast<uint32_t>(c.inline_args[1] & 0xFFFFFFFFu);
+        h = static_cast<uint32_t>(c.inline_args[1] >> 32u);
+        stride = static_cast<uint32_t>(c.inline_args[2] & 0xFFFFFFFFu);
+        fmt = static_cast<uint16_t>((c.inline_args[2] >> 32u) & 0xFFFFu);
+        layout = static_cast<uint16_t>((c.inline_args[2] >> 48u) & 0xFFFFu);
+        uint32_t cw[4] = {
+            static_cast<uint32_t>(c.inline_args[3] & 0xFFFFFFFFu),
+            static_cast<uint32_t>(c.inline_args[3] >> 32u),
+            static_cast<uint32_t>(c.inline_args[4] & 0xFFFFFFFFu),
+            static_cast<uint32_t>(c.inline_args[4] >> 32u),
+        };
+        std::memcpy(cf, cw, sizeof(cw));
+    }
+    void get_copy_tex(uint32_t ci, a830::pm4::A830TypedTexCopy &out) const {
+        const A830CommandRecord &c = commands[ci];
+        out.srcVa = c.inline_args[0];
+        out.dstVa = c.inline_args[1];
+        out.copyW = static_cast<uint32_t>(c.inline_args[2] & 0xFFFFFFFFu);
+        out.copyH = static_cast<uint32_t>(c.inline_args[2] >> 32u);
+        out.srcStride = static_cast<uint32_t>(c.inline_args[3] & 0xFFFFFFFFu);
+        out.dstStride = static_cast<uint32_t>(c.inline_args[3] >> 32u);
+        out.srcFmt = static_cast<uint16_t>(c.inline_args[4] & 0xFFFFu);
+        out.dstFmt = static_cast<uint16_t>((c.inline_args[4] >> 16u) & 0xFFFFu);
+        out.srcLayout = static_cast<uint16_t>((c.inline_args[4] >> 32u) & 0xFFFFu);
+        out.dstLayout = static_cast<uint16_t>((c.inline_args[4] >> 48u) & 0xFFFFu);
+        out.extKind = 0u;
+        if (c.payload_bytes >= 32u && payload_base != nullptr) {
+            uint32_t re[11]{};
+            const size_t copy_n = (c.payload_bytes >= sizeof(re)) ? sizeof(re) : 32u;
+            std::memcpy(re, payload_base + c.payload_offset, copy_n);
+            out.srcX = re[0]; out.srcY = re[1]; out.srcW = re[2]; out.srcH = re[3];
+            out.dstX = re[4]; out.dstY = re[5]; out.dstW = re[6]; out.dstH = re[7];
+            if (c.payload_bytes >= sizeof(re)) {
+                out.extKind = 2u;
+                out.dstCopyW = re[8];
+                out.dstCopyH = re[9];
+                out.a2dRotate = re[10];
+            } else {
+                out.extKind = 1u;
+            }
+        }
+    }
+    const A830BufferTextureCopyPayload *load_buf_tex_copy(uint32_t ci, A830BufferTextureCopyPayload &tmp) const {
+        if (commands[ci].payload_bytes < sizeof(tmp)) return nullptr;
+        std::memcpy(&tmp, payload_base + commands[ci].payload_offset, sizeof(tmp));
+        return &tmp;
+    }
+    const A830MipmapGenPayload *load_mip_gen(uint32_t ci, A830MipmapGenPayload &tmp) const {
+        if (commands[ci].payload_bytes < sizeof(tmp)) return nullptr;
+        std::memcpy(&tmp, payload_base + commands[ci].payload_offset, sizeof(tmp));
+        return &tmp;
+    }
+    void get_fence_or_ts(uint32_t ci, uint64_t &iova, uint64_t &val) const {
+        iova = commands[ci].inline_args[0];
+        val = commands[ci].inline_args[1];
+    }
+};
+
+struct TypedBatchSource {
+    static constexpr bool kTyped = true;
+    const a830::pm4::A830TypedBatch *batch;
+    uint32_t cmd_begin;
+    uint32_t cmd_end;
+
+    uint32_t begin_ci() const { return cmd_begin; }
+    uint32_t end_ci() const { return cmd_end; }
+    uint32_t opcode(uint32_t ci) const { return typed_op_to_cb_opcode(batch->command(ci).op); }
+    const uint8_t *payload_ptr(uint32_t) const { return nullptr; }
+    void add_refs(EmitContext &, uint32_t) const {}
+    const A830ResourceDescriptor *find_res(uint64_t) const { return nullptr; }
+    uint32_t resource_count() const { return 0u; }
+    const A830ResourceDescriptor *resource_at(uint32_t) const { return nullptr; }
+    uint64_t begin_pass_flags(uint32_t ci) const {
+        return batch->renderPass(batch->command(ci).u.pass.passIdx).beginFlags;
+    }
+    bool load_rp_begin(uint32_t ci, A830RenderPassBeginPayload &out) const {
+        out = batch->renderPass(batch->command(ci).u.pass.passIdx).rp;
+        return true;
+    }
+    uint32_t find_pass_end(uint32_t ci, A830EmitStatus &, uint32_t &, const char *&) const {
+        const uint32_t eci = batch->renderPass(batch->command(ci).u.pass.passIdx).endCmdIdx;
+#if defined(A830_PM4_HOST_TEST)
+        assert(eci > ci && eci < cmd_end);
+        assert(batch->command(eci).op == a830::pm4::A830TypedOp::EndPass);
+#endif
+        return eci;
+    }
+    bool load_rp_resolve(uint32_t ci, uint32_t r_idx, size_t &,
+                         A830RenderPassAttachmentDesc &out) const {
+        const auto &p = batch->renderPass(batch->command(ci).u.pass.passIdx);
+#if defined(A830_PM4_HOST_TEST)
+        assert(r_idx < p.resolveCount);
+#endif
+        out = p.resolves[r_idx];
+        return true;
+    }
+    bool load_rp_sep_stencil(uint32_t ci, size_t, A830RenderPassAttachmentDesc &out) const {
+        const auto &p = batch->renderPass(batch->command(ci).u.pass.passIdx);
+        if (!p.hasSepStencil) return false;
+        out = p.sepStencil;
+        return true;
+    }
+    uint64_t scan_cmd_words_upper(uint32_t scan) const {
+        using a830::pm4::A830TypedOp;
+        const auto &c = batch->command(scan);
+        uint32_t pb = 0u;
+        switch (c.op) {
+        case A830TypedOp::SetViewportScissor:           pb = static_cast<uint32_t>(sizeof(A830ViewportScissorPayload)); break;
+        case A830TypedOp::SetDepthStencilState:         pb = static_cast<uint32_t>(sizeof(A830DepthStencilPayload)); break;
+        case A830TypedOp::SetVertexBuffers:             pb = static_cast<uint32_t>(sizeof(A830VertexInputPayload)); break;
+        case A830TypedOp::SetGraphicsConstantsRef:      pb = ((c.u.constRef.wordCount + 3u) & ~3u) * 4u; break;
+        case A830TypedOp::SetGraphicsConstantsCopy:     pb = ((c.u.constCopy.wordCount + 3u) & ~3u) * 4u; break;
+        case A830TypedOp::DrawIndexedPrimitives:
+        case A830TypedOp::DrawIndexedPrimitivesIndirect:
+            if ((c.flags & a830::pm4::A830_TYPED_FLAG_HAS_PRIM_RESTART) != 0u) pb = 8u;
+            break;
+        default: break;
+        }
+        return (static_cast<uint64_t>(pb) + 3ULL) / 4ULL + 32ULL;
+    }
+    void scan_pso(uint32_t scan, bool &pass_uses_fb_fetch, uint32_t &pass_fb_fetch_mask,
+                  bool &pass_uses_blend, uint32_t &cur_pso_write_mask) const {
+        const auto &b = *batch->command(scan).u.pipe.bundle;
+        const uint32_t fbm = (b.pl.fs_flags >> 8u) & 0xFFu;
+        if (fbm != 0u) {
+            pass_uses_fb_fetch = true;
+            pass_fb_fetch_mask |= fbm;
+        }
+        if (b.pl.blend_enable != 0u) pass_uses_blend = true;
+        const uint32_t raw_cm = b.ext2.reserved0;
+        const uint32_t mc = std::min<uint32_t>(b.mrt.mrt_count, 8u);
+        for (uint32_t mi = 0u; mi < mc; ++mi) {
+            if (b.mrt.mrts[mi].blend_enable != 0u) pass_uses_blend = true;
+            const uint32_t cm_i = (raw_cm >> (mi * 4u)) & 0xFu;
+            if (b.mrt.mrts[mi].pixel_format != A830_CB_FMT_NONE &&
+                (b.mrt.mrts[mi].color_write_mask & 0xFu) != 0u &&
+                (b.mrt.mrts[mi].ps_output_regid != 0xFCu || cm_i != 0u)) {
+                cur_pso_write_mask |= (1u << mi);
+            }
+        }
+    }
+    uint32_t scan_draw_count(uint32_t scan, uint32_t sop) const {
+        uint32_t cmd_draws = 1u;
+        if (sop == A830_CMD_DRAW_PRIMITIVES_INDIRECT) {
+            cmd_draws = batch->command(scan).u.drawInd.drawCount;
+        } else if (sop == A830_CMD_DRAW_INDEXED_PRIMITIVES_INDIRECT) {
+            cmd_draws = batch->command(scan).u.drawIdxInd.drawCount;
+        }
+        return cmd_draws ? cmd_draws : 1u;
+    }
+    bool load_pso(uint32_t ci, A830RenderPipelinePayload &,
+                  A830RenderPipelineMrtExtPayload &,
+                  A830RenderPipelineLinkageExtPayload &,
+                  A830RenderPipelineExt2Payload &,
+                  const A830RenderPipelinePayload *&pl_ptr,
+                  const A830RenderPipelineMrtExtPayload *&mrt_ptr,
+                  const A830RenderPipelineLinkageExtPayload *&link_ptr,
+                  const A830RenderPipelineExt2Payload *&ext2_ptr,
+                  uint64_t &sds_va, uint32_t &sds_dwords) const {
+        const auto &c = batch->command(ci);
+        const auto *b = c.u.pipe.bundle;
+#if defined(A830_PM4_HOST_TEST)
+        assert(b != nullptr);
+#endif
+        pl_ptr = &b->pl;
+        mrt_ptr = &b->mrt;
+        link_ptr = &b->link;
+        ext2_ptr = &b->ext2;
+        sds_va = c.u.pipe.sdsIova;
+        sds_dwords = c.u.pipe.sdsDwords & 0xFFFFu;
+        return true;
+    }
+    const A830ViewportScissorPayload *load_vp(uint32_t ci, A830ViewportScissorPayload &) const {
+        return &batch->viewport(batch->command(ci).u.idx.index);
+    }
+    const A830DepthStencilPayload *load_ds(uint32_t ci, A830DepthStencilPayload &) const {
+        return &batch->depthStencil(batch->command(ci).u.idx.index);
+    }
+    const A830VertexInputPayload *load_vtx(uint32_t ci, A830VertexInputPayload &) const {
+        return &batch->vertexInput(batch->command(ci).u.idx.index);
+    }
+    void get_blend_color(uint32_t ci, float out[4]) const {
+        const auto &b = batch->command(ci).u.blend;
+        out[0] = b.r; out[1] = b.g; out[2] = b.b; out[3] = b.a;
+    }
+    void get_gfx_bindless(uint32_t ci, uint32_t &slot, uint64_t &va, bool &uche_write) const {
+        const auto &c = batch->command(ci);
+        slot = c.aux0;
+        va = c.u.bindless.descTableIova;
+        uche_write = (c.flags & a830::pm4::A830_TYPED_FLAG_CACHE_FLUSH) != 0u;
+    }
+    void get_gfx_consts(uint32_t ci, uint32_t &stage, uint32_t &dst_off, bool &is_indirect,
+                        uint64_t &src_va, uint32_t &num_vec4s,
+                        const uint8_t *&data_ptr, uint32_t &data_bytes) const {
+        using a830::pm4::A830TypedOp;
+        const auto &c = batch->command(ci);
+        stage = c.aux0;
+        if (c.op == A830TypedOp::SetGraphicsConstantsIndirect) {
+            is_indirect = true;
+            dst_off = c.u.constInd.dstVec4Off;
+            src_va = c.u.constInd.srcVa;
+            num_vec4s = c.u.constInd.numVec4s;
+            data_ptr = nullptr;
+            data_bytes = 0u;
+        } else if (c.op == A830TypedOp::SetGraphicsConstantsRef) {
+            is_indirect = false;
+            dst_off = c.u.constRef.dstVec4Off;
+            src_va = 0ULL;
+            num_vec4s = 0u;
+            data_ptr = reinterpret_cast<const uint8_t *>(c.u.constRef.words);
+            data_bytes = c.u.constRef.wordCount * 4u;
+        } else {
+            is_indirect = false;
+            dst_off = c.u.constCopy.dstVec4Off;
+            src_va = 0ULL;
+            num_vec4s = 0u;
+            data_ptr = reinterpret_cast<const uint8_t *>(batch->constWordsData(c.u.constCopy.offsetWords));
+            data_bytes = c.u.constCopy.wordCount * 4u;
+        }
+    }
+    void get_shader_ubo(uint32_t ci, uint32_t &stage, uint32_t &idx, uint64_t &va, uint64_t &sz) const {
+        const auto &c = batch->command(ci);
+        stage = c.aux0;
+        idx = c.aux1;
+        va = c.u.ubo.va;
+        sz = c.u.ubo.sizeBytes;
+    }
+    void get_depth_bias(uint32_t ci, float &bias, float &slope, float &clamp,
+                        uint32_t &clip_clamp, uint32_t &db_flags) const {
+        const auto &db = batch->command(ci).u.depthBias;
+        bias = db.bias;
+        slope = db.slope;
+        clamp = db.clamp;
+        clip_clamp = db.clipClamp;
+        db_flags = db.dbFlags;
+    }
+    void get_draw_prim(uint32_t ci, uint32_t &prim, uint32_t &vstart, uint32_t &vcnt,
+                       uint32_t &icnt, uint32_t &binst) const {
+        const auto &c = batch->command(ci);
+        prim = c.aux0;
+        vstart = c.u.draw.vertexStart;
+        vcnt = c.u.draw.vertexCount;
+        icnt = c.u.draw.instanceCount;
+        binst = c.u.draw.baseInstance;
+    }
+    void get_draw_idx(uint32_t ci, uint64_t &idx_va, uint64_t &idx_sz, uint32_t &prim,
+                      uint32_t &idx_type, uint32_t &cnt, uint32_t &icnt, int32_t &bvert,
+                      uint32_t &binst, bool &has_pr, uint32_t &pr_flags, uint32_t &pr_idx) const {
+        const auto &c = batch->command(ci);
+        idx_va = c.u.drawIdx.indexIova;
+        idx_sz = c.u.drawIdx.indexBufBytes;
+        prim = c.aux0;
+        idx_type = c.aux1;
+        cnt = c.u.drawIdx.indexCount;
+        icnt = c.u.drawIdx.instanceCount;
+        bvert = c.u.drawIdx.baseVertex;
+        binst = c.u.drawIdx.baseInstance;
+        has_pr = (c.flags & a830::pm4::A830_TYPED_FLAG_HAS_PRIM_RESTART) != 0u;
+        if (has_pr) {
+            const auto &pr = batch->primRestart(c.aux2);
+            pr_flags = pr.flags;
+            pr_idx = pr.index;
+        } else {
+            pr_flags = 0u;
+            pr_idx = 0u;
+        }
+    }
+    void get_draw_ind(uint32_t ci, uint64_t &ind_va, uint32_t &prim,
+                      uint32_t &draw_cnt, uint32_t &stride) const {
+        const auto &c = batch->command(ci);
+        ind_va = c.u.drawInd.indirectIova;
+        prim = c.aux0;
+        draw_cnt = c.u.drawInd.drawCount;
+        stride = c.u.drawInd.stride;
+    }
+    void get_draw_idx_ind(uint32_t ci, uint64_t &idx_va, uint64_t &ind_va, uint32_t &prim,
+                          uint32_t &idx_type, uint32_t &max_idx, uint32_t &draw_cnt, uint32_t &stride,
+                          bool &has_pr, uint32_t &pr_flags, uint32_t &pr_idx) const {
+        const auto &c = batch->command(ci);
+        idx_va = c.u.drawIdxInd.indexIova;
+        ind_va = c.u.drawIdxInd.indirectIova;
+        prim = c.aux0;
+        idx_type = c.aux1;
+        max_idx = c.u.drawIdxInd.maxIndices;
+        draw_cnt = c.u.drawIdxInd.drawCount;
+        stride = c.u.drawIdxInd.stride;
+        has_pr = (c.flags & a830::pm4::A830_TYPED_FLAG_HAS_PRIM_RESTART) != 0u;
+        if (has_pr) {
+            const auto &pr = batch->primRestart(c.aux2);
+            pr_flags = pr.flags;
+            pr_idx = pr.index;
+        } else {
+            pr_flags = 0u;
+            pr_idx = 0u;
+        }
+    }
+    void get_barrier(uint32_t ci, uint32_t &flags, uint32_t &pass_id,
+                     uint64_t &src_s, uint64_t &dst_s, uint32_t &res_hints) const {
+        const auto &c = batch->command(ci);
+        flags = ((c.flags & a830::pm4::A830_TYPED_FLAG_IN_PASS) ? A830_CMD_FLAG_IN_UNSPLITTABLE_PASS : A830_CMD_FLAG_SAFE_SPLIT_POINT) |
+                ((c.flags & a830::pm4::A830_TYPED_FLAG_CACHE_FLUSH) ? A830_CMD_FLAG_REQUIRES_CACHE_FLUSH : 0u) |
+                ((c.flags & a830::pm4::A830_TYPED_FLAG_CACHE_INVALIDATE) ? A830_CMD_FLAG_REQUIRES_CACHE_INVALIDATE : 0u);
+        pass_id = c.u.barrier.passId;
+        src_s = c.u.barrier.srcStages;
+        dst_s = c.u.barrier.dstStages;
+        res_hints = c.u.barrier.resHints;
+    }
+    void get_fill_buf(uint32_t ci, uint64_t &dst_va, uint64_t &size_bytes, uint32_t &fill_dw) const {
+        const auto &f = batch->command(ci).u.fillBuf;
+        dst_va = f.dstVa;
+        size_bytes = f.sizeBytes;
+        fill_dw = f.fillDw;
+    }
+    void get_copy_buf(uint32_t ci, uint64_t &src_va, uint64_t &dst_va, uint64_t &size_bytes) const {
+        const auto &cb = batch->command(ci).u.copyBuf;
+        src_va = cb.srcVa;
+        dst_va = cb.dstVa;
+        size_bytes = cb.sizeBytes;
+    }
+    void get_clear_tex(uint32_t ci, uint64_t &dst_va, uint32_t &w, uint32_t &h,
+                       uint32_t &stride, uint16_t &fmt, uint16_t &layout, float cf[4]) const {
+        const auto &ct = batch->texClear(batch->command(ci).u.idx.index);
+        dst_va = ct.dstVa;
+        w = ct.width;
+        h = ct.height;
+        stride = ct.strideBytes;
+        fmt = ct.nmFormat;
+        layout = ct.layout;
+        std::memcpy(cf, ct.rgbaBits, sizeof(ct.rgbaBits));
+    }
+    void get_copy_tex(uint32_t ci, a830::pm4::A830TypedTexCopy &out) const {
+        out = batch->texCopy(batch->command(ci).u.idx.index);
+    }
+    const A830BufferTextureCopyPayload *load_buf_tex_copy(uint32_t ci, A830BufferTextureCopyPayload &) const {
+        return &batch->bufTexCopy(batch->command(ci).u.idx.index);
+    }
+    const A830MipmapGenPayload *load_mip_gen(uint32_t ci, A830MipmapGenPayload &) const {
+        return &batch->mipGen(batch->command(ci).u.idx.index);
+    }
+    void get_fence_or_ts(uint32_t ci, uint64_t &iova, uint64_t &val) const {
+        const auto &f = batch->command(ci).u.fence;
+        iova = f.iova;
+        val = f.value;
+    }
+};
+
+template <typename CmdSource>
+static A830EmitStatus replay_pass_commands_tpl(EmitContext &ctx,
+                                               const A830RenderPassBeginPayload &rp_pl,
+                                               const a830_render_pass_desc_t &a830_rp,
+                                               const CmdSource &src,
+                                               uint32_t pass_begin_ci,
+                                               uint32_t pass_end_ci,
+                                               const PassFbFetchInfo *fb_info,
+                                               uint32_t pass_idx,
+                                               const TileClipRect *tile_clip) {
     uint32_t draw_idx = 0u;
     /* fix16 R2 B2-B2: the segment the pass body executes in must carry the pass's own
      * attachment refs — the pass-entry pre-split (4 Carbon §2d-2) can flush a remnant
      * between the main loop attaching BEGIN_PASS's refs and the first draw. Deduped per
      * segment (epoch hash), so a no-split pass is unaffected. */
-    if (!ctx.skip_reloc_tables) {
-        add_cmd_refs(ctx, commands[pass_begin_ci], resources, res_count);
-    }
+    src.add_refs(ctx, pass_begin_ci);
     (void)rp_pl;
-    (void)relocs;
-    (void)reloc_count;
     a830_draw_desc_t draw{};
     /* MT-B5: dynamic clip state is per-tile-replay — GMEM multi-tile passes call this once
      * per tile, so reset here (not just at BEGIN_PASS): Tile (0,0)'s end-of-pass
@@ -2139,76 +2809,67 @@ static A830EmitStatus replay_pass_commands(EmitContext &ctx,
         /* Re-attach the BO refs the continuation needs: pass begin (RT/DS), the ACTIVE
          * slot commands (latest PSO / VB / bindless / UBO / indirect-const per slot —
          * bounded by construction, fix16 R2-B2), and this command (e.g. an IB). */
-        if (!ctx.skip_reloc_tables) {
-            add_cmd_refs(ctx, commands[pass_begin_ci], resources, res_count);
-            if (act_pso_ci != kNoCi) add_cmd_refs(ctx, commands[act_pso_ci], resources, res_count);
-            if (act_vfd_ci != kNoCi) add_cmd_refs(ctx, commands[act_vfd_ci], resources, res_count);
-            for (uint32_t s = 0u; s < 8u; ++s) {
-                if (act_bl_ci[s] != kNoCi) add_cmd_refs(ctx, commands[act_bl_ci[s]], resources, res_count);
-            }
-            for (uint32_t r = 0u; r < 2u; ++r) {
-                for (uint32_t i = 0u; i < 16u; ++i) {
-                    if (act_ubo_ci[r][i] != kNoCi) add_cmd_refs(ctx, commands[act_ubo_ci[r][i]], resources, res_count);
+        if constexpr (!CmdSource::kTyped) {
+            if (!ctx.skip_reloc_tables) {
+                src.add_refs(ctx, pass_begin_ci);
+                if (act_pso_ci != kNoCi) src.add_refs(ctx, act_pso_ci);
+                if (act_vfd_ci != kNoCi) src.add_refs(ctx, act_vfd_ci);
+                for (uint32_t s = 0u; s < 8u; ++s) {
+                    if (act_bl_ci[s] != kNoCi) src.add_refs(ctx, act_bl_ci[s]);
                 }
-                for (uint32_t b = 0u; b < 128u; ++b) {
-                    if (act_ind_const_ci[r][b] != kNoCi) add_cmd_refs(ctx, commands[act_ind_const_ci[r][b]], resources, res_count);
+                for (uint32_t r = 0u; r < 2u; ++r) {
+                    for (uint32_t i = 0u; i < 16u; ++i) {
+                        if (act_ubo_ci[r][i] != kNoCi) src.add_refs(ctx, act_ubo_ci[r][i]);
+                    }
+                    for (uint32_t b = 0u; b < 128u; ++b) {
+                        if (act_ind_const_ci[r][b] != kNoCi) src.add_refs(ctx, act_ind_const_ci[r][b]);
+                    }
                 }
+                src.add_refs(ctx, at_ci);
             }
-            add_cmd_refs(ctx, commands[at_ci], resources, res_count);
         }
         return A830_EMIT_OK;
     };
 
     for (uint32_t ci = pass_begin_ci + 1u; ci < pass_end_ci; ++ci) {
-        const A830CommandRecord &c = commands[ci];
-        add_cmd_refs(ctx, c, resources, res_count);
-        switch (c.opcode) {
+        const uint32_t opcode = src.opcode(ci);
+        src.add_refs(ctx, ci);
+        switch (opcode) {
             case A830_CMD_NOP: {
                 if (!ensure_stream_scratch_capacity(ctx, 8u)) {
-                    return fail_at(A830_EMIT_ERR_OUT_OF_CAPACITY, __FILE__, __LINE__, ci, c.opcode, "nop cap");
+                    return fail_at(A830_EMIT_ERR_OUT_OF_CAPACITY, __FILE__, __LINE__, ci, opcode, "nop cap");
                 }
                 const uint32_t zero = 0u;
                 a830_status_t st = a830_pm4_emit_pkt7(&ctx.stream, A830_CP_NOP, &zero, 1u);
-                if (st != A830_OK) return fail_at(map_a830_status(st), __FILE__, __LINE__, ci, c.opcode, "nop");
+                if (st != A830_OK) return fail_at(map_a830_status(st), __FILE__, __LINE__, ci, opcode, "nop");
                 break;
             }
             case A830_CMD_BIND_RENDER_PIPELINE: {
-                if (c.payload_bytes < sizeof(A830RenderPipelinePayload)) {
-                    return fail_at(A830_EMIT_ERR_INVALID_ARGUMENT, __FILE__, __LINE__, ci, c.opcode, "short rp payload");
+                A830RenderPipelinePayload pl_tmp{};
+                A830RenderPipelineMrtExtPayload mrt_ext_tmp{};
+                A830RenderPipelineLinkageExtPayload link_ext_tmp{};
+                A830RenderPipelineExt2Payload ext2_tmp{};
+                const A830RenderPipelinePayload *pl_ptr = nullptr;
+                const A830RenderPipelineMrtExtPayload *mrt_ext_ptr = nullptr;
+                const A830RenderPipelineLinkageExtPayload *link_ext_ptr = nullptr;
+                const A830RenderPipelineExt2Payload *ext2_ptr = nullptr;
+                uint64_t sds_va = 0ULL;
+                uint32_t sds_dwords = 0u;
+                if (!src.load_pso(ci, pl_tmp, mrt_ext_tmp, link_ext_tmp, ext2_tmp,
+                                  pl_ptr, mrt_ext_ptr, link_ext_ptr, ext2_ptr,
+                                  sds_va, sds_dwords)) {
+                    return fail_at(A830_EMIT_ERR_INVALID_ARGUMENT, __FILE__, __LINE__, ci, opcode, "short rp payload");
                 }
                 act_pso_ci = ci;   /* fix16 R2-B2: one active PSO slot, latest wins */
-                const uint8_t *cur_ptr = payload_base + c.payload_offset;
-                A830RenderPipelinePayload pl{};
-                std::memcpy(&pl, cur_ptr, sizeof(pl));
+                const A830RenderPipelinePayload &pl = *pl_ptr;
                 if (pl.vs_va == 0ULL || (pl.vs_va & (A830_SHADER_IOVA_ALIGN - 1u)) != 0ULL) {
-                    return fail_at(A830_EMIT_ERR_INVALID_ALIGNMENT, __FILE__, __LINE__, ci, c.opcode, "bad vs_va align");
+                    return fail_at(A830_EMIT_ERR_INVALID_ALIGNMENT, __FILE__, __LINE__, ci, opcode, "bad vs_va align");
                 }
                 if (pl.fs_va != 0ULL && (pl.fs_va & (A830_SHADER_IOVA_ALIGN - 1u)) != 0ULL) {
-                    return fail_at(A830_EMIT_ERR_INVALID_ALIGNMENT, __FILE__, __LINE__, ci, c.opcode, "bad fs_va align");
-                }
-                A830RenderPipelineMrtExtPayload mrt_ext{};
-                const A830RenderPipelineMrtExtPayload *mrt_ext_ptr = nullptr;
-                A830RenderPipelineLinkageExtPayload link_ext{};
-                const A830RenderPipelineLinkageExtPayload *link_ext_ptr = nullptr;
-                A830RenderPipelineExt2Payload ext2{};
-                const A830RenderPipelineExt2Payload *ext2_ptr = nullptr;
-                const uint32_t off_mrt = static_cast<uint32_t>(sizeof(A830RenderPipelinePayload));
-                const uint32_t off_link = off_mrt + static_cast<uint32_t>(sizeof(A830RenderPipelineMrtExtPayload));
-                const uint32_t off_ext2 = off_link + static_cast<uint32_t>(sizeof(A830RenderPipelineLinkageExtPayload));
-                if (c.payload_bytes >= off_link) {
-                    std::memcpy(&mrt_ext, cur_ptr + off_mrt, sizeof(mrt_ext));
-                    mrt_ext_ptr = &mrt_ext;
-                }
-                if (c.payload_bytes >= off_ext2) {
-                    std::memcpy(&link_ext, cur_ptr + off_link, sizeof(link_ext));
-                    link_ext_ptr = &link_ext;
-                }
-                if (c.payload_bytes >= off_ext2 + sizeof(A830RenderPipelineExt2Payload)) {
-                    std::memcpy(&ext2, cur_ptr + off_ext2, sizeof(ext2));
-                    ext2_ptr = &ext2;
+                    return fail_at(A830_EMIT_ERR_INVALID_ALIGNMENT, __FILE__, __LINE__, ci, opcode, "bad fs_va align");
                 }
                 if (mrt_ext_ptr && mrt_ext_ptr->mrt_count > 8u) {
-                    return fail_at(A830_EMIT_ERR_INVALID_ARGUMENT, __FILE__, __LINE__, ci, c.opcode, "bad mrt_count");
+                    return fail_at(A830_EMIT_ERR_INVALID_ARGUMENT, __FILE__, __LINE__, ci, opcode, "bad mrt_count");
                 }
 
                 fill_shader_from_render_payload(pl, ext2_ptr, &vs, &fs);
@@ -2456,7 +3117,7 @@ static A830EmitStatus replay_pass_commands(EmitContext &ctx,
                     if (req_sp > 0x3FFFF000ULL || static_cast<uint32_t>(req_sp) <= cur_sp) {
                         return cur_sp;
                     }
-                    const A830ResourceDescriptor *prd = find_resource_by_va(resources, res_count, pva);
+                    const A830ResourceDescriptor *prd = src.find_res(pva);
                     if (!prd || prd->gpu_addr.size_bytes >= req_sp * 6ULL) {
                         return static_cast<uint32_t>(req_sp);
                     }
@@ -2490,8 +3151,6 @@ static A830EmitStatus replay_pass_commands(EmitContext &ctx,
                         pso_mrt_mask |= (1u << mi);
                     }
                 }
-                const uint64_t sds_va = c.inline_args[2];
-                const uint32_t sds_dwords = static_cast<uint32_t>(c.inline_args[3] & 0xFFFFu);
                 const bool can_use_sds =
                     a830_sds_enabled() &&
                     sds_va != 0ULL && (sds_va & 0xFULL) == 0ULL &&
@@ -2512,11 +3171,14 @@ static A830EmitStatus replay_pass_commands(EmitContext &ctx,
                 break;
             }
             case A830_CMD_SET_VIEWPORT_SCISSOR: {
-                if (c.payload_bytes < sizeof(A830ViewportScissorPayload)) {
-                    return fail_at(A830_EMIT_ERR_INVALID_ARGUMENT, __FILE__, __LINE__, ci, c.opcode, "short vp");
+                A830ViewportScissorPayload vp_tmp{};
+                const A830ViewportScissorPayload *vp_ptr = src.load_vp(ci, vp_tmp);
+                if constexpr (!CmdSource::kTyped) {
+                    if (!vp_ptr) {
+                        return fail_at(A830_EMIT_ERR_INVALID_ARGUMENT, __FILE__, __LINE__, ci, opcode, "short vp");
+                    }
                 }
-                A830ViewportScissorPayload vp{};
-                std::memcpy(&vp, payload_base + c.payload_offset, sizeof(vp));
+                const A830ViewportScissorPayload &vp = *vp_ptr;
                 draw.viewport.origin_x = vp.origin_x;
                 draw.viewport.origin_y = vp.origin_y;
                 draw.viewport.width = vp.width;
@@ -2535,11 +3197,14 @@ static A830EmitStatus replay_pass_commands(EmitContext &ctx,
                 break;
             }
             case A830_CMD_SET_DEPTH_STENCIL_STATE: {
-                if (c.payload_bytes < sizeof(A830DepthStencilPayload)) {
-                    return fail_at(A830_EMIT_ERR_INVALID_ARGUMENT, __FILE__, __LINE__, ci, c.opcode, "short ds");
+                A830DepthStencilPayload ds_tmp{};
+                const A830DepthStencilPayload *ds_ptr = src.load_ds(ci, ds_tmp);
+                if constexpr (!CmdSource::kTyped) {
+                    if (!ds_ptr) {
+                        return fail_at(A830_EMIT_ERR_INVALID_ARGUMENT, __FILE__, __LINE__, ci, opcode, "short ds");
+                    }
                 }
-                A830DepthStencilPayload ds{};
-                std::memcpy(&ds, payload_base + c.payload_offset, sizeof(ds));
+                const A830DepthStencilPayload &ds = *ds_ptr;
                 /* MAPS-B1: memoryless-capable attachment presence (emitter.cpp:1777-1790);
                  * the full front/back word unpack follows NativeAdrenoMetalV2.mm:906-913's
                  * a830_v2_pack_stencil_word layout ([2:0]=cmp, [6:4]=fail, [10:8]=zpass,
@@ -2585,28 +3250,23 @@ static A830EmitStatus replay_pass_commands(EmitContext &ctx,
                 break;
             }
             case A830_CMD_SET_BLEND_COLOR: {
-                const uint32_t r = static_cast<uint32_t>(c.inline_args[0] & 0xFFFFFFFFu);
-                const uint32_t g = static_cast<uint32_t>(c.inline_args[0] >> 32u);
-                const uint32_t b = static_cast<uint32_t>(c.inline_args[1] & 0xFFFFFFFFu);
-                const uint32_t a = static_cast<uint32_t>(c.inline_args[1] >> 32u);
-                std::memcpy(&draw.blend_color[0], &r, 4u);
-                std::memcpy(&draw.blend_color[1], &g, 4u);
-                std::memcpy(&draw.blend_color[2], &b, 4u);
-                std::memcpy(&draw.blend_color[3], &a, 4u);
+                src.get_blend_color(ci, draw.blend_color);
                 break;
             }
             case A830_CMD_SET_GRAPHICS_BINDLESS: {
-                const uint32_t slot = static_cast<uint32_t>(c.inline_args[0]);
-                const uint64_t va = c.inline_args[1];
+                uint32_t slot = 0u;
+                uint64_t va = 0ULL;
+                bool uche_write = false;
+                src.get_gfx_bindless(ci, slot, va, uche_write);
                 if (slot >= 8u || (va != 0ULL && (va & 0x3FULL) != 0ULL)) {
-                    return fail_at(A830_EMIT_ERR_INVALID_ARGUMENT, __FILE__, __LINE__, ci, c.opcode, "gfx bindless");
+                    return fail_at(A830_EMIT_ERR_INVALID_ARGUMENT, __FILE__, __LINE__, ci, opcode, "gfx bindless");
                 }
-                act_bl_ci[slot] = ci;   /* fix16 R2-B2: latest bind per slot (slot < 8 validated) */
+                act_bl_ci[slot] = ci;
                 ctx.bl_gfx_va[slot] = va;
                 ctx.gfx.bl_va[slot] = va;
                 ctx.gfx.bl_dirty_mask |= static_cast<uint8_t>(1u << slot);
                 const uint8_t bl_bit = static_cast<uint8_t>(1u << slot);
-                if ((c.flags & A830_CMD_FLAG_REQUIRES_CACHE_FLUSH) != 0u) {
+                if (uche_write) {
                     gfx_bl_uche_write_mask |= bl_bit;
                 } else {
                     gfx_bl_uche_write_mask &= static_cast<uint8_t>(~bl_bit);
@@ -2614,49 +3274,47 @@ static A830EmitStatus replay_pass_commands(EmitContext &ctx,
                 break;
             }
             case A830_CMD_SET_GRAPHICS_CONSTANTS: {
-                const uint32_t stage = static_cast<uint32_t>(c.inline_args[0]);
-                const uint32_t dst_off = static_cast<uint32_t>(c.inline_args[1]);
-                const uint32_t const_row = (stage == 4u) ? 1u : 0u;   /* fix16 R2-B2 */
+                uint32_t stage = 0u, dst_off = 0u, num_vec4s = 0u, data_bytes = 0u;
+                bool is_indirect = false;
+                uint64_t src_va = 0ULL;
+                const uint8_t *data_ptr = nullptr;
+                src.get_gfx_consts(ci, stage, dst_off, is_indirect, src_va, num_vec4s, data_ptr, data_bytes);
+                const uint32_t const_row = (stage == 4u) ? 1u : 0u;
                 StageConstShadow &sc = (stage == 4u) ? ctx.gfx.fs_const : ctx.gfx.vs_const;
-                const bool is_indirect = (c.payload_bytes == 0u && c.inline_args[2] != 0ULL && c.inline_args[3] != 0ULL);
                 if (is_indirect) {
-                    const uint64_t src_va = c.inline_args[2];
-                    const uint32_t num_vec4s = static_cast<uint32_t>(c.inline_args[3]);
                     if ((src_va & 0x3FULL) != 0ULL || (dst_off & 3u) != 0u || (num_vec4s & 3u) != 0u ||
                         dst_off >= 512u || num_vec4s > 512u || dst_off + num_vec4s > 512u) {
-                        return fail_at(A830_EMIT_ERR_INVALID_ARGUMENT, __FILE__, __LINE__, ci, c.opcode, "gfx const ind");
+                        return fail_at(A830_EMIT_ERR_INVALID_ARGUMENT, __FILE__, __LINE__, ci, opcode, "gfx const ind");
                     }
                     const uint32_t b0 = dst_off >> 2u;
                     const uint32_t bn = num_vec4s >> 2u;
                     for (uint32_t bi = 0u; bi < bn; ++bi) {
                         sc.block_indirect_va[b0 + bi] = src_va + static_cast<uint64_t>(bi) * 64ULL;
-                        /* fix16 R2-B2: latest indirect command per 4-vec4 block (b0+bn <= 128). */
                         act_ind_const_ci[const_row][b0 + bi] = ci;
                     }
-                    /* Clear overlapping direct bitmap slots so indirect is authoritative */
                     for (uint32_t k = 0u; k < num_vec4s; ++k) {
                         const uint32_t idx = dst_off + k;
                         sc.valid_bitmap[idx >> 6u] &= ~(1ULL << (idx & 63u));
                     }
                     if (dst_off + num_vec4s > sc.max_vec4) sc.max_vec4 = dst_off + num_vec4s;
-                } else if (c.payload_bytes > 0u) {
-                    const uint32_t vec4s = (c.payload_bytes + 15u) / 16u;
+                } else if (data_bytes > 0u) {
+                    const uint32_t vec4s = (data_bytes + 15u) / 16u;
                     if (dst_off >= 512u || vec4s > 512u || dst_off + vec4s > 512u) {
-                        return fail_at(A830_EMIT_ERR_INVALID_ARGUMENT, __FILE__, __LINE__, ci, c.opcode, "gfx const");
+                        return fail_at(A830_EMIT_ERR_INVALID_ARGUMENT, __FILE__, __LINE__, ci, opcode, "gfx const");
                     }
-                    std::memset(&sc.dwords[dst_off * 4u], 0, static_cast<size_t>(vec4s) * 16u);
-                    std::memcpy(&sc.dwords[dst_off * 4u], payload_base + c.payload_offset, c.payload_bytes);
+                    uint8_t *dst_ptr = reinterpret_cast<uint8_t *>(&sc.dwords[dst_off * 4u]);
+                    std::memcpy(dst_ptr, data_ptr, data_bytes);
+                    const uint32_t tail_bytes = vec4s * 16u - data_bytes;
+                    if (tail_bytes > 0u) {
+                        std::memset(dst_ptr + data_bytes, 0, tail_bytes);
+                    }
                     for (uint32_t k = 0u; k < vec4s; ++k) {
                         const uint32_t idx = dst_off + k;
                         sc.valid_bitmap[idx >> 6u] |= (1ULL << (idx & 63u));
                     }
-                    /* Direct spans are authoritative: drop indirect for fully-covered 4-vec4 blocks */
                     for (uint32_t blk = dst_off >> 2u; blk <= (dst_off + vec4s - 1u) >> 2u; ++blk) {
                         if (((sc.valid_bitmap[blk >> 4u] >> ((blk & 15u) * 4u)) & 0xFULL) == 0xFULL) {
                             sc.block_indirect_va[blk] = 0ULL;
-                            /* fix16 R2-B2: direct span is authoritative for fully-covered
-                             * blocks — drop the stale indirect-command tracking (same rule
-                             * as block_indirect_va above; blk <= 127 by the <=512 bound). */
                             act_ind_const_ci[const_row][blk] = kNoCi;
                         }
                     }
@@ -2665,10 +3323,9 @@ static A830EmitStatus replay_pass_commands(EmitContext &ctx,
                 break;
             }
             case A830_CMD_SET_SHADER_UBO: {
-                const uint32_t stage = static_cast<uint32_t>(c.inline_args[0]);
-                const uint32_t idx = static_cast<uint32_t>(c.inline_args[1]);
-                const uint64_t va = c.inline_args[2];
-                const uint64_t sz = c.inline_args[3];
+                uint32_t stage = 0u, idx = 0u;
+                uint64_t va = 0ULL, sz = 0ULL;
+                src.get_shader_ubo(ci, stage, idx, va, sz);
                 if (idx >= 16u) {
                     static std::atomic<uint32_t> s_ubo_warn{0};
                     if (s_ubo_warn.fetch_add(1u, std::memory_order_relaxed) < 32u) {
@@ -2677,9 +3334,9 @@ static A830EmitStatus replay_pass_commands(EmitContext &ctx,
                     break;
                 }
                 if (va == 0ULL || sz == 0ULL || (va & 0xFULL) != 0ULL) {
-                    return fail_at(A830_EMIT_ERR_INVALID_ARGUMENT, __FILE__, __LINE__, ci, c.opcode, "gfx ubo");
+                    return fail_at(A830_EMIT_ERR_INVALID_ARGUMENT, __FILE__, __LINE__, ci, opcode, "gfx ubo");
                 }
-                act_ubo_ci[(stage == 4u) ? 1u : 0u][idx] = ci;   /* fix16 R2-B2: stage x slot < 16 */
+                act_ubo_ci[(stage == 4u) ? 1u : 0u][idx] = ci;
                 const uint32_t vec4s = static_cast<uint32_t>(std::min<uint64_t>((sz + 15ULL) / 16ULL, 0x7FFFULL));
                 const uint32_t dw0 = pm4_a830_pack_ubo_dw0(va);
                 const uint32_t dw1 = pm4_a830_pack_ubo_dw1(va, vec4s);
@@ -2695,15 +3352,18 @@ static A830EmitStatus replay_pass_commands(EmitContext &ctx,
                 break;
             }
             case A830_CMD_SET_VERTEX_BUFFERS: {
-                if (c.payload_bytes < sizeof(A830VertexInputPayload)) {
-                    return fail_at(A830_EMIT_ERR_INVALID_ARGUMENT, __FILE__, __LINE__, ci, c.opcode, "short vtx input");
+                A830VertexInputPayload vi_tmp{};
+                const A830VertexInputPayload *vi_ptr = src.load_vtx(ci, vi_tmp);
+                if constexpr (!CmdSource::kTyped) {
+                    if (!vi_ptr) {
+                        return fail_at(A830_EMIT_ERR_INVALID_ARGUMENT, __FILE__, __LINE__, ci, opcode, "short vtx input");
+                    }
                 }
-                A830VertexInputPayload vi{};
-                std::memcpy(&vi, payload_base + c.payload_offset, sizeof(vi));
+                const A830VertexInputPayload &vi = *vi_ptr;
                 if (vi.binding_count > 16u || vi.attr_count > 16u) {
-                    return fail_at(A830_EMIT_ERR_INVALID_ARGUMENT, __FILE__, __LINE__, ci, c.opcode, "bad vtx counts");
+                    return fail_at(A830_EMIT_ERR_INVALID_ARGUMENT, __FILE__, __LINE__, ci, opcode, "bad vtx counts");
                 }
-                act_vfd_ci = ci;   /* fix16 R2-B2: one active VB description, latest wins */
+                act_vfd_ci = ci;
                 CabiVfdState next_vfd{};
                 next_vfd.binding_count = vi.binding_count;
                 next_vfd.attr_count = vi.attr_count;
@@ -2724,17 +3384,17 @@ static A830EmitStatus replay_pass_commands(EmitContext &ctx,
                     const uint32_t dst_reg = a.dst_regid & 0xFFu;
                     const uint32_t shader_wrmask = (a.dst_regid >> 8u) & 0xFu;
                     if (a.buffer_index >= vi.binding_count || a.offset > 0xFFFu || (a.dst_regid & ~0xFFFu) != 0u) {
-                        return fail_at(A830_EMIT_ERR_INVALID_ARGUMENT, __FILE__, __LINE__, ci, c.opcode, "bad vtx attr");
+                        return fail_at(A830_EMIT_ERR_INVALID_ARGUMENT, __FILE__, __LINE__, ci, opcode, "bad vtx attr");
                     }
                     if (next_vfd.vb_va[a.buffer_index] == 0ULL) {
-                        return fail_at(A830_EMIT_ERR_INVALID_ARGUMENT, __FILE__, __LINE__, ci, c.opcode, "unbound attr vb");
+                        return fail_at(A830_EMIT_ERR_INVALID_ARGUMENT, __FILE__, __LINE__, ci, opcode, "unbound attr vb");
                     }
                     bool is_float = true;
                     uint32_t writemask = 0xFu;
                     uint32_t vswap = static_cast<uint32_t>(A830_SWAP_WZYX);
                     const uint32_t hw_vfmt = map_vertex_format_a830(a.vertex_format, is_float, writemask, vswap);
                     if (hw_vfmt == static_cast<uint32_t>(A830_FMT6_NONE)) {
-                        return fail_at(A830_EMIT_ERR_UNSUPPORTED_FEATURE, __FILE__, __LINE__, ci, c.opcode, "bad vtx fmt");
+                        return fail_at(A830_EMIT_ERR_UNSUPPORTED_FEATURE, __FILE__, __LINE__, ci, opcode, "bad vtx fmt");
                     }
                     const bool instanced = (vi.bindings[a.buffer_index].step_function & 0xFFFFu) != 0u;
                     const uint32_t step_rate = (vi.bindings[a.buffer_index].step_function >> 16u) & 0xFFFFu;
@@ -2754,21 +3414,9 @@ static A830EmitStatus replay_pass_commands(EmitContext &ctx,
                 break;
             }
             case A830_CMD_SET_DEPTH_BIAS: {
-                /* MAPS-B5②: dynamic polygon offset + clip mode (pm4-a740 emitter.cpp:1809-1844
-                 * / sysmem_3d.cpp:3550-3598; Mesa tu_pipeline.cc:3127-3133, 3562-3571).
-                 * inline_args[0] = bias | slope<<32, [1] = clamp | clip_clamp<<32, [2] = flags. */
-                const uint32_t bias_u = static_cast<uint32_t>(c.inline_args[0] & 0xFFFFFFFFu);
-                const uint32_t slope_u = static_cast<uint32_t>(c.inline_args[0] >> 32u);
-                const uint32_t clamp_u = static_cast<uint32_t>(c.inline_args[1] & 0xFFFFFFFFu);
-                const uint32_t clip_clamp = static_cast<uint32_t>(c.inline_args[1] >> 32u);
-                const uint32_t db_flags = static_cast<uint32_t>(c.inline_args[2] & 0xFFFFFFFFu);
-                float fv;
-                std::memcpy(&fv, &bias_u, sizeof(fv));
-                draw.depth_bias = fv;
-                std::memcpy(&fv, &slope_u, sizeof(fv));
-                draw.depth_bias_slope_scale = fv;
-                std::memcpy(&fv, &clamp_u, sizeof(fv));
-                draw.depth_bias_clamp = fv;
+                uint32_t clip_clamp = 0u, db_flags = 0u;
+                src.get_depth_bias(ci, draw.depth_bias, draw.depth_bias_slope_scale,
+                                   draw.depth_bias_clamp, clip_clamp, db_flags);
                 if ((db_flags & A830_DEPTH_BIAS_FLAG_HAS_CULL_STATE) != 0u) {
                     draw.cull_mode = map_cull_mode((db_flags >> A830_DEPTH_BIAS_CULL_SHIFT) & A830_DEPTH_BIAS_CULL_MASK);
                     draw.winding = ((db_flags & A830_DEPTH_BIAS_FLAG_FRONT_CW) != 0u)
@@ -2793,15 +3441,20 @@ static A830EmitStatus replay_pass_commands(EmitContext &ctx,
             case A830_CMD_WAIT_FENCE:
                 break;
             case A830_CMD_DRAW_PRIMITIVES: {
-                if (!has_pipe || !draw.vs) {
-                    return fail_at(A830_EMIT_ERR_INVALID_ARGUMENT, __FILE__, __LINE__, ci, c.opcode, "draw no pipeline");
+                if constexpr (!CmdSource::kTyped) {
+                    if (!has_pipe || !draw.vs) {
+                        return fail_at(A830_EMIT_ERR_INVALID_ARGUMENT, __FILE__, __LINE__, ci, opcode, "draw no pipeline");
+                    }
+                } else {
+#if defined(A830_PM4_HOST_TEST)
+                    assert(has_pipe && draw.vs);
+#endif
                 }
-                draw.primitive_type = map_prim_type(static_cast<uint32_t>(c.inline_args[0]));
-                draw.vertex_start = static_cast<uint32_t>(c.inline_args[1] & 0xFFFFFFFFu);
-                draw.vertex_count = static_cast<uint32_t>(c.inline_args[1] >> 32u);
-                draw.instance_count = static_cast<uint32_t>(c.inline_args[2] & 0xFFFFFFFFu);
+                uint32_t prim = 0u;
+                src.get_draw_prim(ci, prim, draw.vertex_start, draw.vertex_count,
+                                  draw.instance_count, draw.base_instance);
+                draw.primitive_type = map_prim_type(prim);
                 draw.base_vertex = 0;
-                draw.base_instance = static_cast<uint32_t>(c.inline_args[2] >> 32u);
                 draw.indexed = 0u;
                 draw.index_bo = nullptr;
                 draw.index_offset = 0ULL;
@@ -2817,7 +3470,7 @@ static A830EmitStatus replay_pass_commands(EmitContext &ctx,
                     const A830EmitStatus rst = split_sysmem_midpass(
                         estimate_draw_ib_dwords(ctx, draw, &vfd_st, fb_info), ci);
                     if (rst != A830_EMIT_OK) {
-                        return fail_at(rst, __FILE__, __LINE__, ci, c.opcode, "emit_draw capacity");
+                        return fail_at(rst, __FILE__, __LINE__, ci, opcode, "emit_draw capacity");
                     }
                 }
                 const bool same_pso = a830_sds_enabled() && (emitted_pso_ci == act_pso_ci) && (act_pso_ci != kNoCi);
@@ -2834,27 +3487,34 @@ static A830EmitStatus replay_pass_commands(EmitContext &ctx,
                     skip_imm, skip_sp, desired_sds_va, desired_sds_dwords,
                     gfx_bl_uche_write_mask != 0u);
                 draw.memory_barrier_mask = saved_b;
-                if (st != A830_OK) return fail_at(map_a830_status(st), __FILE__, __LINE__, ci, c.opcode, "emit_draw");
+                if (st != A830_OK) return fail_at(map_a830_status(st), __FILE__, __LINE__, ci, opcode, "emit_draw");
                 emitted_pso_ci = act_pso_ci;
                 emitted_vs_max_vec4 = std::max<uint32_t>(emitted_vs_max_vec4, ctx.gfx.vs_const.max_vec4);
                 emitted_fs_max_vec4 = std::max<uint32_t>(emitted_fs_max_vec4, ctx.gfx.fs_const.max_vec4);
                 break;
             }
             case A830_CMD_DRAW_INDEXED_PRIMITIVES: {
-                if (!has_pipe || !draw.vs) {
-                    return fail_at(A830_EMIT_ERR_INVALID_ARGUMENT, __FILE__, __LINE__, ci, c.opcode, "drawidx no pipe");
+                if constexpr (!CmdSource::kTyped) {
+                    if (!has_pipe || !draw.vs) {
+                        return fail_at(A830_EMIT_ERR_INVALID_ARGUMENT, __FILE__, __LINE__, ci, opcode, "drawidx no pipe");
+                    }
+                } else {
+#if defined(A830_PM4_HOST_TEST)
+                    assert(has_pipe && draw.vs);
+#endif
                 }
+                uint64_t idx_va = 0ULL, idx_sz = 0ULL;
+                uint32_t prim = 0u, pr_flags = 0u, pr_idx = 0u;
+                bool has_pr = false;
+                src.get_draw_idx(ci, idx_va, idx_sz, prim, draw.index_type,
+                                 draw.vertex_count, draw.instance_count, draw.base_vertex,
+                                 draw.base_instance, has_pr, pr_flags, pr_idx);
                 a830_bo_t idx_bo{};
                 idx_bo.handle = 1ULL;
-                idx_bo.iova = c.inline_args[0];
-                idx_bo.size = c.inline_args[4];
-                draw.primitive_type = map_prim_type(static_cast<uint32_t>(c.inline_args[1] & 0xFFFFFFFFu));
-                draw.index_type = static_cast<uint32_t>(c.inline_args[1] >> 32u);
-                draw.vertex_start = 0u; /* idx_bo.iova already includes indexBufferOffset; never leak prior non-indexed vertex_start into FIRST_INDX */
-                draw.vertex_count = static_cast<uint32_t>(c.inline_args[2] & 0xFFFFFFFFu);
-                draw.instance_count = static_cast<uint32_t>(c.inline_args[2] >> 32u);
-                draw.base_vertex = static_cast<int32_t>(c.inline_args[3] & 0xFFFFFFFFu);
-                draw.base_instance = static_cast<uint32_t>(c.inline_args[3] >> 32u);
+                idx_bo.iova = idx_va;
+                idx_bo.size = idx_sz;
+                draw.primitive_type = map_prim_type(prim);
+                draw.vertex_start = 0u;
                 draw.indexed = 1u;
                 draw.index_bo = &idx_bo;
                 draw.index_offset = 0ULL;
@@ -2865,16 +3525,14 @@ static A830EmitStatus replay_pass_commands(EmitContext &ctx,
                 draw.prim_restart_enable = 0u;
                 draw.prim_restart_has_custom = 0u;
                 draw.prim_restart_custom_index = 0u;
-                if (c.payload_bytes >= 8u) {
-                    uint32_t pr_words[2]{};
-                    std::memcpy(pr_words, payload_base + c.payload_offset, 8u);
-                    const bool disable_pr = (pr_words[0] & A830_CB_PRIM_RESTART_FLAG_DISABLE) != 0u;
-                    const bool custom_pr = (pr_words[0] & A830_CB_PRIM_RESTART_FLAG_CUSTOM_INDEX) != 0u;
+                if (has_pr) {
+                    const bool disable_pr = (pr_flags & A830_CB_PRIM_RESTART_FLAG_DISABLE) != 0u;
+                    const bool custom_pr = (pr_flags & A830_CB_PRIM_RESTART_FLAG_CUSTOM_INDEX) != 0u;
                     if (disable_pr || custom_pr) {
                         draw.prim_restart_explicit = 1u;
                         draw.prim_restart_enable = disable_pr ? 0u : 1u;
                         draw.prim_restart_has_custom = (!disable_pr && custom_pr) ? 1u : 0u;
-                        draw.prim_restart_custom_index = pr_words[1];
+                        draw.prim_restart_custom_index = pr_idx;
                     }
                 }
                 if (should_skip_draw_for_tile()) {
@@ -2885,7 +3543,7 @@ static A830EmitStatus replay_pass_commands(EmitContext &ctx,
                     const A830EmitStatus rst = split_sysmem_midpass(
                         estimate_draw_ib_dwords(ctx, draw, &vfd_st, fb_info), ci);
                     if (rst != A830_EMIT_OK) {
-                        return fail_at(rst, __FILE__, __LINE__, ci, c.opcode, "emit_draw_idx capacity");
+                        return fail_at(rst, __FILE__, __LINE__, ci, opcode, "emit_draw_idx capacity");
                     }
                 }
                 const bool same_pso = a830_sds_enabled() && (emitted_pso_ci == act_pso_ci) && (act_pso_ci != kNoCi);
@@ -2902,19 +3560,26 @@ static A830EmitStatus replay_pass_commands(EmitContext &ctx,
                     skip_imm, skip_sp, desired_sds_va, desired_sds_dwords,
                     gfx_bl_uche_write_mask != 0u);
                 draw.memory_barrier_mask = saved_b;
-                if (st != A830_OK) return fail_at(map_a830_status(st), __FILE__, __LINE__, ci, c.opcode, "emit_draw_idx");
+                if (st != A830_OK) return fail_at(map_a830_status(st), __FILE__, __LINE__, ci, opcode, "emit_draw_idx");
                 emitted_pso_ci = act_pso_ci;
                 emitted_vs_max_vec4 = std::max<uint32_t>(emitted_vs_max_vec4, ctx.gfx.vs_const.max_vec4);
                 emitted_fs_max_vec4 = std::max<uint32_t>(emitted_fs_max_vec4, ctx.gfx.fs_const.max_vec4);
                 break;
             }
             case A830_CMD_DRAW_PRIMITIVES_INDIRECT: {
-                if (!has_pipe || !draw.vs) {
-                    return fail_at(A830_EMIT_ERR_INVALID_ARGUMENT, __FILE__, __LINE__, ci, c.opcode, "drawind no pipe");
+                if constexpr (!CmdSource::kTyped) {
+                    if (!has_pipe || !draw.vs) {
+                        return fail_at(A830_EMIT_ERR_INVALID_ARGUMENT, __FILE__, __LINE__, ci, opcode, "drawind no pipe");
+                    }
+                } else {
+#if defined(A830_PM4_HOST_TEST)
+                    assert(has_pipe && draw.vs);
+#endif
                 }
-                draw.primitive_type = map_prim_type(static_cast<uint32_t>(c.inline_args[1] & 0xFFFFFFFFu));
-                const uint32_t draw_count = static_cast<uint32_t>(c.inline_args[1] >> 32u);
-                const uint32_t stride = static_cast<uint32_t>(c.inline_args[2] & 0xFFFFFFFFu);
+                uint64_t ind_va = 0ULL;
+                uint32_t prim = 0u, draw_count = 0u, stride = 0u;
+                src.get_draw_ind(ci, ind_va, prim, draw_count, stride);
+                draw.primitive_type = map_prim_type(prim);
                 draw.vertex_start = 0u;
                 draw.vertex_count = 0u;
                 draw.instance_count = 0u;
@@ -2924,7 +3589,7 @@ static A830EmitStatus replay_pass_commands(EmitContext &ctx,
                 draw.index_bo = nullptr;
                 draw.index_offset = 0ULL;
                 draw.is_indirect = 1u;
-                draw.indirect_iova = c.inline_args[0];
+                draw.indirect_iova = ind_va;
                 draw.indirect_offset = 0ULL;
                 draw.prim_restart_explicit = 0u;
                 draw.indirect_draw_count = 0u;
@@ -2933,23 +3598,23 @@ static A830EmitStatus replay_pass_commands(EmitContext &ctx,
                     tile_pending_barrier_mask |= (draw.memory_barrier_mask & ~A830_BARRIER_FB_FETCH);
                     break;
                 }
-                if (draw_count == 0u) break;   /* safe skip */
+                if (draw_count == 0u) break;
                 if (!ctx.indirect_wfm_done) {
                     if (!a830_rp.use_gmem && !ctx.recording_gmem_ib2 && !(tile_clip && tile_clip->active)) {
                         const A830EmitStatus rst_wfm = split_sysmem_midpass(16u, ci);
                         if (rst_wfm != A830_EMIT_OK) {
-                            return fail_at(rst_wfm, __FILE__, __LINE__, ci, c.opcode, "indirect wfm room");
+                            return fail_at(rst_wfm, __FILE__, __LINE__, ci, opcode, "indirect wfm room");
                         }
                     } else if (!ensure_stream_scratch_capacity(ctx, 24u)) {
-                        return fail_at(A830_EMIT_ERR_OUT_OF_CAPACITY, __FILE__, __LINE__, ci, c.opcode, "indirect wfm cap");
+                        return fail_at(A830_EMIT_ERR_OUT_OF_CAPACITY, __FILE__, __LINE__, ci, opcode, "indirect wfm cap");
                     }
                     const a830_status_t wst = a830_pm4_emit_rb_to_tpl1_barrier(&ctx.stream, true, false, true, true);
                     if (wst != A830_OK) {
-                        return fail_at(map_a830_status(wst), __FILE__, __LINE__, ci, c.opcode, "indirect wfm");
+                        return fail_at(map_a830_status(wst), __FILE__, __LINE__, ci, opcode, "indirect wfm");
                     }
                     const a830_status_t mst = a830_pm4_emit_pkt7(&ctx.stream, A830_CP_WAIT_FOR_ME, NULL, 0u);
                     if (mst != A830_OK) {
-                        return fail_at(map_a830_status(mst), __FILE__, __LINE__, ci, c.opcode, "indirect wait_for_me");
+                        return fail_at(map_a830_status(mst), __FILE__, __LINE__, ci, opcode, "indirect wait_for_me");
                     }
                     ctx.indirect_wfm_done = true;
                 }
@@ -2966,7 +3631,7 @@ static A830EmitStatus replay_pass_commands(EmitContext &ctx,
                         const A830EmitStatus rst = split_sysmem_midpass(
                             estimate_draw_ib_dwords(ctx, draw, &vfd_st, fb_info), ci);
                         if (rst != A830_EMIT_OK) {
-                            return fail_at(rst, __FILE__, __LINE__, ci, c.opcode, "emit_draw_ind capacity");
+                            return fail_at(rst, __FILE__, __LINE__, ci, opcode, "emit_draw_ind capacity");
                         }
                     }
                     const bool same_pso = a830_sds_enabled() && (emitted_pso_ci == act_pso_ci) && (act_pso_ci != kNoCi);
@@ -2983,7 +3648,7 @@ static A830EmitStatus replay_pass_commands(EmitContext &ctx,
                         skip_imm, skip_sp, desired_sds_va, desired_sds_dwords,
                         gfx_bl_uche_write_mask != 0u);
                     draw.memory_barrier_mask = saved_b;
-                    if (st != A830_OK) return fail_at(map_a830_status(st), __FILE__, __LINE__, ci, c.opcode, "emit_draw_ind");
+                    if (st != A830_OK) return fail_at(map_a830_status(st), __FILE__, __LINE__, ci, opcode, "emit_draw_ind");
                     emitted_pso_ci = act_pso_ci;
                     emitted_vs_max_vec4 = std::max<uint32_t>(emitted_vs_max_vec4, ctx.gfx.vs_const.max_vec4);
                     emitted_fs_max_vec4 = std::max<uint32_t>(emitted_fs_max_vec4, ctx.gfx.fs_const.max_vec4);
@@ -2992,23 +3657,28 @@ static A830EmitStatus replay_pass_commands(EmitContext &ctx,
             }
 
             case A830_CMD_DRAW_INDEXED_PRIMITIVES_INDIRECT: {
-                if (!has_pipe || !draw.vs) {
-                    return fail_at(A830_EMIT_ERR_INVALID_ARGUMENT, __FILE__, __LINE__, ci, c.opcode, "drawindi no pipe");
+                if constexpr (!CmdSource::kTyped) {
+                    if (!has_pipe || !draw.vs) {
+                        return fail_at(A830_EMIT_ERR_INVALID_ARGUMENT, __FILE__, __LINE__, ci, opcode, "drawindi no pipe");
+                    }
+                } else {
+#if defined(A830_PM4_HOST_TEST)
+                    assert(has_pipe && draw.vs);
+#endif
                 }
-                const uint64_t idx_va = c.inline_args[0];
-                const uint64_t ind_va = c.inline_args[1];
-                const uint32_t prim_type = static_cast<uint32_t>(c.inline_args[2] & 0xFFFFFFFFu);
-                const uint32_t idx_type = static_cast<uint32_t>(c.inline_args[2] >> 32u);
-                const uint32_t max_indices = static_cast<uint32_t>(c.inline_args[3] & 0xFFFFFFFFu);
-                const uint32_t draw_count = static_cast<uint32_t>(c.inline_args[3] >> 32u);
-                const uint32_t stride = static_cast<uint32_t>(c.inline_args[4] & 0xFFFFFFFFu);
+                uint64_t idx_va = 0ULL, ind_va = 0ULL;
+                uint32_t prim_type = 0u, idx_type = 0u, max_indices = 0u, draw_count = 0u, stride = 0u;
+                uint32_t pr_flags = 0u, pr_idx = 0u;
+                bool has_pr = false;
+                src.get_draw_idx_ind(ci, idx_va, ind_va, prim_type, idx_type, max_indices, draw_count, stride,
+                                     has_pr, pr_flags, pr_idx);
                 if (idx_va == 0ULL || ind_va == 0ULL || max_indices == 0u) {
-                    return fail_at(A830_EMIT_ERR_INVALID_ARGUMENT, __FILE__, __LINE__, ci, c.opcode, "drawindi args");
+                    return fail_at(A830_EMIT_ERR_INVALID_ARGUMENT, __FILE__, __LINE__, ci, opcode, "drawindi args");
                 }
                 if (idx_type > static_cast<uint32_t>(A830_INDEX_TYPE_UINT32) ||
                     (draw_count > 1u && (stride & 3u) != 0u) ||
                     (idx_va & ((idx_type == A830_INDEX_TYPE_UINT32) ? 3ULL : 1ULL)) != 0ULL) {
-                    return fail_at(A830_EMIT_ERR_INVALID_ARGUMENT, __FILE__, __LINE__, ci, c.opcode, "drawindi align");
+                    return fail_at(A830_EMIT_ERR_INVALID_ARGUMENT, __FILE__, __LINE__, ci, opcode, "drawindi align");
                 }
                 a830_bo_t idx_bo{};
                 idx_bo.handle = 1ULL;
@@ -3033,16 +3703,14 @@ static A830EmitStatus replay_pass_commands(EmitContext &ctx,
                 draw.prim_restart_enable = 0u;
                 draw.prim_restart_has_custom = 0u;
                 draw.prim_restart_custom_index = 0u;
-                if (c.payload_bytes >= 8u) {
-                    uint32_t pr_words[2]{};
-                    std::memcpy(pr_words, payload_base + c.payload_offset, 8u);
-                    const bool disable_pr = (pr_words[0] & A830_CB_PRIM_RESTART_FLAG_DISABLE) != 0u;
-                    const bool custom_pr = (pr_words[0] & A830_CB_PRIM_RESTART_FLAG_CUSTOM_INDEX) != 0u;
+                if (has_pr) {
+                    const bool disable_pr = (pr_flags & A830_CB_PRIM_RESTART_FLAG_DISABLE) != 0u;
+                    const bool custom_pr = (pr_flags & A830_CB_PRIM_RESTART_FLAG_CUSTOM_INDEX) != 0u;
                     if (disable_pr || custom_pr) {
                         draw.prim_restart_explicit = 1u;
                         draw.prim_restart_enable = disable_pr ? 0u : 1u;
                         draw.prim_restart_has_custom = (!disable_pr && custom_pr) ? 1u : 0u;
-                        draw.prim_restart_custom_index = pr_words[1];
+                        draw.prim_restart_custom_index = pr_idx;
                     }
                 }
                 if (should_skip_draw_for_tile()) {
@@ -3054,18 +3722,18 @@ static A830EmitStatus replay_pass_commands(EmitContext &ctx,
                     if (!a830_rp.use_gmem && !ctx.recording_gmem_ib2 && !(tile_clip && tile_clip->active)) {
                         const A830EmitStatus rst_wfm = split_sysmem_midpass(16u, ci);
                         if (rst_wfm != A830_EMIT_OK) {
-                            return fail_at(rst_wfm, __FILE__, __LINE__, ci, c.opcode, "indirect wfm room");
+                            return fail_at(rst_wfm, __FILE__, __LINE__, ci, opcode, "indirect wfm room");
                         }
                     } else if (!ensure_stream_scratch_capacity(ctx, 24u)) {
-                        return fail_at(A830_EMIT_ERR_OUT_OF_CAPACITY, __FILE__, __LINE__, ci, c.opcode, "indirect wfm cap");
+                        return fail_at(A830_EMIT_ERR_OUT_OF_CAPACITY, __FILE__, __LINE__, ci, opcode, "indirect wfm cap");
                     }
                     const a830_status_t wst = a830_pm4_emit_rb_to_tpl1_barrier(&ctx.stream, true, false, true, true);
                     if (wst != A830_OK) {
-                        return fail_at(map_a830_status(wst), __FILE__, __LINE__, ci, c.opcode, "indirect wfm");
+                        return fail_at(map_a830_status(wst), __FILE__, __LINE__, ci, opcode, "indirect wfm");
                     }
                     const a830_status_t mst = a830_pm4_emit_pkt7(&ctx.stream, A830_CP_WAIT_FOR_ME, NULL, 0u);
                     if (mst != A830_OK) {
-                        return fail_at(map_a830_status(mst), __FILE__, __LINE__, ci, c.opcode, "indirect wait_for_me");
+                        return fail_at(map_a830_status(mst), __FILE__, __LINE__, ci, opcode, "indirect wait_for_me");
                     }
                     ctx.indirect_wfm_done = true;
                 }
@@ -3082,7 +3750,7 @@ static A830EmitStatus replay_pass_commands(EmitContext &ctx,
                         const A830EmitStatus rst = split_sysmem_midpass(
                             estimate_draw_ib_dwords(ctx, draw, &vfd_st, fb_info), ci);
                         if (rst != A830_EMIT_OK) {
-                            return fail_at(rst, __FILE__, __LINE__, ci, c.opcode, "emit_draw_indi capacity");
+                            return fail_at(rst, __FILE__, __LINE__, ci, opcode, "emit_draw_indi capacity");
                         }
                     }
                     const bool same_pso = a830_sds_enabled() && (emitted_pso_ci == act_pso_ci) && (act_pso_ci != kNoCi);
@@ -3099,7 +3767,7 @@ static A830EmitStatus replay_pass_commands(EmitContext &ctx,
                         skip_imm, skip_sp, desired_sds_va, desired_sds_dwords,
                         gfx_bl_uche_write_mask != 0u);
                     draw.memory_barrier_mask = saved_b;
-                    if (st != A830_OK) return fail_at(map_a830_status(st), __FILE__, __LINE__, ci, c.opcode, "emit_draw_indi");
+                    if (st != A830_OK) return fail_at(map_a830_status(st), __FILE__, __LINE__, ci, opcode, "emit_draw_indi");
                     emitted_pso_ci = act_pso_ci;
                     emitted_vs_max_vec4 = std::max<uint32_t>(emitted_vs_max_vec4, ctx.gfx.vs_const.max_vec4);
                     emitted_fs_max_vec4 = std::max<uint32_t>(emitted_fs_max_vec4, ctx.gfx.fs_const.max_vec4);
@@ -3107,26 +3775,31 @@ static A830EmitStatus replay_pass_commands(EmitContext &ctx,
                 break;
             }
             case A830_CMD_BARRIER: {
-                const uint32_t res_hints = static_cast<uint32_t>(c.inline_args[2] & 0xFFFFFFFFu);
+                uint32_t bflags = 0u, bpass = 0u, res_hints = 0u;
+                uint64_t bsrc = 0ULL, bdst = 0ULL;
+                src.get_barrier(ci, bflags, bpass, bsrc, bdst, res_hints);
                 const bool clean_color = (res_hints == 0u) || ((res_hints & 2u) != 0u) ||
-                                         ((c.inline_args[0] & A830_CB_STAGE_COLOR_OUTPUT) != 0ULL);
-                const bool clean_depth = (c.inline_args[0] & A830_CB_STAGE_DEPTH_STENCIL) != 0ULL;
+                                         ((bsrc & A830_CB_STAGE_COLOR_OUTPUT) != 0ULL);
+                const bool clean_depth = (bsrc & A830_CB_STAGE_DEPTH_STENCIL) != 0ULL;
                 const bool clean_uche  = (res_hints == 0u) || ((res_hints & (1u | 4u | 8u)) != 0u);
                 if (!a830_rp.use_gmem && !ctx.recording_gmem_ib2 && !(tile_clip && tile_clip->active)) {
                     const A830EmitStatus rst = split_sysmem_midpass(12u, ci);
                     if (rst != A830_EMIT_OK) {
-                        return fail_at(rst, __FILE__, __LINE__, ci, c.opcode, "inpass barrier capacity");
+                        return fail_at(rst, __FILE__, __LINE__, ci, opcode, "inpass barrier capacity");
                     }
                 } else if (!ensure_stream_scratch_capacity(ctx, 24u)) {
-                    return fail_at(A830_EMIT_ERR_OUT_OF_CAPACITY, __FILE__, __LINE__, ci, c.opcode, "inpass barrier cap");
+                    return fail_at(A830_EMIT_ERR_OUT_OF_CAPACITY, __FILE__, __LINE__, ci, opcode, "inpass barrier cap");
                 }
                 const a830_status_t bst = a830_pm4_emit_rb_to_tpl1_barrier(
                     &ctx.stream, clean_color, clean_depth, clean_uche, true);
-                if (bst != A830_OK) return fail_at(map_a830_status(bst), __FILE__, __LINE__, ci, c.opcode, "inpass barrier");
+                if (bst != A830_OK) return fail_at(map_a830_status(bst), __FILE__, __LINE__, ci, opcode, "inpass barrier");
                 break;
             }
             default:
-                return fail_at(A830_EMIT_ERR_INVALID_COMMAND_OPCODE, __FILE__, __LINE__, ci, c.opcode, "invalid inner cmd");
+                if constexpr (!CmdSource::kTyped) {
+                    return fail_at(A830_EMIT_ERR_INVALID_COMMAND_OPCODE, __FILE__, __LINE__, ci, opcode, "invalid inner cmd");
+                }
+                break;
         }
     }
     return A830_EMIT_OK;
@@ -3530,35 +4203,25 @@ static a830_status_t emit_compute_dispatch_body_a830(a830_pm4_stream_t *stream,
     return A830_OK;
 }
 
-static A830EmitStatus emit_records_core(const A830CommandBatchHeader &hdr,
-                                      const A830CommandRecord *commands,
-                                      const A830ResourceDescriptor *resources,
-                                      const A830RelocEntry *relocs,
-                                      const A830FenceDependency *fences,
-                                      const uint8_t *payload_base,
-                                      const A830Pm4EmitConfig *config,
-                                      bool borrowed,
-                                      const A830Pm4OutputSink *sink,
-                                      A830Pm4SegmentedResult *out_result,
-                                      uint32_t *out_segment_count);
-
-static A830EmitStatus emit_records_core(const A830CommandBatchHeader &hdr,
-                                      const A830CommandRecord *commands,
-                                      const A830ResourceDescriptor *resources,
-                                      const A830RelocEntry *relocs,
-                                      const A830FenceDependency *fences,
-                                      const uint8_t *payload_base,
-                                      const A830Pm4EmitConfig *config,
-                                      bool borrowed,
-                                      const A830Pm4OutputSink *sink,
-                                      A830Pm4SegmentedResult *out_result,
-                                      uint32_t *out_segment_count) {
+template <typename CmdSource>
+static A830EmitStatus emit_batch_core_tpl(const CmdSource &src,
+                                          uint32_t fence_count,
+                                          const A830FenceDependency *fences,
+                                          const A830Pm4EmitConfig *config,
+                                          bool borrowed,
+                                          const A830Pm4OutputSink *sink,
+                                          A830Pm4SegmentedResult *out_result,
+                                          uint32_t *out_segment_count) {
     /* Phase 7: SM8750 UBWC 5.0 (A830_LAYOUT_UBWC_4) is enabled on A830 color surfaces. */
-    for (uint32_t ri = 0u; ri < hdr.resource_count; ++ri) {
-        if (resources[ri].layout != A830_LAYOUT_LINEAR &&
-            resources[ri].layout != A830_LAYOUT_TILED_6_3 &&
-            resources[ri].layout != A830_LAYOUT_UBWC_4) {
-            return fail_at(A830_EMIT_ERR_UNSUPPORTED_FEATURE, __FILE__, __LINE__, ri, 0u, "unsupported surface layout");
+    if constexpr (!CmdSource::kTyped) {
+        const uint32_t rcount = src.resource_count();
+        for (uint32_t ri = 0u; ri < rcount; ++ri) {
+            const uint16_t lay = src.resource_at(ri)->layout;
+            if (lay != A830_LAYOUT_LINEAR &&
+                lay != A830_LAYOUT_TILED_6_3 &&
+                lay != A830_LAYOUT_UBWC_4) {
+                return fail_at(A830_EMIT_ERR_UNSUPPORTED_FEATURE, __FILE__, __LINE__, ri, 0u, "unsupported surface layout");
+            }
         }
     }
 
@@ -3602,8 +4265,13 @@ static A830EmitStatus emit_records_core(const A830CommandBatchHeader &hdr,
         ctx.skip_reloc_tables = true;
     }
 
-    if (!ctx.skip_reloc_tables && hdr.fence_count > 0u) {
-        ctx.fences.assign(fences, fences + hdr.fence_count);
+    if constexpr (!CmdSource::kTyped) {
+        if (!ctx.skip_reloc_tables && fence_count > 0u) {
+            ctx.fences.assign(fences, fences + fence_count);
+        }
+    } else {
+        (void)fence_count;
+        (void)fences;
     }
     if (begin_segment(ctx) != A830_OK) {
         return fail_at(A830_EMIT_ERR_OUT_OF_CAPACITY, __FILE__, __LINE__, 0u, 0u, "begin_segment");
@@ -3638,19 +4306,23 @@ static A830EmitStatus emit_records_core(const A830CommandBatchHeader &hdr,
         }
         cur_cs.pending_ubos_count = 0u;
         for (uint32_t ci2 = 0u; ci2 < cur_cs.pending_consts_count; ++ci2) {
-            const auto &pc = cur_cs.pending_consts[ci2];
-            const a830_status_t cst = pc.is_indirect
-                ? emit_load_state6_constants_indirect(&ctx.stream, 5u, pc.dst_off_vec4, pc.src_va, pc.num_vec4s)
-                : emit_load_state6_constants(&ctx.stream, 5u, pc.dst_off_vec4,
-                                             payload_base + pc.payload_offset, pc.payload_bytes);
-            if (cst != A830_OK) return map_a830_status(cst);
+            if constexpr (!CmdSource::kTyped) {
+                const auto &pc = cur_cs.pending_consts[ci2];
+                const a830_status_t cst = pc.is_indirect
+                    ? emit_load_state6_constants_indirect(&ctx.stream, 5u, pc.dst_off_vec4, pc.src_va, pc.num_vec4s)
+                    : emit_load_state6_constants(&ctx.stream, 5u, pc.dst_off_vec4,
+                                                 src.payload_ptr(pc.payload_offset), pc.payload_bytes);
+                if (cst != A830_OK) return map_a830_status(cst);
+            } else {
+                (void)ci2;
+            }
         }
         cur_cs.pending_consts_count = 0u;
         return A830_EMIT_OK;
     };
 
     auto ensure_room_or_split_cs = [&](uint32_t need_dwords, uint32_t new_bos,
-                                       const A830CommandRecord &cmd) -> A830EmitStatus {
+                                       uint32_t ci_ref) -> A830EmitStatus {
         const uint32_t segs_before = ctx.ib_index;
         const A830EmitStatus est = ensure_room_or_split(ctx, need_dwords, new_bos);
         if (est != A830_EMIT_OK) return est;
@@ -3664,10 +4336,13 @@ static A830EmitStatus emit_records_core(const A830CommandBatchHeader &hdr,
                     cur_cs.pending_bl[cur_cs.pending_bl_count++] = A830ComputeState::PendingBl{s, ctx.bl_cs_va[s]};
                 }
             }
-            add_cmd_refs(ctx, cmd, resources, hdr.resource_count);
+            src.add_refs(ctx, ci_ref);
         }
         return A830_EMIT_OK;
     };
+
+    (void)flush_cs_pipeline_and_pending;
+    (void)ensure_room_or_split_cs;
 
     auto emitMainBarrier = [&](const A830CommandRecord &bar, uint32_t ci) -> A830EmitStatus {
                 const bool flush = (bar.flags & A830_CMD_FLAG_REQUIRES_CACHE_FLUSH) != 0u;
@@ -3915,354 +4590,364 @@ static A830EmitStatus emit_records_core(const A830CommandBatchHeader &hdr,
         return A830_EMIT_OK;
     };
 
-    for (uint32_t ci = 0u; ci < hdr.command_count; ++ci) {
-        const A830CommandRecord &cmd = commands[ci];
-        add_cmd_refs(ctx, cmd, resources, hdr.resource_count);
+    for (uint32_t ci = src.begin_ci(); ci < src.end_ci(); ++ci) {
+        const uint32_t opcode = src.opcode(ci);
+        src.add_refs(ctx, ci);
 
-        switch (cmd.opcode) {
+        switch (opcode) {
             case A830_CMD_NOP: {
                 if (!ensure_stream_scratch_capacity(ctx, 8u)) {
-                    return fail_at(A830_EMIT_ERR_OUT_OF_CAPACITY, __FILE__, __LINE__, ci, cmd.opcode, "nop cap");
+                    return fail_at(A830_EMIT_ERR_OUT_OF_CAPACITY, __FILE__, __LINE__, ci, opcode, "nop cap");
                 }
                 const uint32_t z = 0u;
                 a830_status_t st = a830_pm4_emit_pkt7(&ctx.stream, A830_CP_NOP, &z, 1u);
-                if (st != A830_OK) return fail_at(map_a830_status(st), __FILE__, __LINE__, ci, cmd.opcode, "nop");
+                if (st != A830_OK) return fail_at(map_a830_status(st), __FILE__, __LINE__, ci, opcode, "nop");
                 break;
             }
             case A830_CMD_SET_COMPUTE_BINDLESS: {
-                const uint32_t slot = static_cast<uint32_t>(cmd.inline_args[0]);
-                const uint64_t va = cmd.inline_args[1];
-                if (slot >= 8u || (va != 0ULL && (va & 0x3FULL) != 0ULL)) {
-                    return fail_at(A830_EMIT_ERR_INVALID_ARGUMENT, __FILE__, __LINE__, ci, cmd.opcode, "cs bindless arg");
-                }
-                ctx.bl_cs_va[slot] = va;
-                ctx.cur_seg_flags |= A830_IB_SEG_CONTAINS_COMPUTE;
-                if (ensure_room_or_split_cs(64u, 1u, cmd) != A830_EMIT_OK) {
-                    return fail_at(A830_EMIT_ERR_OUT_OF_CAPACITY, __FILE__, __LINE__, ci, cmd.opcode, "cs bl budget");
-                }
-                if (cur_cs.valid) {
-                    const A830EmitStatus fst = flush_cs_pipeline_and_pending();
-                    if (fst != A830_EMIT_OK) return fail_at(fst, __FILE__, __LINE__, ci, cmd.opcode, "cs bl flush");
-                    const a830_status_t st = emit_bindless_slot_a830(&ctx.stream, true, slot, va);
-                    if (st != A830_OK) return fail_at(map_a830_status(st), __FILE__, __LINE__, ci, cmd.opcode, "cs bindless");
-                } else {
-                    if (cur_cs.pending_bl_count >= A830ComputeState::kMaxPendingBl) {
-                        return fail_at(A830_EMIT_ERR_OUT_OF_CAPACITY, __FILE__, __LINE__, ci, cmd.opcode, "cs pending bl cap");
+                if constexpr (!CmdSource::kTyped) {
+                    const A830CommandRecord &cmd = src.commands[ci];
+                    const uint32_t slot = static_cast<uint32_t>(cmd.inline_args[0]);
+                    const uint64_t va = cmd.inline_args[1];
+                    if (slot >= 8u || (va != 0ULL && (va & 0x3FULL) != 0ULL)) {
+                        return fail_at(A830_EMIT_ERR_INVALID_ARGUMENT, __FILE__, __LINE__, ci, cmd.opcode, "cs bindless arg");
                     }
-                    cur_cs.pending_bl[cur_cs.pending_bl_count++] = A830ComputeState::PendingBl{slot, va};
+                    ctx.bl_cs_va[slot] = va;
+                    ctx.cur_seg_flags |= A830_IB_SEG_CONTAINS_COMPUTE;
+                    if (ensure_room_or_split_cs(64u, 1u, ci) != A830_EMIT_OK) {
+                        return fail_at(A830_EMIT_ERR_OUT_OF_CAPACITY, __FILE__, __LINE__, ci, cmd.opcode, "cs bl budget");
+                    }
+                    if (cur_cs.valid) {
+                        const A830EmitStatus fst = flush_cs_pipeline_and_pending();
+                        if (fst != A830_EMIT_OK) return fail_at(fst, __FILE__, __LINE__, ci, cmd.opcode, "cs bl flush");
+                        const a830_status_t st = emit_bindless_slot_a830(&ctx.stream, true, slot, va);
+                        if (st != A830_OK) return fail_at(map_a830_status(st), __FILE__, __LINE__, ci, cmd.opcode, "cs bindless");
+                    } else {
+                        if (cur_cs.pending_bl_count >= A830ComputeState::kMaxPendingBl) {
+                            return fail_at(A830_EMIT_ERR_OUT_OF_CAPACITY, __FILE__, __LINE__, ci, cmd.opcode, "cs pending bl cap");
+                        }
+                        cur_cs.pending_bl[cur_cs.pending_bl_count++] = A830ComputeState::PendingBl{slot, va};
+                    }
                 }
                 break;
             }
             case A830_CMD_BIND_COMPUTE_PIPELINE: {
-                if (resources != nullptr && cmd.resource_count < 1u) {
-                    return fail_at(A830_EMIT_ERR_INVALID_ARGUMENT, __FILE__, __LINE__, ci, cmd.opcode, "cs missing res");
-                }
-                if (resources == nullptr && cmd.payload_bytes < sizeof(A830ComputeReflection)) {
-                    return fail_at(A830_EMIT_ERR_INVALID_ARGUMENT, __FILE__, __LINE__, ci, cmd.opcode, "cs missing refl");
-                }
-                const uint64_t shader_va = cmd.inline_args[0];
-                if (shader_va == 0ULL || (shader_va & 0x1FULL) != 0ULL) {
-                    return fail_at(A830_EMIT_ERR_INVALID_ALIGNMENT, __FILE__, __LINE__, ci, cmd.opcode, "cs align");
-                }
-                const uint32_t constlen_vec4 = static_cast<uint32_t>(cmd.inline_args[1]);
-                const uint32_t full_regs = static_cast<uint32_t>(cmd.inline_args[2]);
-                const uint32_t half_regs = static_cast<uint32_t>(cmd.inline_args[3]);
-                const uint32_t bstack = static_cast<uint32_t>(cmd.inline_args[4]);
-                if (constlen_vec4 > 512u || full_regs > 63u || half_regs > 63u || bstack > 63u) {
-                    return fail_at(A830_EMIT_ERR_INVALID_ARGUMENT, __FILE__, __LINE__, ci, cmd.opcode, "cs limits");
-                }
+                if constexpr (!CmdSource::kTyped) {
+                    const A830CommandRecord &cmd = src.commands[ci];
+                    const A830ResourceDescriptor *resources = src.resources;
+                    const uint8_t *payload_base = src.payload_base;
+                    if (resources != nullptr && cmd.resource_count < 1u) {
+                        return fail_at(A830_EMIT_ERR_INVALID_ARGUMENT, __FILE__, __LINE__, ci, cmd.opcode, "cs missing res");
+                    }
+                    if (resources == nullptr && cmd.payload_bytes < sizeof(A830ComputeReflection)) {
+                        return fail_at(A830_EMIT_ERR_INVALID_ARGUMENT, __FILE__, __LINE__, ci, cmd.opcode, "cs missing refl");
+                    }
+                    const uint64_t shader_va = cmd.inline_args[0];
+                    if (shader_va == 0ULL || (shader_va & 0x1FULL) != 0ULL) {
+                        return fail_at(A830_EMIT_ERR_INVALID_ALIGNMENT, __FILE__, __LINE__, ci, cmd.opcode, "cs align");
+                    }
+                    const uint32_t constlen_vec4 = static_cast<uint32_t>(cmd.inline_args[1]);
+                    const uint32_t full_regs = static_cast<uint32_t>(cmd.inline_args[2]);
+                    const uint32_t half_regs = static_cast<uint32_t>(cmd.inline_args[3]);
+                    const uint32_t bstack = static_cast<uint32_t>(cmd.inline_args[4]);
+                    if (constlen_vec4 > 512u || full_regs > 63u || half_regs > 63u || bstack > 63u) {
+                        return fail_at(A830_EMIT_ERR_INVALID_ARGUMENT, __FILE__, __LINE__, ci, cmd.opcode, "cs limits");
+                    }
 
-                A830ComputeState next_cs{};
-                next_cs.cs_iova = shader_va;
-                next_cs.constlen_vec4 = constlen_vec4;
-                next_cs.full_regs = full_regs;
-                next_cs.half_regs = half_regs;
-                next_cs.branchstack = bstack;
-                const uint64_t rbytes = (resources != nullptr) ? resources[cmd.resource_start].gpu_addr.size_bytes : 0ULL;
-                next_cs.instrlen = rbytes ? static_cast<uint32_t>(std::max<uint64_t>((rbytes + 127ULL) / 128ULL, 1ULL)) : 1u;
-                next_cs.shared_size_bytes = 0u;
-                next_cs.shared_size_blocks = 1u;
-                next_cs.bindless_mask = 0xFu;
-                next_cs.early_preamble = false;
-                next_cs.wg_rast_z_first = false;
-                next_cs.workitem_rast_tiled = false;
-                next_cs.pvtmem_per_wave = false;
-                next_cs.round_robin_mode = false;
-                next_cs.local_id_regid = 0xFCu;
-                next_cs.linear_local_id_regid = 0xFCu;
-                next_cs.wgid_constid = 0xFCu;
-                next_cs.wgsize_constid = 0xFCu;
-                next_cs.wgoffset_constid = 0xFCu;
-                next_cs.wg_tile_width = 4u;
-                next_cs.wg_tile_height = 4u;
-                next_cs.ntex = 0u;
-                next_cs.nsamp = 0u;
-                next_cs.nuav = 0u;
-                next_cs.pvtmem_va = 0ULL;
-                next_cs.pvtmem_size_per_item = 0u;
-                next_cs.pvtmem_hw_stack_size = 0u;
-                next_cs.pvtmem_total_size = 0u;
-                next_cs.pvtmem_stack_offset = 0u;
+                    A830ComputeState next_cs{};
+                    next_cs.cs_iova = shader_va;
+                    next_cs.constlen_vec4 = constlen_vec4;
+                    next_cs.full_regs = full_regs;
+                    next_cs.half_regs = half_regs;
+                    next_cs.branchstack = bstack;
+                    const uint64_t rbytes = (resources != nullptr) ? resources[cmd.resource_start].gpu_addr.size_bytes : 0ULL;
+                    next_cs.instrlen = rbytes ? static_cast<uint32_t>(std::max<uint64_t>((rbytes + 127ULL) / 128ULL, 1ULL)) : 1u;
+                    next_cs.shared_size_bytes = 0u;
+                    next_cs.shared_size_blocks = 1u;
+                    next_cs.bindless_mask = 0xFu;
+                    next_cs.early_preamble = false;
+                    next_cs.wg_rast_z_first = false;
+                    next_cs.workitem_rast_tiled = false;
+                    next_cs.pvtmem_per_wave = false;
+                    next_cs.round_robin_mode = false;
+                    next_cs.local_id_regid = 0xFCu;
+                    next_cs.linear_local_id_regid = 0xFCu;
+                    next_cs.wgid_constid = 0xFCu;
+                    next_cs.wgsize_constid = 0xFCu;
+                    next_cs.wgoffset_constid = 0xFCu;
+                    next_cs.wg_tile_width = 4u;
+                    next_cs.wg_tile_height = 4u;
+                    next_cs.ntex = 0u;
+                    next_cs.nsamp = 0u;
+                    next_cs.nuav = 0u;
+                    next_cs.pvtmem_va = 0ULL;
+                    next_cs.pvtmem_size_per_item = 0u;
+                    next_cs.pvtmem_hw_stack_size = 0u;
+                    next_cs.pvtmem_total_size = 0u;
+                    next_cs.pvtmem_stack_offset = 0u;
 
-                if (cmd.payload_bytes > 0u) {
-                    if (cmd.payload_bytes < sizeof(A830ComputeReflection)) {
-                        return fail_at(A830_EMIT_ERR_INVALID_ARGUMENT, __FILE__, __LINE__, ci, cmd.opcode, "short cs refl");
-                    }
-                    A830ComputeReflection refl{};
-                    std::memcpy(&refl, payload_base + cmd.payload_offset, sizeof(refl));
-                    if (refl.instrlen > 0u) next_cs.instrlen = refl.instrlen;
-                    if (refl.shared_size_bytes > 32768u) {
-                        return fail_at(A830_EMIT_ERR_INVALID_ARGUMENT, __FILE__, __LINE__, ci, cmd.opcode, "cs shared > 32KiB");
-                    }
-                    next_cs.shared_size_bytes = refl.shared_size_bytes;
-                    /* Mesa tu_shader.cc:2456 & a6xx.xml:4127-4130: SP_CS_CNTL_1.SHARED_SIZE encodes
-                     * (SHARED_SIZE + 1) KiB (0 means 32 KiB); 0..2048B -> 1, otherwise (bytes-1)/1024,
-                     * clamped to 31 (32 KiB), matching packSpCsCntl1 & a830_pm4_encoder.c. */
-                    next_cs.shared_size_blocks = (refl.shared_size_bytes > 2048u)
-                        ? ((refl.shared_size_bytes - 1u) / 1024u) : 1u;
-                    next_cs.early_preamble = (refl.flags & kA830CsReflectEarlyPreamble) != 0u;
-                    next_cs.bindless_mask =
-                        ((refl.flags & kA830CsReflectBindlessTex)  ? (1u << 0) : 0u) |
-                        ((refl.flags & kA830CsReflectBindlessSamp) ? (1u << 1) : 0u) |
-                        ((refl.flags & kA830CsReflectBindlessUav)  ? (1u << 2) : 0u) |
-                        ((refl.flags & kA830CsReflectBindlessUbo)  ? (1u << 3) : 0u);
-                    next_cs.wg_rast_z_first = (refl.flags & kA830CsReflectWgZFirst) != 0u;
-                    next_cs.workitem_rast_tiled = (refl.flags & kA830CsReflectWiTiled) != 0u;
-                    next_cs.pvtmem_per_wave = (refl.flags & kA830CsReflectPvtPerWave) != 0u;
-                    next_cs.round_robin_mode = (refl.flags & kA830CsReflectRoundRobin) != 0u;
-                    next_cs.local_id_regid = refl.local_id_regid;
-                    next_cs.linear_local_id_regid = refl.linear_local_id_regid;
-                    if (!is_valid_wie_shared_gpr(refl.wgid_constid) ||
-                        !is_valid_wie_shared_gpr(refl.wgsize_constid) ||
-                        !is_valid_wie_shared_gpr(refl.wgoffset_constid)) {
-                        return fail_at(A830_EMIT_ERR_INVALID_ARGUMENT, __FILE__, __LINE__, ci, cmd.opcode, "cs invalid wie gpr");
-                    }
-                    next_cs.wgid_constid = refl.wgid_constid;
-                    next_cs.wgsize_constid = refl.wgsize_constid;
-                    next_cs.wgoffset_constid = refl.wgoffset_constid;
-                    if (refl.wg_tile_width > 0u) next_cs.wg_tile_width = refl.wg_tile_width;
-                    if (refl.wg_tile_height > 0u) next_cs.wg_tile_height = refl.wg_tile_height;
-                    next_cs.ntex = refl.ntex_nsamp_nuav & 0xFFu;
-                    next_cs.nsamp = (refl.ntex_nsamp_nuav >> 8u) & 0xFFu;
-                    next_cs.nuav = (refl.ntex_nsamp_nuav >> 16u) & 0xFFu;
-                    if (next_cs.nsamp > 31u || next_cs.nuav > 127u) {
-                        return fail_at(A830_EMIT_ERR_INVALID_ARGUMENT, __FILE__, __LINE__, ci, cmd.opcode, "cs tex/samp/uav limits");
-                    }
-                    if (refl.pvtmem_size_per_item != 0u || refl.pvtmem_total_size != 0u || refl.pvtmem_va != 0ULL) {
-                        if (refl.pvtmem_va == 0ULL || refl.pvtmem_size_per_item == 0u ||
-                            refl.pvtmem_total_size == 0u ||
-                            (refl.pvtmem_size_per_item & 0x1FFu) != 0u ||
-                            (refl.pvtmem_total_size & 0xFFFu) != 0u ||
-                            (refl.pvtmem_stack_offset & 0x7FFu) != 0u ||
-                            (refl.pvtmem_size_per_item >> 9u) > 0xFFu ||
-                            (refl.pvtmem_total_size >> 12u) > 0x3FFFFu ||
-                            (refl.pvtmem_stack_offset >> 11u) > 0x7FFFFu) {
-                            return fail_at(A830_EMIT_ERR_INVALID_ARGUMENT, __FILE__, __LINE__, ci, cmd.opcode, "cs pvtmem limits");
+                    if (cmd.payload_bytes > 0u) {
+                        if (cmd.payload_bytes < sizeof(A830ComputeReflection)) {
+                            return fail_at(A830_EMIT_ERR_INVALID_ARGUMENT, __FILE__, __LINE__, ci, cmd.opcode, "short cs refl");
                         }
-                    }
-                    next_cs.pvtmem_va = refl.pvtmem_va;
-                    next_cs.pvtmem_size_per_item = refl.pvtmem_size_per_item;
-                    next_cs.pvtmem_hw_stack_size = refl.pvtmem_hw_stack_size;
-                    next_cs.pvtmem_total_size = refl.pvtmem_total_size;
-                    next_cs.pvtmem_stack_offset = refl.pvtmem_stack_offset;
-                    if (next_cs.pvtmem_va != 0ULL && next_cs.pvtmem_size_per_item != 0u &&
-                        next_cs.pvtmem_per_wave && a830_pvtmem_2x_enabled()) {
-                        const uint64_t pf = a830_pvtmem_next_pow2(
-                            a830_pvtmem_align(next_cs.pvtmem_size_per_item, 512ULL));
-                        const uint64_t req_sp = a830_pvtmem_align(pf * 8192ULL, 4096ULL);
-                        if (req_sp <= 0x3FFFF000ULL &&
-                            static_cast<uint32_t>(req_sp) > next_cs.pvtmem_total_size) {
-                            const A830ResourceDescriptor *prd =
-                                find_resource_by_va(resources, hdr.resource_count, next_cs.pvtmem_va);
-                            if (!prd || prd->gpu_addr.size_bytes >= req_sp * 6ULL) {
-                                next_cs.pvtmem_total_size = static_cast<uint32_t>(req_sp);
-                                if (next_cs.pvtmem_stack_offset < static_cast<uint32_t>(req_sp)) {
-                                    next_cs.pvtmem_stack_offset = static_cast<uint32_t>(req_sp);
+                        A830ComputeReflection refl{};
+                        std::memcpy(&refl, payload_base + cmd.payload_offset, sizeof(refl));
+                        if (refl.instrlen > 0u) next_cs.instrlen = refl.instrlen;
+                        if (refl.shared_size_bytes > 32768u) {
+                            return fail_at(A830_EMIT_ERR_INVALID_ARGUMENT, __FILE__, __LINE__, ci, cmd.opcode, "cs shared > 32KiB");
+                        }
+                        next_cs.shared_size_bytes = refl.shared_size_bytes;
+                        next_cs.shared_size_blocks = (refl.shared_size_bytes > 2048u)
+                            ? ((refl.shared_size_bytes - 1u) / 1024u) : 1u;
+                        next_cs.early_preamble = (refl.flags & kA830CsReflectEarlyPreamble) != 0u;
+                        next_cs.bindless_mask =
+                            ((refl.flags & kA830CsReflectBindlessTex)  ? (1u << 0) : 0u) |
+                            ((refl.flags & kA830CsReflectBindlessSamp) ? (1u << 1) : 0u) |
+                            ((refl.flags & kA830CsReflectBindlessUav)  ? (1u << 2) : 0u) |
+                            ((refl.flags & kA830CsReflectBindlessUbo)  ? (1u << 3) : 0u);
+                        next_cs.wg_rast_z_first = (refl.flags & kA830CsReflectWgZFirst) != 0u;
+                        next_cs.workitem_rast_tiled = (refl.flags & kA830CsReflectWiTiled) != 0u;
+                        next_cs.pvtmem_per_wave = (refl.flags & kA830CsReflectPvtPerWave) != 0u;
+                        next_cs.round_robin_mode = (refl.flags & kA830CsReflectRoundRobin) != 0u;
+                        next_cs.local_id_regid = refl.local_id_regid;
+                        next_cs.linear_local_id_regid = refl.linear_local_id_regid;
+                        if (!is_valid_wie_shared_gpr(refl.wgid_constid) ||
+                            !is_valid_wie_shared_gpr(refl.wgsize_constid) ||
+                            !is_valid_wie_shared_gpr(refl.wgoffset_constid)) {
+                            return fail_at(A830_EMIT_ERR_INVALID_ARGUMENT, __FILE__, __LINE__, ci, cmd.opcode, "cs invalid wie gpr");
+                        }
+                        next_cs.wgid_constid = refl.wgid_constid;
+                        next_cs.wgsize_constid = refl.wgsize_constid;
+                        next_cs.wgoffset_constid = refl.wgoffset_constid;
+                        if (refl.wg_tile_width > 0u) next_cs.wg_tile_width = refl.wg_tile_width;
+                        if (refl.wg_tile_height > 0u) next_cs.wg_tile_height = refl.wg_tile_height;
+                        next_cs.ntex = refl.ntex_nsamp_nuav & 0xFFu;
+                        next_cs.nsamp = (refl.ntex_nsamp_nuav >> 8u) & 0xFFu;
+                        next_cs.nuav = (refl.ntex_nsamp_nuav >> 16u) & 0xFFu;
+                        if (next_cs.nsamp > 31u || next_cs.nuav > 127u) {
+                            return fail_at(A830_EMIT_ERR_INVALID_ARGUMENT, __FILE__, __LINE__, ci, cmd.opcode, "cs tex/samp/uav limits");
+                        }
+                        if (refl.pvtmem_size_per_item != 0u || refl.pvtmem_total_size != 0u || refl.pvtmem_va != 0ULL) {
+                            if (refl.pvtmem_va == 0ULL || refl.pvtmem_size_per_item == 0u ||
+                                refl.pvtmem_total_size == 0u ||
+                                (refl.pvtmem_size_per_item & 0x1FFu) != 0u ||
+                                (refl.pvtmem_total_size & 0xFFFu) != 0u ||
+                                (refl.pvtmem_stack_offset & 0x7FFu) != 0u ||
+                                (refl.pvtmem_size_per_item >> 9u) > 0xFFu ||
+                                (refl.pvtmem_total_size >> 12u) > 0x3FFFFu ||
+                                (refl.pvtmem_stack_offset >> 11u) > 0x7FFFFu) {
+                                return fail_at(A830_EMIT_ERR_INVALID_ARGUMENT, __FILE__, __LINE__, ci, cmd.opcode, "cs pvtmem limits");
+                            }
+                        }
+                        next_cs.pvtmem_va = refl.pvtmem_va;
+                        next_cs.pvtmem_size_per_item = refl.pvtmem_size_per_item;
+                        next_cs.pvtmem_hw_stack_size = refl.pvtmem_hw_stack_size;
+                        next_cs.pvtmem_total_size = refl.pvtmem_total_size;
+                        next_cs.pvtmem_stack_offset = refl.pvtmem_stack_offset;
+                        if (next_cs.pvtmem_va != 0ULL && next_cs.pvtmem_size_per_item != 0u &&
+                            next_cs.pvtmem_per_wave && a830_pvtmem_2x_enabled()) {
+                            const uint64_t pf = a830_pvtmem_next_pow2(
+                                a830_pvtmem_align(next_cs.pvtmem_size_per_item, 512ULL));
+                            const uint64_t req_sp = a830_pvtmem_align(pf * 8192ULL, 4096ULL);
+                            if (req_sp <= 0x3FFFF000ULL &&
+                                static_cast<uint32_t>(req_sp) > next_cs.pvtmem_total_size) {
+                                const A830ResourceDescriptor *prd = src.find_res(next_cs.pvtmem_va);
+                                if (!prd || prd->gpu_addr.size_bytes >= req_sp * 6ULL) {
+                                    next_cs.pvtmem_total_size = static_cast<uint32_t>(req_sp);
+                                    if (next_cs.pvtmem_stack_offset < static_cast<uint32_t>(req_sp)) {
+                                        next_cs.pvtmem_stack_offset = static_cast<uint32_t>(req_sp);
+                                    }
                                 }
                             }
                         }
                     }
-                }
 
-                const bool same_live_pso =
-                    cur_cs.valid && !cur_cs.pipeline_dirty && ctx.in_compute_mode &&
-                    compute_state_hw_equal(cur_cs, next_cs);
-                if (same_live_pso) {
-                    next_cs.wie_wge_emitted = cur_cs.wie_wge_emitted;
-                    next_cs.last_eff_tiled = cur_cs.last_eff_tiled;
-                    next_cs.last_eff_z_first = cur_cs.last_eff_z_first;
-                    next_cs.last_tile_h = cur_cs.last_tile_h;
-                }
-                std::memcpy(next_cs.pending_bl, cur_cs.pending_bl, sizeof(next_cs.pending_bl));
-                next_cs.pending_bl_count = cur_cs.pending_bl_count;
-                std::memcpy(next_cs.pending_ubos, cur_cs.pending_ubos, sizeof(next_cs.pending_ubos));
-                next_cs.pending_ubos_count = cur_cs.pending_ubos_count;
-                std::memcpy(next_cs.pending_consts, cur_cs.pending_consts, sizeof(next_cs.pending_consts));
-                next_cs.pending_consts_count = cur_cs.pending_consts_count;
-                cur_cs = next_cs;
-                cur_cs.valid = true;
-                cur_cs.pipeline_dirty = !same_live_pso;
-                ctx.cur_seg_flags |= A830_IB_SEG_CONTAINS_COMPUTE;
-                /* Reserve room for CS pipeline state + typical immediate/DP constants + dispatch so
-                 * constants emitted immediately after BIND_COMPUTE_PIPELINE stay in the same segment.
-                 */
-                if (ensure_room_or_split_cs(same_live_pso ? 128u : 256u, 1u, cmd) != A830_EMIT_OK) {
-                    return fail_at(A830_EMIT_ERR_OUT_OF_CAPACITY, __FILE__, __LINE__, ci, cmd.opcode, "cs pipe budget");
-                }
-                const A830EmitStatus fst = flush_cs_pipeline_and_pending();
-                if (fst != A830_EMIT_OK) {
-                    return fail_at(fst, __FILE__, __LINE__, ci, cmd.opcode, "cs emit pipe");
+                    const bool same_live_pso =
+                        cur_cs.valid && !cur_cs.pipeline_dirty && ctx.in_compute_mode &&
+                        compute_state_hw_equal(cur_cs, next_cs);
+                    if (same_live_pso) {
+                        next_cs.wie_wge_emitted = cur_cs.wie_wge_emitted;
+                        next_cs.last_eff_tiled = cur_cs.last_eff_tiled;
+                        next_cs.last_eff_z_first = cur_cs.last_eff_z_first;
+                        next_cs.last_tile_h = cur_cs.last_tile_h;
+                    }
+                    std::memcpy(next_cs.pending_bl, cur_cs.pending_bl, sizeof(next_cs.pending_bl));
+                    next_cs.pending_bl_count = cur_cs.pending_bl_count;
+                    std::memcpy(next_cs.pending_ubos, cur_cs.pending_ubos, sizeof(next_cs.pending_ubos));
+                    next_cs.pending_ubos_count = cur_cs.pending_ubos_count;
+                    std::memcpy(next_cs.pending_consts, cur_cs.pending_consts, sizeof(next_cs.pending_consts));
+                    next_cs.pending_consts_count = cur_cs.pending_consts_count;
+                    cur_cs = next_cs;
+                    cur_cs.valid = true;
+                    cur_cs.pipeline_dirty = !same_live_pso;
+                    ctx.cur_seg_flags |= A830_IB_SEG_CONTAINS_COMPUTE;
+                    if (ensure_room_or_split_cs(same_live_pso ? 128u : 256u, 1u, ci) != A830_EMIT_OK) {
+                        return fail_at(A830_EMIT_ERR_OUT_OF_CAPACITY, __FILE__, __LINE__, ci, cmd.opcode, "cs pipe budget");
+                    }
+                    const A830EmitStatus fst = flush_cs_pipeline_and_pending();
+                    if (fst != A830_EMIT_OK) {
+                        return fail_at(fst, __FILE__, __LINE__, ci, cmd.opcode, "cs emit pipe");
+                    }
                 }
                 break;
             }
             case A830_CMD_DISPATCH_COMPUTE: {
-                if (ctx.sysmem_end_flush_deferred) {
-                    const A830EmitStatus dfst = flush_deferred_sysmem_if_needed(ctx);
-                    if (dfst != A830_EMIT_OK) return fail_at(dfst, __FILE__, __LINE__, ci, cmd.opcode, "defer sysmem flush");
-                }
-                if (!cur_cs.valid) {
-                    return fail_at(A830_EMIT_ERR_INVALID_ARGUMENT, __FILE__, __LINE__, ci, cmd.opcode, "dispatch no cs");
-                }
-                const uint32_t gx = static_cast<uint32_t>(cmd.inline_args[0] & 0xFFFFFFFFu);
-                const uint32_t gy = static_cast<uint32_t>(cmd.inline_args[0] >> 32u);
-                const uint32_t gz = static_cast<uint32_t>(cmd.inline_args[1] & 0xFFFFFFFFu);
-                const uint32_t raw_llx = static_cast<uint32_t>((cmd.inline_args[1] >> 32u) & 0xFFFFu);
-                const uint32_t raw_lly = static_cast<uint32_t>((cmd.inline_args[1] >> 48u) & 0xFFFFu);
-                const uint32_t lx = static_cast<uint32_t>(cmd.inline_args[2] & 0xFFFFFFFFu);
-                const uint32_t ly = static_cast<uint32_t>(cmd.inline_args[2] >> 32u);
-                const uint32_t lz = static_cast<uint32_t>(cmd.inline_args[3] & 0xFFFFFFFFu);
-                const uint32_t raw_llz = static_cast<uint32_t>((cmd.inline_args[3] >> 32u) & 0xFFFFu);
-                if ((cmd.inline_args[3] >> 48u) != 0ULL) {
-                    return fail_at(A830_EMIT_ERR_INVALID_ARGUMENT, __FILE__, __LINE__, ci, cmd.opcode, "dispatch llz hi");
-                }
-                const uint64_t bl_va = cmd.inline_args[4];
-                if (gx == 0u || gy == 0u || gz == 0u || lx == 0u || ly == 0u || lz == 0u ||
-                    lx > 1024u || ly > 1024u || lz > 64u ||
-                    static_cast<uint64_t>(lx) * static_cast<uint64_t>(ly) * static_cast<uint64_t>(lz) > 1024ULL) {
-                    return fail_at(A830_EMIT_ERR_INVALID_ARGUMENT, __FILE__, __LINE__, ci, cmd.opcode, "dispatch dims");
-                }
-                const uint32_t llx = raw_llx ? raw_llx : lx;
-                const uint32_t lly = raw_lly ? raw_lly : ly;
-                const uint32_t llz = raw_llz ? raw_llz : lz;
-                if (llx > lx || lly > ly || llz > lz) {
-                    return fail_at(A830_EMIT_ERR_INVALID_ARGUMENT, __FILE__, __LINE__, ci, cmd.opcode, "dispatch ll > l");
-                }
-                const uint64_t gsx64 = static_cast<uint64_t>(gx - 1u) * static_cast<uint64_t>(lx) + static_cast<uint64_t>(llx);
-                const uint64_t gsy64 = static_cast<uint64_t>(gy - 1u) * static_cast<uint64_t>(ly) + static_cast<uint64_t>(lly);
-                const uint64_t gsz64 = static_cast<uint64_t>(gz - 1u) * static_cast<uint64_t>(lz) + static_cast<uint64_t>(llz);
-                if (gsx64 > UINT32_MAX || gsy64 > UINT32_MAX || gsz64 > UINT32_MAX) {
-                    return fail_at(A830_EMIT_ERR_INVALID_ARGUMENT, __FILE__, __LINE__, ci, cmd.opcode, "dispatch gsz overflow");
-                }
-                if (bl_va != 0ULL && (bl_va & 0x3FULL) != 0ULL) {
-                    return fail_at(A830_EMIT_ERR_INVALID_ALIGNMENT, __FILE__, __LINE__, ci, cmd.opcode, "dispatch bl align");
-                }
-                if (bl_va != 0ULL) ctx.bl_cs_va[0] = bl_va;
-                ctx.cur_seg_flags |= A830_IB_SEG_CONTAINS_COMPUTE;
-
-                const uint32_t push_dwords = ((cmd.payload_bytes + 15u) / 16u) * 4u;
-                const uint32_t need_dw = 128u + (push_dwords ? (8u + push_dwords) : 0u);
-                if (ensure_room_or_split_cs(need_dw + 16u, 1u, cmd) != A830_EMIT_OK) {
-                    return fail_at(A830_EMIT_ERR_OUT_OF_CAPACITY, __FILE__, __LINE__, ci, cmd.opcode, "cs budget");
-                }
-                if (ctx.ccu_or_a2d_dirty || ctx.ccu_depth_dirty || ctx.cp_mem_write_dirty) {
-                    const a830_status_t bst = a830_pm4_emit_rb_to_tpl1_barrier(
-                        &ctx.stream, ctx.ccu_or_a2d_dirty, ctx.ccu_depth_dirty,
-                        ctx.cp_mem_write_dirty || ctx.ccu_or_a2d_dirty, true);
-                    if (bst != A830_OK) {
-                        return fail_at(map_a830_status(bst), __FILE__, __LINE__, ci, cmd.opcode, "cs pre-a2d barrier");
+                if constexpr (!CmdSource::kTyped) {
+                    const A830CommandRecord &cmd = src.commands[ci];
+                    const uint8_t *payload_base = src.payload_base;
+                    if (ctx.sysmem_end_flush_deferred) {
+                        const A830EmitStatus dfst = flush_deferred_sysmem_if_needed(ctx);
+                        if (dfst != A830_EMIT_OK) return fail_at(dfst, __FILE__, __LINE__, ci, cmd.opcode, "defer sysmem flush");
                     }
-                    ctx.cur_seg_flags |= A830_IB_SEG_HAS_POST_BARRIER;
-                    ctx.ccu_or_a2d_dirty = false;
-                    ctx.ccu_color_dirty = false;
-                    ctx.ccu_depth_dirty = false;
-                    ctx.stream.flags &= ~A830_STREAM_INTERNAL_DEFER_DEPTH;
-                    ctx.cp_mem_write_dirty = false;
+                    if (!cur_cs.valid) {
+                        return fail_at(A830_EMIT_ERR_INVALID_ARGUMENT, __FILE__, __LINE__, ci, cmd.opcode, "dispatch no cs");
+                    }
+                    const uint32_t gx = static_cast<uint32_t>(cmd.inline_args[0] & 0xFFFFFFFFu);
+                    const uint32_t gy = static_cast<uint32_t>(cmd.inline_args[0] >> 32u);
+                    const uint32_t gz = static_cast<uint32_t>(cmd.inline_args[1] & 0xFFFFFFFFu);
+                    const uint32_t raw_llx = static_cast<uint32_t>((cmd.inline_args[1] >> 32u) & 0xFFFFu);
+                    const uint32_t raw_lly = static_cast<uint32_t>((cmd.inline_args[1] >> 48u) & 0xFFFFu);
+                    const uint32_t lx = static_cast<uint32_t>(cmd.inline_args[2] & 0xFFFFFFFFu);
+                    const uint32_t ly = static_cast<uint32_t>(cmd.inline_args[2] >> 32u);
+                    const uint32_t lz = static_cast<uint32_t>(cmd.inline_args[3] & 0xFFFFFFFFu);
+                    const uint32_t raw_llz = static_cast<uint32_t>((cmd.inline_args[3] >> 32u) & 0xFFFFu);
+                    if ((cmd.inline_args[3] >> 48u) != 0ULL) {
+                        return fail_at(A830_EMIT_ERR_INVALID_ARGUMENT, __FILE__, __LINE__, ci, cmd.opcode, "dispatch llz hi");
+                    }
+                    const uint64_t bl_va = cmd.inline_args[4];
+                    if (gx == 0u || gy == 0u || gz == 0u || lx == 0u || ly == 0u || lz == 0u ||
+                        lx > 1024u || ly > 1024u || lz > 64u ||
+                        static_cast<uint64_t>(lx) * static_cast<uint64_t>(ly) * static_cast<uint64_t>(lz) > 1024ULL) {
+                        return fail_at(A830_EMIT_ERR_INVALID_ARGUMENT, __FILE__, __LINE__, ci, cmd.opcode, "dispatch dims");
+                    }
+                    const uint32_t llx = raw_llx ? raw_llx : lx;
+                    const uint32_t lly = raw_lly ? raw_lly : ly;
+                    const uint32_t llz = raw_llz ? raw_llz : lz;
+                    if (llx > lx || lly > ly || llz > lz) {
+                        return fail_at(A830_EMIT_ERR_INVALID_ARGUMENT, __FILE__, __LINE__, ci, cmd.opcode, "dispatch ll > l");
+                    }
+                    const uint64_t gsx64 = static_cast<uint64_t>(gx - 1u) * static_cast<uint64_t>(lx) + static_cast<uint64_t>(llx);
+                    const uint64_t gsy64 = static_cast<uint64_t>(gy - 1u) * static_cast<uint64_t>(ly) + static_cast<uint64_t>(lly);
+                    const uint64_t gsz64 = static_cast<uint64_t>(gz - 1u) * static_cast<uint64_t>(lz) + static_cast<uint64_t>(llz);
+                    if (gsx64 > UINT32_MAX || gsy64 > UINT32_MAX || gsz64 > UINT32_MAX) {
+                        return fail_at(A830_EMIT_ERR_INVALID_ARGUMENT, __FILE__, __LINE__, ci, cmd.opcode, "dispatch gsz overflow");
+                    }
+                    if (bl_va != 0ULL && (bl_va & 0x3FULL) != 0ULL) {
+                        return fail_at(A830_EMIT_ERR_INVALID_ALIGNMENT, __FILE__, __LINE__, ci, cmd.opcode, "dispatch bl align");
+                    }
+                    if (bl_va != 0ULL) ctx.bl_cs_va[0] = bl_va;
+                    ctx.cur_seg_flags |= A830_IB_SEG_CONTAINS_COMPUTE;
+
+                    const uint32_t push_dwords = ((cmd.payload_bytes + 15u) / 16u) * 4u;
+                    const uint32_t need_dw = 128u + (push_dwords ? (8u + push_dwords) : 0u);
+                    if (ensure_room_or_split_cs(need_dw + 16u, 1u, ci) != A830_EMIT_OK) {
+                        return fail_at(A830_EMIT_ERR_OUT_OF_CAPACITY, __FILE__, __LINE__, ci, cmd.opcode, "cs budget");
+                    }
+                    if (ctx.ccu_or_a2d_dirty || ctx.ccu_depth_dirty || ctx.cp_mem_write_dirty) {
+                        const a830_status_t bst = a830_pm4_emit_rb_to_tpl1_barrier(
+                            &ctx.stream, ctx.ccu_or_a2d_dirty, ctx.ccu_depth_dirty,
+                            ctx.cp_mem_write_dirty || ctx.ccu_or_a2d_dirty, true);
+                        if (bst != A830_OK) {
+                            return fail_at(map_a830_status(bst), __FILE__, __LINE__, ci, cmd.opcode, "cs pre-a2d barrier");
+                        }
+                        ctx.cur_seg_flags |= A830_IB_SEG_HAS_POST_BARRIER;
+                        ctx.ccu_or_a2d_dirty = false;
+                        ctx.ccu_color_dirty = false;
+                        ctx.ccu_depth_dirty = false;
+                        ctx.stream.flags &= ~A830_STREAM_INTERNAL_DEFER_DEPTH;
+                        ctx.cp_mem_write_dirty = false;
+                    }
+                    const A830EmitStatus fst = flush_cs_pipeline_and_pending();
+                    if (fst != A830_EMIT_OK) {
+                        return fail_at(fst, __FILE__, __LINE__, ci, cmd.opcode, "cs flush before disp");
+                    }
+                    const uint8_t *push_ptr = (cmd.payload_bytes > 0u) ? (payload_base + cmd.payload_offset) : nullptr;
+                    const a830_status_t dst = emit_compute_dispatch_body_a830(
+                        &ctx.stream, cur_cs, false, !ctx.in_compute_mode,
+                        gx, gy, gz, lx, ly, lz, llx, lly, llz,
+                        0ULL, bl_va, push_ptr, cmd.payload_bytes);
+                    if (dst != A830_OK) {
+                        return fail_at(map_a830_status(dst), __FILE__, __LINE__, ci, cmd.opcode, "emit_cs");
+                    }
+                    ctx.in_compute_mode = true;
+                    ctx.cs_uche_dirty = true;
+                    ctx.has_gpu_writes = true;
+                    reset_barrier_satisfied(ctx);
                 }
-                const A830EmitStatus fst = flush_cs_pipeline_and_pending();
-                if (fst != A830_EMIT_OK) {
-                    return fail_at(fst, __FILE__, __LINE__, ci, cmd.opcode, "cs flush before disp");
-                }
-                const uint8_t *push_ptr = (cmd.payload_bytes > 0u) ? (payload_base + cmd.payload_offset) : nullptr;
-                const a830_status_t dst = emit_compute_dispatch_body_a830(
-                    &ctx.stream, cur_cs, false, !ctx.in_compute_mode,
-                    gx, gy, gz, lx, ly, lz, llx, lly, llz,
-                    0ULL, bl_va, push_ptr, cmd.payload_bytes);
-                if (dst != A830_OK) {
-                    return fail_at(map_a830_status(dst), __FILE__, __LINE__, ci, cmd.opcode, "emit_cs");
-                }
-                ctx.in_compute_mode = true;
-                ctx.cs_uche_dirty = true;
-                ctx.has_gpu_writes = true;
-                reset_barrier_satisfied(ctx);
                 break;
             }
             case A830_CMD_DISPATCH_COMPUTE_INDIRECT: {
-                if (ctx.sysmem_end_flush_deferred) {
-                    const A830EmitStatus dfst = flush_deferred_sysmem_if_needed(ctx);
-                    if (dfst != A830_EMIT_OK) return fail_at(dfst, __FILE__, __LINE__, ci, cmd.opcode, "defer sysmem flush");
-                }
-                if (!cur_cs.valid) {
-                    return fail_at(A830_EMIT_ERR_INVALID_ARGUMENT, __FILE__, __LINE__, ci, cmd.opcode, "ind no cs");
-                }
-                const uint64_t indirect_va = cmd.inline_args[0];
-                const uint32_t lx = static_cast<uint32_t>(cmd.inline_args[1] & 0xFFFFFFFFu);
-                const uint32_t ly = static_cast<uint32_t>(cmd.inline_args[1] >> 32u);
-                const uint32_t lz = static_cast<uint32_t>(cmd.inline_args[2] & 0xFFFFFFFFu);
-                const uint64_t bl_va = cmd.inline_args[3];
-                if (indirect_va == 0ULL || (indirect_va & 3ULL) != 0ULL) {
-                    return fail_at(A830_EMIT_ERR_INVALID_ALIGNMENT, __FILE__, __LINE__, ci, cmd.opcode, "ind va align");
-                }
-                if (lx == 0u || ly == 0u || lz == 0u || lx > 1024u || ly > 1024u || lz > 64u ||
-                    static_cast<uint64_t>(lx) * static_cast<uint64_t>(ly) * static_cast<uint64_t>(lz) > 1024ULL) {
-                    return fail_at(A830_EMIT_ERR_INVALID_ARGUMENT, __FILE__, __LINE__, ci, cmd.opcode, "ind dims");
-                }
-                if (bl_va != 0ULL && (bl_va & 0x3FULL) != 0ULL) {
-                    return fail_at(A830_EMIT_ERR_INVALID_ALIGNMENT, __FILE__, __LINE__, ci, cmd.opcode, "ind bl align");
-                }
-                if (bl_va != 0ULL) ctx.bl_cs_va[0] = bl_va;
-                ctx.cur_seg_flags |= A830_IB_SEG_CONTAINS_COMPUTE;
-
-                const uint32_t push_dwords = ((cmd.payload_bytes + 15u) / 16u) * 4u;
-                const uint32_t need_dw = 144u + (push_dwords ? (8u + push_dwords) : 0u);
-                if (ensure_room_or_split_cs(need_dw, 1u, cmd) != A830_EMIT_OK) {
-                    return fail_at(A830_EMIT_ERR_OUT_OF_CAPACITY, __FILE__, __LINE__, ci, cmd.opcode, "ind budget");
-                }
-                /* CP ME reads indirect args outside SP's UCHE/CCU coherency domains: flush dirty GPU writes first. */
-                if (ctx.cs_uche_dirty || ctx.ccu_or_a2d_dirty || ctx.ccu_depth_dirty || ctx.cp_mem_write_dirty) {
-                    const a830_status_t bst = a830_pm4_emit_rb_to_tpl1_barrier(
-                        &ctx.stream, ctx.ccu_or_a2d_dirty, ctx.ccu_depth_dirty, true, true);
-                    if (bst != A830_OK) {
-                        return fail_at(map_a830_status(bst), __FILE__, __LINE__, ci, cmd.opcode, "ind pre-barrier");
+                if constexpr (!CmdSource::kTyped) {
+                    const A830CommandRecord &cmd = src.commands[ci];
+                    const uint8_t *payload_base = src.payload_base;
+                    if (ctx.sysmem_end_flush_deferred) {
+                        const A830EmitStatus dfst = flush_deferred_sysmem_if_needed(ctx);
+                        if (dfst != A830_EMIT_OK) return fail_at(dfst, __FILE__, __LINE__, ci, cmd.opcode, "defer sysmem flush");
                     }
-                    (void)a830_pm4_emit_pkt7(&ctx.stream, A830_CP_WAIT_FOR_ME, nullptr, 0u);
-                    ctx.cur_seg_flags |= A830_IB_SEG_HAS_POST_BARRIER;
-                    ctx.ccu_or_a2d_dirty = false;
-                    ctx.ccu_color_dirty = false;
-                    ctx.ccu_depth_dirty = false;
-                    ctx.stream.flags &= ~A830_STREAM_INTERNAL_DEFER_DEPTH;
-                    ctx.cp_mem_write_dirty = false;
+                    if (!cur_cs.valid) {
+                        return fail_at(A830_EMIT_ERR_INVALID_ARGUMENT, __FILE__, __LINE__, ci, cmd.opcode, "ind no cs");
+                    }
+                    const uint64_t indirect_va = cmd.inline_args[0];
+                    const uint32_t lx = static_cast<uint32_t>(cmd.inline_args[1] & 0xFFFFFFFFu);
+                    const uint32_t ly = static_cast<uint32_t>(cmd.inline_args[1] >> 32u);
+                    const uint32_t lz = static_cast<uint32_t>(cmd.inline_args[2] & 0xFFFFFFFFu);
+                    const uint64_t bl_va = cmd.inline_args[3];
+                    if (indirect_va == 0ULL || (indirect_va & 3ULL) != 0ULL) {
+                        return fail_at(A830_EMIT_ERR_INVALID_ALIGNMENT, __FILE__, __LINE__, ci, cmd.opcode, "ind va align");
+                    }
+                    if (lx == 0u || ly == 0u || lz == 0u || lx > 1024u || ly > 1024u || lz > 64u ||
+                        static_cast<uint64_t>(lx) * static_cast<uint64_t>(ly) * static_cast<uint64_t>(lz) > 1024ULL) {
+                        return fail_at(A830_EMIT_ERR_INVALID_ARGUMENT, __FILE__, __LINE__, ci, cmd.opcode, "ind dims");
+                    }
+                    if (bl_va != 0ULL && (bl_va & 0x3FULL) != 0ULL) {
+                        return fail_at(A830_EMIT_ERR_INVALID_ALIGNMENT, __FILE__, __LINE__, ci, cmd.opcode, "ind bl align");
+                    }
+                    if (bl_va != 0ULL) ctx.bl_cs_va[0] = bl_va;
+                    ctx.cur_seg_flags |= A830_IB_SEG_CONTAINS_COMPUTE;
+
+                    const uint32_t push_dwords = ((cmd.payload_bytes + 15u) / 16u) * 4u;
+                    const uint32_t need_dw = 144u + (push_dwords ? (8u + push_dwords) : 0u);
+                    if (ensure_room_or_split_cs(need_dw, 1u, ci) != A830_EMIT_OK) {
+                        return fail_at(A830_EMIT_ERR_OUT_OF_CAPACITY, __FILE__, __LINE__, ci, cmd.opcode, "ind budget");
+                    }
+                    if (ctx.cs_uche_dirty || ctx.ccu_or_a2d_dirty || ctx.ccu_depth_dirty || ctx.cp_mem_write_dirty) {
+                        const a830_status_t bst = a830_pm4_emit_rb_to_tpl1_barrier(
+                            &ctx.stream, ctx.ccu_or_a2d_dirty, ctx.ccu_depth_dirty, true, true);
+                        if (bst != A830_OK) {
+                            return fail_at(map_a830_status(bst), __FILE__, __LINE__, ci, cmd.opcode, "ind pre-barrier");
+                        }
+                        (void)a830_pm4_emit_pkt7(&ctx.stream, A830_CP_WAIT_FOR_ME, nullptr, 0u);
+                        ctx.cur_seg_flags |= A830_IB_SEG_HAS_POST_BARRIER;
+                        ctx.ccu_or_a2d_dirty = false;
+                        ctx.ccu_color_dirty = false;
+                        ctx.ccu_depth_dirty = false;
+                        ctx.stream.flags &= ~A830_STREAM_INTERNAL_DEFER_DEPTH;
+                        ctx.cp_mem_write_dirty = false;
+                    }
+                    const A830EmitStatus fst = flush_cs_pipeline_and_pending();
+                    if (fst != A830_EMIT_OK) {
+                        return fail_at(fst, __FILE__, __LINE__, ci, cmd.opcode, "ind flush");
+                    }
+                    const uint8_t *push_ptr = (cmd.payload_bytes > 0u) ? (payload_base + cmd.payload_offset) : nullptr;
+                    const a830_status_t dst = emit_compute_dispatch_body_a830(
+                        &ctx.stream, cur_cs, true, !ctx.in_compute_mode,
+                        1u, 1u, 1u, lx, ly, lz, lx, ly, lz,
+                        indirect_va, bl_va, push_ptr, cmd.payload_bytes);
+                    if (dst != A830_OK) return fail_at(map_a830_status(dst), __FILE__, __LINE__, ci, cmd.opcode, "emit_cs_ind");
+                    ctx.in_compute_mode = true;
+                    ctx.cs_uche_dirty = true;
+                    ctx.has_gpu_writes = true;
+                    reset_barrier_satisfied(ctx);
                 }
-                const A830EmitStatus fst = flush_cs_pipeline_and_pending();
-                if (fst != A830_EMIT_OK) {
-                    return fail_at(fst, __FILE__, __LINE__, ci, cmd.opcode, "ind flush");
-                }
-                const uint8_t *push_ptr = (cmd.payload_bytes > 0u) ? (payload_base + cmd.payload_offset) : nullptr;
-                const a830_status_t dst = emit_compute_dispatch_body_a830(
-                    &ctx.stream, cur_cs, true, !ctx.in_compute_mode,
-                    1u, 1u, 1u, lx, ly, lz, lx, ly, lz,
-                    indirect_va, bl_va, push_ptr, cmd.payload_bytes);
-                if (dst != A830_OK) return fail_at(map_a830_status(dst), __FILE__, __LINE__, ci, cmd.opcode, "emit_cs_ind");
-                ctx.in_compute_mode = true;
-                ctx.cs_uche_dirty = true;
-                ctx.has_gpu_writes = true;
-                reset_barrier_satisfied(ctx);
                 break;
             }
             case A830_CMD_BEGIN_PASS: {
-                if (cmd.payload_bytes < sizeof(A830RenderPassBeginPayload)) {
-                    return fail_at(A830_EMIT_ERR_INVALID_ARGUMENT, __FILE__, __LINE__, ci, cmd.opcode, "short rp");
+                A830RenderPassBeginPayload rp_pl{};
+                if (!src.load_rp_begin(ci, rp_pl)) {
+                    return fail_at(A830_EMIT_ERR_INVALID_ARGUMENT, __FILE__, __LINE__, ci, opcode, "short rp");
                 }
-                if ((cmd.inline_args[2] & A830_BEGIN_PASS_FLAG_PREPASS_RB_TO_TPL1) != 0ULL) {
+                const uint64_t begin_flags = src.begin_pass_flags(ci);
+                if ((begin_flags & A830_BEGIN_PASS_FLAG_PREPASS_RB_TO_TPL1) != 0ULL) {
                     A830CommandRecord preBar{};
                     preBar.opcode         = A830_CMD_BARRIER;
                     preBar.flags          = A830_CMD_FLAG_SAFE_SPLIT_POINT |
@@ -4270,33 +4955,32 @@ static A830EmitStatus emit_records_core(const A830CommandBatchHeader &hdr,
                                             A830_CMD_FLAG_REQUIRES_CACHE_INVALIDATE;
                     preBar.pass_id        = 0u;
                     preBar.inline_args[0] = static_cast<uint64_t>(A830_CB_STAGE_COLOR_OUTPUT) |
-                        ((cmd.inline_args[2] & A830_BEGIN_PASS_FLAG_PREPASS_RB_TO_TPL1_DEPTH) != 0ULL
+                        ((begin_flags & A830_BEGIN_PASS_FLAG_PREPASS_RB_TO_TPL1_DEPTH) != 0ULL
                             ? static_cast<uint64_t>(A830_CB_STAGE_DEPTH_STENCIL) : 0ULL);
                     preBar.inline_args[1] = static_cast<uint64_t>(A830_CB_STAGE_FRAGMENT | A830_CB_STAGE_VERTEX | A830_CB_STAGE_COMPUTE);
                     preBar.inline_args[2] = 1u;
                     const A830EmitStatus pb_st = emitMainBarrier(preBar, ci);
                     if (pb_st != A830_EMIT_OK) return pb_st;
                 }
-                A830RenderPassBeginPayload rp_pl{};
-                std::memcpy(&rp_pl, payload_base + cmd.payload_offset, sizeof(rp_pl));
                 if (rp_pl.color_count > 8u) {
-                    return fail_at(A830_EMIT_ERR_UNSUPPORTED_FEATURE, __FILE__, __LINE__, ci, cmd.opcode, "mrt > 8");
+                    return fail_at(A830_EMIT_ERR_UNSUPPORTED_FEATURE, __FILE__, __LINE__, ci, opcode, "mrt > 8");
                 }
-                uint32_t end_ci = ci + 1u;
-                while (end_ci < hdr.command_count && commands[end_ci].opcode != A830_CMD_END_PASS) {
-                    if (commands[end_ci].opcode == A830_CMD_BEGIN_PASS) {
-                        return fail_at(A830_EMIT_ERR_INVALID_ARGUMENT, __FILE__, __LINE__, end_ci, commands[end_ci].opcode, "nested pass");
+                A830EmitStatus end_err = A830_EMIT_OK;
+                uint32_t end_err_ci = ci;
+                const char *end_err_msg = nullptr;
+                const uint32_t end_ci = src.find_pass_end(ci, end_err, end_err_ci, end_err_msg);
+                if constexpr (!CmdSource::kTyped) {
+                    if (end_err != A830_EMIT_OK) {
+                        return fail_at(end_err, __FILE__, __LINE__, end_err_ci, src.opcode(end_err_ci), end_err_msg);
                     }
-                    ++end_ci;
-                }
-                if (end_ci >= hdr.command_count) {
-                    return fail_at(A830_EMIT_ERR_INVALID_ARGUMENT, __FILE__, __LINE__, ci, cmd.opcode, "unclosed pass");
+                } else {
+                    (void)end_err; (void)end_err_ci; (void)end_err_msg;
                 }
 
                 A830GmemTilePlan plan_check{};
                 const A830EmitStatus plan_chk_st = a830_plan_gmem_tiles(&rp_pl, &plan_check);
                 if (plan_chk_st == A830_EMIT_ERR_UNSUPPORTED_FEATURE) {
-                    return fail_at(plan_chk_st, __FILE__, __LINE__, ci, cmd.opcode, "pass format/ubwc unsupported");
+                    return fail_at(plan_chk_st, __FILE__, __LINE__, ci, opcode, "pass format/ubwc unsupported");
                 }
 
                 a830_render_pass_desc_t rp{};
@@ -4321,10 +5005,14 @@ static A830EmitStatus emit_records_core(const A830CommandBatchHeader &hdr,
                 a830_bo_t dbo{};
                 a830_bo_t sbo{};
                 for (uint32_t i = 0u; i < rp.color_count; ++i) {
-                    populate_surface_from_att(rp_pl.colors[i], rp.sample_count, resources, hdr.resource_count, &cbo[i], &rp.color[i].surface);
+                    if constexpr (!CmdSource::kTyped) {
+                        populate_surface_from_att(rp_pl.colors[i], rp.sample_count, src.resources, src.resource_count(), &cbo[i], &rp.color[i].surface);
+                    } else {
+                        populate_surface_from_att(rp_pl.colors[i], rp.sample_count, nullptr, 0u, &cbo[i], &rp.color[i].surface);
+                    }
                     if (rp_pl.colors[i].layout == A830_LAYOUT_UBWC_4 &&
                         rp.color[i].surface.bo != nullptr && rp.color[i].surface.ubwc == 0u) {
-                        return fail_at(A830_EMIT_ERR_UNSUPPORTED_FEATURE, __FILE__, __LINE__, ci, cmd.opcode, "invalid color UBWC");
+                        return fail_at(A830_EMIT_ERR_UNSUPPORTED_FEATURE, __FILE__, __LINE__, ci, opcode, "invalid color UBWC");
                     }
                     if ((rp_pl.colors[i].flags & A830_ATT_FLAG_MEMORYLESS) != 0u ||
                         (rp.color[i].surface.bo == nullptr && rp_pl.colors[i].pixel_format != A830_CB_FMT_NONE)) {
@@ -4337,19 +5025,22 @@ static A830EmitStatus emit_records_core(const A830CommandBatchHeader &hdr,
                     }
                 }
                 size_t resolve_off = sizeof(A830RenderPassBeginPayload);
+                uint32_t resolve_idx = 0u;
                 for (uint32_t i = 0u; i < rp.color_count; ++i) {
                     if (rp_pl.colors[i].pixel_format != A830_CB_FMT_NONE &&
                         (rp_pl.colors[i].flags & A830_ATT_FLAG_HAS_RESOLVE_TARGET) != 0u) {
-                        if (resolve_off + sizeof(A830RenderPassAttachmentDesc) > cmd.payload_bytes) {
-                            return fail_at(A830_EMIT_ERR_INVALID_ARGUMENT, __FILE__, __LINE__, ci, cmd.opcode, "short rp resolve");
-                        }
                         A830RenderPassAttachmentDesc rdesc{};
-                        std::memcpy(&rdesc, payload_base + cmd.payload_offset + resolve_off, sizeof(rdesc));
-                        resolve_off += sizeof(A830RenderPassAttachmentDesc);
+                        if (!src.load_rp_resolve(ci, resolve_idx++, resolve_off, rdesc)) {
+                            return fail_at(A830_EMIT_ERR_INVALID_ARGUMENT, __FILE__, __LINE__, ci, opcode, "short rp resolve");
+                        }
                         if (rdesc.pixel_format != A830_CB_FMT_NONE && rdesc.va != 0ULL) {
-                            populate_surface_from_att(rdesc, 1u, resources, hdr.resource_count, &rbo[i], &rp.color_resolve[i]);
+                            if constexpr (!CmdSource::kTyped) {
+                                populate_surface_from_att(rdesc, 1u, src.resources, src.resource_count(), &rbo[i], &rp.color_resolve[i]);
+                            } else {
+                                populate_surface_from_att(rdesc, 1u, nullptr, 0u, &rbo[i], &rp.color_resolve[i]);
+                            }
                             if (rdesc.layout == A830_LAYOUT_UBWC_4 && rp.color_resolve[i].ubwc == 0u) {
-                                return fail_at(A830_EMIT_ERR_UNSUPPORTED_FEATURE, __FILE__, __LINE__, ci, cmd.opcode, "invalid resolve UBWC");
+                                return fail_at(A830_EMIT_ERR_UNSUPPORTED_FEATURE, __FILE__, __LINE__, ci, opcode, "invalid resolve UBWC");
                             }
                             rp.rp_flags |= A830_RP_FLAG_HAS_RESOLVE;
                         }
@@ -4358,20 +5049,24 @@ static A830EmitStatus emit_records_core(const A830CommandBatchHeader &hdr,
                 A830RenderPassAttachmentDesc sep_stencil_desc{};
                 bool has_sep_stencil_desc = false;
                 if ((rp_pl.depth_stencil.flags & A830_ATT_FLAG_HAS_SEPARATE_STENCIL) != 0u) {
-                    if (resolve_off + sizeof(A830RenderPassAttachmentDesc) > cmd.payload_bytes) {
-                        return fail_at(A830_EMIT_ERR_INVALID_ARGUMENT, __FILE__, __LINE__, ci, cmd.opcode, "short rp sep stencil");
-                    }
-                    std::memcpy(&sep_stencil_desc, payload_base + cmd.payload_offset + resolve_off,
-                                sizeof(sep_stencil_desc));
-                    if (sep_stencil_desc.pixel_format != A830_CB_FMT_NONE && (sep_stencil_desc.va != 0ULL || (sep_stencil_desc.flags & A830_ATT_FLAG_MEMORYLESS) != 0u)) {
+                    if (!src.load_rp_sep_stencil(ci, resolve_off, sep_stencil_desc)) {
+                        if constexpr (!CmdSource::kTyped) {
+                            return fail_at(A830_EMIT_ERR_INVALID_ARGUMENT, __FILE__, __LINE__, ci, opcode, "short rp sep stencil");
+                        }
+                    } else if (sep_stencil_desc.pixel_format != A830_CB_FMT_NONE &&
+                               (sep_stencil_desc.va != 0ULL || (sep_stencil_desc.flags & A830_ATT_FLAG_MEMORYLESS) != 0u)) {
                         has_sep_stencil_desc = true;
                     }
                 }
                 if (rp_pl.has_depth_stencil && rp_pl.depth_stencil.pixel_format != A830_CB_FMT_NONE) {
                     if (rp_pl.depth_stencil.layout == A830_LAYOUT_UBWC_4) {
-                        return fail_at(A830_EMIT_ERR_UNSUPPORTED_FEATURE, __FILE__, __LINE__, ci, cmd.opcode, "ds UBWC unsupported");
+                        return fail_at(A830_EMIT_ERR_UNSUPPORTED_FEATURE, __FILE__, __LINE__, ci, opcode, "ds UBWC unsupported");
                     }
-                    populate_surface_from_att(rp_pl.depth_stencil, rp.sample_count, resources, hdr.resource_count, &dbo, &rp.depth_surface);
+                    if constexpr (!CmdSource::kTyped) {
+                        populate_surface_from_att(rp_pl.depth_stencil, rp.sample_count, src.resources, src.resource_count(), &dbo, &rp.depth_surface);
+                    } else {
+                        populate_surface_from_att(rp_pl.depth_stencil, rp.sample_count, nullptr, 0u, &dbo, &rp.depth_surface);
+                    }
                     rp.depth_load_action = static_cast<a830_load_action_t>(rp_pl.depth_stencil.load_action);
                     rp.depth_store_action = static_cast<a830_store_action_t>(rp_pl.depth_stencil.store_action);
                     uint32_t dc = rp_pl.depth_stencil.clear_value[0];
@@ -4406,10 +5101,15 @@ static A830EmitStatus emit_records_core(const A830CommandBatchHeader &hdr,
                         rp.clear_stencil = rp_pl.stencil_clear_value;
                     } else if (has_sep_stencil_desc) {
                         if (sep_stencil_desc.layout == A830_LAYOUT_UBWC_4) {
-                            return fail_at(A830_EMIT_ERR_UNSUPPORTED_FEATURE, __FILE__, __LINE__, ci, cmd.opcode, "sep stencil UBWC unsupported");
+                            return fail_at(A830_EMIT_ERR_UNSUPPORTED_FEATURE, __FILE__, __LINE__, ci, opcode, "sep stencil UBWC unsupported");
                         }
-                        populate_surface_from_att(sep_stencil_desc, rp.sample_count, resources, hdr.resource_count,
-                                                  &sbo, &rp.stencil_surface);
+                        if constexpr (!CmdSource::kTyped) {
+                            populate_surface_from_att(sep_stencil_desc, rp.sample_count, src.resources, src.resource_count(),
+                                                      &sbo, &rp.stencil_surface);
+                        } else {
+                            populate_surface_from_att(sep_stencil_desc, rp.sample_count, nullptr, 0u,
+                                                      &sbo, &rp.stencil_surface);
+                        }
                         rp.stencil_load_action = static_cast<a830_load_action_t>(sep_stencil_desc.load_action);
                         rp.stencil_store_action = static_cast<a830_store_action_t>(sep_stencil_desc.store_action);
                         rp.clear_stencil = rp_pl.stencil_clear_value;
@@ -4439,71 +5139,25 @@ static A830EmitStatus emit_records_core(const A830CommandBatchHeader &hdr,
                 uint32_t pass_draws = 0u;
                 uint64_t pass_cmd_words_upper = 0ULL;
                 for (uint32_t scan = ci + 1u; scan < end_ci; ++scan) {
-                    const uint32_t sop = commands[scan].opcode;
+                    const uint32_t sop = src.opcode(scan);
                     if (sop == A830_CMD_SET_VIEWPORT_SCISSOR) {
                         pass_has_subpass_scissor = true;
                         pass_cmd_words_upper += 48ULL;
                     } else if (sop == A830_CMD_BIND_RENDER_PIPELINE) {
                         pass_cmd_words_upper += 192ULL;
                         cur_pso_write_mask = 0u;
-                        if (commands[scan].payload_bytes >= sizeof(A830RenderPipelinePayload)) {
-                            A830RenderPipelinePayload spl{};
-                            const uint8_t *pptr = payload_base + commands[scan].payload_offset;
-                            std::memcpy(&spl, pptr, sizeof(spl));
-                            const uint32_t fbm = (spl.fs_flags >> 8u) & 0xFFu;
-                            if (fbm != 0u) {
-                                pass_uses_fb_fetch = true;
-                                pass_fb_fetch_mask |= fbm;
-                            }
-                            if (spl.blend_enable != 0u) {
-                                pass_uses_blend = true;
-                            }
-                            const size_t off_mrt_ext = sizeof(A830RenderPipelinePayload);
-                            const size_t off_link_ext = off_mrt_ext + sizeof(A830RenderPipelineMrtExtPayload);
-                            const size_t off_ext2 = off_link_ext + sizeof(A830RenderPipelineLinkageExtPayload);
-                            uint32_t raw_cm = 0u;
-                            if (commands[scan].payload_bytes >= off_ext2 + sizeof(A830RenderPipelineExt2Payload)) {
-                                A830RenderPipelineExt2Payload sext2{};
-                                std::memcpy(&sext2, pptr + off_ext2, sizeof(sext2));
-                                raw_cm = sext2.reserved0;
-                            }
-                            if (commands[scan].payload_bytes >= off_link_ext) {
-                                A830RenderPipelineMrtExtPayload smrt{};
-                                std::memcpy(&smrt, pptr + off_mrt_ext, sizeof(smrt));
-                                const uint32_t mc = std::min<uint32_t>(smrt.mrt_count, 8u);
-                                for (uint32_t mi = 0u; mi < mc; ++mi) {
-                                    if (smrt.mrts[mi].blend_enable != 0u) {
-                                        pass_uses_blend = true;
-                                    }
-                                    const uint32_t cm_i = (raw_cm >> (mi * 4u)) & 0xFu;
-                                    if (smrt.mrts[mi].pixel_format != A830_CB_FMT_NONE &&
-                                        (smrt.mrts[mi].color_write_mask & 0xFu) != 0u &&
-                                        (smrt.mrts[mi].ps_output_regid != 0xFCu || cm_i != 0u)) {
-                                        cur_pso_write_mask |= (1u << mi);
-                                    }
-                                }
-                            } else if ((spl.color_write_mask & 0xFu) != 0u &&
-                                       ((spl.ps_output_regid & 0xFFu) != 0xFCu || (raw_cm & 0xFu) != 0u)) {
-                                cur_pso_write_mask |= 1u;
-                            }
-                        }
+                        src.scan_pso(scan, pass_uses_fb_fetch, pass_fb_fetch_mask,
+                                     pass_uses_blend, cur_pso_write_mask);
                     } else if (sop == A830_CMD_DRAW_PRIMITIVES ||
                                sop == A830_CMD_DRAW_INDEXED_PRIMITIVES ||
                                sop == A830_CMD_DRAW_PRIMITIVES_INDIRECT ||
                                sop == A830_CMD_DRAW_INDEXED_PRIMITIVES_INDIRECT) {
-                        uint32_t cmd_draws = 1u;
-                        if (sop == A830_CMD_DRAW_PRIMITIVES_INDIRECT) {
-                            cmd_draws = static_cast<uint32_t>(commands[scan].inline_args[1] >> 32u);
-                        } else if (sop == A830_CMD_DRAW_INDEXED_PRIMITIVES_INDIRECT) {
-                            cmd_draws = static_cast<uint32_t>(commands[scan].inline_args[3] >> 32u);
-                        }
-                        if (cmd_draws == 0u) cmd_draws = 1u;
+                        const uint32_t cmd_draws = src.scan_draw_count(scan, sop);
                         pass_draws += cmd_draws;
                         pass_drawn_color_mask |= cur_pso_write_mask;
                         pass_cmd_words_upper += static_cast<uint64_t>(cmd_draws) * 384ULL;
                     } else {
-                        pass_cmd_words_upper +=
-                            (static_cast<uint64_t>(commands[scan].payload_bytes) + 3ULL) / 4ULL + 32ULL;
+                        pass_cmd_words_upper += src.scan_cmd_words_upper(scan);
                     }
                 }
                 if (pass_uses_fb_fetch) {
@@ -4606,15 +5260,18 @@ static A830EmitStatus emit_records_core(const A830CommandBatchHeader &hdr,
                             if (declared_sz > 0ULL && declared_sz < req_bytes) {
                                 return false;
                             }
-                            const uint64_t va = s.bo->iova + s.offset;
-                            for (uint32_t bi = 0u; bi < hdr.resource_count; ++bi) {
-                                const uint64_t bva = resources[bi].gpu_addr.va;
-                                const uint64_t bsz = resources[bi].gpu_addr.size_bytes;
-                                if (bva != 0ULL && bsz > 0ULL && va >= bva && va < bva + bsz) {
-                                    if ((va - bva) + req_bytes > bsz) {
-                                        return false;
+                            if constexpr (!CmdSource::kTyped) {
+                                const uint64_t va = s.bo->iova + s.offset;
+                                const uint32_t rcount = src.resource_count();
+                                for (uint32_t bi = 0u; bi < rcount; ++bi) {
+                                    const uint64_t bva = src.resource_at(bi)->gpu_addr.va;
+                                    const uint64_t bsz = src.resource_at(bi)->gpu_addr.size_bytes;
+                                    if (bva != 0ULL && bsz > 0ULL && va >= bva && va < bva + bsz) {
+                                        if ((va - bva) + req_bytes > bsz) {
+                                            return false;
+                                        }
+                                        break;
                                     }
-                                    break;
                                 }
                             }
                             return true;
@@ -4747,7 +5404,7 @@ static A830EmitStatus emit_records_core(const A830CommandBatchHeader &hdr,
                 a830_gmem_plan_t gplan{};
                 a830_status_t pst = a830_pm4_plan_gmem_pass(&rp, &gplan);
                 if (pst != A830_OK) {
-                    return fail_at(map_a830_status(pst), __FILE__, __LINE__, ci, cmd.opcode, "plan_gmem_pass");
+                    return fail_at(map_a830_status(pst), __FILE__, __LINE__, ci, opcode, "plan_gmem_pass");
                 }
                 if (gmem_requested_before_plan && !gplan.use_gmem) {
                     A830_PM4_STAT_INC(gFlexStats.by_plan_gmem);
@@ -4828,13 +5485,13 @@ static A830EmitStatus emit_records_core(const A830CommandBatchHeader &hdr,
                      static_cast<uint64_t>(ctx.stream.word_count) + est_dw > static_cast<uint64_t>(pre_split_lim))) {
                     const A830EmitStatus fst = flush_segment(ctx);
                     if (fst != A830_EMIT_OK) {
-                        return fail_at(fst, __FILE__, __LINE__, ci, cmd.opcode, "rp pre-split");
+                        return fail_at(fst, __FILE__, __LINE__, ci, opcode, "rp pre-split");
                     }
                     const uint32_t pre_min = static_cast<uint32_t>(
                         std::min<uint64_t>(est_dw + 256ULL, static_cast<uint64_t>(ctx.max_dwords_per_ib)));
                     const a830_status_t bst = begin_segment(ctx, pre_min);
                     if (bst != A830_OK) {
-                        return fail_at(map_a830_status(bst), __FILE__, __LINE__, ci, cmd.opcode, "rp pre-split");
+                        return fail_at(map_a830_status(bst), __FILE__, __LINE__, ci, opcode, "rp pre-split");
                     }
                 }
                 PassFbFetchInfo fb_info{};
@@ -4845,7 +5502,7 @@ static A830EmitStatus emit_records_core(const A830CommandBatchHeader &hdr,
                         if (gplan.use_gmem != 0u) {
                             a830_status_t fst = a830_pm4_build_fbfetch_tex_desc_for_rp(&gplan, &rp, rt, fb_info.tex_desc[rt]);
                             if (fst != A830_OK) {
-                                return fail_at(map_a830_status(fst), __FILE__, __LINE__, ci, cmd.opcode, "fb_fetch gmem desc");
+                                return fail_at(map_a830_status(fst), __FILE__, __LINE__, ci, opcode, "fb_fetch gmem desc");
                             }
                             fb_info.valid_mask |= (1u << rt);
                         } else {
@@ -4866,7 +5523,7 @@ static A830EmitStatus emit_records_core(const A830CommandBatchHeader &hdr,
                             tp.tex_type = (rp.sample_count > 1u) ? A830_DESC_TEX_2D_MS : A830_DESC_TEX_2D;
                             A830EmitStatus tst = a830_pack_texture_descriptor(&tp, fb_info.tex_desc[rt]);
                             if (tst != A830_EMIT_OK) {
-                                return fail_at(tst, __FILE__, __LINE__, ci, cmd.opcode, "fb_fetch sysmem desc");
+                                return fail_at(tst, __FILE__, __LINE__, ci, opcode, "fb_fetch sysmem desc");
                             }
                             fb_info.valid_mask |= (1u << rt);
                         }
@@ -4887,18 +5544,18 @@ static A830EmitStatus emit_records_core(const A830CommandBatchHeader &hdr,
                         }
                         if (ctx.sink != nullptr) {
                             if (!ctx.sink->alloc_ib2) {
-                                return fail_at(A830_EMIT_ERR_OUT_OF_CAPACITY, __FILE__, __LINE__, ci, cmd.opcode, "sink missing alloc_ib2");
+                                return fail_at(A830_EMIT_ERR_OUT_OF_CAPACITY, __FILE__, __LINE__, ci, opcode, "sink missing alloc_ib2");
                             }
                             uint32_t fb_cap = 0u;
                             uint64_t fb_iova = 0ULL;
                             uint32_t *fb_ptr = ctx.sink->alloc_ib2(ctx.sink->user_ctx, 8u * 16u, &fb_cap, &fb_iova);
                             if (!fb_ptr || fb_cap < 8u * 16u || fb_iova == 0ULL || (fb_iova & 63ULL) != 0ULL) {
                                 if (fb_ptr) (void)ctx.sink->commit_ib2(ctx.sink->user_ctx, fb_ptr, fb_iova, 0u);
-                                return fail_at(A830_EMIT_ERR_OUT_OF_CAPACITY, __FILE__, __LINE__, ci, cmd.opcode, "sink fb_fetch alloc_ib2");
+                                return fail_at(A830_EMIT_ERR_OUT_OF_CAPACITY, __FILE__, __LINE__, ci, opcode, "sink fb_fetch alloc_ib2");
                             }
                             std::memcpy(fb_ptr, &fb_info.tex_desc[0][0], 8u * 16u * sizeof(uint32_t));
                             if (ctx.sink->commit_ib2(ctx.sink->user_ctx, fb_ptr, fb_iova, 8u * 16u) != 0) {
-                                return fail_at(A830_EMIT_ERR_OUT_OF_CAPACITY, __FILE__, __LINE__, ci, cmd.opcode, "sink fb_fetch commit_ib2");
+                                return fail_at(A830_EMIT_ERR_OUT_OF_CAPACITY, __FILE__, __LINE__, ci, opcode, "sink fb_fetch commit_ib2");
                             }
                             fb_info.indirect_iova = fb_iova;
                         } else {
@@ -4926,7 +5583,7 @@ static A830EmitStatus emit_records_core(const A830CommandBatchHeader &hdr,
                 if ((gplan.use_gmem != 0u || pass_uses_fb_fetch) && ctx.sysmem_end_flush_deferred) {
                     const A830EmitStatus dfst = flush_deferred_sysmem_if_needed(ctx);
                     if (dfst != A830_EMIT_OK) {
-                        return fail_at(dfst, __FILE__, __LINE__, ci, cmd.opcode, "defer sysmem flush predraw");
+                        return fail_at(dfst, __FILE__, __LINE__, ci, opcode, "defer sysmem flush predraw");
                     }
                 }
                 /* Mesa 26.3.3 tu_cmd_buffer.cc:411-425: outstanding SYSMEM depth writes in CCU
@@ -4941,11 +5598,11 @@ static A830EmitStatus emit_records_core(const A830CommandBatchHeader &hdr,
                                              (rp.stencil_load_action == A830_LOAD_CLEAR) && next_ds_smp <= 1u;
                     if (a2d_d_clear || a2d_s_clear) {
                         if (!ensure_stream_scratch_capacity(ctx, 16u)) {
-                            return fail_at(A830_EMIT_ERR_OUT_OF_CAPACITY, __FILE__, __LINE__, ci, cmd.opcode, "pre-depth-clear cap");
+                            return fail_at(A830_EMIT_ERR_OUT_OF_CAPACITY, __FILE__, __LINE__, ci, opcode, "pre-depth-clear cap");
                         }
                         const a830_status_t dst_sync = a830_pm4_emit_ccu_depth_pre_clear_sync(&ctx.stream);
                         if (dst_sync != A830_OK) {
-                            return fail_at(map_a830_status(dst_sync), __FILE__, __LINE__, ci, cmd.opcode, "pre-depth-clear sync");
+                            return fail_at(map_a830_status(dst_sync), __FILE__, __LINE__, ci, opcode, "pre-depth-clear sync");
                         }
                         ctx.cur_seg_flags |= A830_IB_SEG_HAS_POST_BARRIER;
                         ctx.ccu_depth_dirty = false;
@@ -4962,7 +5619,7 @@ static A830EmitStatus emit_records_core(const A830CommandBatchHeader &hdr,
                 if (need_prepass_sync) {
                     const A830EmitStatus sst = ensure_room_or_split(ctx, 24u, 0u);
                     if (sst != A830_EMIT_OK) {
-                        return fail_at(sst, __FILE__, __LINE__, ci, cmd.opcode, "prepass sync room");
+                        return fail_at(sst, __FILE__, __LINE__, ci, opcode, "prepass sync room");
                     }
                     if (ctx.a2d_uche_sync_needed || ctx.cs_uche_dirty || ctx.cp_mem_write_dirty ||
                         (!gplan.use_gmem && pass_uses_fb_fetch &&
@@ -4974,7 +5631,7 @@ static A830EmitStatus emit_records_core(const A830CommandBatchHeader &hdr,
                         const a830_status_t bst = a830_pm4_emit_rb_to_tpl1_barrier(
                             &ctx.stream, clean_c, clean_d, clean_u, true);
                         if (bst != A830_OK) {
-                            return fail_at(map_a830_status(bst), __FILE__, __LINE__, ci, cmd.opcode, "prepass sync barrier");
+                            return fail_at(map_a830_status(bst), __FILE__, __LINE__, ci, opcode, "prepass sync barrier");
                         }
                         ctx.cur_seg_flags |= A830_IB_SEG_HAS_POST_BARRIER;
                         ctx.ccu_or_a2d_dirty = false;
@@ -5002,12 +5659,12 @@ static A830EmitStatus emit_records_core(const A830CommandBatchHeader &hdr,
                     if (gplan.active_bin_x1 <= gplan.active_bin_x0 ||
                         gplan.active_bin_y1 <= gplan.active_bin_y0) {
                         if (!ensure_stream_scratch_capacity(ctx, 512u)) {
-                            return fail_at(A830_EMIT_ERR_OUT_OF_CAPACITY, __FILE__, __LINE__, ci, cmd.opcode, "rp_begin cap");
+                            return fail_at(A830_EMIT_ERR_OUT_OF_CAPACITY, __FILE__, __LINE__, ci, opcode, "rp_begin cap");
                         }
                         pst = a830_pm4_emit_render_pass_begin_planned(&ctx.stream, &rp, &gplan);
-                        if (pst != A830_OK) return fail_at(map_a830_status(pst), __FILE__, __LINE__, ci, cmd.opcode, "rp_begin");
+                        if (pst != A830_OK) return fail_at(map_a830_status(pst), __FILE__, __LINE__, ci, opcode, "rp_begin");
                         pst = a830_pm4_emit_render_pass_end_planned(&ctx.stream, &rp, &gplan);
-                        if (pst != A830_OK) return fail_at(map_a830_status(pst), __FILE__, __LINE__, ci, cmd.opcode, "rp_end");
+                        if (pst != A830_OK) return fail_at(map_a830_status(pst), __FILE__, __LINE__, ci, opcode, "rp_end");
                     } else if (use_gmem_pass_keep) {
                         /* G-P1-1: Record pass draw-body ONCE into ctx.ib2_words and invoke via
                          * 4-dword CP_INDIRECT_BUFFER (0x3F) across all N GMEM tiles!
@@ -5061,9 +5718,8 @@ static A830EmitStatus emit_records_core(const A830CommandBatchHeader &hdr,
                             }
                             ctx.gfx = pass_entry_gfx;
                             ctx.gfx.bl_dirty_mask = 0xFFu;
-                            A830EmitStatus ib2_rst = replay_pass_commands(
-                                ctx, rp_pl, rp, commands, ci, end_ci, payload_base,
-                                resources, hdr.resource_count, relocs, hdr.reloc_count,
+                            A830EmitStatus ib2_rst = replay_pass_commands_tpl(
+                                ctx, rp_pl, rp, src, ci, end_ci,
                                 &fb_info, pass_idx, nullptr);
                             uint32_t rec_cnt = ctx.stream.word_count;
                             if (direct_ib2 && ib2_rst == A830_EMIT_ERR_OUT_OF_CAPACITY) {
@@ -5082,9 +5738,8 @@ static A830EmitStatus emit_records_core(const A830CommandBatchHeader &hdr,
                                               &ctx.cmd_bo, ctx.cmd_bo.iova);
                                 ctx.gfx = pass_entry_gfx;
                                 ctx.gfx.bl_dirty_mask = 0xFFu;
-                                ib2_rst = replay_pass_commands(
-                                    ctx, rp_pl, rp, commands, ci, end_ci, payload_base,
-                                    resources, hdr.resource_count, relocs, hdr.reloc_count,
+                                ib2_rst = replay_pass_commands_tpl(
+                                    ctx, rp_pl, rp, src, ci, end_ci,
                                     &fb_info, pass_idx, nullptr);
                                 rec_cnt = ctx.stream.word_count;
                             }
@@ -5107,7 +5762,7 @@ static A830EmitStatus emit_records_core(const A830CommandBatchHeader &hdr,
                             if (direct_ib2) {
                                 if (fits_ib2 && rec_cnt > 0u) {
                                     if (ctx.sink->commit_ib2(ctx.sink->user_ctx, direct_ib2_ptr, direct_ib2_iova, rec_cnt) != 0) {
-                                        return fail_at(A830_EMIT_ERR_OUT_OF_CAPACITY, __FILE__, __LINE__, ci, cmd.opcode, "sink gmem ib2 commit");
+                                        return fail_at(A830_EMIT_ERR_OUT_OF_CAPACITY, __FILE__, __LINE__, ci, opcode, "sink gmem ib2 commit");
                                     }
                                     use_recorded_ib2 = true;
                                     gmem_ib2_iova = direct_ib2_iova;
@@ -5127,11 +5782,11 @@ static A830EmitStatus emit_records_core(const A830CommandBatchHeader &hdr,
                                         uint32_t *fb_ptr = ctx.sink->alloc_ib2(ctx.sink->user_ctx, rec_cnt, &fb_cap, &fb_iova);
                                         if (!fb_ptr || fb_cap < rec_cnt || fb_iova == 0ULL || (fb_iova & 63ULL) != 0ULL) {
                                             if (fb_ptr) (void)ctx.sink->commit_ib2(ctx.sink->user_ctx, fb_ptr, fb_iova, 0u);
-                                            return fail_at(A830_EMIT_ERR_OUT_OF_CAPACITY, __FILE__, __LINE__, ci, cmd.opcode, "sink gmem ib2 fallback alloc");
+                                            return fail_at(A830_EMIT_ERR_OUT_OF_CAPACITY, __FILE__, __LINE__, ci, opcode, "sink gmem ib2 fallback alloc");
                                         }
                                         std::memcpy(fb_ptr, ctx.gmem_ib2_body.data(), static_cast<size_t>(rec_cnt) * sizeof(uint32_t));
                                         if (ctx.sink->commit_ib2(ctx.sink->user_ctx, fb_ptr, fb_iova, rec_cnt) != 0) {
-                                            return fail_at(A830_EMIT_ERR_OUT_OF_CAPACITY, __FILE__, __LINE__, ci, cmd.opcode, "sink gmem ib2 fallback commit");
+                                            return fail_at(A830_EMIT_ERR_OUT_OF_CAPACITY, __FILE__, __LINE__, ci, opcode, "sink gmem ib2 fallback commit");
                                         }
                                         gmem_ib2_iova = fb_iova;
                                     }
@@ -5176,10 +5831,10 @@ static A830EmitStatus emit_records_core(const A830CommandBatchHeader &hdr,
                                     static_cast<uint64_t>(tile_lim)) {
                                     if (gmem_pass_open) {
                                         if (!ensure_stream_scratch_capacity(ctx, kGmemPassEndReserveWords + 24u)) {
-                                            return fail_at(A830_EMIT_ERR_OUT_OF_CAPACITY, __FILE__, __LINE__, ci, cmd.opcode, "gmem_end_split cap");
+                                            return fail_at(A830_EMIT_ERR_OUT_OF_CAPACITY, __FILE__, __LINE__, ci, opcode, "gmem_end_split cap");
                                         }
                                         pst = a830_pm4_emit_gmem_pass_end(&ctx.stream, &rp, &gplan);
-                                        if (pst != A830_OK) return fail_at(map_a830_status(pst), __FILE__, __LINE__, ci, cmd.opcode, "gmem_pass_end_split");
+                                        if (pst != A830_OK) return fail_at(map_a830_status(pst), __FILE__, __LINE__, ci, opcode, "gmem_pass_end_split");
                                         if (gmem_tiles_used_sds || ctx.active_sds_va != 0ULL) {
                                             const uint32_t dis_ds[3] = { PM4_A830_CP_SET_DRAW_STATE_DISABLE_ALL, 0u, 0u };
                                             (void)a830_pm4_emit_pkt7(&ctx.stream, A830_CP_SET_DRAW_STATE, dis_ds, 3u);
@@ -5196,27 +5851,29 @@ static A830EmitStatus emit_records_core(const A830CommandBatchHeader &hdr,
                                         static_cast<uint64_t>(kGmemPassEndReserveWords));
                                     const A830EmitStatus sst = ensure_room_or_split(ctx, split_need, 0u);
                                     if (sst != A830_EMIT_OK) {
-                                        return fail_at(sst, __FILE__, __LINE__, ci, cmd.opcode, "tile split");
+                                        return fail_at(sst, __FILE__, __LINE__, ci, opcode, "tile split");
                                     }
                                     ctx.cur_seg_flags |= A830_IB_SEG_CONTAINS_RENDER_PASS;
                                     seg_charged_ib2 = false;
-                                    if (use_recorded_ib2 && !ctx.skip_reloc_tables) {
-                                        for (uint32_t rci = ci; rci < end_ci; ++rci) {
-                                            add_cmd_refs(ctx, commands[rci], resources, hdr.resource_count);
+                                    if constexpr (!CmdSource::kTyped) {
+                                        if (use_recorded_ib2 && !ctx.skip_reloc_tables) {
+                                            for (uint32_t rci = ci; rci < end_ci; ++rci) {
+                                                src.add_refs(ctx, rci);
+                                            }
                                         }
                                     }
                                 }
                                 if (!ensure_stream_scratch_capacity(ctx, static_cast<uint32_t>(ib1_tile_words))) {
-                                    return fail_at(A830_EMIT_ERR_OUT_OF_CAPACITY, __FILE__, __LINE__, ci, cmd.opcode, "gmem_tile cap");
+                                    return fail_at(A830_EMIT_ERR_OUT_OF_CAPACITY, __FILE__, __LINE__, ci, opcode, "gmem_tile cap");
                                 }
                                 if (!gmem_pass_open) {
                                     pst = a830_pm4_emit_gmem_pass_begin(&ctx.stream, &rp, &gplan);
-                                    if (pst != A830_OK) return fail_at(map_a830_status(pst), __FILE__, __LINE__, ci, cmd.opcode, "gmem_pass_begin");
+                                    if (pst != A830_OK) return fail_at(map_a830_status(pst), __FILE__, __LINE__, ci, opcode, "gmem_pass_begin");
                                     gmem_pass_open = true;
                                 }
                                 const uint32_t seg_cnt_before = ctx.ib_index;
                                 pst = a830_pm4_emit_gmem_tile_begin_fast(&ctx.stream, &rp, &gplan, tx, ty);
-                                if (pst != A830_OK) return fail_at(map_a830_status(pst), __FILE__, __LINE__, ci, cmd.opcode, "tile_begin_fast");
+                                if (pst != A830_OK) return fail_at(map_a830_status(pst), __FILE__, __LINE__, ci, opcode, "tile_begin_fast");
                                 if (use_recorded_ib2) {
                                     if (gmem_ib2_cnt > 0u) {
                                         if (ctx.sink != nullptr && gmem_ib2_iova != 0ULL) {
@@ -5226,12 +5883,12 @@ static A830EmitStatus emit_records_core(const A830CommandBatchHeader &hdr,
                                                 gmem_ib2_cnt
                                             };
                                             pst = a830_pm4_emit_pkt7(&ctx.stream, A830_CP_INDIRECT_BUFFER, ib_pkt, 3u);
-                                            if (pst != A830_OK) return fail_at(map_a830_status(pst), __FILE__, __LINE__, ci, cmd.opcode, "gmem_ib2_pkt");
+                                            if (pst != A830_OK) return fail_at(map_a830_status(pst), __FILE__, __LINE__, ci, opcode, "gmem_ib2_pkt");
                                         } else {
                                             const uint32_t ib2_patch_off = ctx.stream.word_count + 1u;
                                             const uint32_t ib_pkt[3] = { 0u, 0u, gmem_ib2_cnt };
                                             pst = a830_pm4_emit_pkt7(&ctx.stream, A830_CP_INDIRECT_BUFFER, ib_pkt, 3u);
-                                            if (pst != A830_OK) return fail_at(map_a830_status(pst), __FILE__, __LINE__, ci, cmd.opcode, "gmem_ib2_pkt");
+                                            if (pst != A830_OK) return fail_at(map_a830_status(pst), __FILE__, __LINE__, ci, opcode, "gmem_ib2_pkt");
                                             A830Pm4Ib2Patch p{};
                                             p.segment_index = ctx.ib_index;
                                             p.ib1_word_offset = ib2_patch_off;
@@ -5252,24 +5909,23 @@ static A830EmitStatus emit_records_core(const A830CommandBatchHeader &hdr,
                                     tclip.y0 = ty * gplan.tile_h;
                                     tclip.x1 = (tx + 1u) * gplan.tile_w;
                                     tclip.y1 = (ty + 1u) * gplan.tile_h;
-                                    const A830EmitStatus rst = replay_pass_commands(
-                                        ctx, rp_pl, rp, commands, ci, end_ci, payload_base,
-                                        resources, hdr.resource_count, relocs, hdr.reloc_count, &fb_info, pass_idx, &tclip);
+                                    const A830EmitStatus rst = replay_pass_commands_tpl(
+                                        ctx, rp_pl, rp, src, ci, end_ci, &fb_info, pass_idx, &tclip);
                                     if (rst != A830_EMIT_OK) return rst;
                                 }
                                 if (ctx.ib_index != seg_cnt_before) {
-                                    return fail_at(A830_EMIT_ERR_OUT_OF_CAPACITY, __FILE__, __LINE__, ci, cmd.opcode, "mid_tile_split");
+                                    return fail_at(A830_EMIT_ERR_OUT_OF_CAPACITY, __FILE__, __LINE__, ci, opcode, "mid_tile_split");
                                 }
                                 pst = a830_pm4_emit_gmem_tile_end_fast(&ctx.stream, &rp, &gplan, tx, ty);
-                                if (pst != A830_OK) return fail_at(map_a830_status(pst), __FILE__, __LINE__, ci, cmd.opcode, "tile_end_fast");
+                                if (pst != A830_OK) return fail_at(map_a830_status(pst), __FILE__, __LINE__, ci, opcode, "tile_end_fast");
                             }
                         }
                         if (gmem_pass_open) {
                             if (!ensure_stream_scratch_capacity(ctx, kGmemPassEndReserveWords + 24u)) {
-                                return fail_at(A830_EMIT_ERR_OUT_OF_CAPACITY, __FILE__, __LINE__, ci, cmd.opcode, "gmem_end cap");
+                                return fail_at(A830_EMIT_ERR_OUT_OF_CAPACITY, __FILE__, __LINE__, ci, opcode, "gmem_end cap");
                             }
                             pst = a830_pm4_emit_gmem_pass_end(&ctx.stream, &rp, &gplan);
-                            if (pst != A830_OK) return fail_at(map_a830_status(pst), __FILE__, __LINE__, ci, cmd.opcode, "gmem_pass_end");
+                            if (pst != A830_OK) return fail_at(map_a830_status(pst), __FILE__, __LINE__, ci, opcode, "gmem_pass_end");
                             gmem_pass_open = false;
                         }
                         if (gmem_tiles_used_sds) {
@@ -5291,15 +5947,15 @@ static A830EmitStatus emit_records_core(const A830CommandBatchHeader &hdr,
                                     ctx.stream.word_count + tile_need + 24u > legacy_lim) {
                                     const A830EmitStatus sst = ensure_room_or_split(ctx, tile_need, 0u);
                                     if (sst != A830_EMIT_OK) {
-                                        return fail_at(sst, __FILE__, __LINE__, ci, cmd.opcode, "tile split");
+                                        return fail_at(sst, __FILE__, __LINE__, ci, opcode, "tile split");
                                     }
                                     ctx.cur_seg_flags |= A830_IB_SEG_CONTAINS_RENDER_PASS;
                                 }
                                 if (!ensure_stream_scratch_capacity(ctx, tile_need + 24u)) {
-                                    return fail_at(A830_EMIT_ERR_OUT_OF_CAPACITY, __FILE__, __LINE__, ci, cmd.opcode, "tile_begin cap");
+                                    return fail_at(A830_EMIT_ERR_OUT_OF_CAPACITY, __FILE__, __LINE__, ci, opcode, "tile_begin cap");
                                 }
                                 pst = a830_pm4_emit_gmem_tile_begin(&ctx.stream, &rp, &gplan, tx, ty);
-                                if (pst != A830_OK) return fail_at(map_a830_status(pst), __FILE__, __LINE__, ci, cmd.opcode, "tile_begin");
+                                if (pst != A830_OK) return fail_at(map_a830_status(pst), __FILE__, __LINE__, ci, opcode, "tile_begin");
                                 ctx.gfx = pass_entry_gfx;
                                 ctx.gfx.bl_dirty_mask = 0xFFu;
                                 TileClipRect tclip{};
@@ -5308,15 +5964,14 @@ static A830EmitStatus emit_records_core(const A830CommandBatchHeader &hdr,
                                 tclip.y0 = ty * gplan.tile_h;
                                 tclip.x1 = (tx + 1u) * gplan.tile_w;
                                 tclip.y1 = (ty + 1u) * gplan.tile_h;
-                                const A830EmitStatus rst = replay_pass_commands(
-                                    ctx, rp_pl, rp, commands, ci, end_ci, payload_base,
-                                    resources, hdr.resource_count, relocs, hdr.reloc_count, &fb_info, pass_idx, &tclip);
+                                const A830EmitStatus rst = replay_pass_commands_tpl(
+                                    ctx, rp_pl, rp, src, ci, end_ci, &fb_info, pass_idx, &tclip);
                                 if (rst != A830_EMIT_OK) return rst;
                                 if (!ensure_stream_scratch_capacity(ctx, 256u)) {
-                                    return fail_at(A830_EMIT_ERR_OUT_OF_CAPACITY, __FILE__, __LINE__, ci, cmd.opcode, "tile_end cap");
+                                    return fail_at(A830_EMIT_ERR_OUT_OF_CAPACITY, __FILE__, __LINE__, ci, opcode, "tile_end cap");
                                 }
                                 pst = a830_pm4_emit_gmem_tile_end(&ctx.stream, &rp, &gplan, tx, ty);
-                                if (pst != A830_OK) return fail_at(map_a830_status(pst), __FILE__, __LINE__, ci, cmd.opcode, "tile_end");
+                                if (pst != A830_OK) return fail_at(map_a830_status(pst), __FILE__, __LINE__, ci, opcode, "tile_end");
                             }
                         }
                     }
@@ -5333,31 +5988,30 @@ static A830EmitStatus emit_records_core(const A830CommandBatchHeader &hdr,
                         ctx.stream.word_count + rp_beg_need + 24u > sys_lim) {
                         const A830EmitStatus sst = ensure_room_or_split(ctx, rp_beg_need, 0u);
                         if (sst != A830_EMIT_OK) {
-                            return fail_at(sst, __FILE__, __LINE__, ci, cmd.opcode, "sysmem rp_begin split");
+                            return fail_at(sst, __FILE__, __LINE__, ci, opcode, "sysmem rp_begin split");
                         }
                         ctx.cur_seg_flags |= A830_IB_SEG_CONTAINS_RENDER_PASS;
                     }
                     if (!ensure_stream_scratch_capacity(ctx, rp_beg_need)) {
-                        return fail_at(A830_EMIT_ERR_OUT_OF_CAPACITY, __FILE__, __LINE__, ci, cmd.opcode, "sysmem rp_begin cap");
+                        return fail_at(A830_EMIT_ERR_OUT_OF_CAPACITY, __FILE__, __LINE__, ci, opcode, "sysmem rp_begin cap");
                     }
                     pst = a830_pm4_emit_render_pass_begin_planned(&ctx.stream, &rp, &gplan);
-                    if (pst != A830_OK) return fail_at(map_a830_status(pst), __FILE__, __LINE__, ci, cmd.opcode, "rp_begin");
+                    if (pst != A830_OK) return fail_at(map_a830_status(pst), __FILE__, __LINE__, ci, opcode, "rp_begin");
                     /* Re-apply Gen8 sysmem invariant at pass entry (sysmem_vpc_pos_buf_size=65536). */
                     pst = a830_pm4_emit_reg(&ctx.stream, PM4_A830_REG_PC_POS_BUF_GMEM_SIZE, PM4_A830_SYSMEM_VPC_POS_BUF_SIZE);
-                    if (pst != A830_OK) return fail_at(map_a830_status(pst), __FILE__, __LINE__, ci, cmd.opcode, "vpc_pos");
+                    if (pst != A830_OK) return fail_at(map_a830_status(pst), __FILE__, __LINE__, ci, opcode, "vpc_pos");
                     ctx.gfx.bl_dirty_mask = 0xFFu;
-                    const A830EmitStatus rst = replay_pass_commands(
-                        ctx, rp_pl, rp, commands, ci, end_ci, payload_base,
-                        resources, hdr.resource_count, relocs, hdr.reloc_count, &fb_info, pass_idx, nullptr);
+                    const A830EmitStatus rst = replay_pass_commands_tpl(
+                        ctx, rp_pl, rp, src, ci, end_ci, &fb_info, pass_idx, nullptr);
                     if (rst != A830_EMIT_OK) return rst;
                     if (!ensure_stream_scratch_capacity(ctx, 128u)) {
                         const A830EmitStatus sst = ensure_room_or_split(ctx, 128u, 0u);
                         if (sst != A830_EMIT_OK) {
-                            return fail_at(sst, __FILE__, __LINE__, ci, cmd.opcode, "sysmem rp_end cap");
+                            return fail_at(sst, __FILE__, __LINE__, ci, opcode, "sysmem rp_end cap");
                         }
                     }
                     pst = a830_pm4_emit_render_pass_end_planned(&ctx.stream, &rp, &gplan);
-                    if (pst != A830_OK) return fail_at(map_a830_status(pst), __FILE__, __LINE__, ci, cmd.opcode, "rp_end");
+                    if (pst != A830_OK) return fail_at(map_a830_status(pst), __FILE__, __LINE__, ci, opcode, "rp_end");
                 }
                 if (ctx.active_sds_va != 0ULL) {
                     if (ensure_stream_scratch_capacity(ctx, 8u)) {
@@ -5410,72 +6064,69 @@ static A830EmitStatus emit_records_core(const A830CommandBatchHeader &hdr,
             case A830_CMD_BLIT_FILL_BUFFER: {
                 if (ctx.sysmem_end_flush_deferred) {
                     const A830EmitStatus dfst = flush_deferred_sysmem_if_needed(ctx);
-                    if (dfst != A830_EMIT_OK) return fail_at(dfst, __FILE__, __LINE__, ci, cmd.opcode, "defer sysmem flush");
+                    if (dfst != A830_EMIT_OK) return fail_at(dfst, __FILE__, __LINE__, ci, opcode, "defer sysmem flush");
                 }
                 ctx.cur_seg_flags |= A830_IB_SEG_CONTAINS_BLIT;
-                const A830EmitStatus st = emit_mem_write_u32_ctx(
-                    ctx, cmd.inline_args[0], cmd.inline_args[1],
-                    static_cast<uint32_t>(cmd.inline_args[2]));
-                if (st != A830_EMIT_OK) return fail_at(st, __FILE__, __LINE__, ci, cmd.opcode, "fill_buf");
+                uint64_t dst_va = 0ULL, size_bytes = 0ULL;
+                uint32_t fill_dw = 0u;
+                src.get_fill_buf(ci, dst_va, size_bytes, fill_dw);
+                const A830EmitStatus st = emit_mem_write_u32_ctx(ctx, dst_va, size_bytes, fill_dw);
+                if (st != A830_EMIT_OK) return fail_at(st, __FILE__, __LINE__, ci, opcode, "fill_buf");
                 reset_barrier_satisfied(ctx);
                 break;
             }
             case A830_CMD_BLIT_COPY_BUFFER: {
                 if (ctx.sysmem_end_flush_deferred) {
                     const A830EmitStatus dfst = flush_deferred_sysmem_if_needed(ctx);
-                    if (dfst != A830_EMIT_OK) return fail_at(dfst, __FILE__, __LINE__, ci, cmd.opcode, "defer sysmem flush");
+                    if (dfst != A830_EMIT_OK) return fail_at(dfst, __FILE__, __LINE__, ci, opcode, "defer sysmem flush");
                 }
                 ctx.cur_seg_flags |= A830_IB_SEG_CONTAINS_BLIT;
-                const A830EmitStatus st = emit_mem_copy_ctx(
-                    ctx, cmd.inline_args[0], cmd.inline_args[1], cmd.inline_args[2]);
-                if (st != A830_EMIT_OK) return fail_at(st, __FILE__, __LINE__, ci, cmd.opcode, "copy_buf");
+                uint64_t src_va = 0ULL, dst_va = 0ULL, size_bytes = 0ULL;
+                src.get_copy_buf(ci, src_va, dst_va, size_bytes);
+                const A830EmitStatus st = emit_mem_copy_ctx(ctx, src_va, dst_va, size_bytes);
+                if (st != A830_EMIT_OK) return fail_at(st, __FILE__, __LINE__, ci, opcode, "copy_buf");
                 reset_barrier_satisfied(ctx);
                 break;
             }
             case A830_CMD_BLIT_CLEAR_TEXTURE: {
                 if (ctx.sysmem_end_flush_deferred) {
                     const A830EmitStatus dfst = flush_deferred_sysmem_if_needed(ctx);
-                    if (dfst != A830_EMIT_OK) return fail_at(dfst, __FILE__, __LINE__, ci, cmd.opcode, "defer sysmem flush");
+                    if (dfst != A830_EMIT_OK) return fail_at(dfst, __FILE__, __LINE__, ci, opcode, "defer sysmem flush");
                 }
                 ctx.cur_seg_flags |= A830_IB_SEG_CONTAINS_BLIT;
-                const uint16_t layout = static_cast<uint16_t>((cmd.inline_args[2] >> 48u) & 0xFFFFu);
+                uint64_t dst_va = 0ULL;
+                uint32_t w = 0u, h = 0u, stride = 0u;
+                uint16_t a830_fmt = 0u, layout = 0u;
+                float cf[4]{};
+                src.get_clear_tex(ci, dst_va, w, h, stride, a830_fmt, layout, cf);
                 a830_pixel_format_t pf = A830_FMT_RGBA8_UNORM;
-                const uint16_t a830_fmt = static_cast<uint16_t>((cmd.inline_args[2] >> 32u) & 0xFFFFu);
                 if (!map_nm_to_a830_pixel_format(a830_fmt, &pf)) {
-                    return fail_at(A830_EMIT_ERR_UNSUPPORTED_FEATURE, __FILE__, __LINE__, ci, cmd.opcode, "clear fmt");
+                    return fail_at(A830_EMIT_ERR_UNSUPPORTED_FEATURE, __FILE__, __LINE__, ci, opcode, "clear fmt");
                 }
                 {
                     const A830EmitStatus ust = flush_uche_before_a2d(ctx);
-                    if (ust != A830_EMIT_OK) return fail_at(ust, __FILE__, __LINE__, ci, cmd.opcode, "clear uche sync");
+                    if (ust != A830_EMIT_OK) return fail_at(ust, __FILE__, __LINE__, ci, opcode, "clear uche sync");
                 }
                 if (ensure_room_or_split(ctx, 96u, 1u) != A830_EMIT_OK) {
-                    return fail_at(A830_EMIT_ERR_OUT_OF_CAPACITY, __FILE__, __LINE__, ci, cmd.opcode, "clear budget");
+                    return fail_at(A830_EMIT_ERR_OUT_OF_CAPACITY, __FILE__, __LINE__, ci, opcode, "clear budget");
                 }
                 a830_bo_t dbo{};
                 dbo.handle = 1ULL;
-                dbo.iova = cmd.inline_args[0];
+                dbo.iova = dst_va;
                 a830_surface_desc_t surf{};
                 surf.bo = &dbo;
-                surf.width = static_cast<uint32_t>(cmd.inline_args[1] & 0xFFFFFFFFu);
-                surf.height = static_cast<uint32_t>(cmd.inline_args[1] >> 32u);
-                surf.stride_bytes = static_cast<uint32_t>(cmd.inline_args[2] & 0xFFFFFFFFu);
+                surf.width = w;
+                surf.height = h;
+                surf.stride_bytes = stride;
                 surf.format = pf;
                 surf.sample_count = 1u;
                 surf.tiled = (layout == A830_LAYOUT_TILED_6_3 || layout == A830_LAYOUT_UBWC_4) ? 1u : 0u;
                 if (layout == A830_LAYOUT_UBWC_4 && !populate_surface_ubwc_fields(a830_fmt, layout, &surf)) {
-                    return fail_at(A830_EMIT_ERR_UNSUPPORTED_FEATURE, __FILE__, __LINE__, ci, cmd.opcode, "clear tex UBWC invalid");
+                    return fail_at(A830_EMIT_ERR_UNSUPPORTED_FEATURE, __FILE__, __LINE__, ci, opcode, "clear tex UBWC invalid");
                 }
                 a830_rect_t rect{0u, 0u, surf.width, surf.height};
-                uint32_t cw[4] = {
-                    static_cast<uint32_t>(cmd.inline_args[3] & 0xFFFFFFFFu),
-                    static_cast<uint32_t>(cmd.inline_args[3] >> 32u),
-                    static_cast<uint32_t>(cmd.inline_args[4] & 0xFFFFFFFFu),
-                    static_cast<uint32_t>(cmd.inline_args[4] >> 32u),
-                };
-                float cf[4]{};
-                std::memcpy(cf, cw, sizeof(cf));
                 const a830_status_t st = a830_pm4_emit_clear_2d(&ctx.stream, &surf, &rect, cf);
-                if (st != A830_OK) return fail_at(map_a830_status(st), __FILE__, __LINE__, ci, cmd.opcode, "clear_tex");
+                if (st != A830_OK) return fail_at(map_a830_status(st), __FILE__, __LINE__, ci, opcode, "clear_tex");
                 ctx.ccu_or_a2d_dirty = true;
                 ctx.ccu_color_dirty = true;
                 ctx.a2d_uche_sync_needed = true;
@@ -5487,17 +6138,15 @@ static A830EmitStatus emit_records_core(const A830CommandBatchHeader &hdr,
             case A830_CMD_BLIT_COPY_TEXTURE: {
                 if (ctx.sysmem_end_flush_deferred) {
                     const A830EmitStatus dfst = flush_deferred_sysmem_if_needed(ctx);
-                    if (dfst != A830_EMIT_OK) return fail_at(dfst, __FILE__, __LINE__, ci, cmd.opcode, "defer sysmem flush");
+                    if (dfst != A830_EMIT_OK) return fail_at(dfst, __FILE__, __LINE__, ci, opcode, "defer sysmem flush");
                 }
                 ctx.cur_seg_flags |= A830_IB_SEG_CONTAINS_BLIT;
-                const uint16_t src_nm_fmt = static_cast<uint16_t>(cmd.inline_args[4] & 0xFFFFu);
-                const uint16_t dst_nm_fmt = static_cast<uint16_t>((cmd.inline_args[4] >> 16u) & 0xFFFFu);
-                const uint16_t src_layout = static_cast<uint16_t>((cmd.inline_args[4] >> 32u) & 0xFFFFu);
-                const uint16_t dst_layout = static_cast<uint16_t>((cmd.inline_args[4] >> 48u) & 0xFFFFu);
-                /* Mesa 26.3.3 tu_clear_blit.cc:2190-2195 copy_format: raw memcpy-style copies
-                 * reinterpret SNORM as the equivalent UNORM so -1.0 bit pattern 0x80 is never
-                 * rewritten to 0x81 by the hardware's SNORM clamp. Applies ONLY to raw blit copies
-                 * (not clear or filtered blits). */
+                a830::pm4::A830TypedTexCopy tc{};
+                src.get_copy_tex(ci, tc);
+                const uint16_t src_nm_fmt = tc.srcFmt;
+                const uint16_t dst_nm_fmt = tc.dstFmt;
+                const uint16_t src_layout = tc.srcLayout;
+                const uint16_t dst_layout = tc.dstLayout;
                 auto alias_a2d_depth_fmt = [](a830_pixel_format_t fmt) -> a830_pixel_format_t {
                     if (fmt == A830_FMT_DEPTH16_UNORM) return A830_FMT_R16_UINT;
                     if (fmt == A830_FMT_DEPTH32_FLOAT) return A830_FMT_R32_UINT;
@@ -5513,53 +6162,48 @@ static A830EmitStatus emit_records_core(const A830CommandBatchHeader &hdr,
                 a830_pixel_format_t spf{}, dpf{};
                 if (!map_nm_to_a830_pixel_format(src_nm_fmt, &spf) ||
                     !map_nm_to_a830_pixel_format(dst_nm_fmt, &dpf)) {
-                    return fail_at(A830_EMIT_ERR_UNSUPPORTED_FEATURE, __FILE__, __LINE__, ci, cmd.opcode, "copy tex fmt");
+                    return fail_at(A830_EMIT_ERR_UNSUPPORTED_FEATURE, __FILE__, __LINE__, ci, opcode, "copy tex fmt");
                 }
                 spf = alias_a2d_depth_fmt(spf);
                 dpf = alias_a2d_depth_fmt(dpf);
                 {
                     const A830EmitStatus ust = flush_uche_before_a2d(ctx);
-                    if (ust != A830_EMIT_OK) return fail_at(ust, __FILE__, __LINE__, ci, cmd.opcode, "copy tex uche sync");
+                    if (ust != A830_EMIT_OK) return fail_at(ust, __FILE__, __LINE__, ci, opcode, "copy tex uche sync");
                 }
                 if (ensure_room_or_split(ctx, 112u, 2u) != A830_EMIT_OK) {
-                    return fail_at(A830_EMIT_ERR_OUT_OF_CAPACITY, __FILE__, __LINE__, ci, cmd.opcode, "copy tex budget");
+                    return fail_at(A830_EMIT_ERR_OUT_OF_CAPACITY, __FILE__, __LINE__, ci, opcode, "copy tex budget");
                 }
                 a830_bo_t sbo{}, dbo{};
-                sbo.handle = 1ULL; sbo.iova = cmd.inline_args[0];
-                dbo.handle = 2ULL; dbo.iova = cmd.inline_args[1];
-                const uint32_t w = static_cast<uint32_t>(cmd.inline_args[2] & 0xFFFFFFFFu);
-                const uint32_t h = static_cast<uint32_t>(cmd.inline_args[2] >> 32u);
+                sbo.handle = 1ULL; sbo.iova = tc.srcVa;
+                dbo.handle = 2ULL; dbo.iova = tc.dstVa;
                 a830_surface_desc_t ss{}, ds{};
-                ss.bo = &sbo; ss.width = w; ss.height = h; ss.stride_bytes = static_cast<uint32_t>(cmd.inline_args[3] & 0xFFFFFFFFu); ss.format = spf; ss.sample_count = 1u;
+                ss.bo = &sbo; ss.width = tc.copyW; ss.height = tc.copyH; ss.stride_bytes = tc.srcStride; ss.format = spf; ss.sample_count = 1u;
                 ss.tiled = (src_layout == A830_LAYOUT_TILED_6_3 || src_layout == A830_LAYOUT_UBWC_4) ? 1u : 0u;
-                ds.bo = &dbo; ds.width = w; ds.height = h; ds.stride_bytes = static_cast<uint32_t>(cmd.inline_args[3] >> 32u); ds.format = dpf; ds.sample_count = 1u;
+                ds.bo = &dbo; ds.width = tc.copyW; ds.height = tc.copyH; ds.stride_bytes = tc.dstStride; ds.format = dpf; ds.sample_count = 1u;
                 ds.tiled = (dst_layout == A830_LAYOUT_TILED_6_3 || dst_layout == A830_LAYOUT_UBWC_4) ? 1u : 0u;
-                a830_rect_t sr{0u, 0u, w, h};
-                a830_rect_t dr{0u, 0u, w, h};
+                a830_rect_t sr{0u, 0u, tc.copyW, tc.copyH};
+                a830_rect_t dr{0u, 0u, tc.copyW, tc.copyH};
                 a830_a6xx_rotation_t rot = A830_A2D_ROTATE_0;
-                if (cmd.payload_bytes >= 32u && payload_base != nullptr) {
-                    uint32_t re[11]{};
-                    const size_t copy_n = (cmd.payload_bytes >= sizeof(re)) ? sizeof(re) : 32u;
-                    std::memcpy(re, payload_base + cmd.payload_offset, copy_n);
-                    sr.x = re[0]; sr.y = re[1]; ss.width = re[2]; ss.height = re[3];
-                    dr.x = re[4]; dr.y = re[5]; ds.width = re[6]; ds.height = re[7];
-                    if (cmd.payload_bytes >= sizeof(re)) {
-                        dr.width  = re[8];
-                        dr.height = re[9];
-                        if (re[10] > static_cast<uint32_t>(A830_A2D_ROTATE_VFLIP)) {
-                            return fail_at(A830_EMIT_ERR_INVALID_ARGUMENT, __FILE__, __LINE__, ci, cmd.opcode, "copy tex rot");
+                if (tc.extKind >= 1u) {
+                    sr.x = tc.srcX; sr.y = tc.srcY; ss.width = tc.srcW; ss.height = tc.srcH;
+                    dr.x = tc.dstX; dr.y = tc.dstY; ds.width = tc.dstW; ds.height = tc.dstH;
+                    if (tc.extKind >= 2u) {
+                        dr.width  = tc.dstCopyW;
+                        dr.height = tc.dstCopyH;
+                        if (tc.a2dRotate > static_cast<uint32_t>(A830_A2D_ROTATE_VFLIP)) {
+                            return fail_at(A830_EMIT_ERR_INVALID_ARGUMENT, __FILE__, __LINE__, ci, opcode, "copy tex rot");
                         }
-                        rot = static_cast<a830_a6xx_rotation_t>(re[10]);
+                        rot = static_cast<a830_a6xx_rotation_t>(tc.a2dRotate);
                     }
                 }
                 if (src_layout == A830_LAYOUT_UBWC_4 && !populate_surface_ubwc_fields(src_nm_fmt, src_layout, &ss)) {
-                    return fail_at(A830_EMIT_ERR_UNSUPPORTED_FEATURE, __FILE__, __LINE__, ci, cmd.opcode, "copy tex src UBWC invalid");
+                    return fail_at(A830_EMIT_ERR_UNSUPPORTED_FEATURE, __FILE__, __LINE__, ci, opcode, "copy tex src UBWC invalid");
                 }
                 if (dst_layout == A830_LAYOUT_UBWC_4 && !populate_surface_ubwc_fields(dst_nm_fmt, dst_layout, &ds)) {
-                    return fail_at(A830_EMIT_ERR_UNSUPPORTED_FEATURE, __FILE__, __LINE__, ci, cmd.opcode, "copy tex dst UBWC invalid");
+                    return fail_at(A830_EMIT_ERR_UNSUPPORTED_FEATURE, __FILE__, __LINE__, ci, opcode, "copy tex dst UBWC invalid");
                 }
                 const a830_status_t st = a830_pm4_emit_blit_2d_surfaces_rot(&ctx.stream, &ss, &sr, &ds, &dr, false, true, rot);
-                if (st != A830_OK) return fail_at(map_a830_status(st), __FILE__, __LINE__, ci, cmd.opcode, "copy_tex");
+                if (st != A830_OK) return fail_at(map_a830_status(st), __FILE__, __LINE__, ci, opcode, "copy_tex");
                 ctx.ccu_or_a2d_dirty = true;
                 ctx.ccu_color_dirty = true;
                 ctx.a2d_uche_sync_needed = true;
@@ -5572,25 +6216,27 @@ static A830EmitStatus emit_records_core(const A830CommandBatchHeader &hdr,
             case A830_CMD_BLIT_COPY_TEXTURE_TO_BUFFER: {
                 if (ctx.sysmem_end_flush_deferred) {
                     const A830EmitStatus dfst = flush_deferred_sysmem_if_needed(ctx);
-                    if (dfst != A830_EMIT_OK) return fail_at(dfst, __FILE__, __LINE__, ci, cmd.opcode, "defer sysmem flush");
+                    if (dfst != A830_EMIT_OK) return fail_at(dfst, __FILE__, __LINE__, ci, opcode, "defer sysmem flush");
                 }
                 ctx.cur_seg_flags |= A830_IB_SEG_CONTAINS_BLIT;
-                if (cmd.payload_bytes < sizeof(A830BufferTextureCopyPayload)) {
-                    return fail_at(A830_EMIT_ERR_INVALID_ARGUMENT, __FILE__, __LINE__, ci, cmd.opcode, "short b2t");
+                A830BufferTextureCopyPayload cp_tmp{};
+                const A830BufferTextureCopyPayload *cp_ptr = src.load_buf_tex_copy(ci, cp_tmp);
+                if constexpr (!CmdSource::kTyped) {
+                    if (!cp_ptr) {
+                        return fail_at(A830_EMIT_ERR_INVALID_ARGUMENT, __FILE__, __LINE__, ci, opcode, "short b2t");
+                    }
                 }
-                A830BufferTextureCopyPayload cp{};
-                std::memcpy(&cp, payload_base + cmd.payload_offset, sizeof(cp));
+                const A830BufferTextureCopyPayload &cp = *cp_ptr;
                 a830_pixel_format_t pf{};
                 uint32_t b2t_bw = 1u, b2t_bh = 1u, b2t_block_bytes = 0u;
                 if (!map_nm_to_a830_pixel_format(cp.pixel_format, &pf)) {
                     if (!resolve_b2t_copy_format(cp.pixel_format, &pf, &b2t_bw, &b2t_bh, &b2t_block_bytes)) {
-                        return fail_at(A830_EMIT_ERR_UNSUPPORTED_FEATURE, __FILE__, __LINE__, ci, cmd.opcode, "b2t fmt");
+                        return fail_at(A830_EMIT_ERR_UNSUPPORTED_FEATURE, __FILE__, __LINE__, ci, opcode, "b2t fmt");
                     }
                 }
                 if (pf == A830_FMT_DEPTH16_UNORM) pf = A830_FMT_R16_UINT;
                 else if (pf == A830_FMT_DEPTH32_FLOAT) pf = A830_FMT_R32_UINT;
                 else if (pf == A830_FMT_STENCIL8) pf = A830_FMT_R8_UINT;
-                /* Mesa tu_clear_blit.cc:2195: raw b2t/t2b copies treat SNORM as UNORM bit-for-bit. */
                 else if (pf == A830_FMT_R8_SNORM) pf = A830_FMT_R8_UNORM;
                 else if (pf == A830_FMT_RG8_SNORM) pf = A830_FMT_RG8_UNORM;
                 else if (pf == A830_FMT_RGBA8_SNORM) pf = A830_FMT_RGBA8_UNORM;
@@ -5598,7 +6244,7 @@ static A830EmitStatus emit_records_core(const A830CommandBatchHeader &hdr,
                 else if (pf == A830_FMT_RG16_SNORM) pf = A830_FMT_RG16_UNORM;
                 else if (pf == A830_FMT_RGBA16_SNORM) pf = A830_FMT_RGBA16_UNORM;
                 if ((cp.origin_x % b2t_bw) != 0u || (cp.origin_y % b2t_bh) != 0u) {
-                    return fail_at(A830_EMIT_ERR_INVALID_ALIGNMENT, __FILE__, __LINE__, ci, cmd.opcode, "b2t block origin");
+                    return fail_at(A830_EMIT_ERR_INVALID_ALIGNMENT, __FILE__, __LINE__, ci, opcode, "b2t block origin");
                 }
                 const uint32_t tx_origin_x = cp.origin_x / b2t_bw;
                 const uint32_t tx_origin_y = cp.origin_y / b2t_bh;
@@ -5608,7 +6254,7 @@ static A830EmitStatus emit_records_core(const A830CommandBatchHeader &hdr,
                 const uint32_t tx_tex_h = (cp.tex_height + b2t_bh - 1u) / b2t_bh;
                 a830_format_info_t finfo{};
                 if (a830_map_pixel_format(pf, &finfo) != A830_OK || finfo.bpp == 0u) {
-                    return fail_at(A830_EMIT_ERR_UNSUPPORTED_FEATURE, __FILE__, __LINE__, ci, cmd.opcode, "b2t finfo");
+                    return fail_at(A830_EMIT_ERR_UNSUPPORTED_FEATURE, __FILE__, __LINE__, ci, opcode, "b2t finfo");
                 }
                 const bool a2d_aligned =
                     ((cp.buf_va & 63ULL) == 0ULL) &&
@@ -5626,15 +6272,11 @@ static A830EmitStatus emit_records_core(const A830CommandBatchHeader &hdr,
                      cp.tex_layout == A830_LAYOUT_UBWC_4 ||
                      (cp.tex_layout == A830_LAYOUT_LINEAR && tex_64b_aligned && buf_pixel_aligned))) {
                     if (!tex_64b_aligned) {
-                        return fail_at(A830_EMIT_ERR_INVALID_ALIGNMENT, __FILE__, __LINE__, ci, cmd.opcode, "b2t t63 tex align");
+                        return fail_at(A830_EMIT_ERR_INVALID_ALIGNMENT, __FILE__, __LINE__, ci, opcode, "b2t t63 tex align");
                     }
                     const A830EmitStatus ust = flush_uche_before_a2d(ctx);
-                    if (ust != A830_EMIT_OK) return fail_at(ust, __FILE__, __LINE__, ci, cmd.opcode, "b2t row uche sync");
+                    if (ust != A830_EMIT_OK) return fail_at(ust, __FILE__, __LINE__, ci, opcode, "b2t row uche sync");
                     const uint32_t is_tiled = (cp.tex_layout == A830_LAYOUT_TILED_6_3 || cp.tex_layout == A830_LAYOUT_UBWC_4) ? 1u : 0u;
-                    /* Mesa 26.3.3 tu_clear_blit.cc:3202-3211 / 3861-3874: A2D DEST_BR is 14-bit
-                     * (max index 0x3FFF => span <= 16384). When aligning the buffer VA to 64B shifts
-                     * src_x or dst_x past 0, or width exceeds 16384, split each row into sub-16384
-                     * segments advancing both src and dst offsets. */
                     for (uint32_t row = 0u; row < tx_copy_h; ++row) {
                         const uint64_t row_va_base = cp.buf_va + static_cast<uint64_t>(row) * static_cast<uint64_t>(cp.buf_bytes_per_row);
                         const bool is_last_row = (row + 1u == tx_copy_h);
@@ -5642,28 +6284,25 @@ static A830EmitStatus emit_records_core(const A830CommandBatchHeader &hdr,
                         while (done < tx_copy_w) {
                             const uint64_t va = row_va_base + static_cast<uint64_t>(done) * cpp64;
                             if ((va & (cpp64 - 1ULL)) != 0ULL) {
-                                return fail_at(A830_EMIT_ERR_INVALID_ALIGNMENT, __FILE__, __LINE__, ci, cmd.opcode, "b2t row va align");
+                                return fail_at(A830_EMIT_ERR_INVALID_ALIGNMENT, __FILE__, __LINE__, ci, opcode, "b2t row va align");
                             }
                             const uint64_t aligned_va = va & ~63ULL;
                             const uint32_t x = static_cast<uint32_t>((va & 63ULL) / cpp64);
-                            const bool to_tex = (cmd.opcode == A830_CMD_BLIT_COPY_BUFFER_TO_TEXTURE);
+                            const bool to_tex = (opcode == A830_CMD_BLIT_COPY_BUFFER_TO_TEXTURE);
                             const uint32_t tex_x = tx_origin_x + done;
-                            /* Re-align buffer base every segment (va advances by done*cpp so x =
-                             * (va & 63)/cpp returns to [0, 63/cpp]); segment width is bounded by
-                             * 16384 - x on the 14-bit GRAS_A2D_DEST_BR side. */
                             uint32_t seg_w = tx_copy_w - done;
                             if (seg_w > 16384u - x) seg_w = 16384u - x;
                             if (to_tex) {
                                 if (tex_x >= 16384u) {
-                                    return fail_at(A830_EMIT_ERR_INVALID_ARGUMENT, __FILE__, __LINE__, ci, cmd.opcode, "b2t dst x14 overflow");
+                                    return fail_at(A830_EMIT_ERR_INVALID_ARGUMENT, __FILE__, __LINE__, ci, opcode, "b2t dst x14 overflow");
                                 }
                                 if (seg_w > 16384u - tex_x) seg_w = 16384u - tex_x;
                             }
                             if (seg_w == 0u) {
-                                return fail_at(A830_EMIT_ERR_INVALID_ARGUMENT, __FILE__, __LINE__, ci, cmd.opcode, "b2t zero segment");
+                                return fail_at(A830_EMIT_ERR_INVALID_ARGUMENT, __FILE__, __LINE__, ci, opcode, "b2t zero segment");
                             }
                             if (ensure_room_or_split(ctx, 112u, 2u) != A830_EMIT_OK) {
-                                return fail_at(A830_EMIT_ERR_OUT_OF_CAPACITY, __FILE__, __LINE__, ci, cmd.opcode, "b2t row budget");
+                                return fail_at(A830_EMIT_ERR_OUT_OF_CAPACITY, __FILE__, __LINE__, ci, opcode, "b2t row budget");
                             }
                             const uint32_t buf_pitch = static_cast<uint32_t>(
                                 (((static_cast<uint64_t>(x + seg_w) * cpp64) + 63ULL) & ~63ULL));
@@ -5674,18 +6313,16 @@ static A830EmitStatus emit_records_core(const A830CommandBatchHeader &hdr,
                             rbs.bo = &rbbo; rbs.width = x + seg_w; rbs.height = 1u; rbs.stride_bytes = buf_pitch; rbs.format = pf; rbs.sample_count = 1u;
                             rts.bo = &rtbo; rts.width = tx_tex_w; rts.height = tx_tex_h; rts.stride_bytes = cp.tex_bytes_per_row; rts.format = pf; rts.sample_count = 1u; rts.tiled = is_tiled;
                             if (cp.tex_layout == A830_LAYOUT_UBWC_4 && !populate_surface_ubwc_fields(cp.pixel_format, cp.tex_layout, &rts)) {
-                                return fail_at(A830_EMIT_ERR_UNSUPPORTED_FEATURE, __FILE__, __LINE__, ci, cmd.opcode, "b2t row UBWC invalid");
+                                return fail_at(A830_EMIT_ERR_UNSUPPORTED_FEATURE, __FILE__, __LINE__, ci, opcode, "b2t row UBWC invalid");
                             }
                             a830_rect_t rbr{x, 0u, seg_w, 1u};
                             a830_rect_t rtr{tex_x, tx_origin_y + row, seg_w, 1u};
-                            /* Sync on the last segment of the final row (or every segment for UBWC5,
-                             * which shares 16x4 macroblock flag bytes across neighboring segments). */
                             const bool row_sync = (cp.tex_layout == A830_LAYOUT_UBWC_4) ||
                                                  (is_last_row && (done + seg_w == tx_copy_w));
-                            const a830_status_t rst2 = (cmd.opcode == A830_CMD_BLIT_COPY_BUFFER_TO_TEXTURE)
+                            const a830_status_t rst2 = to_tex
                                 ? a830_pm4_emit_blit_2d_surfaces_ex(&ctx.stream, &rbs, &rbr, &rts, &rtr, false, row_sync)
                                 : a830_pm4_emit_blit_2d_surfaces_ex(&ctx.stream, &rts, &rtr, &rbs, &rbr, false, row_sync);
-                            if (rst2 != A830_OK) return fail_at(map_a830_status(rst2), __FILE__, __LINE__, ci, cmd.opcode, "b2t row blit");
+                            if (rst2 != A830_OK) return fail_at(map_a830_status(rst2), __FILE__, __LINE__, ci, opcode, "b2t row blit");
                             done += seg_w;
                         }
                     }
@@ -5701,25 +6338,25 @@ static A830EmitStatus emit_records_core(const A830CommandBatchHeader &hdr,
                     const uint64_t row_bytes = static_cast<uint64_t>(tx_copy_w) * finfo.bpp;
                     const uint64_t tex_x_off = static_cast<uint64_t>(tx_origin_x) * finfo.bpp;
                     if (((row_bytes | cp.buf_va | cp.tex_va | tex_x_off | cp.buf_bytes_per_row | cp.tex_bytes_per_row) & 3ULL) != 0ULL) {
-                        return fail_at(A830_EMIT_ERR_INVALID_ALIGNMENT, __FILE__, __LINE__, ci, cmd.opcode, "b2t row align");
+                        return fail_at(A830_EMIT_ERR_INVALID_ALIGNMENT, __FILE__, __LINE__, ci, opcode, "b2t row align");
                     }
                     for (uint32_t row = 0u; row < tx_copy_h; ++row) {
                         const uint64_t b_row = cp.buf_va + static_cast<uint64_t>(row) * cp.buf_bytes_per_row;
                         const uint64_t t_row = cp.tex_va + static_cast<uint64_t>(tx_origin_y + row) * cp.tex_bytes_per_row + tex_x_off;
-                        const A830EmitStatus rst = (cmd.opcode == A830_CMD_BLIT_COPY_BUFFER_TO_TEXTURE)
+                        const A830EmitStatus rst = (opcode == A830_CMD_BLIT_COPY_BUFFER_TO_TEXTURE)
                             ? emit_mem_copy_ctx(ctx, b_row, t_row, row_bytes)
                             : emit_mem_copy_ctx(ctx, t_row, b_row, row_bytes);
-                        if (rst != A830_EMIT_OK) return fail_at(rst, __FILE__, __LINE__, ci, cmd.opcode, "b2t linear row");
+                        if (rst != A830_EMIT_OK) return fail_at(rst, __FILE__, __LINE__, ci, opcode, "b2t linear row");
                     }
                     reset_barrier_satisfied(ctx);
                     break;
                 }
                 {
                     const A830EmitStatus ust = flush_uche_before_a2d(ctx);
-                    if (ust != A830_EMIT_OK) return fail_at(ust, __FILE__, __LINE__, ci, cmd.opcode, "b2t uche sync");
+                    if (ust != A830_EMIT_OK) return fail_at(ust, __FILE__, __LINE__, ci, opcode, "b2t uche sync");
                 }
                 if (ensure_room_or_split(ctx, 112u, 2u) != A830_EMIT_OK) {
-                    return fail_at(A830_EMIT_ERR_OUT_OF_CAPACITY, __FILE__, __LINE__, ci, cmd.opcode, "b2t budget");
+                    return fail_at(A830_EMIT_ERR_OUT_OF_CAPACITY, __FILE__, __LINE__, ci, opcode, "b2t budget");
                 }
                 a830_bo_t bbo{}, tbo{};
                 bbo.handle = 1ULL; bbo.iova = cp.buf_va;
@@ -5728,12 +6365,9 @@ static A830EmitStatus emit_records_core(const A830CommandBatchHeader &hdr,
                 bs.bo = &bbo; bs.width = tx_copy_w; bs.height = tx_copy_h; bs.stride_bytes = cp.buf_bytes_per_row; bs.format = pf; bs.sample_count = 1u;
                 ts.bo = &tbo; ts.width = tx_tex_w; ts.height = tx_tex_h; ts.stride_bytes = cp.tex_bytes_per_row; ts.format = pf; ts.sample_count = 1u; ts.tiled = (cp.tex_layout == A830_LAYOUT_TILED_6_3 || cp.tex_layout == A830_LAYOUT_UBWC_4) ? 1u : 0u;
                 if (cp.tex_layout == A830_LAYOUT_UBWC_4 && !populate_surface_ubwc_fields(cp.pixel_format, cp.tex_layout, &ts)) {
-                    return fail_at(A830_EMIT_ERR_UNSUPPORTED_FEATURE, __FILE__, __LINE__, ci, cmd.opcode, "b2t UBWC invalid");
+                    return fail_at(A830_EMIT_ERR_UNSUPPORTED_FEATURE, __FILE__, __LINE__, ci, opcode, "b2t UBWC invalid");
                 }
-                /* Split horizontally when the full-row blit exceeds the 14-bit DEST_BR span.
-                 * Re-align a per-segment buffer view so br.x = buf_x < 64 never overflows 14 bits,
-                 * while buf_bytes_per_row stays the full row stride for multi-row h stepping. */
-                const bool to_tex_aligned = (cmd.opcode == A830_CMD_BLIT_COPY_BUFFER_TO_TEXTURE);
+                const bool to_tex_aligned = (opcode == A830_CMD_BLIT_COPY_BUFFER_TO_TEXTURE);
                 const bool texCanOffsetFold = (cp.tex_layout == A830_LAYOUT_LINEAR && !ts.tiled && ts.ubwc == 0u);
                 a830_status_t st = A830_OK;
                 uint32_t x_done = 0u;
@@ -5748,28 +6382,25 @@ static A830EmitStatus emit_records_core(const A830CommandBatchHeader &hdr,
                     if (to_tex_aligned) {
                         if (raw_tex_x >= 16384u) {
                             if (!texCanOffsetFold) {
-                                // Tiled/UBWC2D X past 14-bit DEST_BR cannot use linear byte-offset folding.
-                                return fail_at(A830_EMIT_ERR_UNSUPPORTED_FEATURE, __FILE__, __LINE__, ci, cmd.opcode, "b2t tiled dst x >= 16384");
+                                return fail_at(A830_EMIT_ERR_UNSUPPORTED_FEATURE, __FILE__, __LINE__, ci, opcode, "b2t tiled dst x >= 16384");
                             }
-                            /* Linear textures only: fold whole 4KiB-aligned texel groups into the segment
-                             * byte offset (4KiB alignment), so DEST_BR.x stays < fold_px. */
                             const uint32_t fold_px = (cpp64 <= 4096ULL) ? (4096u / static_cast<uint32_t>(cpp64)) : 1u;
                             const uint32_t folded_tex_x = fold_px ? (raw_tex_x / fold_px) * fold_px : 0u;
                             tex_off_delta = static_cast<uint64_t>(folded_tex_x) * cpp64;
                             tex_rect_x = raw_tex_x - folded_tex_x;
                         }
                         if (tex_rect_x >= 16384u) {
-                            return fail_at(A830_EMIT_ERR_UNSUPPORTED_FEATURE, __FILE__, __LINE__, ci, cmd.opcode, "b2t dst x14 overflow");
+                            return fail_at(A830_EMIT_ERR_UNSUPPORTED_FEATURE, __FILE__, __LINE__, ci, opcode, "b2t dst x14 overflow");
                         }
                         if (seg_w > 16384u - tex_rect_x) seg_w = 16384u - tex_rect_x;
                     } else if (seg_w > 16384u - buf_x) {
                         seg_w = 16384u - buf_x;
                     }
                     if (seg_w == 0u) {
-                        return fail_at(A830_EMIT_ERR_INVALID_ARGUMENT, __FILE__, __LINE__, ci, cmd.opcode, "b2t zero segment");
+                        return fail_at(A830_EMIT_ERR_INVALID_ARGUMENT, __FILE__, __LINE__, ci, opcode, "b2t zero segment");
                     }
                     if (ensure_room_or_split(ctx, 112u, 2u) != A830_EMIT_OK) {
-                        return fail_at(A830_EMIT_ERR_OUT_OF_CAPACITY, __FILE__, __LINE__, ci, cmd.opcode, "b2t split budget");
+                        return fail_at(A830_EMIT_ERR_OUT_OF_CAPACITY, __FILE__, __LINE__, ci, opcode, "b2t split budget");
                     }
                     bbo.iova = aligned_va;
                     bs.width = buf_x + seg_w;
@@ -5787,7 +6418,7 @@ static A830EmitStatus emit_records_core(const A830CommandBatchHeader &hdr,
                     if (st != A830_OK) break;
                     x_done += seg_w;
                 }
-                if (st != A830_OK) return fail_at(map_a830_status(st), __FILE__, __LINE__, ci, cmd.opcode, "b2t/t2b");
+                if (st != A830_OK) return fail_at(map_a830_status(st), __FILE__, __LINE__, ci, opcode, "b2t/t2b");
                 ctx.ccu_or_a2d_dirty = true;
                 ctx.ccu_color_dirty = true;
                 ctx.a2d_uche_sync_needed = true;
@@ -5799,29 +6430,32 @@ static A830EmitStatus emit_records_core(const A830CommandBatchHeader &hdr,
             case A830_CMD_BLIT_GENERATE_MIPMAPS: {
                 if (ctx.sysmem_end_flush_deferred) {
                     const A830EmitStatus dfst = flush_deferred_sysmem_if_needed(ctx);
-                    if (dfst != A830_EMIT_OK) return fail_at(dfst, __FILE__, __LINE__, ci, cmd.opcode, "defer sysmem flush");
+                    if (dfst != A830_EMIT_OK) return fail_at(dfst, __FILE__, __LINE__, ci, opcode, "defer sysmem flush");
                 }
                 ctx.cur_seg_flags |= A830_IB_SEG_CONTAINS_BLIT;
-                if (cmd.payload_bytes < sizeof(A830MipmapGenPayload)) {
-                    return fail_at(A830_EMIT_ERR_INVALID_ARGUMENT, __FILE__, __LINE__, ci, cmd.opcode, "short mip");
+                A830MipmapGenPayload mp_tmp{};
+                const A830MipmapGenPayload *mp_ptr = src.load_mip_gen(ci, mp_tmp);
+                if constexpr (!CmdSource::kTyped) {
+                    if (!mp_ptr) {
+                        return fail_at(A830_EMIT_ERR_INVALID_ARGUMENT, __FILE__, __LINE__, ci, opcode, "short mip");
+                    }
                 }
-                A830MipmapGenPayload mp{};
-                std::memcpy(&mp, payload_base + cmd.payload_offset, sizeof(mp));
+                const A830MipmapGenPayload &mp = *mp_ptr;
                 if (mp.layout != A830_LAYOUT_LINEAR || mp.mip_levels < 2u || mp.mip_levels > A830_MAX_MIP_LEVELS) {
-                    return fail_at(A830_EMIT_ERR_UNSUPPORTED_FEATURE, __FILE__, __LINE__, ci, cmd.opcode, "mipgen layout");
+                    return fail_at(A830_EMIT_ERR_UNSUPPORTED_FEATURE, __FILE__, __LINE__, ci, opcode, "mipgen layout");
                 }
                 a830_pixel_format_t pf{};
                 if (!map_nm_to_a830_pixel_format(mp.pixel_format, &pf)) {
-                    return fail_at(A830_EMIT_ERR_UNSUPPORTED_FEATURE, __FILE__, __LINE__, ci, cmd.opcode, "mipgen fmt");
+                    return fail_at(A830_EMIT_ERR_UNSUPPORTED_FEATURE, __FILE__, __LINE__, ci, opcode, "mipgen fmt");
                 }
                 A830LinearMipLayout ml{};
                 const A830EmitStatus lst = a830_compute_linear_mip_layout_ex(
                     mp.width0, mp.height0, mp.pixel_format, mp.mip_levels,
                     mp.array_layers ? mp.array_layers : 1u, mp.pitch0, &ml);
-                if (lst != A830_EMIT_OK) return fail_at(lst, __FILE__, __LINE__, ci, cmd.opcode, "mipgen layout calc");
+                if (lst != A830_EMIT_OK) return fail_at(lst, __FILE__, __LINE__, ci, opcode, "mipgen layout calc");
                 {
                     const A830EmitStatus ust = flush_uche_before_a2d(ctx);
-                    if (ust != A830_EMIT_OK) return fail_at(ust, __FILE__, __LINE__, ci, cmd.opcode, "mipgen uche sync");
+                    if (ust != A830_EMIT_OK) return fail_at(ust, __FILE__, __LINE__, ci, opcode, "mipgen uche sync");
                 }
                 const uint32_t layers = mp.array_layers ? mp.array_layers : 1u;
                 const uint64_t layer_stride = mp.layer_size_bytes ? mp.layer_size_bytes : ml.layer_size_bytes;
@@ -5832,7 +6466,7 @@ static A830EmitStatus emit_records_core(const A830CommandBatchHeader &hdr,
                         const uint32_t dw = (sw > 1u) ? (sw >> 1u) : 1u;
                         const uint32_t dh = (sh > 1u) ? (sh >> 1u) : 1u;
                         if (ensure_room_or_split(ctx, 128u, 1u) != A830_EMIT_OK) {
-                            return fail_at(A830_EMIT_ERR_OUT_OF_CAPACITY, __FILE__, __LINE__, ci, cmd.opcode, "mipgen budget");
+                            return fail_at(A830_EMIT_ERR_OUT_OF_CAPACITY, __FILE__, __LINE__, ci, opcode, "mipgen budget");
                         }
                         a830_bo_t sbo{}, dbo{};
                         sbo.handle = 1ULL; sbo.iova = mp.base_va + layer * layer_stride + ml.level_offset[lvl];
@@ -5843,9 +6477,9 @@ static A830EmitStatus emit_records_core(const A830CommandBatchHeader &hdr,
                         a830_rect_t sr{0u, 0u, sw, sh};
                         a830_rect_t dr{0u, 0u, dw, dh};
                         const a830_status_t bst = a830_pm4_emit_blit_2d_surfaces(&ctx.stream, &ss, &sr, &ds, &dr, true);
-                        if (bst != A830_OK) return fail_at(map_a830_status(bst), __FILE__, __LINE__, ci, cmd.opcode, "mipgen blit");
+                        if (bst != A830_OK) return fail_at(map_a830_status(bst), __FILE__, __LINE__, ci, opcode, "mipgen blit");
                         const a830_status_t bar_st = a830_pm4_emit_gmem_sysmem_barrier(&ctx.stream, false, true, false, true);
-                        if (bar_st != A830_OK) return fail_at(map_a830_status(bar_st), __FILE__, __LINE__, ci, cmd.opcode, "mipgen barrier");
+                        if (bar_st != A830_OK) return fail_at(map_a830_status(bar_st), __FILE__, __LINE__, ci, opcode, "mipgen barrier");
                         sw = dw;
                         sh = dh;
                     }
@@ -5859,25 +6493,32 @@ static A830EmitStatus emit_records_core(const A830CommandBatchHeader &hdr,
                 break;
             }
             case A830_CMD_BARRIER: {
-                const A830EmitStatus bst = emitMainBarrier(cmd, ci);
+                A830CommandRecord bar{};
+                bar.opcode = A830_CMD_BARRIER;
+                uint32_t bflags = 0u, res_hints = 0u;
+                src.get_barrier(ci, bflags, bar.pass_id, bar.inline_args[0], bar.inline_args[1], res_hints);
+                bar.flags = static_cast<uint16_t>(bflags);
+                bar.inline_args[2] = res_hints;
+                const A830EmitStatus bst = emitMainBarrier(bar, ci);
                 if (bst != A830_EMIT_OK) return bst;
                 break;
             }
             case A830_CMD_WRITE_TIMESTAMP: {
-                const uint64_t dst_va = cmd.inline_args[0];
+                uint64_t dst_va = 0ULL, unused_val = 0ULL;
+                src.get_fence_or_ts(ci, dst_va, unused_val);
                 if (dst_va == 0ULL || (dst_va & 7ULL) != 0ULL) {
-                    return fail_at(A830_EMIT_ERR_INVALID_ALIGNMENT, __FILE__, __LINE__, ci, cmd.opcode, "ts align");
+                    return fail_at(A830_EMIT_ERR_INVALID_ALIGNMENT, __FILE__, __LINE__, ci, opcode, "ts align");
                 }
                 if (ensure_room_or_split(ctx, 16u, 1u) != A830_EMIT_OK) {
-                    return fail_at(A830_EMIT_ERR_OUT_OF_CAPACITY, __FILE__, __LINE__, ci, cmd.opcode, "ts budget");
+                    return fail_at(A830_EMIT_ERR_OUT_OF_CAPACITY, __FILE__, __LINE__, ci, opcode, "ts budget");
                 }
                 const uint32_t pkt[3] = {
-                    (PM4_A830_REG_CP_ALWAYS_ON_COUNTER & 0x3FFFFu) | (2u << 18u) | (1u << 30u), /* CNT=2 | 64-bit reg->mem */
+                    (PM4_A830_REG_CP_ALWAYS_ON_COUNTER & 0x3FFFFu) | (2u << 18u) | (1u << 30u),
                     static_cast<uint32_t>(dst_va & 0xFFFFFFFFULL),
                     static_cast<uint32_t>(dst_va >> 32u)
                 };
                 const a830_status_t st = a830_pm4_emit_pkt7(&ctx.stream, PM4_A830_PKT_CP_REG_TO_MEM, pkt, 3u);
-                if (st != A830_OK) return fail_at(map_a830_status(st), __FILE__, __LINE__, ci, cmd.opcode, "timestamp");
+                if (st != A830_OK) return fail_at(map_a830_status(st), __FILE__, __LINE__, ci, opcode, "timestamp");
                 ctx.cp_mem_write_dirty = true;
                 break;
             }
@@ -5885,39 +6526,32 @@ static A830EmitStatus emit_records_core(const A830CommandBatchHeader &hdr,
             case A830_CMD_WAIT_FENCE:
             case A830_CMD_PRESENT_SCANOUT: {
                 if (ensure_room_or_split(ctx, 40u, 1u) != A830_EMIT_OK) {
-                    return fail_at(A830_EMIT_ERR_OUT_OF_CAPACITY, __FILE__, __LINE__, ci, cmd.opcode, "fence/present budget");
+                    return fail_at(A830_EMIT_ERR_OUT_OF_CAPACITY, __FILE__, __LINE__, ci, opcode, "fence/present budget");
                 }
                 ctx.cur_seg_flags |= A830_IB_SEG_HAS_POST_BARRIER;
                 ctx.in_compute_mode = false;
                 ctx.a2d_uche_sync_needed = false;
-                if (cmd.opcode == A830_CMD_WAIT_FENCE && cmd.inline_args[0] != 0ULL) {
-                    /* Gen8 A830v2 / Mesa 26.3.3 tu_event.cc parity:
-                     * GPU CP hardware-gates on coherent 64-bit event counter via
-                     * CP_WAIT_REG_MEM (0x3C): FUNCTION=WRITE_GE(5) | POLL=POLL_MEMORY(1<<4). */
-                    const uint64_t ev_va  = cmd.inline_args[0];
-                    const uint64_t ev_val = cmd.inline_args[1];
-                    /* CP_WAIT_REG_MEM compares a 32-bit value; values above 32 bits must
-                     * fail fast rather than silently truncating to lo32 (1<<32 -> 0). */
+                uint64_t ev_va = 0ULL, ev_val = 0ULL;
+                src.get_fence_or_ts(ci, ev_va, ev_val);
+                if (opcode == A830_CMD_WAIT_FENCE && ev_va != 0ULL) {
                     if (ev_val > 0xFFFFFFFFULL) {
-                        return fail_at(A830_EMIT_ERR_UNSUPPORTED_FEATURE, __FILE__, __LINE__, ci, cmd.opcode, "wait_reg_mem >32b");
+                        return fail_at(A830_EMIT_ERR_UNSUPPORTED_FEATURE, __FILE__, __LINE__, ci, opcode, "wait_reg_mem >32b");
                     }
                     const uint32_t wrm[6] = {
-                        5u | (1u << 4u), /* WRITE_GE (unsigned >=) | POLL_MEMORY */
+                        5u | (1u << 4u),
                         static_cast<uint32_t>(ev_va & 0xFFFFFFFFULL),
                         static_cast<uint32_t>(ev_va >> 32u),
                         static_cast<uint32_t>(ev_val & 0xFFFFFFFFULL),
-                        0xFFFFFFFFu,     /* MASK */
-                        20u,             /* DELAY_LOOP_CYCLES (tu_event.cc:175) */
+                        0xFFFFFFFFu,
+                        20u,
                     };
                     const a830_status_t wst = a830_pm4_emit_pkt7(&ctx.stream, A830_CP_WAIT_REG_MEM, wrm, 6u);
-                    if (wst != A830_OK) return fail_at(map_a830_status(wst), __FILE__, __LINE__, ci, cmd.opcode, "wait_reg_mem");
+                    if (wst != A830_OK) return fail_at(map_a830_status(wst), __FILE__, __LINE__, ci, opcode, "wait_reg_mem");
                 }
                 const a830_status_t st = a830_pm4_emit_gmem_sysmem_barrier(
                     &ctx.stream, false, true, true, true);
-                if (st != A830_OK) return fail_at(map_a830_status(st), __FILE__, __LINE__, ci, cmd.opcode, "fence/present");
-                if (cmd.opcode == A830_CMD_SIGNAL_FENCE && cmd.inline_args[0] != 0ULL) {
-                    const uint64_t ev_va = cmd.inline_args[0];
-                    const uint64_t ev_val = cmd.inline_args[1];
+                if (st != A830_OK) return fail_at(map_a830_status(st), __FILE__, __LINE__, ci, opcode, "fence/present");
+                if (opcode == A830_CMD_SIGNAL_FENCE && ev_va != 0ULL) {
                     const uint32_t mw[4] = {
                         static_cast<uint32_t>(ev_va & 0xFFFFFFFFULL),
                         static_cast<uint32_t>(ev_va >> 32u),
@@ -5925,69 +6559,76 @@ static A830EmitStatus emit_records_core(const A830CommandBatchHeader &hdr,
                         static_cast<uint32_t>(ev_val >> 32u),
                     };
                     const a830_status_t mst = a830_pm4_emit_pkt7(&ctx.stream, A830_CP_MEM_WRITE, mw, 4u);
-                    if (mst != A830_OK) return fail_at(map_a830_status(mst), __FILE__, __LINE__, ci, cmd.opcode, "sig_mw");
+                    if (mst != A830_OK) return fail_at(map_a830_status(mst), __FILE__, __LINE__, ci, opcode, "sig_mw");
                     const a830_status_t wst = a830_pm4_emit_pkt7(&ctx.stream, A830_CP_WAIT_MEM_WRITES, nullptr, 0u);
-                    if (wst != A830_OK) return fail_at(map_a830_status(wst), __FILE__, __LINE__, ci, cmd.opcode, "sig_wmw");
+                    if (wst != A830_OK) return fail_at(map_a830_status(wst), __FILE__, __LINE__, ci, opcode, "sig_wmw");
                 }
                 break;
             }
             case A830_CMD_SET_GRAPHICS_CONSTANTS:
             case A830_CMD_SET_SHADER_UBO: {
-                if (static_cast<uint32_t>(cmd.inline_args[0]) != 5u) {
-                    return fail_at(A830_EMIT_ERR_INVALID_ARGUMENT, __FILE__, __LINE__, ci, cmd.opcode, "gfx outside pass");
-                }
-                ctx.cur_seg_flags |= A830_IB_SEG_CONTAINS_COMPUTE;
-                const bool is_const = (cmd.opcode == A830_CMD_SET_GRAPHICS_CONSTANTS);
-                const bool is_ind = is_const &&
-                    (cmd.payload_bytes == 0u && cmd.inline_args[2] != 0ULL && cmd.inline_args[3] != 0ULL);
-                const uint32_t need_dw = is_const
-                    ? (is_ind ? 16u : (16u + ((cmd.payload_bytes + 15u) / 16u) * 4u))
-                    : 16u;
-                if (ensure_room_or_split_cs(need_dw, 1u, cmd) != A830_EMIT_OK) {
-                    return fail_at(A830_EMIT_ERR_OUT_OF_CAPACITY, __FILE__, __LINE__, ci, cmd.opcode, "cs const budget");
-                }
-                if (cur_cs.valid) {
-                    const A830EmitStatus fst = flush_cs_pipeline_and_pending();
-                    if (fst != A830_EMIT_OK) {
-                        return fail_at(fst, __FILE__, __LINE__, ci, cmd.opcode, "cs const flush");
+                if constexpr (!CmdSource::kTyped) {
+                    const A830CommandRecord &cmd = src.commands[ci];
+                    const uint8_t *payload_base = src.payload_base;
+                    if (static_cast<uint32_t>(cmd.inline_args[0]) != 5u) {
+                        return fail_at(A830_EMIT_ERR_INVALID_ARGUMENT, __FILE__, __LINE__, ci, cmd.opcode, "gfx outside pass");
                     }
-                    const a830_status_t st = is_const
-                        ? (is_ind
-                            ? emit_load_state6_constants_indirect(
-                                  &ctx.stream, 5u, static_cast<uint32_t>(cmd.inline_args[1]),
-                                  cmd.inline_args[2], static_cast<uint32_t>(cmd.inline_args[3]))
-                            : emit_load_state6_constants(
-                                  &ctx.stream, 5u, static_cast<uint32_t>(cmd.inline_args[1]),
-                                  payload_base + cmd.payload_offset, cmd.payload_bytes))
-                        : emit_load_state6_ubo(&ctx.stream, 5u, static_cast<uint32_t>(cmd.inline_args[1]),
-                                               cmd.inline_args[2], cmd.inline_args[3]);
-                    if (st != A830_OK) return fail_at(map_a830_status(st), __FILE__, __LINE__, ci, cmd.opcode, "cs const/ubo");
-                } else if (is_const) {
-                    if (cur_cs.pending_consts_count >= A830ComputeState::kMaxPendingConst) {
-                        return fail_at(A830_EMIT_ERR_OUT_OF_CAPACITY, __FILE__, __LINE__, ci, cmd.opcode, "cs pending const cap");
+                    ctx.cur_seg_flags |= A830_IB_SEG_CONTAINS_COMPUTE;
+                    const bool is_const = (cmd.opcode == A830_CMD_SET_GRAPHICS_CONSTANTS);
+                    const bool is_ind = is_const &&
+                        (cmd.payload_bytes == 0u && cmd.inline_args[2] != 0ULL && cmd.inline_args[3] != 0ULL);
+                    const uint32_t need_dw = is_const
+                        ? (is_ind ? 16u : (16u + ((cmd.payload_bytes + 15u) / 16u) * 4u))
+                        : 16u;
+                    if (ensure_room_or_split_cs(need_dw, 1u, ci) != A830_EMIT_OK) {
+                        return fail_at(A830_EMIT_ERR_OUT_OF_CAPACITY, __FILE__, __LINE__, ci, cmd.opcode, "cs const budget");
                     }
-                    cur_cs.pending_consts[cur_cs.pending_consts_count++] = A830ComputeState::PendingConst{
-                        static_cast<uint32_t>(cmd.inline_args[1]),
-                        is_ind,
-                        cmd.inline_args[2],
-                        static_cast<uint32_t>(cmd.inline_args[3]),
-                        cmd.payload_offset,
-                        cmd.payload_bytes,
-                    };
-                } else {
-                    if (cur_cs.pending_ubos_count >= A830ComputeState::kMaxPendingUbo) {
-                        return fail_at(A830_EMIT_ERR_OUT_OF_CAPACITY, __FILE__, __LINE__, ci, cmd.opcode, "cs pending ubo cap");
+                    if (cur_cs.valid) {
+                        const A830EmitStatus fst = flush_cs_pipeline_and_pending();
+                        if (fst != A830_EMIT_OK) {
+                            return fail_at(fst, __FILE__, __LINE__, ci, cmd.opcode, "cs const flush");
+                        }
+                        const a830_status_t st = is_const
+                            ? (is_ind
+                                ? emit_load_state6_constants_indirect(
+                                      &ctx.stream, 5u, static_cast<uint32_t>(cmd.inline_args[1]),
+                                      cmd.inline_args[2], static_cast<uint32_t>(cmd.inline_args[3]))
+                                : emit_load_state6_constants(
+                                      &ctx.stream, 5u, static_cast<uint32_t>(cmd.inline_args[1]),
+                                      payload_base + cmd.payload_offset, cmd.payload_bytes))
+                            : emit_load_state6_ubo(&ctx.stream, 5u, static_cast<uint32_t>(cmd.inline_args[1]),
+                                                   cmd.inline_args[2], cmd.inline_args[3]);
+                        if (st != A830_OK) return fail_at(map_a830_status(st), __FILE__, __LINE__, ci, cmd.opcode, "cs const/ubo");
+                    } else if (is_const) {
+                        if (cur_cs.pending_consts_count >= A830ComputeState::kMaxPendingConst) {
+                            return fail_at(A830_EMIT_ERR_OUT_OF_CAPACITY, __FILE__, __LINE__, ci, cmd.opcode, "cs pending const cap");
+                        }
+                        cur_cs.pending_consts[cur_cs.pending_consts_count++] = A830ComputeState::PendingConst{
+                            static_cast<uint32_t>(cmd.inline_args[1]),
+                            is_ind,
+                            cmd.inline_args[2],
+                            static_cast<uint32_t>(cmd.inline_args[3]),
+                            cmd.payload_offset,
+                            cmd.payload_bytes,
+                        };
+                    } else {
+                        if (cur_cs.pending_ubos_count >= A830ComputeState::kMaxPendingUbo) {
+                            return fail_at(A830_EMIT_ERR_OUT_OF_CAPACITY, __FILE__, __LINE__, ci, cmd.opcode, "cs pending ubo cap");
+                        }
+                        cur_cs.pending_ubos[cur_cs.pending_ubos_count++] = A830ComputeState::PendingUbo{
+                            static_cast<uint32_t>(cmd.inline_args[1]),
+                            cmd.inline_args[2],
+                            cmd.inline_args[3],
+                        };
                     }
-                    cur_cs.pending_ubos[cur_cs.pending_ubos_count++] = A830ComputeState::PendingUbo{
-                        static_cast<uint32_t>(cmd.inline_args[1]),
-                        cmd.inline_args[2],
-                        cmd.inline_args[3],
-                    };
                 }
                 break;
             }
             default:
-                return fail_at(A830_EMIT_ERR_INVALID_COMMAND_OPCODE, __FILE__, __LINE__, ci, cmd.opcode, "unknown opcode");
+                if constexpr (!CmdSource::kTyped) {
+                    return fail_at(A830_EMIT_ERR_INVALID_COMMAND_OPCODE, __FILE__, __LINE__, ci, opcode, "unknown opcode");
+                }
+                break;
         }
     }
 
@@ -6071,6 +6712,21 @@ static A830EmitStatus emit_records_core(const A830CommandBatchHeader &hdr,
     return A830_EMIT_OK;
 }
 
+static A830EmitStatus emit_records_core(const A830CommandBatchHeader &hdr,
+                                        const A830CommandRecord *commands,
+                                        const A830ResourceDescriptor *resources,
+                                        const A830RelocEntry *,
+                                        const A830FenceDependency *fences,
+                                        const uint8_t *payload_base,
+                                        const A830Pm4EmitConfig *config,
+                                        bool borrowed,
+                                        const A830Pm4OutputSink *sink,
+                                        A830Pm4SegmentedResult *out_result,
+                                        uint32_t *out_segment_count) {
+    RecordBatchSource src{ commands, payload_base, resources, hdr.resource_count, hdr.command_count };
+    return emit_batch_core_tpl(src, hdr.fence_count, fences, config, borrowed, sink, out_result, out_segment_count);
+}
+
 } // namespace
 
 #if defined(A830_PM4_HOST_TEST)
@@ -6146,6 +6802,89 @@ A830EmitStatus a830_pm4_emit_records_to_sink(
     hdr.commands_bytes           = cmd_count * static_cast<uint32_t>(sizeof(A830CommandRecord));
     hdr.payload_bytes            = payload_byte_count;
     return emit_records_core(hdr, cmds, nullptr, nullptr, nullptr, payload_bytes, cfg, false, sink, nullptr, out_segment_count);
+}
+
+A830EmitStatus a830_pm4_emit_fence_direct_to_sink(
+    int is_wait,
+    uint64_t event_iova,
+    uint64_t value,
+    const A830Pm4OutputSink *sink) {
+    t_fail = FailSiteState{};
+    if (!sink || !sink->alloc_ib1 || !sink->commit_ib1) {
+        return fail_at(A830_EMIT_ERR_INVALID_ARGUMENT, __FILE__, __LINE__, 0u, 0u, "null fence sink");
+    }
+    if (is_wait && event_iova != 0ULL && value > 0xFFFFFFFFULL) {
+        return fail_at(A830_EMIT_ERR_UNSUPPORTED_FEATURE, __FILE__, __LINE__, 0u, A830_CMD_WAIT_FENCE, "wait_reg_mem >32b");
+    }
+    constexpr uint32_t kMaxFenceDw = 40u;
+    uint32_t cap_dw = 0u;
+    uint64_t ib1_iova = 0ULL;
+    uint32_t *ptr = sink->alloc_ib1(sink->user_ctx, kMaxFenceDw, &cap_dw, &ib1_iova);
+    if (!ptr || cap_dw < kMaxFenceDw) {
+        if (ptr) (void)sink->commit_ib1(sink->user_ctx, ptr, ib1_iova, 0u, 0u);
+        return fail_at(A830_EMIT_ERR_OUT_OF_CAPACITY, __FILE__, __LINE__, 0u,
+                       is_wait ? A830_CMD_WAIT_FENCE : A830_CMD_SIGNAL_FENCE, "fence alloc");
+    }
+    a830_bo_t dummy_bo{};
+    dummy_bo.handle = 1ULL;
+    dummy_bo.iova = ib1_iova;
+    dummy_bo.size = static_cast<uint64_t>(cap_dw) * 4ULL;
+    a830_pm4_stream_t stream{};
+    a830_pm4_init(&stream, ptr, cap_dw, &dummy_bo, ib1_iova);
+    if (is_wait && event_iova != 0ULL) {
+        const uint32_t wrm[6] = {
+            5u | (1u << 4u),
+            static_cast<uint32_t>(event_iova & 0xFFFFFFFFULL),
+            static_cast<uint32_t>(event_iova >> 32u),
+            static_cast<uint32_t>(value & 0xFFFFFFFFULL),
+            0xFFFFFFFFu,
+            20u,
+        };
+        const a830_status_t wst = a830_pm4_emit_pkt7(&stream, A830_CP_WAIT_REG_MEM, wrm, 6u);
+        if (wst != A830_OK) {
+            (void)sink->commit_ib1(sink->user_ctx, ptr, ib1_iova, 0u, 0u);
+            return fail_at(map_a830_status(wst), __FILE__, __LINE__, 0u, A830_CMD_WAIT_FENCE, "wait_reg_mem");
+        }
+    }
+    const a830_status_t st = a830_pm4_emit_gmem_sysmem_barrier(&stream, false, true, true, true);
+    if (st != A830_OK) {
+        (void)sink->commit_ib1(sink->user_ctx, ptr, ib1_iova, 0u, 0u);
+        return fail_at(map_a830_status(st), __FILE__, __LINE__, 0u,
+                       is_wait ? A830_CMD_WAIT_FENCE : A830_CMD_SIGNAL_FENCE, "fence barrier");
+    }
+    if (!is_wait && event_iova != 0ULL) {
+        const uint32_t mw[4] = {
+            static_cast<uint32_t>(event_iova & 0xFFFFFFFFULL),
+            static_cast<uint32_t>(event_iova >> 32u),
+            static_cast<uint32_t>(value & 0xFFFFFFFFULL),
+            static_cast<uint32_t>(value >> 32u),
+        };
+        const a830_status_t mst = a830_pm4_emit_pkt7(&stream, A830_CP_MEM_WRITE, mw, 4u);
+        if (mst != A830_OK) {
+            (void)sink->commit_ib1(sink->user_ctx, ptr, ib1_iova, 0u, 0u);
+            return fail_at(map_a830_status(mst), __FILE__, __LINE__, 0u, A830_CMD_SIGNAL_FENCE, "sig_mw");
+        }
+        const a830_status_t wst = a830_pm4_emit_pkt7(&stream, A830_CP_WAIT_MEM_WRITES, nullptr, 0u);
+        if (wst != A830_OK) {
+            (void)sink->commit_ib1(sink->user_ctx, ptr, ib1_iova, 0u, 0u);
+            return fail_at(map_a830_status(wst), __FILE__, __LINE__, 0u, A830_CMD_SIGNAL_FENCE, "sig_wmw");
+        }
+    }
+#if defined(A830_PM4_HOST_TEST)
+    uint32_t pkt_cnt = 0u;
+    const a830_status_t vst = a830_pm4_validate(stream.words, stream.word_count, &pkt_cnt);
+    if (vst != A830_OK) {
+        (void)sink->commit_ib1(sink->user_ctx, ptr, ib1_iova, 0u, 0u);
+        return fail_at(map_a830_status(vst), __FILE__, __LINE__, 0u,
+                       is_wait ? A830_CMD_WAIT_FENCE : A830_CMD_SIGNAL_FENCE, "fence validate");
+    }
+#endif
+    const uint32_t seg_flags = A830_IB_SEG_REQUIRES_STATE_RESTORE | A830_IB_SEG_HAS_POST_BARRIER;
+    if (sink->commit_ib1(sink->user_ctx, ptr, ib1_iova, stream.word_count, seg_flags) != 0) {
+        return fail_at(A830_EMIT_ERR_OUT_OF_CAPACITY, __FILE__, __LINE__, 0u,
+                       is_wait ? A830_CMD_WAIT_FENCE : A830_CMD_SIGNAL_FENCE, "fence commit");
+    }
+    return A830_EMIT_OK;
 }
 
 void a830_pm4_release_borrowed(void) {
@@ -6407,3 +7146,25 @@ void a830_pm4_reset_pass_emit_stats(void) {
 }
 
 } // extern "C"
+
+A830EmitStatus a830_pm4_emit_typed_batch_to_sink(
+    const a830::pm4::A830TypedBatch &batch,
+    uint32_t begin_cmd,
+    uint32_t end_cmd,
+    uint64_t address_space_generation,
+    const A830Pm4EmitConfig *cfg,
+    const A830Pm4OutputSink *sink,
+    uint32_t *out_segment_count) {
+    (void)address_space_generation;
+    t_fail = FailSiteState{};
+    if (out_segment_count) *out_segment_count = 0u;
+    if (!sink || !sink->alloc_ib1 || !sink->commit_ib1 ||
+        (sink->alloc_ib2 != nullptr && !sink->commit_ib2)) {
+        return fail_at(A830_EMIT_ERR_INVALID_ARGUMENT, __FILE__, __LINE__, 0u, 0u, "null typed sink");
+    }
+    const uint32_t n = static_cast<uint32_t>(batch.commandCount());
+    if (end_cmd > n) end_cmd = n;
+    if (begin_cmd >= end_cmd) return A830_EMIT_OK;
+    TypedBatchSource src{ &batch, begin_cmd, end_cmd };
+    return emit_batch_core_tpl(src, 0u, nullptr, cfg, false, sink, nullptr, out_segment_count);
+}

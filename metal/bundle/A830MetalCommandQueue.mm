@@ -338,7 +338,7 @@
     return releasedCount;
 }
 
-- (void)borrowBatch:(a830::pm4::A830Pm4BatchBuilder &)outBatch retVec:(std::vector<const void *> &)outRet {
+- (void)borrowBatch:(a830::pm4::A830TypedBatch &)outBatch retVec:(std::vector<const void *> &)outRet {
     if (_sharedTarget) {
         [_sharedTarget borrowBatch:outBatch retVec:outRet];
         return;
@@ -354,7 +354,7 @@
     }
 }
 
-- (void)returnBatch:(a830::pm4::A830Pm4BatchBuilder &)batch retVec:(std::vector<const void *> &)ret {
+- (void)returnBatch:(a830::pm4::A830TypedBatch &)batch retVec:(std::vector<const void *> &)ret {
     if (_sharedTarget) {
         [_sharedTarget returnBatch:batch retVec:ret];
         return;
@@ -362,7 +362,7 @@
     batch.reset(1ULL, 1ULL, true);
     ret.clear();
     std::lock_guard<std::mutex> g(_batchPoolLock);
-    if (_batchPool.size() < 8u && batch.payloadBytes() == 0u) {
+    if (_batchPool.size() < 8u) {
         _batchPool.push_back(std::move(batch));
     }
     if (_retVecPool.size() < 8u && ret.capacity() <= 4096u) {

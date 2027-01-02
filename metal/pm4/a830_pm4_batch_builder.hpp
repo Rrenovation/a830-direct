@@ -657,6 +657,10 @@ public:
         commands_.push_back(rec);
     }
 
+    void appendRawCommand(const A830CommandRecord &rec) {
+        commands_.push_back(rec);
+    }
+
 private:
     uint32_t reserveAlignedPayload(size_t bytes) {
         const size_t cur = payload_.size();

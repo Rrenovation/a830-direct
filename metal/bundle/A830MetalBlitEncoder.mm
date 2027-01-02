@@ -57,7 +57,7 @@ static void a830DbgLogBlitOp(const char *op, A830DirectMetalTexture *st, A830Dir
     [_cmdBuf retainResourceIfNeeded:b];
     const uint64_t va = [b a830Iova] + range.location;
     if ((va & 3ULL) == 0ULL && (range.length & 3u) == 0u) {
-        _cmdBuf->_batch.blitFillBuffer(va, range.length, value);
+        a830CmdBufBatch(_cmdBuf).blitFillBuffer(va, range.length, value);
         _cmdBuf->_hasGpuBufferWrites = YES;
     } else if ([b contents] && range.location + range.length <= [b length]) {
         std::memset(reinterpret_cast<uint8_t *>([b contents]) + range.location, value, range.length);
@@ -76,7 +76,7 @@ static void a830DbgLogBlitOp(const char *op, A830DirectMetalTexture *st, A830Dir
     const uint64_t sva = [sb a830Iova] + srcOff;
     const uint64_t dva = [db a830Iova] + dstOff;
     if ((sva & 3ULL) == 0ULL && (dva & 3ULL) == 0ULL && (size & 3u) == 0u) {
-        _cmdBuf->_batch.blitCopyBuffer(sva, dva, size);
+        a830CmdBufBatch(_cmdBuf).blitCopyBuffer(sva, dva, size);
         _cmdBuf->_hasGpuBufferWrites = YES;
     } else if ([sb contents] && [db contents] && srcOff + size <= [sb length] && dstOff + size <= [db length]) {
         std::memcpy(reinterpret_cast<uint8_t *>([db contents]) + dstOff,
@@ -195,8 +195,8 @@ static void a830DbgLogBlitOp(const char *op, A830DirectMetalTexture *st, A830Dir
     cp.pixel_format      = dt->_nmPixelFormat;
     cp.tex_layout        = [dt a830EffectiveLayout];
     A830_BLIT_TRACE("B2T", nil, dt, static_cast<uint32_t>(dstOrig.x), static_cast<uint32_t>(dstOrig.y), static_cast<uint32_t>(size.width), static_cast<uint32_t>(size.height));
-    _cmdBuf->_batch.blitCopyBufferToTexture(cp);
-    [_cmdBuf markDirtyRtIova:dbk->_bo.iova isDepth:NO];
+    a830CmdBufBatch(_cmdBuf).blitCopyBufferToTexture(cp);
+    [_cmdBuf markDirtyRtIova:a830BackingBo(dbk).iova isDepth:NO];
     if ([dt a830IsGpuRotated]) {
         [dbk emitGpuRotateStoreOnCommandBuffer:_cmdBuf];
     }
@@ -221,7 +221,7 @@ static void a830DbgLogBlitOp(const char *op, A830DirectMetalTexture *st, A830Dir
     if (_ended || !src || !dst || size.width == 0 || size.height == 0) return;
     A830DirectMetalTexture *st = reinterpret_cast<A830DirectMetalTexture *>(src);
     A830DirectMetalBuffer *db = reinterpret_cast<A830DirectMetalBuffer *>(dst);
-    A830TextureBacking *sbk = st->_backing;
+    A830TextureBacking *sbk = a830TexBacking(st);
     const uint64_t stBaseIova = [st a830BaseIova];
     const uint64_t stBaseSize = [st a830BaseSize];
     if (stBaseIova == 0ULL) return;
@@ -233,10 +233,10 @@ static void a830DbgLogBlitOp(const char *op, A830DirectMetalTexture *st, A830Dir
     const uint64_t relOff = [st a830OffsetForLevel:srcLevel slice:srcSlice outPitch:&texPitch];
     uint64_t texVa    = stBaseIova + relOff;
     uint64_t texSz    = (stBaseSize > relOff) ? (stBaseSize - relOff) : 0ULL;
-    uint32_t lvlW     = (st->_width >> srcLevel) ? static_cast<uint32_t>(st->_width >> srcLevel) : 1u;
-    uint32_t lvlH     = (st->_height >> srcLevel) ? static_cast<uint32_t>(st->_height >> srcLevel) : 1u;
-    if ([_cmdBuf isDirtyRtIova:sbk->_bo.iova] || [_cmdBuf isDirtyRtIova:texVa]) {
-        _cmdBuf->_batch.barrierRbToTpl1(_cmdBuf->_dirtyRtHasDepth);
+    uint32_t lvlW     = (a830TexWidth(st) >> srcLevel) ? static_cast<uint32_t>(a830TexWidth(st) >> srcLevel) : 1u;
+    uint32_t lvlH     = (a830TexHeight(st) >> srcLevel) ? static_cast<uint32_t>(a830TexHeight(st) >> srcLevel) : 1u;
+    if ([_cmdBuf isDirtyRtIova:a830BackingBo(sbk).iova] || [_cmdBuf isDirtyRtIova:texVa]) {
+        a830CmdBufBatch(_cmdBuf).barrierRbToTpl1(_cmdBuf->_dirtyRtHasDepth);
         [_cmdBuf clearDirtyRts];
     }
     if ([st a830IsGpuRotated]) {
@@ -260,7 +260,7 @@ static void a830DbgLogBlitOp(const char *op, A830DirectMetalTexture *st, A830Dir
     cp.pixel_format      = st->_nmPixelFormat;
     cp.tex_layout        = [st a830EffectiveLayout];
     A830_BLIT_TRACE("T2B", st, nil, static_cast<uint32_t>(srcOrig.x), static_cast<uint32_t>(srcOrig.y), static_cast<uint32_t>(size.width), static_cast<uint32_t>(size.height));
-    _cmdBuf->_batch.blitCopyTextureToBuffer(cp);
+    a830CmdBufBatch(_cmdBuf).blitCopyTextureToBuffer(cp);
     _cmdBuf->_hasGpuBufferWrites = YES;
 }
 
@@ -315,12 +315,12 @@ static void a830DbgLogBlitOp(const char *op, A830DirectMetalTexture *st, A830Dir
 
     const BOOL alignedForA2d = ((sBase & 63ULL) == 0ULL && (dBase & 63ULL) == 0ULL &&
                                 (sPitch & 63u) == 0u && (dPitch & 63u) == 0u);
-    const BOOL cbCleanForCpuCopy = (_cmdBuf->_batch.commandCount() == 0u && _cmdBuf->_ibs.empty() &&
+    const BOOL cbCleanForCpuCopy = (a830CmdBufBatch(_cmdBuf).commandCount() == 0u && _cmdBuf->_ibs.empty() &&
                                     !_cmdBuf->_hasGpuBufferWrites && _cmdBuf->_dirtyRtCount == 0u &&
                                     !_cmdBuf->_dirtyRtOverflow);
     if (alignedForA2d) {
-        if ([_cmdBuf isDirtyRtIova:sbk->_bo.iova] || [_cmdBuf isDirtyRtIova:sBase]) {
-            _cmdBuf->_batch.barrierRbToTpl1(_cmdBuf->_dirtyRtHasDepth);
+        if ([_cmdBuf isDirtyRtIova:a830BackingBo(sbk).iova] || [_cmdBuf isDirtyRtIova:sBase]) {
+            a830CmdBufBatch(_cmdBuf).barrierRbToTpl1(_cmdBuf->_dirtyRtHasDepth);
             [_cmdBuf clearDirtyRts];
         }
     }
@@ -329,7 +329,7 @@ static void a830DbgLogBlitOp(const char *op, A830DirectMetalTexture *st, A830Dir
     if (alignedForA2d) {
         if (sLayout != A830_LAYOUT_LINEAR || dLayout != A830_LAYOUT_LINEAR ||
             srcOrig.x != 0 || srcOrig.y != 0 || dstOrig.x != 0 || dstOrig.y != 0) {
-            _cmdBuf->_batch.blitCopyTextureRect(sBase, dBase,
+            a830CmdBufBatch(_cmdBuf).blitCopyTextureRect(sBase, dBase,
                                        static_cast<uint32_t>(srcOrig.x), static_cast<uint32_t>(srcOrig.y), sLvlW, sLvlH,
                                        static_cast<uint32_t>(dstOrig.x), static_cast<uint32_t>(dstOrig.y), dLvlW, dLvlH,
                                        static_cast<uint32_t>(size.width), static_cast<uint32_t>(size.height),
@@ -337,14 +337,14 @@ static void a830DbgLogBlitOp(const char *op, A830DirectMetalTexture *st, A830Dir
                                        st->_nmPixelFormat, dt->_nmPixelFormat,
                                        sLayout, dLayout);
         } else {
-            _cmdBuf->_batch.blitCopyTexture(sBase, dBase,
+            a830CmdBufBatch(_cmdBuf).blitCopyTexture(sBase, dBase,
                                    static_cast<uint32_t>(size.width),
                                    static_cast<uint32_t>(size.height),
                                    sPitch, dPitch,
                                    st->_nmPixelFormat, dt->_nmPixelFormat,
                                    sLayout, dLayout);
         }
-        [_cmdBuf markDirtyRtIova:dbk->_bo.iova isDepth:NO];
+        [_cmdBuf markDirtyRtIova:a830BackingBo(dbk).iova isDepth:NO];
         if ([dt a830IsGpuRotated]) {
             [dbk emitGpuRotateStoreOnCommandBuffer:_cmdBuf];
         }
@@ -441,15 +441,15 @@ static void a830DbgLogBlitOp(const char *op, A830DirectMetalTexture *st, A830Dir
              mipFmt == A830_CB_FMT_ABGR4_UNORM || mipFmt == A830_CB_FMT_BGR5A1_UNORM ||
              mipFmt == A830_CB_FMT_RGB9E5_FLOAT) return;
     [_cmdBuf retainResourceIfNeeded:t];
-    if ([_cmdBuf isDirtyRtIova:tbk->_bo.iova]) {
-        _cmdBuf->_batch.barrierRbToTpl1(_cmdBuf->_dirtyRtHasDepth);
+    if ([_cmdBuf isDirtyRtIova:a830BackingBo(tbk).iova]) {
+        a830CmdBufBatch(_cmdBuf).barrierRbToTpl1(_cmdBuf->_dirtyRtHasDepth);
         [_cmdBuf clearDirtyRts];
     }
     A830MipmapGenPayload mp{};
     mp.base_va          = baseIova;
     mp.total_size_bytes = [t a830BaseSize];
-    mp.width0           = static_cast<uint32_t>(t->_width);
-    mp.height0          = static_cast<uint32_t>(t->_height);
+    mp.width0           = static_cast<uint32_t>(a830TexWidth(t));
+    mp.height0          = static_cast<uint32_t>(a830TexHeight(t));
     mp.pitch0           = [t a830BasePitch];
     mp.layer_size_bytes = tbk->_hasMipLayout ? tbk->_mipLayout.layer_size_bytes : 0u;
     mp.pixel_format     = mipFmt;
@@ -457,8 +457,8 @@ static void a830DbgLogBlitOp(const char *op, A830DirectMetalTexture *st, A830Dir
     mp.mip_levels       = static_cast<uint16_t>(t->_mipmapLevelCount);
     mp.array_layers     = static_cast<uint16_t>(t->_arrayLength ? t->_arrayLength : 1u);
     mp.pitchalign_shift = 6u;
-    _cmdBuf->_batch.blitGenerateMipmaps(mp);
-    [_cmdBuf markDirtyRtIova:tbk->_bo.iova isDepth:NO];
+    a830CmdBufBatch(_cmdBuf).blitGenerateMipmaps(mp);
+    [_cmdBuf markDirtyRtIova:a830BackingBo(tbk).iova isDepth:NO];
 }
 
 - (BOOL)a830CompressLinearTexture:(id<MTLTexture>)src toUbwc5Texture:(id<MTLTexture>)dst {

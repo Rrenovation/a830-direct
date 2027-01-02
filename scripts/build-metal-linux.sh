@@ -160,6 +160,8 @@ build_nm_pm4_archive() {
       "$A830_PM4_DIR/include/a830_pm4/a830_hw_regs.h" \
       "$A830_PM4_DIR/include/a830_pm4/pm4_a830_regs_ext.h" \
       "$A830_PM4_DIR/include/a830_pm4/pm4_a830_cabi.h" \
+      "$A830_PM4_DIR/a830_pm4_batch_builder.hpp" \
+      "$A830_PM4_DIR/include/a830_pm4/a830_typed_batch.hpp" \
       "$A830_PM4_DIR/include/a830_pm4/a830_emit_dump.h" \
       "$A830_PM4_DIR/src/a830_pm4_encoder_internal.h" \
       "$A830_PM4_DIR/src/a830_pm4_core.c" \

@@ -155,7 +155,7 @@
         uint64_t stagedVa;
     }                                  _stagedUbos[16];
     uint32_t                           _stagedUboCount;
-    size_t                             _beginPassCmdIdx;
+    uint32_t                           _passIdx;
     A830RenderPassAttachmentDesc         _rpResolveDescs[8];
     uint32_t                           _rpResolveCount;
     A830RenderPassBeginPayload           _savedSplitRp;

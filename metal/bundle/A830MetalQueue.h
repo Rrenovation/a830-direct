@@ -10,7 +10,19 @@
 #include "A830MetalTypes.h"
 #include "ib_arena.hpp"
 #include "epoch_pool.hpp"
-#include "a830_pm4_batch_builder.hpp"
+#include "a830_pm4/a830_typed_batch.hpp"
+
+struct A830CmdBufBumpAllocs {
+    uint64_t  scratchIova = 0ULL;
+    uint8_t  *scratchCpu  = nullptr;
+    uint32_t  scratchRem  = 0u;
+    uint32_t *ib1Cpu      = nullptr;
+    uint64_t  ib1Iova     = 0ULL;
+    uint32_t  ib1RemDw    = 0u;
+    uint32_t *ib2Cpu      = nullptr;
+    uint64_t  ib2Iova     = 0ULL;
+    uint32_t  ib2RemDw    = 0u;
+};
 
 @interface A830DirectMetalCommandQueue : _MTLCommandQueue {
 @public
@@ -51,8 +63,8 @@
     std::deque<A830EpochOverflowEntry> _epochOverflow;
     uint64_t                      _epochLastFence;
     std::mutex                    _batchPoolLock;
-    std::vector<a830::pm4::A830Pm4BatchBuilder> _batchPool;
-    std::vector<std::vector<const void *>>      _retVecPool;
+    std::vector<a830::pm4::A830TypedBatch> _batchPool;
+    std::vector<std::vector<const void *>> _retVecPool;
     dispatch_queue_t              _fenceWaitQueue; // Private driver serial queue for GPU EOP waits (NEVER caller's queue!)
     dispatch_queue_t              _handlerQueue;   // Caller's setCompletionQueue: (or private serial); NEVER blocks on GPU!
     NSUInteger                    _gpuPriority;
@@ -69,8 +81,8 @@
 - (void)retainResources:(NSArray *)resources untilFence:(uint64_t)fence;
 - (void)deferRetainedPtrs:(std::vector<const void *> &)ptrs untilFence:(uint64_t)fence;
 - (uint32_t)reapRetiredResources;
-- (void)borrowBatch:(a830::pm4::A830Pm4BatchBuilder &)outBatch retVec:(std::vector<const void *> &)outRet;
-- (void)returnBatch:(a830::pm4::A830Pm4BatchBuilder &)batch retVec:(std::vector<const void *> &)ret;
+- (void)borrowBatch:(a830::pm4::A830TypedBatch &)outBatch retVec:(std::vector<const void *> &)outRet;
+- (void)returnBatch:(a830::pm4::A830TypedBatch &)batch retVec:(std::vector<const void *> &)ret;
 - (void)finishCommandBufferSlices:(A830DirectMetalCommandBuffer *)cb fence:(uint64_t)fence;
 - (a830::runtime::IbSlice)allocIbSlice:(uint32_t)dwords forCmdBuf:(A830DirectMetalCommandBuffer *)cb;
 - (a830::runtime::IbSlice)allocIbSlice:(uint32_t)dwords;
@@ -115,7 +127,7 @@
 @interface A830DirectMetalCommandBuffer : _MTLCommandBuffer {
 @public
     A830DirectMetalCommandQueue   *_queue;
-    a830::pm4::A830Pm4BatchBuilder _batch;
+    a830::pm4::A830TypedBatch      _batch;
     std::vector<A830RecordedIb>    _ibs;
     std::vector<A830PendingEventSignal> _pendingWaits;
     std::vector<A830PendingEventSignal> _pendingSignals;
@@ -169,17 +181,8 @@
     uint32_t                       _retFilterGen[128];
     uint32_t                       _retFilterEpoch;
     uint16_t                       _retFilterCount;
-    // Per-CB lock-free bump scratch sub-allocator (shared across all 47+ render passes -> ~2 locks/CB!)
-    uint64_t                       _localScratchIova;
-    uint8_t                       *_localScratchCpu;
-    uint32_t                       _localScratchRem;
-    // Per-CB lock-free bump IB1/IB2 sub-allocators (direct-to-IB sink, zero intermediate copy)
-    uint32_t                      *_localIb1Cpu;
-    uint64_t                       _localIb1Iova;
-    uint32_t                       _localIb1RemDw;
-    uint32_t                      *_localIb2Cpu;
-    uint64_t                       _localIb2Iova;
-    uint32_t                       _localIb2RemDw;
+    // Per-CB lock-free bump sub-allocators (scratch + direct-to-IB1/IB2, zero intermediate copy)
+    A830CmdBufBumpAllocs           _bump;
     std::atomic<bool>              _owesSlot;
     std::atomic<bool>              _schedDispatched;
     std::atomic<bool>              _schedFinished;
@@ -245,9 +248,18 @@
 - (void)waitUntilCompleted;
 @end
 
+// Zero-overhead inline accessors (single ldr, zero objc_msgSend).
+static inline const A830StatPage *a830QueueStat(A830DirectMetalCommandQueue *q) { return q->_stat; }
+static inline io_connect_t a830QueueConn(A830DirectMetalCommandQueue *q) { return q->_conn; }
+static inline uint32_t a830QueueCtx(A830DirectMetalCommandQueue *q) { return q->_ctxHandle; }
+
+static inline a830::pm4::A830TypedBatch &a830CmdBufBatch(A830DirectMetalCommandBuffer *cb) { return cb->_batch; }
+static inline A830DirectMetalCommandQueue *a830CmdBufQueue(A830DirectMetalCommandBuffer *cb) { return cb->_queue; }
+static inline A830CmdBufBumpAllocs &a830CmdBufBump(A830DirectMetalCommandBuffer *cb) { return cb->_bump; }
+
 // Hot-path per-CB inline helpers (zero indirect call).
 inline void a830RetainResourceFast(A830DirectMetalCommandBuffer *cb, id res) {
-    if (!res || !cb) return;
+    if (!res) return;
     const uint64_t rt0 = a830ProfEnabled() ? nowNs() : 0ULL;
     const void *p = (__bridge const void *)res;
     const uintptr_t h = (reinterpret_cast<uintptr_t>(p) >> 4) * 0x9E3779B97F4A7C15ULL;
@@ -282,26 +294,28 @@ inline uint64_t a830AllocCmdBufScratch(A830DirectMetalCommandBuffer *cb,
                                        uint32_t bytes,
                                        void **outCpu) {
     const uint32_t aligned = (bytes + 63u) & ~63u;
-    if (aligned <= cb->_localScratchRem) {
-        const uint64_t va = cb->_localScratchIova;
-        if (outCpu) *outCpu = cb->_localScratchCpu;
-        cb->_localScratchIova += aligned;
-        cb->_localScratchCpu  += aligned;
-        cb->_localScratchRem  -= aligned;
+    A830CmdBufBumpAllocs &bump = a830CmdBufBump(cb);
+    if (aligned <= bump.scratchRem) {
+        const uint64_t va = bump.scratchIova;
+        if (outCpu) *outCpu = bump.scratchCpu;
+        bump.scratchIova += aligned;
+        bump.scratchCpu  += aligned;
+        bump.scratchRem  -= aligned;
         return va;
     }
-    const uint32_t minChunk = (cb->_queue && cb->_queue->_scratchBo.sizeBytes >= (16ULL << 20)) ? 262144u : 65536u;
+    A830DirectMetalCommandQueue *q = a830CmdBufQueue(cb);
+    const uint32_t minChunk = (q->_scratchBo.sizeBytes >= (16ULL << 20)) ? 262144u : 65536u;
     const uint32_t chunkSz = (aligned > minChunk) ? aligned : minChunk;
     void *chunkCpu = nullptr;
-    const uint64_t chunkVa = [cb->_queue allocScratchSlab:chunkSz outCpuPtr:&chunkCpu zeroInit:NO forCmdBuf:cb];
+    const uint64_t chunkVa = [q allocScratchSlab:chunkSz outCpuPtr:&chunkCpu zeroInit:NO forCmdBuf:cb];
     if (!chunkVa || !chunkCpu) {
         if (outCpu) *outCpu = nullptr;
         return 0ULL;
     }
     if (outCpu) *outCpu = chunkCpu;
-    cb->_localScratchIova = chunkVa + aligned;
-    cb->_localScratchCpu  = reinterpret_cast<uint8_t *>(chunkCpu) + aligned;
-    cb->_localScratchRem  = chunkSz - aligned;
+    bump.scratchIova = chunkVa + aligned;
+    bump.scratchCpu  = reinterpret_cast<uint8_t *>(chunkCpu) + aligned;
+    bump.scratchRem  = chunkSz - aligned;
     return chunkVa;
 }
 
@@ -309,24 +323,25 @@ inline uint32_t *a830AllocCmdBufIb1(A830DirectMetalCommandBuffer *cb,
                                     uint32_t dwords,
                                     uint64_t *outIova) {
     const uint32_t alignedDw = (dwords + 15u) & ~15u;
-    if (alignedDw <= cb->_localIb1RemDw) {
-        uint32_t *ptr = cb->_localIb1Cpu;
-        if (outIova) *outIova = cb->_localIb1Iova;
-        cb->_localIb1Cpu   += alignedDw;
-        cb->_localIb1Iova  += static_cast<uint64_t>(alignedDw) * 4ULL;
-        cb->_localIb1RemDw -= alignedDw;
+    A830CmdBufBumpAllocs &bump = a830CmdBufBump(cb);
+    if (alignedDw <= bump.ib1RemDw) {
+        uint32_t *ptr = bump.ib1Cpu;
+        if (outIova) *outIova = bump.ib1Iova;
+        bump.ib1Cpu   += alignedDw;
+        bump.ib1Iova  += static_cast<uint64_t>(alignedDw) * 4ULL;
+        bump.ib1RemDw -= alignedDw;
         return ptr;
     }
     const uint32_t chunkDw = (alignedDw > 16384u) ? alignedDw : 16384u;
-    auto slice = [cb->_queue allocIbSlice:chunkDw forCmdBuf:cb];
+    auto slice = [a830CmdBufQueue(cb) allocIbSlice:chunkDw forCmdBuf:cb];
     if (!slice.valid()) {
         if (outIova) *outIova = 0ULL;
         return nullptr;
     }
     uint32_t *ptr = slice.cpuPtr;
     if (outIova) *outIova = slice.iova;
-    cb->_localIb1Cpu   = ptr + alignedDw;
-    cb->_localIb1Iova  = slice.iova + static_cast<uint64_t>(alignedDw) * 4ULL;
-    cb->_localIb1RemDw = slice.capacityDwords - alignedDw;
+    bump.ib1Cpu   = ptr + alignedDw;
+    bump.ib1Iova  = slice.iova + static_cast<uint64_t>(alignedDw) * 4ULL;
+    bump.ib1RemDw = slice.capacityDwords - alignedDw;
     return ptr;
 }
