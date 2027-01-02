@@ -256,7 +256,7 @@ static bool extract_const_ssbo_slot(const nir_src &src, uint32_t &out_slot) {
     return false;
 }
 
-#include "ir3_v59_opt.inc"
+#include "a830_ir3_opt.inc"
 
 // A read-only buffer load may be reordered when nothing in the shader writes buffer or image memory,
 // OR (when NM_AIR_RO_SSBO_ISAM != 0, default on) when a shader has no device-scope memory barrier,

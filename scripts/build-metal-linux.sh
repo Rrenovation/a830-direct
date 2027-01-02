@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: MIT
 #
-# build-m2-linux.sh -- Full local Linux cross-build of A830Direct M2 stack:
+# build-metal-linux.sh -- Full local Linux cross-build of A830Direct Metal stack:
 #   1. Pure static Mesa 26.3.3 freedreno ir3 + nir (Host Linux + iOS arm64e)
 #      with Darwin CTR_COUNT=0 + Adreno 830v2 Gen8 errata patches applied
 #   2. Host Linux real Adreno 830v2 static ir3 smoke test
@@ -92,7 +92,7 @@ build_nm_air_archive() {
     done
     if [ "$NM_AIR_DIR/gen8/src/air_to_nir_gen8_errata.cpp" -nt "$archive" ] || \
        [ "$NM_AIR_DIR/src/X1EAirDigest.hpp" -nt "$archive" ] || \
-       [ "$NM_AIR_DIR/src/ir3_v59_opt.inc" -nt "$archive" ]; then
+       [ "$NM_AIR_DIR/src/a830_ir3_opt.inc" -nt "$archive" ]; then
       need_rebuild=1
     fi
   fi
@@ -228,15 +228,15 @@ if [ "$SKIP_HOST" = 0 ]; then
     -c compiler/mesa-ir3/a830_ir3_smoke_tool.c -o "$OUT_DIR/a830_ir3_smoke_tool_host.o"
   clang++ -std=c++20 -O2 -Wall -Wextra -Werror \
     -Iabi -Imetal/pm4 -I"$NM_AIR_DIR/include" -I"$NM_AIR_DIR/gen8/include" \
-    -c tests/test_phase2_nm_air_gen8.cpp -o "$OUT_DIR/test_phase2_nm_air_gen8_host.o"
+    -c tests/test_air_compiler_gen8.cpp -o "$OUT_DIR/test_air_compiler_gen8_host.o"
   clang++ -std=c++20 -O2 -Wall -Wextra -Werror \
     -Iabi -Imetal/pm4 -I"$NM_AIR_DIR/include" \
     -I"$NM_PM4_DIR/include" \
-    -c tests/test_phase3_pm4_a830.cpp -o "$OUT_DIR/test_phase3_pm4_a830_host.o"
+    -c tests/test_pm4_encoder_a830.cpp -o "$OUT_DIR/test_pm4_encoder_a830_host.o"
   clang++ -std=c++20 -O2 -Wall -Wextra -Werror \
     -Iabi -Imetal/pm4 -I"$NM_AIR_DIR/include" \
     -I"$NM_PM4_DIR/include" \
-    -c tests/test_a830_v59_ubwc5_and_compositor.cpp -o "$OUT_DIR/test_a830_v59_ubwc5_and_compositor_host.o"
+    -c tests/test_pm4_ubwc5_compositor.cpp -o "$OUT_DIR/test_pm4_ubwc5_compositor_host.o"
   clang++ -std=c++20 -O2 -Wall -Wextra -Werror \
     -Iabi -Imetal/pm4 -I"$NM_PM4_DIR/include" \
     -c tools/a830-emit-replay/replay_emit_dump.cpp -o "$OUT_DIR/replay_emit_dump_host.o"
@@ -248,21 +248,21 @@ if [ "$SKIP_HOST" = 0 ]; then
     -lz -lm -lpthread \
     -o "$OUT_DIR/a830-ir3-smoke-host"
   clang++ -O2 -fuse-ld=lld \
-    "$OUT_DIR/test_phase2_nm_air_gen8_host.o" \
+    "$OUT_DIR/test_air_compiler_gen8_host.o" \
     "$REPO_ROOT/build/nm-air-host/liba830_nm_air_static.a" \
     "$REPO_ROOT/build/mesa-ir3-host/lib/liba830_ir3_static.a" \
     -lz -lm -lpthread \
-    -o "$OUT_DIR/test-phase2-nm-air-gen8-host"
+    -o "$OUT_DIR/test-air-compiler-gen8-host"
   clang++ -O2 -fuse-ld=lld \
-    "$OUT_DIR/test_phase3_pm4_a830_host.o" \
+    "$OUT_DIR/test_pm4_encoder_a830_host.o" \
     "$REPO_ROOT/build/nm-pm4-host/liba830_nm_pm4_static.a" \
     -lm -lpthread \
-    -o "$OUT_DIR/test-phase3-pm4-a830-host"
+    -o "$OUT_DIR/test-pm4-encoder-a830-host"
   clang++ -O2 -fuse-ld=lld \
-    "$OUT_DIR/test_a830_v59_ubwc5_and_compositor_host.o" \
+    "$OUT_DIR/test_pm4_ubwc5_compositor_host.o" \
     "$REPO_ROOT/build/nm-pm4-host/liba830_nm_pm4_static.a" \
     -lm -lpthread \
-    -o "$OUT_DIR/test-a830-v59-ubwc5-compositor-host"
+    -o "$OUT_DIR/test-pm4-ubwc5-compositor-host"
   clang++ -O2 -fuse-ld=lld \
     "$OUT_DIR/replay_emit_dump_host.o" \
     "$REPO_ROOT/build/nm-pm4-host/liba830_nm_pm4_static.a" \
@@ -271,9 +271,9 @@ if [ "$SKIP_HOST" = 0 ]; then
   rm -f "$OUT_DIR"/*_host.o
 
   "$OUT_DIR/a830-ir3-smoke-host" | tee "$OUT_DIR/a830-smoke-disasm.txt"
-  "$OUT_DIR/test-phase2-nm-air-gen8-host"
-  "$OUT_DIR/test-phase3-pm4-a830-host"
-  "$OUT_DIR/test-a830-v59-ubwc5-compositor-host"
+  "$OUT_DIR/test-air-compiler-gen8-host"
+  "$OUT_DIR/test-pm4-encoder-a830-host"
+  "$OUT_DIR/test-pm4-ubwc5-compositor-host"
 else
   echo "==> [2/5] Skipping Host Linux build (--skip-host)"
 fi
@@ -417,7 +417,7 @@ fi
 # 7) Buttonless Remote USB Live Scanout Screenshot Tool (UBWC5 GPU A2D + Linear fb_snapshot, arm64e)
 "$IOS_CXX" "${IOS_BASE_FLAGS[@]}" \
   -x objective-c++ -fobjc-arc -std=c++20 -O2 -Wall -Wextra -Werror \
-  -c bench/a830_screenshot_ios.mm -o "$OUT_DIR/a830_screenshot_ios.o"
+  -c tools/a830-screenshot/a830_screenshot_ios.mm -o "$OUT_DIR/a830_screenshot_ios.o"
 "$IOS_CXX" "${IOS_LINK_FLAGS[@]}" \
   -fobjc-arc \
   "$OUT_DIR/a830_screenshot_ios.o" \
@@ -438,7 +438,7 @@ rm -f "$OUT_DIR"/*.o
 rm -rf "$OUT_DIR/bundle_obj"
 
 echo "==> [4/5] Applying 4 KiB ad-hoc Mach-O code signatures & GPU-002 hard gates..."
-if grep -rnE "@try|@catch|@finally" metal/ bench/*.mm compiler/; then
+if grep -rnE "@try|@catch|@finally" metal/ bench/*.mm tools/ compiler/; then
   echo "ERROR: Forbidden ObjC exception construct (@try/@catch/@finally) detected!" >&2
   exit 1
 fi

@@ -3,7 +3,7 @@
 // Replay offline A830CB01 / A830CB02 command-batch emit dumps and A830TX01 texture-descriptor
 // dumps against liba830_nm_pm4_static.a on host Linux.
 //
-//   build: scripts/build-m2-linux.sh
+//   build: scripts/build-metal-linux.sh
 //   run:   dist-m2-metal-linux/a830-emit-replay-host <dump1.bin> [more.bin ...]
 
 #include <cstdint>

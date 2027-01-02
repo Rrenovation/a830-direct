@@ -28,8 +28,9 @@ a830-direct/
 │   ├── runtime/             # _MTLDevice / InlineEncoder / Epoch 批量回收
 │   └── bundle/              # Bundle Info.plist 与 arm64e 链接配置
 ├── tests/                   # 宿主单元测试（ASan/UBSan，零设备依赖）
-├── bench/                   # 性能门禁（CPU 录制 µs / sop-sub / UBWC 5.0 切缝 / nm_gpubench）
-├── scripts/                 # 构建、契约校验与真机部署脚本
+├── bench/                   # 性能与真机回归探针（CPU 录制 µs / sop-sub / UBWC 5.0 切缝 / 像素回归）
+├── tools/                   # 独立工具（a830-gpubench / a830-emit-replay / a830-screenshot）
+├── scripts/                 # 构建与门禁脚本（build-metal-linux.sh / run-host-tests.sh）
 └── docs/                    # 架构总设计与 SM8750 硬件核实记录
 ```
 

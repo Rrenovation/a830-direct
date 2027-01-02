@@ -12,7 +12,7 @@
 //   * correctness readback happens outside the timed region.
 //
 // Ported verbatim from snwct/NativeMetal_SM8750 tools/nm-gpubench/nm_gpubench.mm.
-// Build: scripts/build-m2-linux.sh    Usage: a830-gpubench --help
+// Build: scripts/build-metal-linux.sh    Usage: a830-gpubench --help
 
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
