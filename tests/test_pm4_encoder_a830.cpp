@@ -988,6 +988,330 @@ void test_k90_1206x2622_4tile_gmem_ib2_fbfetch() {
                 res.word_count, res.ib2_word_count, ib1TilePatches, ib2SelfPatches);
 }
 
+void test_sink_bit_exact_equivalence() {
+    constexpr uint64_t kMockIb1Base = 0x80000000ULL;
+    constexpr uint64_t kMockIb2Base = 0x90000000ULL;
+    struct MockArenaSink {
+        uint64_t ib1Base = 0ULL;
+        uint64_t ib2Base = 0ULL;
+        uint32_t ib1ChunkCap = 0u; // 0 = honor min_dwords directly
+        uint32_t ib1Cursor = 0u;
+        uint32_t ib2Cursor = 0u;
+        std::vector<uint32_t> ib1Backing;
+        std::vector<uint32_t> ib2Backing;
+        struct Seg {
+            uint32_t off;
+            uint32_t cnt;
+            uint32_t flags;
+        };
+        std::vector<Seg> segs;
+
+        static uint32_t *allocIb1(void *u, uint32_t minDw, uint32_t *outCap, uint64_t *outIova) {
+            auto *s = static_cast<MockArenaSink *>(u);
+            s->ib1Cursor = (s->ib1Cursor + 15u) & ~15u;
+            const uint32_t cap = (s->ib1ChunkCap > 0u) ? s->ib1ChunkCap : std::max<uint32_t>(minDw, 2048u);
+            if (s->ib1Cursor + cap > s->ib1Backing.size()) return nullptr;
+            *outCap = cap;
+            *outIova = s->ib1Base + static_cast<uint64_t>(s->ib1Cursor) * 4ULL;
+            return s->ib1Backing.data() + s->ib1Cursor;
+        }
+        static int commitIb1(void *u, uint32_t *ptr, uint64_t iova, uint32_t usedDw, uint32_t flags) {
+            auto *s = static_cast<MockArenaSink *>(u);
+            (void)iova;
+            if (usedDw == 0u) return 0;
+            const uint32_t off = static_cast<uint32_t>(ptr - s->ib1Backing.data());
+            assert(off == s->ib1Cursor);
+            s->segs.push_back(Seg{off, usedDw, flags});
+            s->ib1Cursor += (usedDw + 15u) & ~15u;
+            return 0;
+        }
+        static uint32_t *allocIb2(void *u, uint32_t minDw, uint32_t *outCap, uint64_t *outIova) {
+            auto *s = static_cast<MockArenaSink *>(u);
+            s->ib2Cursor = (s->ib2Cursor + 15u) & ~15u;
+            const uint32_t cap = std::max<uint32_t>(minDw, 256u);
+            if (s->ib2Cursor + cap > s->ib2Backing.size()) return nullptr;
+            *outCap = cap;
+            *outIova = s->ib2Base + static_cast<uint64_t>(s->ib2Cursor) * 4ULL;
+            return s->ib2Backing.data() + s->ib2Cursor;
+        }
+        static int commitIb2(void *u, uint32_t *ptr, uint64_t iova, uint32_t usedDw) {
+            auto *s = static_cast<MockArenaSink *>(u);
+            (void)iova;
+            if (usedDw == 0u) return 0;
+            const uint32_t off = static_cast<uint32_t>(ptr - s->ib2Backing.data());
+            assert(off == s->ib2Cursor);
+            s->ib2Cursor += (usedDw + 15u) & ~15u;
+            return 0;
+        }
+    };
+
+    a830::pm4::A830Pm4BatchBuilder b;
+    b.reset(1ULL, 4242ULL, true);
+
+    A830AirReflection vs{}, fs{};
+    vs.instrlen_blocks = 1u; vs.constlen_vec4s = 4u; vs.full_reg_footprint = 4u; vs.branchstack = 2u;
+    vs.vs_vertex_id_regid = 0u; vs.vs_instance_id_regid = A830_AIR_INVALID_REGID; vs.vs_pos_regid = 0u;
+    fs.instrlen_blocks = 1u; fs.constlen_vec4s = 4u; fs.full_reg_footprint = 4u; fs.branchstack = 2u;
+    fs.fs_mrt_regid[0] = 0u; fs.fs_mrt_regid[1] = 4u;
+    fs.fs_mrt_written_mask = 3u; fs.fb_fetch_mask = 1u;
+    fs.fs_depth_regid = A830_AIR_INVALID_REGID; fs.fs_smask_out_regid = A830_AIR_INVALID_REGID;
+    fs.fs_face_regid = A830_AIR_INVALID_REGID; fs.fs_sample_id_regid = A830_AIR_INVALID_REGID;
+    fs.fs_sample_mask_in_regid = A830_AIR_INVALID_REGID; fs.fs_coord_xy_regid = A830_AIR_INVALID_REGID;
+    fs.fs_coord_zw_regid = A830_AIR_INVALID_REGID; fs.fs_stencilref_regid = A830_AIR_INVALID_REGID;
+    for (int i = 0; i < 7; ++i) fs.fs_ij_regid[i] = A830_AIR_INVALID_REGID;
+
+    A830AirVsFsLinkage link{};
+    link.stride_in_vpc = 4u; link.pos_loc = 0u;
+    link.psize_loc = link.layer_loc = link.viewport_loc = link.primid_loc = link.viewid_loc = 0xFFu;
+    link.clip_dist_03_loc = link.clip_dist_47_loc = 0xFFu;
+    link.vs_out_count = link.sp_out_reg_count = link.sp_vpc_dst_count = 1u;
+    link.vs_out_reg[0] = (0u) | (0xFu << 8); link.vs_vpc_dst[0] = 0u;
+
+    A830RenderPipelineMrtState mrts[2]{};
+    mrts[0].pixel_format = A830_CB_FMT_BGRA8_UNORM; mrts[0].color_write_mask = 0xFu; mrts[0].ps_output_regid = 0u;
+    mrts[1].pixel_format = A830_CB_FMT_RGBA16_FLOAT; mrts[1].color_write_mask = 0xFu; mrts[1].ps_output_regid = 4u;
+    auto pipeFb = a830::pm4::buildNmRenderPipelineBundle(
+        0x84000000ULL, vs, 0x84001000ULL, &fs, &link, 1u, 2u, mrts);
+
+    A830AirReflection fsPlain = fs;
+    fsPlain.fb_fetch_mask = 0u;
+    fsPlain.fs_mrt_written_mask = 1u;
+    auto pipePlain = a830::pm4::buildNmRenderPipelineBundle(
+        0x84002000ULL, vs, 0x84003000ULL, &fsPlain, &link, 1u, 1u, mrts);
+
+    // Pass 1: SYSMEM pass with clear + 2 draws.
+    A830RenderPassBeginPayload rp1{};
+    rp1.color_count = 1u; rp1.render_width = 64u; rp1.render_height = 64u; rp1.sample_count = 1u;
+    rp1.render_mode = A830_RENDER_MODE_SYSMEM;
+    rp1.colors[0].va = 0x81000000ULL; rp1.colors[0].size_bytes = 64u * 256u;
+    rp1.colors[0].width = 64u; rp1.colors[0].height = 64u; rp1.colors[0].stride_bytes = 256u;
+    rp1.colors[0].pixel_format = A830_CB_FMT_BGRA8_UNORM; rp1.colors[0].layout = A830_LAYOUT_LINEAR;
+    rp1.colors[0].load_action = A830_LOAD_ACTION_CLEAR; rp1.colors[0].store_action = A830_STORE_ACTION_STORE;
+    rp1.colors[0].sample_count = 1u;
+    const float clearRgba1[4] = { 0.25f, 0.0f, 0.0f, 1.0f };
+    std::memcpy(rp1.colors[0].clear_value, clearRgba1, sizeof(clearRgba1));
+    A830ViewportScissorPayload vp1{};
+    vp1.width = 64.0f; vp1.height = 64.0f; vp1.zfar = 1.0f;
+    vp1.scissor_w = 64u; vp1.scissor_h = 64u; vp1.viewport_count = 1u;
+
+    b.beginRenderPass(rp1);
+    b.bindRenderPipeline(pipePlain);
+    b.setViewportScissor(vp1);
+    b.drawPrimitives(A830_CB_PRIM_TRIANGLE_LIST, 0u, 3u, 1u, 0u);
+    b.drawPrimitives(A830_CB_PRIM_TRIANGLE_LIST, 0u, 6u, 1u, 0u);
+    b.endRenderPass();
+
+    // Pass 2: GMEM 1206x2622 4-tile IB2 + fb_fetch + subpass scissor + 2 draws.
+    A830RenderPassBeginPayload rp2{};
+    rp2.color_count = 2u; rp2.render_width = 1206u; rp2.render_height = 2622u; rp2.sample_count = 1u;
+    rp2.render_mode = A830_RENDER_MODE_GMEM;
+    rp2.colors[0].va = 0x83000000ULL; rp2.colors[0].size_bytes = 4864ULL * 2624ULL;
+    rp2.colors[0].width = 1206u; rp2.colors[0].height = 2622u; rp2.colors[0].stride_bytes = 4864u;
+    rp2.colors[0].pixel_format = A830_CB_FMT_BGRA8_UNORM; rp2.colors[0].layout = A830_LAYOUT_LINEAR;
+    rp2.colors[0].load_action = A830_LOAD_ACTION_LOAD; rp2.colors[0].store_action = A830_STORE_ACTION_STORE;
+    rp2.colors[0].sample_count = 1u;
+    rp2.colors[1].va = 0ULL; rp2.colors[1].width = 1206u; rp2.colors[1].height = 2622u;
+    rp2.colors[1].pixel_format = A830_CB_FMT_RGBA16_FLOAT; rp2.colors[1].layout = A830_LAYOUT_LINEAR;
+    rp2.colors[1].load_action = A830_LOAD_ACTION_DONT_CARE; rp2.colors[1].store_action = A830_STORE_ACTION_DONT_CARE;
+    rp2.colors[1].sample_count = 1u; rp2.colors[1].flags = A830_ATT_FLAG_MEMORYLESS;
+    A830ViewportScissorPayload vp2{};
+    vp2.width = 1206.0f; vp2.height = 2622.0f; vp2.zfar = 1.0f;
+    vp2.scissor_x = 100u; vp2.scissor_y = 200u; vp2.scissor_w = 230u; vp2.scissor_h = 230u;
+    vp2.viewport_count = 1u;
+
+    b.beginRenderPass(rp2);
+    b.bindRenderPipeline(pipeFb);
+    b.setViewportScissor(vp2);
+    b.drawPrimitives(A830_CB_PRIM_TRIANGLE_LIST, 0u, 3u, 1u, 0u);
+    b.drawPrimitives(A830_CB_PRIM_TRIANGLE_LIST, 0u, 3u, 1u, 0u);
+    b.endRenderPass();
+
+    // A2D Blit + extra SYSMEM pass to force segment splitting under tight max_dwords_per_ib.
+    b.blitCopyTexture(0x81000000ULL, 0x82000000ULL, 64u, 64u, 256u, 256u,
+                      A830_CB_FMT_BGRA8_UNORM, A830_CB_FMT_BGRA8_UNORM);
+    b.barrierRbToTpl1(false);
+
+    // Pass 3..5: extra SYSMEM passes after blit so total IB1 exceeds max_dwords_per_ib=3072u
+    // while keeping use_gmem_pass_keep=true & want_gmem_ib2=true for Pass 2.
+    for (uint32_t pi = 0u; pi < 4u; ++pi) {
+        A830RenderPassBeginPayload rpn = rp1;
+        rpn.colors[0].va = 0x82000000ULL;
+        rpn.colors[0].load_action = A830_LOAD_ACTION_LOAD;
+        b.beginRenderPass(rpn);
+        b.bindRenderPipeline(pipePlain);
+        b.setViewportScissor(vp1);
+        b.drawPrimitives(A830_CB_PRIM_TRIANGLE_LIST, 0u, 3u, 1u, 0u);
+        b.drawPrimitives(A830_CB_PRIM_TRIANGLE_LIST, 0u, 3u, 1u, 0u);
+        b.endRenderPass();
+        if (pi + 1u < 4u) {
+            b.blitCopyTexture(0x82000000ULL, 0x81000000ULL, 64u, 64u, 256u, 256u,
+                              A830_CB_FMT_BGRA8_UNORM, A830_CB_FMT_BGRA8_UNORM);
+            b.barrierRbToTpl1(false);
+        }
+    }
+
+    // Append Compute bind + dispatch directly into raw records (identical binary payload layout to A830ComputeReflection).
+    struct TestCsRefl {
+        uint32_t instrlen;
+        uint32_t shared_size_bytes;
+        uint32_t threadsize_mode;
+        uint32_t flags;
+        uint32_t local_id_regid;
+        uint32_t linear_local_id_regid;
+        uint32_t wgid_constid;
+        uint32_t wgsize_constid;
+        uint32_t wgoffset_constid;
+        uint32_t wg_tile_width;
+        uint32_t wg_tile_height;
+        uint32_t ntex_nsamp_nuav;
+        uint64_t pvtmem_va;
+        uint32_t pvtmem_size_per_item;
+        uint32_t pvtmem_hw_stack_size;
+        uint32_t pvtmem_total_size;
+        uint32_t pvtmem_stack_offset;
+    };
+    static_assert(sizeof(TestCsRefl) == 72u, "TestCsRefl size");
+    std::vector<A830CommandRecord> cmds(b.commandsData(), b.commandsData() + b.commandCount());
+    std::vector<uint8_t> payload(b.payloadData(), b.payloadData() + b.payloadBytes());
+    while ((payload.size() & 7u) != 0u) payload.push_back(0u);
+    const uint32_t csReflOff = static_cast<uint32_t>(payload.size());
+    TestCsRefl csRefl{};
+    csRefl.instrlen = 2u;
+    csRefl.flags = (1u << 1) | (1u << 2) | (1u << 3) | (1u << 4);
+    csRefl.local_id_regid = 0u;
+    csRefl.linear_local_id_regid = 0xFCu;
+    csRefl.wgid_constid = 0xFCu;
+    csRefl.wgsize_constid = 0xFCu;
+    csRefl.wgoffset_constid = 0xFCu;
+    csRefl.wg_tile_width = 4u;
+    csRefl.wg_tile_height = 4u;
+    payload.insert(payload.end(), reinterpret_cast<const uint8_t *>(&csRefl),
+                   reinterpret_cast<const uint8_t *>(&csRefl) + sizeof(csRefl));
+    A830CommandRecord bindCs{};
+    bindCs.opcode = A830_CMD_BIND_COMPUTE_PIPELINE;
+    bindCs.payload_offset = csReflOff;
+    bindCs.payload_bytes = static_cast<uint32_t>(sizeof(csRefl));
+    bindCs.inline_args[0] = 0x85000000ULL;
+    bindCs.inline_args[1] = 8u;
+    bindCs.inline_args[2] = 4u;
+    bindCs.inline_args[3] = 0u;
+    bindCs.inline_args[4] = 1u;
+    cmds.push_back(bindCs);
+
+    A830CommandRecord dispCs{};
+    dispCs.opcode = A830_CMD_DISPATCH_COMPUTE;
+    dispCs.inline_args[0] = 4ULL | (2ULL << 32u);
+    dispCs.inline_args[1] = 1ULL;
+    dispCs.inline_args[2] = 8ULL | (8ULL << 32u);
+    dispCs.inline_args[3] = 1ULL;
+    dispCs.inline_args[4] = 0x86000000ULL;
+    cmds.push_back(dispCs);
+
+    // Tight max_dwords_per_ib forces automatic multi-segment splitting in BOTH emitters
+    // while remaining large enough for GMEM IB2 + fb_fetch in Pass 2.
+    A830Pm4EmitConfig cfg{};
+    cfg.max_dwords_per_ib  = 3072u;
+    cfg.max_bo_refs_per_ib = 512u;
+    cfg.max_relocs_per_ib  = 512u;
+    cfg.max_segments       = 16u;
+    cfg.chip_id            = A830_ADRENO830_CHIP_ID;
+    cfg.flags              = A830_PM4_EMIT_FLAG_GMEM_IB2 | A830_PM4_EMIT_FLAG_NO_RELOC_TABLES;
+
+    // 1) Reference: inprocess_borrowed + patch IB1/IB2 to kMockIb2Base.
+    A830Pm4SegmentedResult refRes{};
+    assert(a830_pm4_emit_records_inprocess_borrowed(
+               cmds.data(), static_cast<uint32_t>(cmds.size()),
+               payload.data(), payload.size(),
+               b.batchFlags(), b.asGen(), b.batchId(), &cfg, &refRes) == A830_EMIT_OK);
+    assert(refRes.segment_count >= 2u);
+    assert(refRes.ib2_word_count > 128u);
+
+    std::vector<uint32_t> refIb2(refRes.ib2_words, refRes.ib2_words + refRes.ib2_word_count);
+    a830::pm4::patchPm4Ib2Addresses(refIb2.data(), static_cast<uint32_t>(refIb2.size()),
+                                    refRes.ib2_patches, refRes.ib2_patch_count,
+                                    kMockIb2Base, UINT32_MAX);
+    std::vector<std::vector<uint32_t>> refIb1Segs(refRes.segment_count);
+    std::vector<uint32_t> refSegFlags(refRes.segment_count);
+    for (uint32_t s = 0u; s < refRes.segment_count; ++s) {
+        const auto &sd = refRes.segments[s];
+        refIb1Segs[s].assign(refRes.words + sd.word_offset,
+                             refRes.words + sd.word_offset + sd.word_count);
+        a830::pm4::patchPm4Ib2Addresses(refIb1Segs[s].data(), static_cast<uint32_t>(refIb1Segs[s].size()),
+                                        refRes.ib2_patches, refRes.ib2_patch_count,
+                                        kMockIb2Base, s);
+        refSegFlags[s] = sd.flags;
+    }
+    a830_pm4_release_borrowed();
+
+    // 2) Direct-to-IB sink with matching kMockIb2Base & identical max_dwords_per_ib.
+    MockArenaSink sinkState{};
+    sinkState.ib1Base = kMockIb1Base;
+    sinkState.ib2Base = kMockIb2Base;
+    sinkState.ib1ChunkCap = cfg.max_dwords_per_ib;
+    sinkState.ib1Backing.assign(131072u, 0xDEADBEEFu);
+    sinkState.ib2Backing.assign(131072u, 0xCAFEBABEu);
+    A830Pm4OutputSink sink{};
+    sink.user_ctx   = &sinkState;
+    sink.alloc_ib1  = &MockArenaSink::allocIb1;
+    sink.commit_ib1 = &MockArenaSink::commitIb1;
+    sink.alloc_ib2  = &MockArenaSink::allocIb2;
+    sink.commit_ib2 = &MockArenaSink::commitIb2;
+
+    uint32_t sinkSegCnt = 0u;
+    assert(a830_pm4_emit_records_to_sink(
+               cmds.data(), static_cast<uint32_t>(cmds.size()),
+               payload.data(), static_cast<uint32_t>(payload.size()),
+               b.batchFlags(), b.batchId(), b.asGen(), &cfg, &sink, &sinkSegCnt) == A830_EMIT_OK);
+    assert(sinkSegCnt == refRes.segment_count);
+    assert(sinkState.segs.size() == refRes.segment_count);
+
+    for (uint32_t s = 0u; s < sinkSegCnt; ++s) {
+        const auto &ss = sinkState.segs[s];
+        assert(ss.flags == refSegFlags[s]);
+        assert(ss.cnt == refIb1Segs[s].size());
+        for (uint32_t w = 0u; w < ss.cnt; ++w) {
+            if (sinkState.ib1Backing[ss.off + w] != refIb1Segs[s][w]) {
+                std::fprintf(stderr, "IB1 MISMATCH seg=%u word=%u sink=0x%08x ref=0x%08x\n",
+                             s, w, sinkState.ib1Backing[ss.off + w], refIb1Segs[s][w]);
+                assert(false);
+            }
+        }
+    }
+    assert(sinkState.ib2Cursor >= refIb2.size());
+    for (uint32_t w = 0u; w < refIb2.size(); ++w) {
+        if (sinkState.ib2Backing[w] != refIb2[w]) {
+            std::fprintf(stderr, "IB2 MISMATCH word=%u sink=0x%08x ref=0x%08x\n",
+                         w, sinkState.ib2Backing[w], refIb2[w]);
+            assert(false);
+        }
+    }
+
+    // 3) Smaller sink chunk (cur_ib1_cap < max_dwords_per_ib) forces dynamic chunk auto-split.
+    MockArenaSink smallSinkState{};
+    smallSinkState.ib1Base = kMockIb1Base;
+    smallSinkState.ib2Base = kMockIb2Base;
+    smallSinkState.ib1ChunkCap = 1280u;
+    smallSinkState.ib1Backing.assign(131072u, 0xDEADBEEFu);
+    smallSinkState.ib2Backing.assign(131072u, 0xCAFEBABEu);
+    sink.user_ctx = &smallSinkState;
+    A830Pm4EmitConfig cfgLarge = cfg;
+    cfgLarge.max_dwords_per_ib = 16384u;
+    uint32_t smallSegCnt = 0u;
+    assert(a830_pm4_emit_records_to_sink(
+               cmds.data(), static_cast<uint32_t>(cmds.size()),
+               payload.data(), static_cast<uint32_t>(payload.size()),
+               b.batchFlags(), b.batchId(), b.asGen(), &cfgLarge, &sink, &smallSegCnt) == A830_EMIT_OK);
+    assert(smallSegCnt > sinkSegCnt);
+    for (const auto &ss : smallSinkState.segs) {
+        assert(ss.cnt <= smallSinkState.ib1ChunkCap);
+        uint32_t pktCnt = 0u;
+        assert(a830_pm4_validate(smallSinkState.ib1Backing.data() + ss.off, ss.cnt, &pktCnt) == A830_OK);
+    }
+
+    std::printf("  [PASS] test_sink_bit_exact_equivalence (segs=%u, ib2=%zu dw, smallChunkSegs=%u, 100%% bit-exact!)\n",
+                sinkSegCnt, refIb2.size(), smallSegCnt);
+}
+
 } // namespace
 
 int main() {
@@ -1001,6 +1325,7 @@ int main() {
     test_partial_render_area_and_viewport_scissor();
     test_a2d_linear_to_ubwc5_emitter();
     test_k90_1206x2622_4tile_gmem_ib2_fbfetch();
+    test_sink_bit_exact_equivalence();
     std::printf("ALL PHASE 3 PM4-A830 HOST TESTS PASSED!\n");
     return 0;
 }

@@ -200,6 +200,7 @@ typedef struct a830_pm4_cabi_draw_state {
     uint32_t fb_fetch_tex_desc[8][16];
     /* fix7: SS6_INDIRECT + real 64B-aligned SP_PS_TEXMEMOBJ_BASE via backend ib2_patches */
     uint8_t  fb_fetch_use_indirect;
+    uint64_t fb_fetch_indirect_iova; /* R1: non-zero emits final 64b VA directly (zero WC patch) */
     uint32_t *out_fb_base_patch_off;
     uint32_t *out_fb_load_patch_off;
     uint32_t ib1_draw_breadcrumb;

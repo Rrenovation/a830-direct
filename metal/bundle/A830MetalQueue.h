@@ -173,6 +173,13 @@
     uint64_t                       _localScratchIova;
     uint8_t                       *_localScratchCpu;
     uint32_t                       _localScratchRem;
+    // Per-CB lock-free bump IB1/IB2 sub-allocators (direct-to-IB sink, zero intermediate copy)
+    uint32_t                      *_localIb1Cpu;
+    uint64_t                       _localIb1Iova;
+    uint32_t                       _localIb1RemDw;
+    uint32_t                      *_localIb2Cpu;
+    uint64_t                       _localIb2Iova;
+    uint32_t                       _localIb2RemDw;
     std::atomic<bool>              _owesSlot;
     std::atomic<bool>              _schedDispatched;
     std::atomic<bool>              _schedFinished;
@@ -296,4 +303,30 @@ inline uint64_t a830AllocCmdBufScratch(A830DirectMetalCommandBuffer *cb,
     cb->_localScratchCpu  = reinterpret_cast<uint8_t *>(chunkCpu) + aligned;
     cb->_localScratchRem  = chunkSz - aligned;
     return chunkVa;
+}
+
+inline uint32_t *a830AllocCmdBufIb1(A830DirectMetalCommandBuffer *cb,
+                                    uint32_t dwords,
+                                    uint64_t *outIova) {
+    const uint32_t alignedDw = (dwords + 15u) & ~15u;
+    if (alignedDw <= cb->_localIb1RemDw) {
+        uint32_t *ptr = cb->_localIb1Cpu;
+        if (outIova) *outIova = cb->_localIb1Iova;
+        cb->_localIb1Cpu   += alignedDw;
+        cb->_localIb1Iova  += static_cast<uint64_t>(alignedDw) * 4ULL;
+        cb->_localIb1RemDw -= alignedDw;
+        return ptr;
+    }
+    const uint32_t chunkDw = (alignedDw > 16384u) ? alignedDw : 16384u;
+    auto slice = [cb->_queue allocIbSlice:chunkDw forCmdBuf:cb];
+    if (!slice.valid()) {
+        if (outIova) *outIova = 0ULL;
+        return nullptr;
+    }
+    uint32_t *ptr = slice.cpuPtr;
+    if (outIova) *outIova = slice.iova;
+    cb->_localIb1Cpu   = ptr + alignedDw;
+    cb->_localIb1Iova  = slice.iova + static_cast<uint64_t>(alignedDw) * 4ULL;
+    cb->_localIb1RemDw = slice.capacityDwords - alignedDw;
+    return ptr;
 }

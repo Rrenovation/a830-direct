@@ -295,130 +295,234 @@ static a830_status_t stream_reserve(const a830_pm4_stream_t *stream, uint32_t ex
     return A830_OK;
 }
 
-static a830_status_t emit_event7(a830_pm4_stream_t *stream, enum a830_vgt_event_type ev) {
-    uint32_t w = a830_gen8_cp_event_write7(ev);
-    return a830_pm4_emit_pkt7(stream, A830_CP_EVENT_WRITE7, &w, 1u);
+static inline uint32_t pm4_odd_parity_fast(uint32_t x) {
+    return (uint32_t)(__builtin_parity(x) ^ 1);
 }
 
-static a830_status_t emit_marker(a830_pm4_stream_t *stream,
-                                 enum a830_gen8_marker mode,
-                                 bool uses_gmem) {
-    uint32_t w = a830_gen8_cp_set_marker(mode, uses_gmem ? 1u : 0u);
-    return a830_pm4_emit_pkt7(stream, A830_CP_SET_MARKER, &w, 1u);
+static inline uint32_t pm4_type4_hdr_fast(uint32_t reg, uint32_t count) {
+    return 0x40000000u |
+           count |
+           (pm4_odd_parity_fast(count) << 7) |
+           (reg << 8) |
+           (pm4_odd_parity_fast(reg) << 27);
 }
 
-static a830_status_t emit_thread_control(a830_pm4_stream_t *stream, enum a830_cp_thread th) {
-    /* V2 never runs BV binning: disable concurrent binning on BR switches
-     * (matches Turnip tu7_set_thread_br_patchpoint when CB is disabled) so BV
-     * stays in lockstep and cannot race ahead into VPC/PC carveout or IB tail.
-     */
-    uint32_t cb_dis = (th == A830_CP_SET_THREAD_BR) ? 1u : 0u;
-    uint32_t w = a830_gen8_cp_thread_control(th, cb_dis, 0u);
-    return a830_pm4_emit_pkt7(stream, A830_CP_THREAD_CONTROL, &w, 1u);
+static inline uint32_t pm4_type7_hdr_fast(uint32_t op, uint32_t count) {
+    return 0x70000000u |
+           count |
+           (pm4_odd_parity_fast(count) << 15) |
+           (op << 16) |
+           (pm4_odd_parity_fast(op) << 23);
 }
 
-static a830_status_t emit_vpc_gmem_carveout(a830_pm4_stream_t *stream, bool gmem) {
-    a830_status_t st = emit_thread_control(stream, A830_CP_SET_THREAD_BOTH);
+typedef struct pm4_block {
+    uint32_t *p;
+#ifdef A830_PM4_HOST_TEST
+    uint32_t *start;
+    uint32_t max_dw;
+#endif
+} pm4_block_t;
+
+static inline a830_status_t a830_pm4_begin_block(a830_pm4_stream_t *stream,
+                                                 uint32_t max_dw,
+                                                 pm4_block_t *blk) {
+    a830_status_t st = stream_reserve(stream, max_dw);
     if (st != A830_OK) return st;
+    blk->p = stream->words + stream->word_count;
+#ifdef A830_PM4_HOST_TEST
+    blk->start = blk->p;
+    blk->max_dw = max_dw;
+#endif
+    return A830_OK;
+}
 
+static inline void a830_pm4_end_block(a830_pm4_stream_t *stream, const pm4_block_t *blk) {
+#ifdef A830_PM4_HOST_TEST
+    if (blk->p < blk->start || (uint32_t)(blk->p - blk->start) > blk->max_dw) {
+        fprintf(stderr, "PM4 block overflow: wrote=%td max=%u\n",
+                blk->p - blk->start, blk->max_dw);
+        abort();
+    }
+#endif
+    stream->word_count = (uint32_t)(blk->p - stream->words);
+}
+
+static inline void emit_reg_fast(uint32_t **pp, uint32_t reg, uint32_t val) {
+#ifdef A830_PM4_HOST_TEST
+    if (reg > 0x3FFFFu || is_kmd_protected_a830_range(reg, 1u)) {
+        fprintf(stderr, "PM4 emit_reg_fast invalid/protected reg=0x%x\n", reg);
+        abort();
+    }
+#endif
+    uint32_t *p = *pp;
+    p[0] = pm4_type4_hdr_fast(reg, 1u);
+    p[1] = val;
+    *pp = p + 2;
+}
+
+static inline void emit_reg64_fast(uint32_t **pp, uint32_t reg_lo, uint64_t val64) {
+#ifdef A830_PM4_HOST_TEST
+    if (reg_lo > 0x3FFFEu || is_kmd_protected_a830_range(reg_lo, 2u)) {
+        fprintf(stderr, "PM4 emit_reg64_fast invalid/protected reg=0x%x\n", reg_lo);
+        abort();
+    }
+#endif
+    uint32_t *p = *pp;
+    p[0] = pm4_type4_hdr_fast(reg_lo, 2u);
+    p[1] = (uint32_t)(val64 & 0xFFFFFFFFu);
+    p[2] = (uint32_t)(val64 >> 32);
+    *pp = p + 3;
+}
+
+static inline void emit_pkt4_fast(uint32_t **pp, uint32_t reg, const uint32_t *vals, uint32_t count) {
+#ifdef A830_PM4_HOST_TEST
+    if (reg > 0x3FFFFu || count == 0u || count > 127u ||
+        (count - 1u) > (0x3FFFFu - reg) || is_kmd_protected_a830_range(reg, count)) {
+        fprintf(stderr, "PM4 emit_pkt4_fast invalid/protected reg=0x%x count=%u\n", reg, count);
+        abort();
+    }
+#endif
+    uint32_t *p = *pp;
+    p[0] = pm4_type4_hdr_fast(reg, count);
+    memcpy(p + 1, vals, (size_t)count * sizeof(uint32_t));
+    *pp = p + 1u + count;
+}
+
+static inline void emit_pkt7_0_fast(uint32_t **pp, uint32_t op) {
+#ifdef A830_PM4_HOST_TEST
+    if (op > 127u) {
+        fprintf(stderr, "PM4 emit_pkt7_0_fast invalid op=0x%x\n", op);
+        abort();
+    }
+#endif
+    uint32_t *p = *pp;
+    p[0] = pm4_type7_hdr_fast(op, 0u);
+    *pp = p + 1;
+}
+
+static inline void emit_pkt7_fast(uint32_t **pp, uint32_t op, const uint32_t *vals, uint32_t count) {
+#ifdef A830_PM4_HOST_TEST
+    if (op > 127u || count > 0x3FFFu) {
+        fprintf(stderr, "PM4 emit_pkt7_fast invalid op=0x%x count=%u\n", op, count);
+        abort();
+    }
+#endif
+    uint32_t *p = *pp;
+    p[0] = pm4_type7_hdr_fast(op, count);
+    if (count > 0u) memcpy(p + 1, vals, (size_t)count * sizeof(uint32_t));
+    *pp = p + 1u + count;
+}
+
+static inline void emit_pkt7_1_fast(uint32_t **pp, uint32_t op, uint32_t w0) {
+#ifdef A830_PM4_HOST_TEST
+    if (op > 127u) {
+        fprintf(stderr, "PM4 emit_pkt7_1_fast invalid op=0x%x\n", op);
+        abort();
+    }
+#endif
+    uint32_t *p = *pp;
+    p[0] = pm4_type7_hdr_fast(op, 1u);
+    p[1] = w0;
+    *pp = p + 2;
+}
+
+static inline void emit_event7_fast(uint32_t **pp, enum a830_vgt_event_type ev) {
+    emit_pkt7_1_fast(pp, A830_CP_EVENT_WRITE7, a830_gen8_cp_event_write7(ev));
+}
+
+static inline void emit_marker_fast(uint32_t **pp, enum a830_gen8_marker mode, bool uses_gmem) {
+    emit_pkt7_1_fast(pp, A830_CP_SET_MARKER, a830_gen8_cp_set_marker(mode, uses_gmem ? 1u : 0u));
+}
+
+static inline void emit_thread_control_fast(uint32_t **pp, enum a830_cp_thread th) {
+    uint32_t cb_dis = (th == A830_CP_SET_THREAD_BR) ? 1u : 0u;
+    emit_pkt7_1_fast(pp, A830_CP_THREAD_CONTROL, a830_gen8_cp_thread_control(th, cb_dis, 0u));
+}
+
+static inline void emit_vpc_gmem_carveout_fast(uint32_t **pp, a830_pm4_stream_t *stream, bool gmem) {
+    emit_thread_control_fast(pp, A830_CP_SET_THREAD_BOTH);
     uint32_t attr_sz   = gmem ? A830_GMEM_VPC_ATTR_SIZE    : A830_SYSMEM_VPC_ATTR_SIZE;
     uint32_t attr_off  = gmem ? A830_GMEM_VPC_ATTR_OFFSET  : A830_SYSMEM_VPC_ATTR_OFFSET;
     uint32_t pos_sz    = gmem ? A830_GMEM_VPC_POS_SIZE     : A830_SYSMEM_VPC_POS_SIZE;
     uint32_t pos_off   = gmem ? A830_GMEM_VPC_POS_OFFSET   : A830_SYSMEM_VPC_POS_OFFSET;
     uint32_t bv_sz     = gmem ? A830_GMEM_VPC_BV_POS_SIZE  : A830_SYSMEM_VPC_BV_POS_SIZE;
     uint32_t bv_off    = gmem ? A830_GMEM_VPC_BV_POS_OFFSET: A830_SYSMEM_VPC_BV_POS_OFFSET;
-
     uint32_t vpc_regs[6] = { attr_sz, attr_off, pos_sz, pos_off, bv_sz, bv_off };
-    st = a830_pm4_emit_pkt4(stream, A830_REG_VPC_ATTR_BUF_GMEM_SIZE, vpc_regs, 6u);
-    if (st != A830_OK) return st;
-
+    emit_pkt4_fast(pp, A830_REG_VPC_ATTR_BUF_GMEM_SIZE, vpc_regs, 6u);
     uint32_t pc_regs[3] = { attr_sz, pos_sz, bv_sz };
-    st = a830_pm4_emit_pkt4(stream, A830_REG_PC_ATTR_BUF_GMEM_SIZE, pc_regs, 3u);
-    if (st != A830_OK) return st;
-
-    st = emit_thread_control(stream, A830_CP_SET_THREAD_BR);
-    if (st == A830_OK) {
-        if (!gmem) b6_state_set(stream, A830_BARRIER_STATE_SYSMEM_CARVEOUT_READY);
-        else b6_state_clear(stream, A830_BARRIER_STATE_SYSMEM_CARVEOUT_READY);
-    }
-    return st;
+    emit_pkt4_fast(pp, A830_REG_PC_ATTR_BUF_GMEM_SIZE, pc_regs, 3u);
+    emit_thread_control_fast(pp, A830_CP_SET_THREAD_BR);
+    if (!gmem) b6_state_set(stream, A830_BARRIER_STATE_SYSMEM_CARVEOUT_READY);
+    else b6_state_clear(stream, A830_BARRIER_STATE_SYSMEM_CARVEOUT_READY);
 }
 
-static a830_status_t emit_ccu_cntl(a830_pm4_stream_t *stream, bool gmem) {
+static inline void emit_ccu_cntl_fast(uint32_t **pp, a830_pm4_stream_t *stream, bool gmem) {
     uint32_t ccu = gmem
         ? a830_gen8_rb_ccu_cache_cntl(A830_GMEM_COLOR_CCU_OFFSET, A830_CCU_CACHE_SIZE_EIGHTH,
                                       A830_GMEM_DEPTH_CCU_OFFSET, A830_CCU_CACHE_SIZE_FULL)
         : a830_gen8_rb_ccu_cache_cntl(A830_SYSMEM_COLOR_CCU_OFFSET, A830_CCU_CACHE_SIZE_FULL,
                                       A830_SYSMEM_DEPTH_CCU_OFFSET, A830_CCU_CACHE_SIZE_FULL);
-    a830_status_t st = a830_pm4_emit_reg(stream, A830_REG_RB_CCU_CACHE_CNTL, ccu);
-    if (st == A830_OK) {
-        /* B6-3a: track the current CCU region for switch-skip correctness. */
-        if (gmem) b6_state_set(stream, A830_BARRIER_STATE_CCU_GMEM_REGION);
-        else b6_state_clear(stream, A830_BARRIER_STATE_CCU_GMEM_REGION);
-    }
-    return st;
+    emit_reg_fast(pp, A830_REG_RB_CCU_CACHE_CNTL, ccu);
+    if (gmem) b6_state_set(stream, A830_BARRIER_STATE_CCU_GMEM_REGION);
+    else b6_state_clear(stream, A830_BARRIER_STATE_CCU_GMEM_REGION);
 }
 
-static a830_status_t emit_window_scissor(a830_pm4_stream_t *stream,
-                                         uint32_t x1, uint32_t y1,
-                                         uint32_t x2, uint32_t y2) {
+static inline void emit_window_scissor_fast(uint32_t **pp,
+                                            uint32_t x1, uint32_t y1,
+                                            uint32_t x2, uint32_t y2) {
     uint32_t win[2] = { a830_gen8_pack_xy14(x1, y1), a830_gen8_pack_xy14(x2, y2) };
-    a830_status_t st = a830_pm4_emit_pkt4(stream, A830_REG_GRAS_SC_WINDOW_SCISSOR_TL, win, 2u);
-    if (st != A830_OK) return st;
-
-    return a830_pm4_emit_pkt4(stream, A830_REG_GRAS_A2D_SCISSOR_TL, win, 2u);
+    emit_pkt4_fast(pp, A830_REG_GRAS_SC_WINDOW_SCISSOR_TL, win, 2u);
+    emit_pkt4_fast(pp, A830_REG_GRAS_A2D_SCISSOR_TL, win, 2u);
 }
 
-static a830_status_t emit_window_offset(a830_pm4_stream_t *stream, uint32_t x1, uint32_t y1) {
+static inline void emit_window_offset_fast(uint32_t **pp, uint32_t x1, uint32_t y1) {
     uint32_t xy = a830_gen8_pack_xy14(x1, y1);
-    a830_status_t st;
-
-    st = a830_pm4_emit_reg(stream, A830_REG_A6XX_RB_WINDOW_OFFSET, xy);
-    if (st != A830_OK) return st;
-    st = a830_pm4_emit_reg(stream, A830_REG_A6XX_RB_RESOLVE_WINDOW_OFFSET, xy);
-    if (st != A830_OK) return st;
-    st = a830_pm4_emit_reg(stream, A830_REG_SP_WINDOW_OFFSET, xy);
-    if (st != A830_OK) return st;
-    st = a830_pm4_emit_reg(stream, A830_REG_A6XX_TPL1_WINDOW_OFFSET, xy);
-    if (st != A830_OK) return st;
-    return a830_pm4_emit_reg(stream, A830_REG_A7XX_TPL1_A2D_WINDOW_OFFSET, xy);
+    emit_reg_fast(pp, A830_REG_A6XX_RB_WINDOW_OFFSET, xy);
+    emit_reg_fast(pp, A830_REG_A6XX_RB_RESOLVE_WINDOW_OFFSET, xy);
+    emit_reg_fast(pp, A830_REG_SP_WINDOW_OFFSET, xy);
+    emit_reg_fast(pp, A830_REG_A6XX_TPL1_WINDOW_OFFSET, xy);
+    emit_reg_fast(pp, A830_REG_A7XX_TPL1_A2D_WINDOW_OFFSET, xy);
 }
 
-static a830_status_t emit_bin_size_a830(a830_pm4_stream_t *stream,
-                                        uint32_t binw,
-                                        uint32_t binh,
-                                        enum a830_a6xx_render_mode mode,
-                                        bool lrz_write_dis) {
+static inline void emit_bin_size_a830_fast(uint32_t **pp,
+                                           uint32_t binw,
+                                           uint32_t binh,
+                                           enum a830_a6xx_render_mode mode,
+                                           bool lrz_write_dis) {
     uint32_t bin_val = a830_gen8_rb_cntl(binw, binh, mode, lrz_write_dis ? 1u : 0u);
     uint32_t bin_sz  = a830_gen8_pack_bin_size(binw, binh);
     uint32_t dim15   = a830_gen8_pack_dim15(binw, binh);
-    a830_status_t st;
+    emit_reg_fast(pp, A830_REG_GRAS_SC_BIN_CNTL, bin_val);
+    emit_reg_fast(pp, A830_REG_RB_CNTL, bin_val);
+    emit_reg_fast(pp, A830_REG_TPL1_BIN_SIZE, bin_sz);
+    emit_reg_fast(pp, A830_REG_TPL1_A2D_BIN_SIZE, bin_sz);
+    emit_reg_fast(pp, A830_REG_SP_BIN_SIZE, bin_sz);
+    uint32_t mrt_dims[8] = { dim15, dim15, dim15, dim15, dim15, dim15, dim15, dim15 };
+    emit_pkt4_fast(pp, A830_REG_RB_MRT_GMEM_DIMENSION(0), mrt_dims, 8u);
+    uint32_t dsr_dim[3] = { dim15, dim15, dim15 };
+    emit_pkt4_fast(pp, A830_REG_RB_DEPTH_GMEM_DIMENSION, dsr_dim, 3u);
+    emit_reg_fast(pp, A830_REG_RB_RESOLVE_CNTL_3, bin_sz);
+}
 
-    st = a830_pm4_emit_reg(stream, A830_REG_GRAS_SC_BIN_CNTL, bin_val);
-    if (st != A830_OK) return st;
-    st = a830_pm4_emit_reg(stream, A830_REG_RB_CNTL, bin_val);
-    if (st != A830_OK) return st;
-
-    st = a830_pm4_emit_reg(stream, A830_REG_TPL1_BIN_SIZE, bin_sz);
-    if (st != A830_OK) return st;
-    st = a830_pm4_emit_reg(stream, A830_REG_TPL1_A2D_BIN_SIZE, bin_sz);
-    if (st != A830_OK) return st;
-    st = a830_pm4_emit_reg(stream, A830_REG_SP_BIN_SIZE, bin_sz);
-    if (st != A830_OK) return st;
-
-    uint32_t mrt_dims[8];
-    for (uint32_t i = 0; i < 8u; i++) {
-        mrt_dims[i] = dim15;
+static inline void emit_prim_restart_fast(uint32_t **pp, const a830_draw_desc_t *draw) {
+    bool use_prim_restart = false;
+    if (draw->indexed != 0u) {
+        if (draw->prim_restart_explicit != 0u) {
+            use_prim_restart = (draw->prim_restart_enable != 0u);
+        } else {
+            use_prim_restart = (draw->primitive_type == A830_PRIM_TRIANGLE_STRIP ||
+                                draw->primitive_type == A830_PRIM_LINE_STRIP);
+        }
     }
-    st = a830_pm4_emit_pkt4(stream, A830_REG_RB_MRT_GMEM_DIMENSION(0), mrt_dims, 8u);
-    if (st != A830_OK) return st;
-
-    uint32_t depth_stencil_resolve_dim[3] = { dim15, dim15, dim15 };
-    st = a830_pm4_emit_pkt4(stream, A830_REG_RB_DEPTH_GMEM_DIMENSION,
-                            depth_stencil_resolve_dim, 3u);
-    if (st != A830_OK) return st;
-
-    return a830_pm4_emit_reg(stream, A830_REG_RB_RESOLVE_CNTL_3, bin_sz);
+    const uint32_t pc_cntl_val = use_prim_restart ? 1u : 0u;
+    emit_reg_fast(pp, A830_REG_VPC_PC_CNTL, pc_cntl_val);
+    emit_reg_fast(pp, A830_REG_PC_CNTL, pc_cntl_val);
+    if (use_prim_restart) {
+        const uint32_t restart_idx = (draw->prim_restart_explicit != 0u && draw->prim_restart_has_custom != 0u)
+            ? ((draw->index_type == 0u) ? (draw->prim_restart_custom_index & 0xFFFFu) : draw->prim_restart_custom_index)
+            : ((draw->index_type == 0u) ? 0xFFFFu : 0xFFFFFFFFu);
+        emit_reg_fast(pp, A830_REG_PC_RESTART_INDEX, restart_idx);
+    }
 }
 
 static uint64_t surface_iova(const a830_surface_desc_t *surf) {
@@ -700,32 +804,6 @@ static enum a830_a6xx_tex_clamp map_tex_clamp(uint32_t mode, bool *out_border, b
         *out_ok = false;
         return A830_TEX_CLAMP_TO_EDGE;
     }
-}
-
-/* Stage C C.5 (AGX-RULING-StageC-C5 §2): emit the four SP_xS_PVT_MEM_*
- * registers via the pure-C pvtmem isolation layer (a830_pvtmem.h). scratch_iova
- * comes from the grow-only scratch pool (a830_pvtmem_pool); when it is 0 the
- * encoder zero-disables all four registers, matching the pre-C.5 hard-zeroed
- * state. The pool/BO wiring that supplies a non-zero scratch_iova is a
- * metal_spi (NMV2CommandBuffer.mm / NMV2Device) integration step verified on
- * the 204 build host (AGX-SPEC §0.2). */
-static a830_status_t emit_stage_pvtmem(a830_pm4_stream_t *stream,
-                                       uint32_t reg_param, uint32_t reg_base,
-                                       uint32_t reg_size, uint32_t reg_stack,
-                                       uint32_t pvtmem_size, bool pvtmem_per_wave,
-                                       a830_stage_t stage, uint64_t scratch_iova) {
-    uint32_t param = 0u, size = 0u, stack = 0u;
-    uint64_t base = 0ULL;
-    a830_status_t st = a830_pvtmem_encode(pvtmem_size, pvtmem_per_wave, stage,
-                                          scratch_iova, &param, &base, &size, &stack);
-    if (st != A830_OK) return st;
-    st = a830_pm4_emit_reg(stream, reg_param, param);
-    if (st != A830_OK) return st;
-    st = a830_pm4_emit_reg64(stream, reg_base, base);
-    if (st != A830_OK) return st;
-    st = a830_pm4_emit_reg(stream, reg_size, size);
-    if (st != A830_OK) return st;
-    return a830_pm4_emit_reg(stream, reg_stack, stack);
 }
 
 static void pack_r2d_clear_color(const a830_format_info_t *finfo,
@@ -1100,8 +1178,8 @@ static a830_status_t emit_const_load_indirect(a830_pm4_stream_t *stream,
 static void fill_cs_driver_params(const a830_ir3_shader_t *shader,
                                   const a830_compute_dispatch_desc_t *disp,
                                   uint32_t dp[16]) {
-    memset(dp, 0, sizeof(uint32_t) * 16u);
     if (!shader || !disp) {
+        memset(dp, 0, sizeof(uint32_t) * 16u);
         return;
     }
     uint32_t sg = shader->subgroup_size ? shader->subgroup_size
@@ -1115,24 +1193,27 @@ static void fill_cs_driver_params(const a830_ir3_shader_t *shader,
     dp[1]  = disp->threadgroups[1];
     dp[2]  = disp->threadgroups[2];
     dp[3]  = 3u; /* work_dim */
+    dp[4]  = 0u; dp[5] = 0u; dp[6] = 0u;
     dp[7]  = sg;
     dp[8]  = disp->threads_per_tg[0];
     dp[9]  = disp->threads_per_tg[1];
     dp[10] = disp->threads_per_tg[2];
     dp[11] = sg_shift;
+    dp[12] = 0u; dp[13] = 0u; dp[14] = 0u; dp[15] = 0u;
 }
 
 static void fill_vs_driver_params(const a830_draw_desc_t *draw, uint32_t dp[40]) {
-    memset(dp, 0, sizeof(uint32_t) * 40u);
+    dp[0] = 0u;
     if (!draw) {
+        memset(dp + 1, 0, sizeof(uint32_t) * 39u);
         return;
     }
     /* Matches Mesa struct ir3_driver_params_vs (40 dwords = 160 bytes) */
-    dp[0] = 0u; /* draw_id */
     dp[1] = draw->indexed ? (uint32_t)draw->base_vertex : draw->vertex_start;
     dp[2] = draw->base_instance;
     dp[3] = draw->vertex_count;
     dp[4] = draw->indexed ? 0xFFFFFFFFu : 0u;
+    memset(dp + 5, 0, sizeof(uint32_t) * 35u);
 }
 
 /* Emit bindful A6XX_UBO descriptors (ST6_UBO, A6xx..A8xx) so dynamic-offset
@@ -2118,138 +2199,86 @@ a830_status_t a830_pm4_validate(const uint32_t *words,
 a830_status_t a830_pm4_emit_preamble_a830(a830_pm4_stream_t *stream,
                                           uint64_t border_color_iova,
                                           uint64_t tess_iova) {
-    a830_status_t st;
-
-    st = emit_thread_control(stream, A830_CP_SET_THREAD_BOTH);
+    pm4_block_t blk;
+    a830_status_t st = a830_pm4_begin_block(stream, 176u, &blk);
     if (st != A830_OK) return st;
+    uint32_t *p = blk.p;
 
-    st = a830_pm4_emit_pkt7(stream, A830_CP_WAIT_FOR_IDLE, NULL, 0u);
-    if (st != A830_OK) return st;
+    emit_thread_control_fast(&p, A830_CP_SET_THREAD_BOTH);
+    emit_pkt7_0_fast(&p, A830_CP_WAIT_FOR_IDLE);
 
     /* UMD-safe static magic regs from freedreno_devices.py: a8xx_base_raw_magic_regs */
     for (uint32_t i = 0; i < 6u; i++) {
-        st = a830_pm4_emit_reg(stream, A830_REG_GRAS_BIN_FOVEAT_XY_FDM(i), 0u);
-        if (st != A830_OK) return st;
+        emit_reg_fast(&p, A830_REG_GRAS_BIN_FOVEAT_XY_FDM(i), 0u);
     }
     uint32_t rb_zeros[7] = { 0u, 0u, 0u, 0u, 0u, 0u, 0u };
-    st = a830_pm4_emit_pkt4(stream, A830_REG_A6XX_RB_UNKNOWN_8818, rb_zeros, 7u);
-    if (st != A830_OK) return st;
-    st = a830_pm4_emit_reg(stream, A830_REG_A7XX_RB_LRZ_CNTL2, 0u);
-    if (st != A830_OK) return st;
-    st = a830_pm4_emit_reg(stream, A830_REG_RB_RESOLVE_CNTL_5, 1u);
-    if (st != A830_OK) return st;
+    emit_pkt4_fast(&p, A830_REG_A6XX_RB_UNKNOWN_8818, rb_zeros, 7u);
+    emit_reg_fast(&p, A830_REG_A7XX_RB_LRZ_CNTL2, 0u);
+    emit_reg_fast(&p, A830_REG_RB_RESOLVE_CNTL_5, 1u);
 
     uint32_t sp_ab[2] = { 0u, 0u };
-    st = a830_pm4_emit_pkt4(stream, A830_REG_A7XX_SP_UNKNOWN_AB01, sp_ab, 2u);
-    if (st != A830_OK) return st;
-    st = a830_pm4_emit_reg(stream, A830_REG_SP_UNKNOWN_AB23, 0u);
-    if (st != A830_OK) return st;
+    emit_pkt4_fast(&p, A830_REG_A7XX_SP_UNKNOWN_AB01, sp_ab, 2u);
+    emit_reg_fast(&p, A830_REG_SP_UNKNOWN_AB23, 0u);
 
     uint32_t tpl1_rot[2] = { 4u, 0u }; /* TPL1_PS_ROTATION_CNTL=4, TPL1_PS_SWIZZLE_CNTL=0 */
-    st = a830_pm4_emit_pkt4(stream, A830_REG_A6XX_TPL1_PS_ROTATION_CNTL, tpl1_rot, 2u);
-    if (st != A830_OK) return st;
+    emit_pkt4_fast(&p, A830_REG_A6XX_TPL1_PS_ROTATION_CNTL, tpl1_rot, 2u);
 
-    st = a830_pm4_emit_reg(stream, A830_REG_PC_UNKNOWN_980B, 0x00800280u);
-    if (st != A830_OK) return st;
-    st = a830_pm4_emit_reg(stream, A830_REG_PC_MODE_CNTL, 0x00003F00u);
-    if (st != A830_OK) return st;
+    emit_reg_fast(&p, A830_REG_PC_UNKNOWN_980B, 0x00800280u);
+    emit_reg_fast(&p, A830_REG_PC_MODE_CNTL, 0x00003F00u);
 
     /* tu6_init_hw core state (A8XX safe subset) */
-    st = a830_pm4_emit_reg(stream, A830_REG_A6XX_SP_PERFCTR_SHADER_MASK, 0x3Fu);
-    if (st != A830_OK) return st;
-    st = a830_pm4_emit_reg(stream, A830_REG_SP_GFX_USIZE, 0u);
-    if (st != A830_OK) return st;
-    st = a830_pm4_emit_reg(stream, A830_REG_A6XX_SP_UNKNOWN_A9A8, 0u);
-    if (st != A830_OK) return st;
-    /* SP_MODE_CNTL: constant_demotion_enable (bit 0) | ISAMMODE_GL (2 << 1) */
-    st = a830_pm4_emit_reg(stream, A830_REG_A6XX_SP_MODE_CNTL, 0x1u | (A830_ISAMMODE_GL << 1));
-    if (st != A830_OK) return st;
-    /* VFD_MODE_CNTL: vertex=1 | instance=2 */
-    st = a830_pm4_emit_reg(stream, A830_REG_A6XX_VFD_MODE_CNTL, 0x3u);
-    if (st != A830_OK) return st;
-    st = a830_pm4_emit_reg(stream, A830_REG_A6XX_RB_MODE_CNTL, 0x00000010u);
-    if (st != A830_OK) return st;
-    st = a830_pm4_emit_reg(stream, A830_REG_GRAS_MODE_CNTL, 0x2u);
-    if (st != A830_OK) return st;
+    emit_reg_fast(&p, A830_REG_A6XX_SP_PERFCTR_SHADER_MASK, 0x3Fu);
+    emit_reg_fast(&p, A830_REG_SP_GFX_USIZE, 0u);
+    emit_reg_fast(&p, A830_REG_A6XX_SP_UNKNOWN_A9A8, 0u);
+    emit_reg_fast(&p, A830_REG_A6XX_SP_MODE_CNTL, 0x1u | (A830_ISAMMODE_GL << 1));
+    emit_reg_fast(&p, A830_REG_A6XX_VFD_MODE_CNTL, 0x3u);
+    emit_reg_fast(&p, A830_REG_A6XX_RB_MODE_CNTL, 0x00000010u);
+    emit_reg_fast(&p, A830_REG_GRAS_MODE_CNTL, 0x2u);
 
-    st = a830_pm4_emit_reg(stream, A830_REG_VPC_REPLACE_MODE_CNTL, 0u);
-    if (st != A830_OK) return st;
-    st = a830_pm4_emit_reg(stream, A830_REG_VPC_ROTATION_CNTL, 0u);
-    if (st != A830_OK) return st;
-    st = a830_pm4_emit_reg(stream, A830_REG_VPC_SO_OVERRIDE, 1u);
-    if (st != A830_OK) return st;
-    st = a830_pm4_emit_reg(stream, A830_REG_GRAS_SC_SCREEN_SCISSOR_CNTL, 0u);
-    if (st != A830_OK) return st;
+    emit_reg_fast(&p, A830_REG_VPC_REPLACE_MODE_CNTL, 0u);
+    emit_reg_fast(&p, A830_REG_VPC_ROTATION_CNTL, 0u);
+    emit_reg_fast(&p, A830_REG_VPC_SO_OVERRIDE, 1u);
+    emit_reg_fast(&p, A830_REG_GRAS_SC_SCREEN_SCISSOR_CNTL, 0u);
 
-    /* TPL1_MODE_CNTL: ISAMMODE_GL | CLAMP_ROUND_TRUNCATE | DESTDATATYPEOVERRIDE | CLAMP_DISABLE */
     uint32_t tpl1_mode = A830_ISAMMODE_GL | (1u << 5) | (1u << 7) | (1u << 12);
-    st = a830_pm4_emit_reg(stream, A830_REG_TPL1_MODE_CNTL, tpl1_mode);
-    if (st != A830_OK) return st;
-    st = a830_pm4_emit_reg(stream, A830_REG_A7XX_SP_REG_PROG_ID_3, 0xFCu);
-    if (st != A830_OK) return st;
-    st = a830_pm4_emit_reg(stream, A830_REG_A6XX_VFD_RENDER_MODE, 0u);
-    if (st != A830_OK) return st;
-    st = a830_pm4_emit_reg(stream, A830_REG_A6XX_RB_ALPHA_TEST_CNTL, 0u);
-    if (st != A830_OK) return st;
-    st = a830_pm4_emit_reg(stream, A830_REG_SP_ALPHA_TEST_CNTL, 0u);
-    if (st != A830_OK) return st;
+    emit_reg_fast(&p, A830_REG_TPL1_MODE_CNTL, tpl1_mode);
+    emit_reg_fast(&p, A830_REG_A7XX_SP_REG_PROG_ID_3, 0xFCu);
+    emit_reg_fast(&p, A830_REG_A6XX_VFD_RENDER_MODE, 0u);
+    emit_reg_fast(&p, A830_REG_A6XX_RB_ALPHA_TEST_CNTL, 0u);
+    emit_reg_fast(&p, A830_REG_SP_ALPHA_TEST_CNTL, 0u);
 
-    st = a830_pm4_emit_reg64(stream, A830_REG_A6XX_TPL1_GFX_BORDER_COLOR_BASE, border_color_iova);
-    if (st != A830_OK) return st;
-    st = a830_pm4_emit_reg64(stream, A830_REG_A6XX_TPL1_CS_BORDER_COLOR_BASE, border_color_iova);
-    if (st != A830_OK) return st;
+    emit_reg64_fast(&p, A830_REG_A6XX_TPL1_GFX_BORDER_COLOR_BASE, border_color_iova);
+    emit_reg64_fast(&p, A830_REG_A6XX_TPL1_CS_BORDER_COLOR_BASE, border_color_iova);
 
     if (tess_iova != 0u) {
-        st = a830_pm4_emit_reg(stream, A830_REG_PC_HS_BUFFER_SIZE, 0x20000u);
-        if (st != A830_OK) return st;
-        st = a830_pm4_emit_reg(stream, A830_REG_PC_TF_BUFFER_SIZE, 0x20000u);
-        if (st != A830_OK) return st;
-        st = a830_pm4_emit_reg64(stream, A830_REG_PC_TESS_BASE, tess_iova);
-        if (st != A830_OK) return st;
+        emit_reg_fast(&p, A830_REG_PC_HS_BUFFER_SIZE, 0x20000u);
+        emit_reg_fast(&p, A830_REG_PC_TF_BUFFER_SIZE, 0x20000u);
+        emit_reg64_fast(&p, A830_REG_PC_TESS_BASE, tess_iova);
     }
 
-    /* Reset LRZ, depth-bounds [0, 1], and SP update latch state across both threads */
-    st = a830_pm4_emit_reg(stream, A830_REG_GRAS_LRZ_CNTL, 0u);
-    if (st != A830_OK) return st;
-    st = a830_pm4_emit_reg(stream, A830_REG_GRAS_LRZ_DEPTH_BUFFER_INFO, 0u);
-    if (st != A830_OK) return st;
+    emit_reg_fast(&p, A830_REG_GRAS_LRZ_CNTL, 0u);
+    emit_reg_fast(&p, A830_REG_GRAS_LRZ_DEPTH_BUFFER_INFO, 0u);
     uint32_t depth_bounds[2] = { 0u, 0x3F800000u };
-    st = a830_pm4_emit_pkt4(stream, A830_REG_A6XX_RB_DEPTH_BOUND_MIN, depth_bounds, 2u);
-    if (st != A830_OK) return st;
-    st = a830_pm4_emit_reg(stream, A830_REG_SP_UPDATE_CNTL, A830_GEN8_SP_UPDATE_CNTL_ALL);
-    if (st != A830_OK) return st;
+    emit_pkt4_fast(&p, A830_REG_A6XX_RB_DEPTH_BOUND_MIN, depth_bounds, 2u);
+    emit_reg_fast(&p, A830_REG_SP_UPDATE_CNTL, A830_GEN8_SP_UPDATE_CNTL_ALL);
 
-    /* Zero-instance early-preamble safety workaround (tu_cmd_buffer.cc:2350) */
-    st = a830_pm4_emit_reg(stream, A830_REG_A6XX_SP_PS_CNTL_0, 0u);
-    if (st != A830_OK) return st;
-    st = a830_pm4_emit_reg(stream, A830_REG_A7XX_SP_VS_CONST_CONFIG,
-                           a830_gen8_sp_const_config(8u, 1u));
-    if (st != A830_OK) return st;
+    emit_reg_fast(&p, A830_REG_A6XX_SP_PS_CNTL_0, 0u);
+    emit_reg_fast(&p, A830_REG_A7XX_SP_VS_CONST_CONFIG, a830_gen8_sp_const_config(8u, 1u));
 
-    /* Initial sysmem CCU + VPC GMEM carveout setup on BR, paired with segment-entry
-     * CCU + UCHE clean-then-invalidate so cross-process IOSurface / CPU-updated BOs
-     * never hit stale cache lines from an earlier IB1 segment. Note: WFI below
-     * drains writebacks without emitting CP_WAIT_MEM_WRITES in the preamble. */
-    st = emit_thread_control(stream, A830_CP_SET_THREAD_BR);
-    if (st != A830_OK) return st;
-    st = emit_event7(stream, A830_EV_CCU_CLEAN_COLOR);
-    if (st != A830_OK) return st;
-    st = emit_event7(stream, A830_EV_CCU_INVALIDATE_COLOR);
-    if (st != A830_OK) return st;
-    st = emit_event7(stream, A830_EV_CCU_CLEAN_DEPTH);
-    if (st != A830_OK) return st;
-    st = emit_event7(stream, A830_EV_CCU_INVALIDATE_DEPTH);
-    if (st != A830_OK) return st;
-    st = emit_event7(stream, A830_EV_CACHE_CLEAN);
-    if (st != A830_OK) return st;
-    st = emit_event7(stream, A830_EV_CACHE_INVALIDATE7);
-    if (st != A830_OK) return st;
-    st = emit_ccu_cntl(stream, false);
-    if (st != A830_OK) return st;
-    st = emit_vpc_gmem_carveout(stream, false);
-    if (st != A830_OK) return st;
+    emit_thread_control_fast(&p, A830_CP_SET_THREAD_BR);
+    emit_event7_fast(&p, A830_EV_CCU_CLEAN_COLOR);
+    emit_event7_fast(&p, A830_EV_CCU_INVALIDATE_COLOR);
+    emit_event7_fast(&p, A830_EV_CCU_CLEAN_DEPTH);
+    emit_event7_fast(&p, A830_EV_CCU_INVALIDATE_DEPTH);
+    emit_event7_fast(&p, A830_EV_CACHE_CLEAN);
+    emit_event7_fast(&p, A830_EV_CACHE_INVALIDATE7);
+    emit_ccu_cntl_fast(&p, stream, false);
+    emit_vpc_gmem_carveout_fast(&p, stream, false);
+    emit_pkt7_0_fast(&p, A830_CP_WAIT_FOR_IDLE);
 
-    return a830_pm4_emit_pkt7(stream, A830_CP_WAIT_FOR_IDLE, NULL, 0u);
+    blk.p = p;
+    a830_pm4_end_block(stream, &blk);
+    return A830_OK;
 }
 
 a830_status_t a830_pm4_emit_gmem_sysmem_barrier(a830_pm4_stream_t *stream,
@@ -2257,44 +2286,40 @@ a830_status_t a830_pm4_emit_gmem_sysmem_barrier(a830_pm4_stream_t *stream,
                                                 bool flush_color,
                                                 bool flush_depth,
                                                 bool flush_uche) {
-    a830_status_t st;
+    pm4_block_t blk;
+    a830_status_t st = a830_pm4_begin_block(stream, 40u, &blk);
+    if (st != A830_OK) return st;
+    uint32_t *p = blk.p;
 
     if (flush_color) {
-        st = emit_event7(stream, A830_EV_CCU_CLEAN_COLOR);
-        if (st != A830_OK) return st;
+        emit_event7_fast(&p, A830_EV_CCU_CLEAN_COLOR);
         b6_on_ccu_clean(stream);
-        st = emit_event7(stream, A830_EV_CCU_INVALIDATE_COLOR);
-        if (st != A830_OK) return st;
+        emit_event7_fast(&p, A830_EV_CCU_INVALIDATE_COLOR);
         b6_on_ccu_inv(stream);
     }
     if (flush_depth) {
-        st = emit_event7(stream, A830_EV_CCU_CLEAN_DEPTH);
-        if (st != A830_OK) return st;
+        emit_event7_fast(&p, A830_EV_CCU_CLEAN_DEPTH);
         b6_on_ccu_clean(stream);
-        st = emit_event7(stream, A830_EV_CCU_INVALIDATE_DEPTH);
-        if (st != A830_OK) return st;
+        emit_event7_fast(&p, A830_EV_CCU_INVALIDATE_DEPTH);
         b6_on_ccu_inv(stream);
     }
     if (flush_uche) {
-        st = emit_event7(stream, A830_EV_CACHE_CLEAN);
-        if (st != A830_OK) return st;
+        emit_event7_fast(&p, A830_EV_CACHE_CLEAN);
         b6_on_uche_clean(stream);
-        st = emit_event7(stream, A830_EV_CACHE_INVALIDATE7);
-        if (st != A830_OK) return st;
+        emit_event7_fast(&p, A830_EV_CACHE_INVALIDATE7);
         b6_on_uche_inv(stream);
     }
-
-    st = a830_pm4_emit_pkt7(stream, A830_CP_WAIT_MEM_WRITES, NULL, 0u);
-    if (st != A830_OK) return st;
-    st = a830_pm4_emit_pkt7(stream, A830_CP_WAIT_FOR_IDLE, NULL, 0u);
-    if (st != A830_OK) return st;
-    st = a830_pm4_emit_pkt7(stream, A830_CP_WAIT_FOR_ME, NULL, 0u);
-    if (st != A830_OK) return st;
+    emit_pkt7_0_fast(&p, A830_CP_WAIT_MEM_WRITES);
+    emit_pkt7_0_fast(&p, A830_CP_WAIT_FOR_IDLE);
+    emit_pkt7_0_fast(&p, A830_CP_WAIT_FOR_ME);
     b6_on_wfi(stream);
 
-    st = emit_ccu_cntl(stream, to_gmem);
-    if (st != A830_OK) return st;
-    return emit_vpc_gmem_carveout(stream, to_gmem);
+    emit_ccu_cntl_fast(&p, stream, to_gmem);
+    emit_vpc_gmem_carveout_fast(&p, stream, to_gmem);
+
+    blk.p = p;
+    a830_pm4_end_block(stream, &blk);
+    return A830_OK;
 }
 
 a830_status_t a830_pm4_emit_rb_to_tpl1_barrier(a830_pm4_stream_t *stream,
@@ -2302,57 +2327,58 @@ a830_status_t a830_pm4_emit_rb_to_tpl1_barrier(a830_pm4_stream_t *stream,
                                                bool clean_depth,
                                                bool clean_uche,
                                                bool inv_uche) {
-    a830_status_t st;
-    if (!stream) {
-        return A830_ERR_INVALID_ARG;
-    }
+    if (!stream) return A830_ERR_INVALID_ARG;
+    pm4_block_t blk;
+    a830_status_t st = a830_pm4_begin_block(stream, 16u, &blk);
+    if (st != A830_OK) return st;
+    uint32_t *p = blk.p;
+
     if (!clean_color && !clean_depth && !clean_uche && !inv_uche) {
-        /* Pure ordering barrier (0 cache events): emit the trailing WFI only. */
-        st = a830_pm4_emit_pkt7(stream, A830_CP_WAIT_FOR_IDLE, NULL, 0u);
-        if (st == A830_OK) b6_on_wfi(stream);
-        return st;
+        emit_pkt7_0_fast(&p, A830_CP_WAIT_FOR_IDLE);
+        b6_on_wfi(stream);
+        blk.p = p;
+        a830_pm4_end_block(stream, &blk);
+        return A830_OK;
     }
     if (clean_color) {
-        st = emit_event7(stream, A830_EV_CCU_CLEAN_COLOR);
-        if (st != A830_OK) return st;
+        emit_event7_fast(&p, A830_EV_CCU_CLEAN_COLOR);
         b6_on_ccu_clean(stream);
     }
     if (clean_depth) {
-        st = emit_event7(stream, A830_EV_CCU_CLEAN_DEPTH);
-        if (st != A830_OK) return st;
+        emit_event7_fast(&p, A830_EV_CCU_CLEAN_DEPTH);
         b6_on_ccu_clean(stream);
     }
     if (clean_uche) {
-        st = emit_event7(stream, A830_EV_CACHE_CLEAN);
-        if (st != A830_OK) return st;
+        emit_event7_fast(&p, A830_EV_CACHE_CLEAN);
         b6_on_uche_clean(stream);
     }
     if (inv_uche) {
-        st = emit_event7(stream, A830_EV_CACHE_INVALIDATE7);
-        if (st != A830_OK) return st;
+        emit_event7_fast(&p, A830_EV_CACHE_INVALIDATE7);
         b6_on_uche_inv(stream);
     }
-    st = a830_pm4_emit_pkt7(stream, A830_CP_WAIT_MEM_WRITES, NULL, 0u);
-    if (st != A830_OK) return st;
-    st = a830_pm4_emit_pkt7(stream, A830_CP_WAIT_FOR_IDLE, NULL, 0u);
-    if (st == A830_OK) b6_on_wfi(stream);
-    return st;
+    emit_pkt7_0_fast(&p, A830_CP_WAIT_MEM_WRITES);
+    emit_pkt7_0_fast(&p, A830_CP_WAIT_FOR_IDLE);
+    b6_on_wfi(stream);
+    blk.p = p;
+    a830_pm4_end_block(stream, &blk);
+    return A830_OK;
 }
 
 a830_status_t a830_pm4_emit_ccu_depth_pre_clear_sync(a830_pm4_stream_t *stream) {
-    if (!stream) {
-        return A830_ERR_INVALID_ARG;
-    }
-    a830_status_t st = emit_event7(stream, A830_EV_CCU_CLEAN_DEPTH);
+    if (!stream) return A830_ERR_INVALID_ARG;
+    pm4_block_t blk;
+    a830_status_t st = a830_pm4_begin_block(stream, 8u, &blk);
     if (st != A830_OK) return st;
-    st = emit_event7(stream, A830_EV_CCU_INVALIDATE_DEPTH);
-    if (st != A830_OK) return st;
-    st = a830_pm4_emit_pkt7(stream, A830_CP_WAIT_FOR_IDLE, NULL, 0u);
-    if (st != A830_OK) return st;
+    uint32_t *p = blk.p;
+    emit_event7_fast(&p, A830_EV_CCU_CLEAN_DEPTH);
+    emit_event7_fast(&p, A830_EV_CCU_INVALIDATE_DEPTH);
+    emit_pkt7_0_fast(&p, A830_CP_WAIT_FOR_IDLE);
     b6_on_ccu_clean(stream);
     b6_on_ccu_inv(stream);
     b6_on_wfi(stream);
     stream->flags &= ~A830_STREAM_INTERNAL_DEFER_DEPTH;
+    blk.p = p;
+    a830_pm4_end_block(stream, &blk);
     return A830_OK;
 }
 
@@ -2360,37 +2386,32 @@ a830_status_t a830_pm4_emit_segment_end_clean(a830_pm4_stream_t *stream,
                                               bool clean_ccu_color,
                                               bool clean_ccu_depth,
                                               bool clean_uche) {
-    a830_status_t st;
-    if (!stream) {
-        return A830_ERR_INVALID_ARG;
-    }
+    if (!stream) return A830_ERR_INVALID_ARG;
     if (!clean_ccu_color && !clean_ccu_depth && !clean_uche) {
         return A830_OK;
     }
-    st = a830_pm4_emit_pkt7(stream, A830_CP_WAIT_FOR_IDLE, NULL, 0u);
+    pm4_block_t blk;
+    a830_status_t st = a830_pm4_begin_block(stream, 16u, &blk);
     if (st != A830_OK) return st;
+    uint32_t *p = blk.p;
+    emit_pkt7_0_fast(&p, A830_CP_WAIT_FOR_IDLE);
     if (clean_ccu_color) {
-        st = emit_event7(stream, A830_EV_CCU_CLEAN_COLOR);
-        if (st != A830_OK) return st;
-        st = emit_event7(stream, A830_EV_CCU_INVALIDATE_COLOR);
-        if (st != A830_OK) return st;
+        emit_event7_fast(&p, A830_EV_CCU_CLEAN_COLOR);
+        emit_event7_fast(&p, A830_EV_CCU_INVALIDATE_COLOR);
     }
     if (clean_ccu_depth) {
-        st = emit_event7(stream, A830_EV_CCU_CLEAN_DEPTH);
-        if (st != A830_OK) return st;
-        st = emit_event7(stream, A830_EV_CCU_INVALIDATE_DEPTH);
-        if (st != A830_OK) return st;
+        emit_event7_fast(&p, A830_EV_CCU_CLEAN_DEPTH);
+        emit_event7_fast(&p, A830_EV_CCU_INVALIDATE_DEPTH);
     }
     if (clean_uche) {
-        /* Segment end has no subsequent TPL1 consumers in this segment: clean UCHE without
-         * UCHE_INV (Mesa tu_EndCommandBuffer tu_cmd_buffer.cc:5485-5505 clean-only parity). */
-        st = emit_event7(stream, A830_EV_CACHE_CLEAN);
-        if (st != A830_OK) return st;
+        emit_event7_fast(&p, A830_EV_CACHE_CLEAN);
         b6_on_uche_clean(stream);
     }
-    st = a830_pm4_emit_pkt7(stream, A830_CP_WAIT_MEM_WRITES, NULL, 0u);
-    if (st != A830_OK) return st;
-    return a830_pm4_emit_pkt7(stream, A830_CP_WAIT_FOR_IDLE, NULL, 0u);
+    emit_pkt7_0_fast(&p, A830_CP_WAIT_MEM_WRITES);
+    emit_pkt7_0_fast(&p, A830_CP_WAIT_FOR_IDLE);
+    blk.p = p;
+    a830_pm4_end_block(stream, &blk);
+    return A830_OK;
 }
 
 static a830_status_t emit_clear_2d_raw_ex(a830_pm4_stream_t *stream,
@@ -2428,40 +2449,32 @@ static a830_status_t emit_clear_2d_raw_ex(a830_pm4_stream_t *stream,
                                         : A830_TILE6_LINEAR;
 
     uint32_t b6_mode = a830_pm4_ws_gmem_mode();
-    a830_status_t st = A830_OK;
+    pm4_block_t blk;
+    a830_status_t st = a830_pm4_begin_block(stream, 72u, &blk);
+    if (st != A830_OK) return st;
+    uint32_t *p = blk.p;
     if (!(b6_mode >= 8u &&
           (stream->barrier_state & A830_BARRIER_STATE_SYSMEM_CARVEOUT_READY) != 0u &&
           (stream->barrier_state & A830_BARRIER_STATE_CCU_GMEM_REGION) == 0u)) {
-        st = emit_ccu_cntl(stream, false);
-        if (st != A830_OK) return st;
+        emit_ccu_cntl_fast(&p, stream, false);
     }
-    st = emit_marker(stream, A830_RM6_BLIT2DSCALE, false);
-    if (st != A830_OK) return st;
-    st = emit_window_scissor(stream, 0u, 0u, surface->width - 1u, surface->height - 1u);
-    if (st != A830_OK) return st;
-    st = emit_window_offset(stream, 0u, 0u);
-    if (st != A830_OK) return st;
+    emit_marker_fast(&p, A830_RM6_BLIT2DSCALE, false);
+    emit_window_scissor_fast(&p, 0u, 0u, surface->width - 1u, surface->height - 1u);
+    emit_window_offset_fast(&p, 0u, 0u);
 
-    st = a830_pm4_emit_reg(stream, A830_REG_A6XX_RB_A2D_PIXEL_CNTL, 0u);
-    if (st != A830_OK) return st;
+    emit_reg_fast(&p, A830_REG_A6XX_RB_A2D_PIXEL_CNTL, 0u);
 
-    uint32_t blt_cntl = (1u << 7) /* solid_color */ |
+    uint32_t blt_cntl = (1u << 7) |
                         (((uint32_t)finfo->fmt & 0xFFu) << 8) |
-                        (0xFu << 20) /* mask */ |
+                        (0xFu << 20) |
                         (((uint32_t)finfo->r2d_ifmt & 0x7u) << 24);
-    st = a830_pm4_emit_reg(stream, A830_REG_A6XX_RB_A2D_BLT_CNTL, blt_cntl);
-    if (st != A830_OK) return st;
-    st = a830_pm4_emit_reg(stream, A830_REG_GRAS_A2D_BLT_CNTL, blt_cntl);
-    if (st != A830_OK) return st;
-    st = a830_pm4_emit_reg(stream, A830_REG_TPL1_A2D_BLT_CNTL,
-                           ((uint32_t)A830_TEX_2D & 0x7u) << 29);
-    if (st != A830_OK) return st;
+    emit_reg_fast(&p, A830_REG_A6XX_RB_A2D_BLT_CNTL, blt_cntl);
+    emit_reg_fast(&p, A830_REG_GRAS_A2D_BLT_CNTL, blt_cntl);
+    emit_reg_fast(&p, A830_REG_TPL1_A2D_BLT_CNTL, ((uint32_t)A830_TEX_2D & 0x7u) << 29);
 
     uint32_t sp_a2d = pack_sp_a2d_output_info_a830((uint32_t)finfo->fmt, finfo);
-    st = a830_pm4_emit_reg(stream, A830_REG_A7XX_SP_A2D_OUTPUT_INFO, sp_a2d);
-    if (st != A830_OK) return st;
+    emit_reg_fast(&p, A830_REG_A7XX_SP_A2D_OUTPUT_INFO, sp_a2d);
 
-    /* Mesa fd6_pipe2swap: CCU/A2D always uses WZYX on TILE6_3/UBWC so TPL1 & RB/A2D agree. */
     enum a830_a3xx_color_swap eff_dst_swap =
         (tile != A830_TILE6_LINEAR) ? A830_SWAP_WZYX : finfo->swap;
     uint32_t dst_info = ((uint32_t)finfo->fmt & 0xFFu) |
@@ -2475,70 +2488,50 @@ static a830_status_t emit_clear_2d_raw_ex(a830_pm4_stream_t *stream,
         (uint32_t)(dst_va >> 32),
         (surface->stride_bytes >> 6) & 0xFFFFu
     };
-    st = a830_pm4_emit_pkt4(stream, A830_REG_A6XX_RB_A2D_DEST_BUFFER_INFO, dst_regs, 4u);
-    if (st != A830_OK) return st;
+    emit_pkt4_fast(&p, A830_REG_A6XX_RB_A2D_DEST_BUFFER_INFO, dst_regs, 4u);
     uint32_t dst_flags[3] = {
         dst_ubwc ? (uint32_t)(dst_flag_va & 0xFFFFFFFFu) : 0u,
         dst_ubwc ? (uint32_t)(dst_flag_va >> 32) : 0u,
         dst_ubwc ? dst_flag_pitch : 0u
     };
-    st = a830_pm4_emit_pkt4(stream, A830_REG_A6XX_RB_A2D_DEST_FLAG_BUFFER_BASE, dst_flags, 3u);
-    if (st != A830_OK) return st;
-
-    st = a830_pm4_emit_pkt4(stream, A830_REG_A6XX_RB_A2D_CLEAR_COLOR_DW0, clear_dw, 4u);
-    if (st != A830_OK) return st;
-
+    emit_pkt4_fast(&p, A830_REG_A6XX_RB_A2D_DEST_FLAG_BUFFER_BASE, dst_flags, 3u);
+    emit_pkt4_fast(&p, A830_REG_A6XX_RB_A2D_CLEAR_COLOR_DW0, clear_dw, 4u);
     uint32_t coords[2] = {
         a830_gen8_pack_xy14(r.x, r.y),
         a830_gen8_pack_xy14(r.x + r.width - 1u, r.y + r.height - 1u)
     };
-    st = a830_pm4_emit_pkt4(stream, A830_REG_GRAS_A2D_DEST_TL, coords, 2u);
-    if (st != A830_OK) return st;
-
-    uint32_t blit_op = (uint32_t)A830_BLIT_OP_SCALE;
-    st = a830_pm4_emit_pkt7(stream, A830_CP_BLIT, &blit_op, 1u);
-    if (st != A830_OK) return st;
+    emit_pkt4_fast(&p, A830_REG_GRAS_A2D_DEST_TL, coords, 2u);
+    emit_pkt7_1_fast(&p, A830_CP_BLIT, (uint32_t)A830_BLIT_OP_SCALE);
 
     if (in_sysmem_rp && b6_mode >= 8u) {
-        /* Mesa 26.3.3 tu_clear_blit.cc:5391-5401 (tu_clear_sysmem_attachment):
-         * A2D clears write through Color CCU; flush CCU color/depth AND emit
-         * mandatory CP_WAIT_FOR_IDLE so UBWC5 fast-clear flags and depth/stencil
-         * clear lines are retired before subsequent 3D draws read/write CCU. */
         if (finfo->is_depth || surface->format == A830_FMT_STENCIL8) {
-            st = emit_event7(stream, A830_EV_CCU_CLEAN_COLOR);
-            if (st != A830_OK) return st;
-            st = emit_event7(stream, A830_EV_CCU_CLEAN_DEPTH);
-            if (st != A830_OK) return st;
-            st = emit_event7(stream, A830_EV_CCU_INVALIDATE_DEPTH);
-            if (st != A830_OK) return st;
+            emit_event7_fast(&p, A830_EV_CCU_CLEAN_COLOR);
+            emit_event7_fast(&p, A830_EV_CCU_CLEAN_DEPTH);
+            emit_event7_fast(&p, A830_EV_CCU_INVALIDATE_DEPTH);
             if (surface->format == A830_FMT_STENCIL8) {
-                st = emit_event7(stream, A830_EV_CCU_INVALIDATE_COLOR);
-                if (st != A830_OK) return st;
+                emit_event7_fast(&p, A830_EV_CCU_INVALIDATE_COLOR);
             }
         } else {
-            st = emit_event7(stream, A830_EV_CCU_CLEAN_COLOR);
-            if (st != A830_OK) return st;
-            st = emit_event7(stream, A830_EV_CCU_INVALIDATE_COLOR);
-            if (st != A830_OK) return st;
+            emit_event7_fast(&p, A830_EV_CCU_CLEAN_COLOR);
+            emit_event7_fast(&p, A830_EV_CCU_INVALIDATE_COLOR);
         }
-        st = a830_pm4_emit_pkt7(stream, A830_CP_WAIT_FOR_IDLE, NULL, 0u);
-        if (st == A830_OK) b6_on_wfi(stream);
-        return st;
+        emit_pkt7_0_fast(&p, A830_CP_WAIT_FOR_IDLE);
+        b6_on_wfi(stream);
+        blk.p = p;
+        a830_pm4_end_block(stream, &blk);
+        return A830_OK;
     }
 
-    st = emit_event7(stream, A830_EV_CCU_RESOLVE_CLEAN);
-    if (st != A830_OK) return st;
-    st = emit_event7(stream, A830_EV_CCU_CLEAN_COLOR);
-    if (st != A830_OK) return st;
-    st = emit_event7(stream, A830_EV_CCU_CLEAN_DEPTH);
-    if (st != A830_OK) return st;
-    st = emit_event7(stream, A830_EV_CACHE_CLEAN);
-    if (st != A830_OK) return st;
-    st = emit_event7(stream, A830_EV_CACHE_INVALIDATE7);
-    if (st != A830_OK) return st;
-    st = a830_pm4_emit_pkt7(stream, A830_CP_WAIT_MEM_WRITES, NULL, 0u);
-    if (st != A830_OK) return st;
-    return a830_pm4_emit_pkt7(stream, A830_CP_WAIT_FOR_IDLE, NULL, 0u);
+    emit_event7_fast(&p, A830_EV_CCU_RESOLVE_CLEAN);
+    emit_event7_fast(&p, A830_EV_CCU_CLEAN_COLOR);
+    emit_event7_fast(&p, A830_EV_CCU_CLEAN_DEPTH);
+    emit_event7_fast(&p, A830_EV_CACHE_CLEAN);
+    emit_event7_fast(&p, A830_EV_CACHE_INVALIDATE7);
+    emit_pkt7_0_fast(&p, A830_CP_WAIT_MEM_WRITES);
+    emit_pkt7_0_fast(&p, A830_CP_WAIT_FOR_IDLE);
+    blk.p = p;
+    a830_pm4_end_block(stream, &blk);
+    return A830_OK;
 }
 
 static a830_status_t emit_clear_2d_raw(a830_pm4_stream_t *stream,
@@ -2835,14 +2828,14 @@ static a830_status_t emit_stage_tex_samp(a830_pm4_stream_t *stream,
 
     uint32_t tex_dwords[A830_MAX_STAGE_TEXTURES * A830_TEX_DESC_DWORDS];
     uint32_t samp_dwords[A830_MAX_STAGE_SAMPLERS * A830_SAMP_DESC_DWORDS];
-    memset(tex_dwords, 0, sizeof(tex_dwords));
-    memset(samp_dwords, 0, sizeof(samp_dwords));
 
     for (uint32_t i = 0; i < ntex; i++) {
+        uint32_t *slot = &tex_dwords[i * A830_TEX_DESC_DWORDS];
         if (tex_mask & (1u << i)) {
-            a830_status_t st = a830_pm4_pack_tex_desc_a830(&textures[i].surface,
-                                                           &tex_dwords[i * A830_TEX_DESC_DWORDS]);
+            a830_status_t st = a830_pm4_pack_tex_desc_a830(&textures[i].surface, slot);
             if (st != A830_OK) return st;
+        } else {
+            memset(slot, 0, A830_TEX_DESC_DWORDS * sizeof(uint32_t));
         }
     }
 
@@ -2999,49 +2992,36 @@ a830_status_t a830_pm4_emit_blit_2d_surfaces_rot(a830_pm4_stream_t *stream,
     enum a830_a6xx_tile_mode stile = (src->tiled || src_ubwc) ? A830_TILE6_3 : A830_TILE6_LINEAR;
     enum a830_a6xx_tile_mode dtile = (dst->tiled || dst_ubwc) ? A830_TILE6_3 : A830_TILE6_LINEAR;
 
+    pm4_block_t blk;
+    st = a830_pm4_begin_block(stream, 80u, &blk);
+    if (st != A830_OK) return st;
+    uint32_t *p = blk.p;
     if (!(a830_pm4_ws_gmem_mode() >= 8u &&
           (stream->barrier_state & A830_BARRIER_STATE_SYSMEM_CARVEOUT_READY) != 0u &&
           (stream->barrier_state & A830_BARRIER_STATE_CCU_GMEM_REGION) == 0u)) {
-        st = emit_ccu_cntl(stream, false);
-        if (st != A830_OK) return st;
+        emit_ccu_cntl_fast(&p, stream, false);
     }
-    st = emit_marker(stream, A830_RM6_BLIT2DSCALE, false);
-    if (st != A830_OK) return st;
-    st = emit_window_scissor(stream, 0u, 0u, dst->width - 1u, dst->height - 1u);
-    if (st != A830_OK) return st;
-    st = emit_window_offset(stream, 0u, 0u);
-    if (st != A830_OK) return st;
+    emit_marker_fast(&p, A830_RM6_BLIT2DSCALE, false);
+    emit_window_scissor_fast(&p, 0u, 0u, dst->width - 1u, dst->height - 1u);
+    emit_window_offset_fast(&p, 0u, 0u);
+    emit_reg_fast(&p, A830_REG_A6XX_RB_A2D_PIXEL_CNTL, 0u);
 
-    st = a830_pm4_emit_reg(stream, A830_REG_A6XX_RB_A2D_PIXEL_CNTL, 0u);
-    if (st != A830_OK) return st;
-
-    /* Mesa fd6_pipe2swap: CCU/A2D always uses WZYX when tiled/UBWC so TPL1 & RB/A2D agree. */
     enum a830_a3xx_color_swap eff_src_swap =
         (stile != A830_TILE6_LINEAR) ? A830_SWAP_WZYX : sinfo.swap;
     enum a830_a3xx_color_swap eff_dst_swap =
         (dtile != A830_TILE6_LINEAR) ? A830_SWAP_WZYX : dinfo.swap;
 
-    /* Match Mesa fd6_blitter.cc / tu_clear_blit.cc: NEVER set A2D_BLT_CNTL.COPY (bit 30)
-     * while TPL1_A2D_BLT_CNTL.RAW_COPY is 0 — doing so bypasses RB format packing and dumps
-     * raw R2D_FLOAT32 (e.g. 0x3f409dc1) into R16_UNORM / RG16_UNORM (P010) & 16F destinations!
-     * Bits [2:0] carry hardware a6xx_rotation (0/90/180/270/HFLIP/VFLIP) on both RB & GRAS. */
     uint32_t blt_cntl = ((uint32_t)rotate & 0x7u) |
                         (((uint32_t)dinfo.fmt & 0xFFu) << 8) |
                         (0xFu << 20) |
                         (((uint32_t)dinfo.r2d_ifmt & 0x7u) << 24);
-    st = a830_pm4_emit_reg(stream, A830_REG_A6XX_RB_A2D_BLT_CNTL, blt_cntl);
-    if (st != A830_OK) return st;
-    st = a830_pm4_emit_reg(stream, A830_REG_GRAS_A2D_BLT_CNTL, blt_cntl);
-    if (st != A830_OK) return st;
-    st = a830_pm4_emit_reg(stream, A830_REG_TPL1_A2D_BLT_CNTL,
-                           ((uint32_t)A830_TEX_2D & 0x7u) << 29);
-    if (st != A830_OK) return st;
+    emit_reg_fast(&p, A830_REG_A6XX_RB_A2D_BLT_CNTL, blt_cntl);
+    emit_reg_fast(&p, A830_REG_GRAS_A2D_BLT_CNTL, blt_cntl);
+    emit_reg_fast(&p, A830_REG_TPL1_A2D_BLT_CNTL, ((uint32_t)A830_TEX_2D & 0x7u) << 29);
 
     uint32_t sp_a2d = pack_sp_a2d_output_info_a830((uint32_t)sinfo.fmt, &dinfo);
-    st = a830_pm4_emit_reg(stream, A830_REG_A7XX_SP_A2D_OUTPUT_INFO, sp_a2d);
-    if (st != A830_OK) return st;
+    emit_reg_fast(&p, A830_REG_A7XX_SP_A2D_OUTPUT_INFO, sp_a2d);
 
-    /* TPL1_A2D source uses FMT6_10_10_10_2_UNORM (0x36) while RB/A2D dest uses _DEST (0x37). */
     enum a830_a6xx_format src_hw_fmt =
         (sinfo.fmt == A830_FMT6_10_10_10_2_UNORM_DEST) ? A830_FMT6_10_10_10_2_UNORM : sinfo.fmt;
     uint32_t src_info = ((uint32_t)src_hw_fmt & 0xFFu) |
@@ -3058,15 +3038,13 @@ a830_status_t a830_pm4_emit_blit_2d_surfaces_rot(a830_pm4_stream_t *stream,
         (uint32_t)(src_va >> 32),
         ((src->stride_bytes >> 6) & 0xFFFFu) << 9
     };
-    st = a830_pm4_emit_pkt4(stream, A830_REG_A7XX_TPL1_A2D_SRC_TEXTURE_INFO, src_regs, 5u);
-    if (st != A830_OK) return st;
+    emit_pkt4_fast(&p, A830_REG_A7XX_TPL1_A2D_SRC_TEXTURE_INFO, src_regs, 5u);
     uint32_t src_flags[3] = {
         src_ubwc ? (uint32_t)(src_flag_va & 0xFFFFFFFFu) : 0u,
         src_ubwc ? (uint32_t)(src_flag_va >> 32) : 0u,
         src_ubwc ? ((src->ubwc_flag_pitch >> 6) & 0xFFu) : 0u
     };
-    st = a830_pm4_emit_pkt4(stream, A830_REG_A7XX_TPL1_A2D_SRC_TEXTURE_FLAG_BASE, src_flags, 3u);
-    if (st != A830_OK) return st;
+    emit_pkt4_fast(&p, A830_REG_A7XX_TPL1_A2D_SRC_TEXTURE_FLAG_BASE, src_flags, 3u);
 
     uint32_t dst_info = ((uint32_t)dinfo.fmt & 0xFFu) |
                         (((uint32_t)dtile & 0x3u) << 8) |
@@ -3079,15 +3057,13 @@ a830_status_t a830_pm4_emit_blit_2d_surfaces_rot(a830_pm4_stream_t *stream,
         (uint32_t)(dst_va >> 32),
         (dst->stride_bytes >> 6) & 0xFFFFu
     };
-    st = a830_pm4_emit_pkt4(stream, A830_REG_A6XX_RB_A2D_DEST_BUFFER_INFO, dst_regs, 4u);
-    if (st != A830_OK) return st;
+    emit_pkt4_fast(&p, A830_REG_A6XX_RB_A2D_DEST_BUFFER_INFO, dst_regs, 4u);
     uint32_t dst_flags[3] = {
         dst_ubwc ? (uint32_t)(dst_flag_va & 0xFFFFFFFFu) : 0u,
         dst_ubwc ? (uint32_t)(dst_flag_va >> 32) : 0u,
         dst_ubwc ? dst_flag_pitch : 0u
     };
-    st = a830_pm4_emit_pkt4(stream, A830_REG_A6XX_RB_A2D_DEST_FLAG_BUFFER_BASE, dst_flags, 3u);
-    if (st != A830_OK) return st;
+    emit_pkt4_fast(&p, A830_REG_A6XX_RB_A2D_DEST_FLAG_BUFFER_BASE, dst_flags, 3u);
 
     uint32_t src_coords[6] = {
         (sr.x & 0x1FFFFu) << 8,
@@ -3097,30 +3073,21 @@ a830_status_t a830_pm4_emit_blit_2d_surfaces_rot(a830_pm4_stream_t *stream,
         a830_gen8_pack_xy14(dr.x, dr.y),
         a830_gen8_pack_xy14(dr.x + dr.width - 1u, dr.y + dr.height - 1u)
     };
-    st = a830_pm4_emit_pkt4(stream, A830_REG_GRAS_A2D_SRC_XMIN, src_coords, 6u);
-    if (st != A830_OK) return st;
+    emit_pkt4_fast(&p, A830_REG_GRAS_A2D_SRC_XMIN, src_coords, 6u);
+    emit_pkt7_1_fast(&p, A830_CP_BLIT, (uint32_t)A830_BLIT_OP_SCALE);
 
-    uint32_t blit_op = (uint32_t)A830_BLIT_OP_SCALE;
-    st = a830_pm4_emit_pkt7(stream, A830_CP_BLIT, &blit_op, 1u);
-    if (st != A830_OK) return st;
-
-    if (!emit_post_sync) {
-        return A830_OK;
+    if (emit_post_sync) {
+        emit_event7_fast(&p, A830_EV_CCU_RESOLVE_CLEAN);
+        emit_event7_fast(&p, A830_EV_CCU_CLEAN_COLOR);
+        emit_event7_fast(&p, A830_EV_CCU_CLEAN_DEPTH);
+        emit_event7_fast(&p, A830_EV_CACHE_CLEAN);
+        emit_event7_fast(&p, A830_EV_CACHE_INVALIDATE7);
+        emit_pkt7_0_fast(&p, A830_CP_WAIT_MEM_WRITES);
+        emit_pkt7_0_fast(&p, A830_CP_WAIT_FOR_IDLE);
     }
-
-    st = emit_event7(stream, A830_EV_CCU_RESOLVE_CLEAN);
-    if (st != A830_OK) return st;
-    st = emit_event7(stream, A830_EV_CCU_CLEAN_COLOR);
-    if (st != A830_OK) return st;
-    st = emit_event7(stream, A830_EV_CCU_CLEAN_DEPTH);
-    if (st != A830_OK) return st;
-    st = emit_event7(stream, A830_EV_CACHE_CLEAN);
-    if (st != A830_OK) return st;
-    st = emit_event7(stream, A830_EV_CACHE_INVALIDATE7);
-    if (st != A830_OK) return st;
-    st = a830_pm4_emit_pkt7(stream, A830_CP_WAIT_MEM_WRITES, NULL, 0u);
-    if (st != A830_OK) return st;
-    return a830_pm4_emit_pkt7(stream, A830_CP_WAIT_FOR_IDLE, NULL, 0u);
+    blk.p = p;
+    a830_pm4_end_block(stream, &blk);
+    return A830_OK;
 }
 
 a830_status_t a830_pm4_emit_blit_2d_surfaces_ex(a830_pm4_stream_t *stream,
@@ -3413,26 +3380,24 @@ static a830_status_t emit_rb_resolve_attachment(a830_pm4_stream_t *stream,
         return A830_ERR_INVALID_ARG;
     }
 
-    a830_status_t st;
+    pm4_block_t blk;
+    a830_status_t st = a830_pm4_begin_block(stream, 32u, &blk);
+    if (st != A830_OK) return st;
+    uint32_t *p = blk.p;
     uint32_t cntl012[3] = {
         0u,
         a830_gen8_pack_xy14(x0, y0),
         a830_gen8_pack_xy14(x1, y1)
     };
-    st = a830_pm4_emit_pkt4(stream, A830_REG_A6XX_RB_RESOLVE_CNTL_0, cntl012, 3u);
-    if (st != A830_OK) return st;
-
-    st = a830_pm4_emit_reg(stream, A830_REG_RB_RESOLVE_GMEM_BUFFER_CNTL, 0u);
-    if (st != A830_OK) return st;
+    emit_pkt4_fast(&p, A830_REG_A6XX_RB_RESOLVE_CNTL_0, cntl012, 3u);
+    emit_reg_fast(&p, A830_REG_RB_RESOLVE_GMEM_BUFFER_CNTL, 0u);
 
     uint32_t gmem_regs[2] = {
         a830_gen8_rb_resolve_gmem_buffer_info(gmem_samples),
         gmem_offset
     };
-    st = a830_pm4_emit_pkt4(stream, A830_REG_A6XX_RB_RESOLVE_GMEM_BUFFER_INFO, gmem_regs, 2u);
-    if (st != A830_OK) return st;
+    emit_pkt4_fast(&p, A830_REG_A6XX_RB_RESOLVE_GMEM_BUFFER_INFO, gmem_regs, 2u);
 
-    /* Depth/stencil sysmem backing on A830 must use tiled mode TILE6_3 */
     const bool sys_ubwc = (!is_depth && sys_surf != NULL && sys_surf->ubwc != 0u);
     enum a830_a6xx_tile_mode tile = (is_depth || (sys_surf && (sys_surf->tiled || sys_ubwc)))
                                         ? A830_TILE6_3
@@ -3451,7 +3416,6 @@ static a830_status_t emit_rb_resolve_attachment(a830_pm4_stream_t *stream,
                              sys_info->fmt == A830_FMT6_8_8_SINT) && sys_samples_n == 1u;
     uint32_t arr_pitch = sys_surf ? a830_calc_arr_pitch_div64(sys_surf, tile, sys_cpp, sys_rg8_1x) : 0u;
 
-    /* 0x88D7..0x88DE: INFO, BASE_LO/HI, PITCH, ARRAY_PITCH, FLAG_BASE_LO/HI, FLAG_PITCH */
     uint32_t sys_regs[8] = {
         a830_gen8_rb_resolve_system_buffer_info(tile, sys_ubwc ? 1u : 0u, sys_samples, res_swap, sys_info->fmt, 0u),
         (uint32_t)(va & 0xFFFFFFFFu),
@@ -3462,24 +3426,23 @@ static a830_status_t emit_rb_resolve_attachment(a830_pm4_stream_t *stream,
         (uint32_t)(flag_va >> 32),
         flag_pitch
     };
-    st = a830_pm4_emit_pkt4(stream, A830_REG_A6XX_RB_RESOLVE_SYSTEM_BUFFER_INFO, sys_regs, 8u);
-    if (st != A830_OK) return st;
+    emit_pkt4_fast(&p, A830_REG_A6XX_RB_RESOLVE_SYSTEM_BUFFER_INFO, sys_regs, 8u);
 
     if (clear_dw && (op_type == A830_BLIT_EVENT_CLEAR || op_type == A830_BLIT_EVENT_STORE_AND_CLEAR)) {
-        st = a830_pm4_emit_pkt4(stream, A830_REG_A6XX_RB_RESOLVE_CLEAR_COLOR_DW0, clear_dw, 4u);
-        if (st != A830_OK) return st;
+        emit_pkt4_fast(&p, A830_REG_A6XX_RB_RESOLVE_CLEAR_COLOR_DW0, clear_dw, 4u);
     }
 
     bool is_int_fmt = (sys_info->a2d_out_type == A830_OUTPUT_IFMT_2D_UINT ||
                        sys_info->a2d_out_type == A830_OUTPUT_IFMT_2D_SINT);
     uint32_t sample0 = ((is_depth || is_int_fmt) && op_type != A830_BLIT_EVENT_CLEAR) ? 1u : 0u;
     uint32_t op_depth = (is_depth && op_type != A830_BLIT_EVENT_CLEAR) ? 1u : 0u;
-    st = a830_pm4_emit_reg(stream, A830_REG_A6XX_RB_RESOLVE_OPERATION,
-                           a830_gen8_rb_resolve_operation(op_type, sample0, op_depth,
-                                                          clear_mask, 0u, buffer_id));
-    if (st != A830_OK) return st;
-
-    return emit_event7(stream, A830_EV_CCU_RESOLVE);
+    emit_reg_fast(&p, A830_REG_A6XX_RB_RESOLVE_OPERATION,
+                  a830_gen8_rb_resolve_operation(op_type, sample0, op_depth,
+                                                 clear_mask, 0u, buffer_id));
+    emit_event7_fast(&p, A830_EV_CCU_RESOLVE);
+    blk.p = p;
+    a830_pm4_end_block(stream, &blk);
+    return A830_OK;
 }
 
 static bool a830_blit_can_resolve(uint32_t pixel_format) {
@@ -3528,18 +3491,13 @@ static a830_status_t emit_gmem_store_cp_blit_a830(a830_pm4_stream_t *stream,
     if ((gmem_pitch_bytes & 63u) != 0u) {
         return A830_ERR_INVALID_ARG;
     }
-    a830_status_t st;
-    /* Q1 ③: switch marker to BLIT2DSCALE (keep GMEM RB_CCU_CACHE_CNTL untouched; GMEM < 0x9CC000). */
-    st = emit_marker(stream, A830_RM6_BLIT2DSCALE, false);
+    pm4_block_t blk;
+    a830_status_t st = a830_pm4_begin_block(stream, 80u, &blk);
     if (st != A830_OK) return st;
-
-    /* Q1 ②: refresh TPL1_A2D_WINDOW_OFFSET for current tile (required under gmem_pass_keep). */
-    st = a830_pm4_emit_reg(stream, A830_REG_A7XX_TPL1_A2D_WINDOW_OFFSET,
-                           a830_gen8_pack_xy14(wx, wy));
-    if (st != A830_OK) return st;
-
-    st = a830_pm4_emit_reg(stream, A830_REG_A6XX_RB_A2D_PIXEL_CNTL, 0u);
-    if (st != A830_OK) return st;
+    uint32_t *p = blk.p;
+    emit_marker_fast(&p, A830_RM6_BLIT2DSCALE, false);
+    emit_reg_fast(&p, A830_REG_A7XX_TPL1_A2D_WINDOW_OFFSET, a830_gen8_pack_xy14(wx, wy));
+    emit_reg_fast(&p, A830_REG_A6XX_RB_A2D_PIXEL_CNTL, 0u);
 
     const bool dst_ubwc = (dst_surf->ubwc != 0u);
     enum a830_a6xx_tile_mode dtile = (dst_surf->tiled || dst_ubwc) ? A830_TILE6_3 : A830_TILE6_LINEAR;
@@ -3548,25 +3506,16 @@ static a830_status_t emit_gmem_store_cp_blit_a830(a830_pm4_stream_t *stream,
     bool is_int_fmt = (dst_info->a2d_out_type == A830_OUTPUT_IFMT_2D_UINT ||
                        dst_info->a2d_out_type == A830_OUTPUT_IFMT_2D_SINT);
 
-    /* Q1 ①: exact clipped tile coords in IB1 -> SCISSOR=0, copy_fast=0 (supports MSAA average & swap). */
     uint32_t blt_cntl = (((uint32_t)dst_info->fmt & 0xFFu) << 8) |
                         (0xFu << 20) |
                         (((uint32_t)dst_info->r2d_ifmt & 0x7u) << 24);
-    st = a830_pm4_emit_reg(stream, A830_REG_A6XX_RB_A2D_BLT_CNTL, blt_cntl);
-    if (st != A830_OK) return st;
-    st = a830_pm4_emit_reg(stream, A830_REG_GRAS_A2D_BLT_CNTL, blt_cntl);
-    if (st != A830_OK) return st;
-    st = a830_pm4_emit_reg(stream, A830_REG_TPL1_A2D_BLT_CNTL,
-                           ((uint32_t)A830_TEX_2D & 0x7u) << 29);
-    if (st != A830_OK) return st;
+    emit_reg_fast(&p, A830_REG_A6XX_RB_A2D_BLT_CNTL, blt_cntl);
+    emit_reg_fast(&p, A830_REG_GRAS_A2D_BLT_CNTL, blt_cntl);
+    emit_reg_fast(&p, A830_REG_TPL1_A2D_BLT_CNTL, ((uint32_t)A830_TEX_2D & 0x7u) << 29);
 
     uint32_t sp_a2d = pack_sp_a2d_output_info_a830((uint32_t)dst_info->fmt, dst_info);
-    st = a830_pm4_emit_reg(stream, A830_REG_A7XX_SP_A2D_OUTPUT_INFO, sp_a2d);
-    if (st != A830_OK) return st;
+    emit_reg_fast(&p, A830_REG_A7XX_SP_A2D_OUTPUT_INFO, sp_a2d);
 
-    /* Mesa tu_clear_blit.cc:5623-5672 (store_cp_blit<A8XX>):
-     * GMEM (TILE6_2, MUTABLEEN=0) always uses identity swap WZYX;
-     * Gen8 address is gmem_offset directly (no gmem_base). */
     enum a830_a6xx_format src_hw_fmt =
         (dst_info->fmt == A830_FMT6_10_10_10_2_UNORM_DEST) ? A830_FMT6_10_10_10_2_UNORM : dst_info->fmt;
     uint32_t samples_avg = (!is_int_fmt && !dst_info->is_depth) ? (1u << 18) : 0u;
@@ -3585,11 +3534,9 @@ static a830_status_t emit_gmem_store_cp_blit_a830(a830_pm4_stream_t *stream,
         (uint32_t)(gmem_va >> 32),
         ((gmem_pitch_bytes >> 6) & 0xFFFFu) << 9
     };
-    st = a830_pm4_emit_pkt4(stream, A830_REG_A7XX_TPL1_A2D_SRC_TEXTURE_INFO, src_regs, 5u);
-    if (st != A830_OK) return st;
+    emit_pkt4_fast(&p, A830_REG_A7XX_TPL1_A2D_SRC_TEXTURE_INFO, src_regs, 5u);
     uint32_t zero_flags[3] = { 0u, 0u, 0u };
-    st = a830_pm4_emit_pkt4(stream, A830_REG_A7XX_TPL1_A2D_SRC_TEXTURE_FLAG_BASE, zero_flags, 3u);
-    if (st != A830_OK) return st;
+    emit_pkt4_fast(&p, A830_REG_A7XX_TPL1_A2D_SRC_TEXTURE_FLAG_BASE, zero_flags, 3u);
 
     uint64_t dst_va = surface_pixel_iova(dst_surf);
     uint64_t dst_flag_va = surface_flag_iova(dst_surf);
@@ -3605,15 +3552,13 @@ static a830_status_t emit_gmem_store_cp_blit_a830(a830_pm4_stream_t *stream,
         (uint32_t)(dst_va >> 32),
         (dst_surf->stride_bytes >> 6) & 0xFFFFu
     };
-    st = a830_pm4_emit_pkt4(stream, A830_REG_A6XX_RB_A2D_DEST_BUFFER_INFO, dst_regs, 4u);
-    if (st != A830_OK) return st;
+    emit_pkt4_fast(&p, A830_REG_A6XX_RB_A2D_DEST_BUFFER_INFO, dst_regs, 4u);
     uint32_t dst_flags[3] = {
         dst_ubwc ? (uint32_t)(dst_flag_va & 0xFFFFFFFFu) : 0u,
         dst_ubwc ? (uint32_t)(dst_flag_va >> 32) : 0u,
         dst_ubwc ? dst_flag_pitch : 0u
     };
-    st = a830_pm4_emit_pkt4(stream, A830_REG_A6XX_RB_A2D_DEST_FLAG_BUFFER_BASE, dst_flags, 3u);
-    if (st != A830_OK) return st;
+    emit_pkt4_fast(&p, A830_REG_A6XX_RB_A2D_DEST_FLAG_BUFFER_BASE, dst_flags, 3u);
 
     uint32_t coords[6] = {
         (rx0 & 0x1FFFFu) << 8,
@@ -3623,21 +3568,12 @@ static a830_status_t emit_gmem_store_cp_blit_a830(a830_pm4_stream_t *stream,
         a830_gen8_pack_xy14(rx0, ry0),
         a830_gen8_pack_xy14(rx1, ry1)
     };
-    st = a830_pm4_emit_pkt4(stream, A830_REG_GRAS_A2D_SRC_XMIN, coords, 6u);
-    if (st != A830_OK) return st;
-
-    /* Q1 ④: pre-blit sync (GMEM writes visible to TPL1 + finish prior BLIT clear/load). */
-    st = emit_event7(stream, A830_EV_CACHE_INVALIDATE7);
-    if (st != A830_OK) return st;
-    st = emit_event7(stream, A830_EV_CCU_RESOLVE_CLEAN);
-    if (st != A830_OK) return st;
-    st = a830_pm4_emit_pkt7(stream, A830_CP_WAIT_FOR_IDLE, NULL, 0u);
-    if (st != A830_OK) return st;
+    emit_pkt4_fast(&p, A830_REG_GRAS_A2D_SRC_XMIN, coords, 6u);
+    emit_event7_fast(&p, A830_EV_CACHE_INVALIDATE7);
+    emit_event7_fast(&p, A830_EV_CCU_RESOLVE_CLEAN);
+    emit_pkt7_0_fast(&p, A830_CP_WAIT_FOR_IDLE);
     b6_on_wfi(stream);
-
-    uint32_t blit_op = (uint32_t)A830_BLIT_OP_SCALE;
-    st = a830_pm4_emit_pkt7(stream, A830_CP_BLIT, &blit_op, 1u);
-    if (st != A830_OK) return st;
+    emit_pkt7_1_fast(&p, A830_CP_BLIT, (uint32_t)A830_BLIT_OP_SCALE);
 
     /* MAPS-B4: `CP_BLIT` reads GMEM at `gmem_offset = 0` asynchronously; without this fence the
      * same tile's depth `EV_CCU_RESOLVE` (or the next tile's `BLIT_EVENT_CLEAR` + 3D draw)
@@ -3646,24 +3582,22 @@ static a830_status_t emit_gmem_store_cp_blit_a830(a830_pm4_stream_t *stream,
      * which blanks multi-tile GMEM passes (Maps 173 multi-tile MSAA, Torchlight 3D). Always on
      * (edge tiles only); `A830_V2_POST_BLIT_WFI=0` is the explicit escape. */
     if (post_blit_wfi_enabled()) {
-        st = emit_event7(stream, A830_EV_CCU_RESOLVE_CLEAN);
-        if (st != A830_OK) return st;
-        st = emit_event7(stream, A830_EV_CCU_CLEAN_COLOR);
-        if (st != A830_OK) return st;
+        emit_event7_fast(&p, A830_EV_CCU_RESOLVE_CLEAN);
+        emit_event7_fast(&p, A830_EV_CCU_CLEAN_COLOR);
         b6_on_ccu_clean(stream);
-        st = emit_event7(stream, A830_EV_CCU_INVALIDATE_COLOR);
-        if (st != A830_OK) return st;
+        emit_event7_fast(&p, A830_EV_CCU_INVALIDATE_COLOR);
         b6_on_ccu_inv(stream);
-        st = a830_pm4_emit_pkt7(stream, A830_CP_WAIT_FOR_IDLE, NULL, 0u);
-        if (st != A830_OK) return st;
+        emit_pkt7_0_fast(&p, A830_CP_WAIT_FOR_IDLE);
         b6_on_wfi(stream);
     }
 
-    st = a830_pm4_emit_reg(stream, A830_REG_A7XX_TPL1_A2D_WINDOW_OFFSET, 0u);
-    if (st != A830_OK) return st;
+    emit_reg_fast(&p, A830_REG_A7XX_TPL1_A2D_WINDOW_OFFSET, 0u);
 
     /* Q1 ③: restore BIN_RESOLVE marker for subsequent MRT/depth resolves in this tile. */
-    return emit_marker(stream, A830_RM6_BIN_RESOLVE, true);
+    emit_marker_fast(&p, A830_RM6_BIN_RESOLVE, true);
+    blk.p = p;
+    a830_pm4_end_block(stream, &blk);
+    return A830_OK;
 }
 
 a830_status_t a830_pm4_plan_gmem_pass(const a830_render_pass_desc_t *desc,
@@ -4326,42 +4260,41 @@ static a830_status_t emit_pass_begin_barrier(a830_pm4_stream_t *stream, bool use
         return A830_OK; /* fully redundant: zero packets (B4 draw_idx==0 skip) */
     }
 
+    pm4_block_t blk;
+    st = a830_pm4_begin_block(stream, 32u, &blk);
+    if (st != A830_OK) return st;
+    uint32_t *p = blk.p;
+
     if (!ccu_coherent) {
-        st = emit_event7(stream, A830_EV_CCU_CLEAN_COLOR);
-        if (st != A830_OK) return st;
+        emit_event7_fast(&p, A830_EV_CCU_CLEAN_COLOR);
         b6_on_ccu_clean(stream);
-        st = emit_event7(stream, A830_EV_CCU_CLEAN_DEPTH);
-        if (st != A830_OK) return st;
+        emit_event7_fast(&p, A830_EV_CCU_CLEAN_DEPTH);
         b6_on_ccu_clean(stream);
     }
     if (!skip_inv) {
-        st = emit_event7(stream, A830_EV_CCU_INVALIDATE_COLOR);
-        if (st != A830_OK) return st;
+        emit_event7_fast(&p, A830_EV_CCU_INVALIDATE_COLOR);
         b6_on_ccu_inv(stream);
-        st = emit_event7(stream, A830_EV_CCU_INVALIDATE_DEPTH);
-        if (st != A830_OK) return st;
+        emit_event7_fast(&p, A830_EV_CCU_INVALIDATE_DEPTH);
         b6_on_ccu_inv(stream);
     }
 
     if (mode >= 8u) {
         /* B4: single trailing WFI (Mesa tu6_emit_flushes consolidation).
          * WFI subsumes WMW for the preceding clean/invalidate writeback. */
-        st = a830_pm4_emit_pkt7(stream, A830_CP_WAIT_FOR_IDLE, NULL, 0u);
-        if (st != A830_OK) return st;
+        emit_pkt7_0_fast(&p, A830_CP_WAIT_FOR_IDLE);
         b6_on_wfi(stream);
     } else {
-        st = a830_pm4_emit_pkt7(stream, A830_CP_WAIT_MEM_WRITES, NULL, 0u);
-        if (st != A830_OK) return st;
-        st = a830_pm4_emit_pkt7(stream, A830_CP_WAIT_FOR_IDLE, NULL, 0u);
-        if (st != A830_OK) return st;
-        st = a830_pm4_emit_pkt7(stream, A830_CP_WAIT_FOR_ME, NULL, 0u);
-        if (st != A830_OK) return st;
+        emit_pkt7_0_fast(&p, A830_CP_WAIT_MEM_WRITES);
+        emit_pkt7_0_fast(&p, A830_CP_WAIT_FOR_IDLE);
+        emit_pkt7_0_fast(&p, A830_CP_WAIT_FOR_ME);
         b6_on_wfi(stream);
     }
 
-    st = emit_ccu_cntl(stream, use_gmem);
-    if (st != A830_OK) return st;
-    return emit_vpc_gmem_carveout(stream, use_gmem);
+    emit_ccu_cntl_fast(&p, stream, use_gmem);
+    emit_vpc_gmem_carveout_fast(&p, stream, use_gmem);
+    blk.p = p;
+    a830_pm4_end_block(stream, &blk);
+    return A830_OK;
 }
 
 typedef enum {
@@ -4408,28 +4341,24 @@ static a830_status_t emit_sysmem_msaa_resolve_blit_a830(a830_pm4_stream_t *strea
     bool is_int_fmt = (sinfo->a2d_out_type == A830_OUTPUT_IFMT_2D_UINT ||
                        sinfo->a2d_out_type == A830_OUTPUT_IFMT_2D_SINT);
 
-    a830_status_t st = emit_marker(stream, A830_RM6_BLIT2DSCALE, false);
+    pm4_block_t blk;
+    a830_status_t st = a830_pm4_begin_block(stream, 64u, &blk);
     if (st != A830_OK) return st;
+    uint32_t *p = blk.p;
+    emit_marker_fast(&p, A830_RM6_BLIT2DSCALE, false);
     /* MT-B2: defensive A2D window scissor/offset (emit_clear_2d_raw parity). */
-    st = emit_window_scissor(stream, 0u, 0u, rw - 1u, rh - 1u);
-    if (st != A830_OK) return st;
-    st = emit_window_offset(stream, 0u, 0u);
-    if (st != A830_OK) return st;
-    st = a830_pm4_emit_reg(stream, A830_REG_A6XX_RB_A2D_PIXEL_CNTL, 0u);
-    if (st != A830_OK) return st;
+    emit_window_scissor_fast(&p, 0u, 0u, rw - 1u, rh - 1u);
+    emit_window_offset_fast(&p, 0u, 0u);
+    emit_reg_fast(&p, A830_REG_A6XX_RB_A2D_PIXEL_CNTL, 0u);
     uint32_t blt_cntl = (((uint32_t)dinfo->fmt & 0xFFu) << 8) |
                         (0xFu << 20) |
                         (((uint32_t)dinfo->r2d_ifmt & 0x7u) << 24);
-    st = a830_pm4_emit_reg(stream, A830_REG_A6XX_RB_A2D_BLT_CNTL, blt_cntl);
-    if (st != A830_OK) return st;
-    st = a830_pm4_emit_reg(stream, A830_REG_GRAS_A2D_BLT_CNTL, blt_cntl);
-    if (st != A830_OK) return st;
-    st = a830_pm4_emit_reg(stream, A830_REG_TPL1_A2D_BLT_CNTL,
-                           ((uint32_t)A830_TEX_2D & 0x7u) << 29);
-    if (st != A830_OK) return st;
+    emit_reg_fast(&p, A830_REG_A6XX_RB_A2D_BLT_CNTL, blt_cntl);
+    emit_reg_fast(&p, A830_REG_GRAS_A2D_BLT_CNTL, blt_cntl);
+    emit_reg_fast(&p, A830_REG_TPL1_A2D_BLT_CNTL,
+                  ((uint32_t)A830_TEX_2D & 0x7u) << 29);
     uint32_t sp_a2d = pack_sp_a2d_output_info_a830((uint32_t)sinfo->fmt, dinfo);
-    st = a830_pm4_emit_reg(stream, A830_REG_A7XX_SP_A2D_OUTPUT_INFO, sp_a2d);
-    if (st != A830_OK) return st;
+    emit_reg_fast(&p, A830_REG_A7XX_SP_A2D_OUTPUT_INFO, sp_a2d);
 
     /* SRC = the MSAA surface; SAMPLES_AVERAGE only for non-integer formats
      * (Mesa tu_clear_blit.cc:6052-6053: pure-integer resolves pick sample 0). MT-B2: TPL1
@@ -4452,11 +4381,9 @@ static a830_status_t emit_sysmem_msaa_resolve_blit_a830(a830_pm4_stream_t *strea
         (uint32_t)(src_va >> 32),
         ((src->stride_bytes >> 6) & 0xFFFFu) << 9
     };
-    st = a830_pm4_emit_pkt4(stream, A830_REG_A7XX_TPL1_A2D_SRC_TEXTURE_INFO, src_regs, 5u);
-    if (st != A830_OK) return st;
+    emit_pkt4_fast(&p, A830_REG_A7XX_TPL1_A2D_SRC_TEXTURE_INFO, src_regs, 5u);
     uint32_t zero_flags[3] = { 0u, 0u, 0u };
-    st = a830_pm4_emit_pkt4(stream, A830_REG_A7XX_TPL1_A2D_SRC_TEXTURE_FLAG_BASE, zero_flags, 3u);
-    if (st != A830_OK) return st;
+    emit_pkt4_fast(&p, A830_REG_A7XX_TPL1_A2D_SRC_TEXTURE_FLAG_BASE, zero_flags, 3u);
 
     /* DEST = the 1x resolve target (the SAMPLES field stays 0 = MSAA_ONE). */
     uint32_t dst_info_val = ((uint32_t)dinfo->fmt & 0xFFu) |
@@ -4470,15 +4397,13 @@ static a830_status_t emit_sysmem_msaa_resolve_blit_a830(a830_pm4_stream_t *strea
         (uint32_t)(dst_va >> 32),
         (dst->stride_bytes >> 6) & 0xFFFFu
     };
-    st = a830_pm4_emit_pkt4(stream, A830_REG_A6XX_RB_A2D_DEST_BUFFER_INFO, dst_regs, 4u);
-    if (st != A830_OK) return st;
+    emit_pkt4_fast(&p, A830_REG_A6XX_RB_A2D_DEST_BUFFER_INFO, dst_regs, 4u);
     uint32_t dst_flags[3] = {
         dst_ubwc ? (uint32_t)(dst_flag_va & 0xFFFFFFFFu) : 0u,
         dst_ubwc ? (uint32_t)(dst_flag_va >> 32) : 0u,
         dst_ubwc ? dst_flag_pitch : 0u
     };
-    st = a830_pm4_emit_pkt4(stream, A830_REG_A6XX_RB_A2D_DEST_FLAG_BUFFER_BASE, dst_flags, 3u);
-    if (st != A830_OK) return st;
+    emit_pkt4_fast(&p, A830_REG_A6XX_RB_A2D_DEST_FLAG_BUFFER_BASE, dst_flags, 3u);
 
     uint32_t coords[6] = {
         0u,
@@ -4488,15 +4413,12 @@ static a830_status_t emit_sysmem_msaa_resolve_blit_a830(a830_pm4_stream_t *strea
         a830_gen8_pack_xy14(0u, 0u),
         a830_gen8_pack_xy14(rw - 1u, rh - 1u)
     };
-    st = a830_pm4_emit_pkt4(stream, A830_REG_GRAS_A2D_SRC_XMIN, coords, 6u);
-    if (st != A830_OK) return st;
+    emit_pkt4_fast(&p, A830_REG_GRAS_A2D_SRC_XMIN, coords, 6u);
 
-    uint32_t blit_op = (uint32_t)A830_BLIT_OP_SCALE;
-    st = a830_pm4_emit_pkt7(stream, A830_CP_BLIT, &blit_op, 1u);
-    if (st != A830_OK) return st;
-
-    st = a830_pm4_emit_reg(stream, A830_REG_A7XX_TPL1_A2D_WINDOW_OFFSET, 0u);
-    if (st != A830_OK) return st;
+    emit_pkt7_1_fast(&p, A830_CP_BLIT, (uint32_t)A830_BLIT_OP_SCALE);
+    emit_reg_fast(&p, A830_REG_A7XX_TPL1_A2D_WINDOW_OFFSET, 0u);
+    blk.p = p;
+    a830_pm4_end_block(stream, &blk);
     return A830_OK;
 }
 
@@ -4525,19 +4447,20 @@ static a830_status_t emit_sysmem_msaa_resolves_a830(a830_pm4_stream_t *stream,
      * or the invalidate discards uncommitted dirty L2 lines; then the CCU resolve-clean plus a
      * full ME drain (WMW + WFI, a830_pm4_emit_rb_to_tpl1_barrier parity) so TPL1 sees the prior
      * SYSMEM 3D renders (or a previous pass's Store). */
-    a830_status_t st = emit_event7(stream, A830_EV_CACHE_CLEAN);
+    pm4_block_t blk;
+    a830_status_t st = a830_pm4_begin_block(stream, 16u, &blk);
     if (st != A830_OK) return st;
+    uint32_t *p = blk.p;
+    emit_event7_fast(&p, A830_EV_CACHE_CLEAN);
     b6_on_uche_clean(stream);
-    st = emit_event7(stream, A830_EV_CACHE_INVALIDATE7);
-    if (st != A830_OK) return st;
+    emit_event7_fast(&p, A830_EV_CACHE_INVALIDATE7);
     b6_on_uche_inv(stream);
-    st = emit_event7(stream, A830_EV_CCU_RESOLVE_CLEAN);
-    if (st != A830_OK) return st;
-    st = a830_pm4_emit_pkt7(stream, A830_CP_WAIT_MEM_WRITES, NULL, 0u);
-    if (st != A830_OK) return st;
-    st = a830_pm4_emit_pkt7(stream, A830_CP_WAIT_FOR_IDLE, NULL, 0u);
-    if (st != A830_OK) return st;
+    emit_event7_fast(&p, A830_EV_CCU_RESOLVE_CLEAN);
+    emit_pkt7_0_fast(&p, A830_CP_WAIT_MEM_WRITES);
+    emit_pkt7_0_fast(&p, A830_CP_WAIT_FOR_IDLE);
     b6_on_wfi(stream);
+    blk.p = p;
+    a830_pm4_end_block(stream, &blk);
 
     for (uint32_t i = 0u; i < desc->color_count; i++) {
         a830_store_action_t sa = desc->color[i].store_action;
@@ -4561,17 +4484,18 @@ static a830_status_t emit_sysmem_msaa_resolves_a830(a830_pm4_stream_t *stream,
     /* MT-B1 post-sync: full writeback — CCU clean + UCHE clean + WMW + WFI — so the resolved
      * CAMetalLayer IOSurface is coherent in DRAM/SLC even when defer_end == true skips the
      * pass-end tail's own EV_CACHE_CLEAN + WMW. */
-    st = emit_event7(stream, A830_EV_CCU_CLEAN_COLOR);
+    st = a830_pm4_begin_block(stream, 8u, &blk);
     if (st != A830_OK) return st;
+    p = blk.p;
+    emit_event7_fast(&p, A830_EV_CCU_CLEAN_COLOR);
     b6_on_ccu_clean(stream);
-    st = emit_event7(stream, A830_EV_CACHE_CLEAN);
-    if (st != A830_OK) return st;
+    emit_event7_fast(&p, A830_EV_CACHE_CLEAN);
     b6_on_uche_clean(stream);
-    st = a830_pm4_emit_pkt7(stream, A830_CP_WAIT_MEM_WRITES, NULL, 0u);
-    if (st != A830_OK) return st;
-    st = a830_pm4_emit_pkt7(stream, A830_CP_WAIT_FOR_IDLE, NULL, 0u);
-    if (st != A830_OK) return st;
+    emit_pkt7_0_fast(&p, A830_CP_WAIT_MEM_WRITES);
+    emit_pkt7_0_fast(&p, A830_CP_WAIT_FOR_IDLE);
     b6_on_wfi(stream);
+    blk.p = p;
+    a830_pm4_end_block(stream, &blk);
     return A830_OK;
 }
 
@@ -4681,11 +4605,15 @@ static a830_status_t emit_rp_begin_internal(a830_pm4_stream_t *stream,
     }
 
     a830_format_info_t rt_info[A830_MAX_COLOR_RTS];
-    memset(rt_info, 0, sizeof(rt_info));
     bool rt_has_backing[A830_MAX_COLOR_RTS];
-    memset(rt_has_backing, 0, sizeof(rt_has_backing));
+    if (desc->color_count > 0u && rp_color_slot_is_empty(desc, 0u)) {
+        rt_info[0].fmt = (enum a830_a6xx_format)0;
+    }
     for (uint32_t i = 0; i < desc->color_count; i++) {
-        if (rp_color_slot_is_empty(desc, i)) continue;
+        if (rp_color_slot_is_empty(desc, i)) {
+            rt_has_backing[i] = false;
+            continue;
+        }
         a830_status_t st = validate_rp_attachment(&desc->color[i].surface,
                                                   desc->color_surface_flags[i],
                                                   desc->color[i].load_action,
@@ -4703,7 +4631,6 @@ static a830_status_t emit_rp_begin_internal(a830_pm4_stream_t *stream,
     }
 
     a830_format_info_t dinfo;
-    memset(&dinfo, 0, sizeof(dinfo));
     bool depth_has_backing = false;
     if (depth_present) {
         a830_status_t st = validate_rp_attachment(&desc->depth_surface,
@@ -4724,7 +4651,6 @@ static a830_status_t emit_rp_begin_internal(a830_pm4_stream_t *stream,
     }
 
     a830_format_info_t sinfo;
-    memset(&sinfo, 0, sizeof(sinfo));
     bool stencil_has_backing = false;
     if (stencil_present) {
         a830_status_t st = validate_rp_attachment(&desc->stencil_surface,
@@ -4867,18 +4793,20 @@ static a830_status_t emit_rp_begin_internal(a830_pm4_stream_t *stream,
         }
     }
 
-    uint32_t zero = 0u, one = 1u;
     uint32_t eff_samples = desc->sample_count ? desc->sample_count : 1u;
 
     if (use_gmem && gphase == A830_GMEM_PHASE_TILE_FAST) {
         /* P2 Step 1 (4 Carbon): Per-Tile lightweight begin (Pass-level CCU/VPC/bin/MRT/DS
          * state already active from a830_pm4_emit_gmem_pass_begin). */
-        st = emit_marker(stream, A830_RM6_BIN_RENDER_START, true);
+        pm4_block_t blk;
+        st = a830_pm4_begin_block(stream, 24u, &blk);
         if (st != A830_OK) return st;
-        st = emit_window_scissor(stream, sc_x1, sc_y1, sc_x2, sc_y2);
-        if (st != A830_OK) return st;
-        st = emit_window_offset(stream, wx, wy);
-        if (st != A830_OK) return st;
+        uint32_t *p = blk.p;
+        emit_marker_fast(&p, A830_RM6_BIN_RENDER_START, true);
+        emit_window_scissor_fast(&p, sc_x1, sc_y1, sc_x2, sc_y2);
+        emit_window_offset_fast(&p, wx, wy);
+        blk.p = p;
+        a830_pm4_end_block(stream, &blk);
         goto gmem_tile_clear_load;
     }
 
@@ -4889,330 +4817,263 @@ static a830_status_t emit_rp_begin_internal(a830_pm4_stream_t *stream,
     st = emit_pass_begin_barrier(stream, use_gmem);
     if (st != A830_OK) return st;
 
-    uint32_t rb_buf_cntl = use_gmem ? 0u : 0x3FFu; /* GMEM = 0, Sysmem = Z | S | RT0..RT7 */
-    st = a830_pm4_emit_reg(stream, A830_REG_A7XX_RB_BUFFER_CNTL, rb_buf_cntl);
-    if (st != A830_OK) return st;
-    st = a830_pm4_emit_reg(stream, A830_REG_A7XX_RB_CLEAR_TARGET,
-                           use_gmem ? (uint32_t)A830_CLEAR_MODE_GMEM : (uint32_t)A830_CLEAR_MODE_SYSMEM);
-    if (st != A830_OK) return st;
-
-    st = a830_pm4_emit_pkt7(stream, A830_CP_SKIP_IB2_ENABLE_GLOBAL, &zero, 1u);
-    if (st != A830_OK) return st;
-
-    if (!use_gmem || gphase != A830_GMEM_PHASE_PASS_ONLY) {
-        st = emit_marker(stream,
-                         use_gmem ? A830_RM6_BIN_RENDER_START : A830_RM6_DIRECT_RENDER,
-                         use_gmem);
+    {
+        pm4_block_t blk;
+        st = a830_pm4_begin_block(stream, 256u, &blk);
         if (st != A830_OK) return st;
-    }
+        uint32_t *p = blk.p;
 
-    st = emit_bin_size_a830(stream, bin_w, bin_h, A830_RENDERING_PASS, true);
-    if (st != A830_OK) return st;
-    if (use_gmem) {
-        st = a830_pm4_emit_reg(stream, A830_REG_VSC_BIN_SIZE,
-                               a830_gen8_pack_bin_size(bin_w, bin_h));
-        if (st != A830_OK) return st;
-    }
+        uint32_t rb_buf_cntl = use_gmem ? 0u : 0x3FFu; /* GMEM = 0, Sysmem = Z | S | RT0..RT7 */
+        emit_reg_fast(&p, A830_REG_A7XX_RB_BUFFER_CNTL, rb_buf_cntl);
+        emit_reg_fast(&p, A830_REG_A7XX_RB_CLEAR_TARGET,
+                      use_gmem ? (uint32_t)A830_CLEAR_MODE_GMEM : (uint32_t)A830_CLEAR_MODE_SYSMEM);
+        emit_pkt7_1_fast(&p, A830_CP_SKIP_IB2_ENABLE_GLOBAL, 0u);
 
-    if (!use_gmem || gphase != A830_GMEM_PHASE_PASS_ONLY) {
-        st = emit_window_scissor(stream, sc_x1, sc_y1, sc_x2, sc_y2);
-        if (st != A830_OK) return st;
-        st = emit_window_offset(stream, wx, wy);
-        if (st != A830_OK) return st;
-    }
+        if (!use_gmem || gphase != A830_GMEM_PHASE_PASS_ONLY) {
+            emit_marker_fast(&p,
+                             use_gmem ? A830_RM6_BIN_RENDER_START : A830_RM6_DIRECT_RENDER,
+                             use_gmem);
+        }
 
-    st = a830_pm4_emit_pkt7(stream, A830_CP_SET_VISIBILITY_OVERRIDE, &one, 1u);
-    if (st != A830_OK) return st;
-    st = a830_pm4_emit_pkt7(stream, A830_CP_SET_MODE, &zero, 1u);
-    if (st != A830_OK) return st;
+        emit_bin_size_a830_fast(&p, bin_w, bin_h, A830_RENDERING_PASS, true);
+        if (use_gmem) {
+            emit_reg_fast(&p, A830_REG_VSC_BIN_SIZE, a830_gen8_pack_bin_size(bin_w, bin_h));
+        }
 
-    st = a830_pm4_emit_reg(stream, A830_REG_GRAS_BIN_FOVEAT, 0u);
-    if (st != A830_OK) return st;
-    st = a830_pm4_emit_reg(stream, A830_REG_RB_BIN_FOVEAT, 0u);
-    if (st != A830_OK) return st;
+        if (!use_gmem || gphase != A830_GMEM_PHASE_PASS_ONLY) {
+            emit_window_scissor_fast(&p, sc_x1, sc_y1, sc_x2, sc_y2);
+            emit_window_offset_fast(&p, wx, wy);
+        }
 
-    enum a830_a3xx_msaa_samples msaa = map_msaa_samples_u32(eff_samples);
-    uint32_t dest_msaa_val = ((uint32_t)msaa & 0x3u) | ((eff_samples <= 1u) ? (1u << 2) : 0u);
-    st = a830_pm4_emit_reg(stream, A830_REG_A6XX_RB_RAS_MSAA_CNTL, (uint32_t)msaa);
-    if (st != A830_OK) return st;
-    st = a830_pm4_emit_reg(stream, A830_REG_A6XX_RB_DEST_MSAA_CNTL, dest_msaa_val);
-    if (st != A830_OK) return st;
-    st = a830_pm4_emit_reg(stream, A830_REG_GRAS_SC_RAS_MSAA_CNTL, (uint32_t)msaa);
-    if (st != A830_OK) return st;
-    st = a830_pm4_emit_reg(stream, A830_REG_GRAS_SC_DEST_MSAA_CNTL, dest_msaa_val);
-    if (st != A830_OK) return st;
-    st = a830_pm4_emit_reg(stream, A830_REG_A6XX_TPL1_RAS_MSAA_CNTL, (uint32_t)msaa);
-    if (st != A830_OK) return st;
-    st = a830_pm4_emit_reg(stream, A830_REG_A6XX_TPL1_DEST_MSAA_CNTL, dest_msaa_val);
-    if (st != A830_OK) return st;
-    st = a830_pm4_emit_reg(stream, A830_REG_GRAS_SC_MSAA_SAMPLE_POS_CNTL, 0u);
-    if (st != A830_OK) return st;
-    st = a830_pm4_emit_reg(stream, A830_REG_A6XX_RB_MSAA_SAMPLE_POS_CNTL, 0u);
-    if (st != A830_OK) return st;
+        emit_pkt7_1_fast(&p, A830_CP_SET_VISIBILITY_OVERRIDE, 1u);
+        emit_pkt7_1_fast(&p, A830_CP_SET_MODE, 0u);
+        emit_reg_fast(&p, A830_REG_GRAS_BIN_FOVEAT, 0u);
+        emit_reg_fast(&p, A830_REG_RB_BIN_FOVEAT, 0u);
 
-    /* Program color MRTs 0..7.
-     * B6-3a (mode>=8): MRT dirty-mask — slots [color_count, 8) that a previous
-     * pass already zeroed (and nothing since touched) keep their zeroed
-     * RB_MRT_BUF_INFO/SP_PS_MRT_REG values, saving 2 packets per dead slot
-     * per pass (the upstream 16k-dead-PM4-words-per-frame MRT item). */
-    uint32_t srgb_mask = 0u;
-    uint32_t live_mrt_mask = 0u;
-    uint32_t b6_mrt_mode = a830_pm4_ws_gmem_mode();
-    uint32_t b6_old_zero_mask = stream->mrt_zero_mask;
-    uint32_t color_flag_regs[24];
-    memset(color_flag_regs, 0, sizeof(color_flag_regs));
-    for (uint32_t i = 0; i < A830_MAX_COLOR_RTS; i++) {
-        if (i < desc->color_count && !rp_color_slot_is_empty(desc, i)) {
-            live_mrt_mask |= (1u << i);
-            const a830_surface_desc_t *surf = &desc->color[i].surface;
-            const bool rt_ubwc = (rt_has_backing[i] && surf->ubwc != 0u);
-            uint64_t va = rt_has_backing[i] ? surface_pixel_iova(surf) : 0ULL;
-            enum a830_a6xx_tile_mode tile = (rt_has_backing[i] && (surf->tiled || rt_ubwc)) ? A830_TILE6_3 : A830_TILE6_LINEAR;
-            enum a830_a3xx_color_swap mrt_swap = (tile == A830_TILE6_3) ? A830_SWAP_WZYX : rt_info[i].swap;
-            uint32_t buf_info = a830_gen8_rb_mrt_buf_info_ubwc(rt_info[i].fmt, tile, mrt_swap, rt_ubwc ? 1u : 0u);
-            uint32_t pitch = rt_has_backing[i] ? ((surf->stride_bytes >> 6) & 0xFFFFu) : 0u;
-            uint32_t rt_samples_n = surf->sample_count ? surf->sample_count : eff_samples;
-            uint32_t rt_cpp = rt_info[i].bpp * rt_samples_n;
-            const bool rt_rg8_1x = (rt_info[i].fmt == A830_FMT6_8_8_UNORM ||
-                                    rt_info[i].fmt == A830_FMT6_8_8_SNORM ||
-                                    rt_info[i].fmt == A830_FMT6_8_8_UINT ||
-                                    rt_info[i].fmt == A830_FMT6_8_8_SINT) && rt_samples_n == 1u;
-            uint32_t arr_pitch = rt_has_backing[i] ? a830_calc_arr_pitch_div64(surf, tile, rt_cpp, rt_rg8_1x) : 0u;
-            uint32_t mrt_regs[6] = {
-                buf_info,
-                pitch,
-                arr_pitch,
-                (uint32_t)(va & 0xFFFFFFFFu),
-                (uint32_t)(va >> 32),
-                use_gmem ? plan->color_gmem_offset[i] : 0u
-            };
-            st = a830_pm4_emit_pkt4(stream, A830_REG_A6XX_RB_MRT_BUF_INFO(i), mrt_regs, 6u);
-            if (st != A830_OK) return st;
-            if (rt_ubwc) {
-                uint64_t fva = surface_flag_iova(surf);
-                color_flag_regs[i * 3u + 0u] = (uint32_t)(fva & 0xFFFFFFFFu);
-                color_flag_regs[i * 3u + 1u] = (uint32_t)(fva >> 32);
-                color_flag_regs[i * 3u + 2u] = surface_flag_pitch_reg(surf);
+        enum a830_a3xx_msaa_samples msaa = map_msaa_samples_u32(eff_samples);
+        uint32_t dest_msaa_val = ((uint32_t)msaa & 0x3u) | ((eff_samples <= 1u) ? (1u << 2) : 0u);
+        emit_reg_fast(&p, A830_REG_A6XX_RB_RAS_MSAA_CNTL, (uint32_t)msaa);
+        emit_reg_fast(&p, A830_REG_A6XX_RB_DEST_MSAA_CNTL, dest_msaa_val);
+        emit_reg_fast(&p, A830_REG_GRAS_SC_RAS_MSAA_CNTL, (uint32_t)msaa);
+        emit_reg_fast(&p, A830_REG_GRAS_SC_DEST_MSAA_CNTL, dest_msaa_val);
+        emit_reg_fast(&p, A830_REG_A6XX_TPL1_RAS_MSAA_CNTL, (uint32_t)msaa);
+        emit_reg_fast(&p, A830_REG_A6XX_TPL1_DEST_MSAA_CNTL, dest_msaa_val);
+        emit_reg_fast(&p, A830_REG_GRAS_SC_MSAA_SAMPLE_POS_CNTL, 0u);
+        emit_reg_fast(&p, A830_REG_A6XX_RB_MSAA_SAMPLE_POS_CNTL, 0u);
+
+        /* Program color MRTs 0..7.
+         * B6-3a (mode>=8): MRT dirty-mask skips known-zero dead slots. */
+        uint32_t srgb_mask = 0u;
+        uint32_t live_mrt_mask = 0u;
+        uint32_t b6_mrt_mode = a830_pm4_ws_gmem_mode();
+        uint32_t b6_old_zero_mask = stream->mrt_zero_mask;
+        uint32_t color_flag_regs[24];
+        bool any_rt_ubwc = false;
+        for (uint32_t i = 0; i < A830_MAX_COLOR_RTS; i++) {
+            if (i < desc->color_count && !rp_color_slot_is_empty(desc, i)) {
+                live_mrt_mask |= (1u << i);
+                const a830_surface_desc_t *surf = &desc->color[i].surface;
+                const bool rt_ubwc = (rt_has_backing[i] && surf->ubwc != 0u);
+                uint64_t va = rt_has_backing[i] ? surface_pixel_iova(surf) : 0ULL;
+                enum a830_a6xx_tile_mode tile = (rt_has_backing[i] && (surf->tiled || rt_ubwc)) ? A830_TILE6_3 : A830_TILE6_LINEAR;
+                enum a830_a3xx_color_swap mrt_swap = (tile == A830_TILE6_3) ? A830_SWAP_WZYX : rt_info[i].swap;
+                uint32_t buf_info = a830_gen8_rb_mrt_buf_info_ubwc(rt_info[i].fmt, tile, mrt_swap, rt_ubwc ? 1u : 0u);
+                uint32_t pitch = rt_has_backing[i] ? ((surf->stride_bytes >> 6) & 0xFFFFu) : 0u;
+                uint32_t rt_samples_n = surf->sample_count ? surf->sample_count : eff_samples;
+                uint32_t rt_cpp = rt_info[i].bpp * rt_samples_n;
+                const bool rt_rg8_1x = (rt_info[i].fmt == A830_FMT6_8_8_UNORM ||
+                                        rt_info[i].fmt == A830_FMT6_8_8_SNORM ||
+                                        rt_info[i].fmt == A830_FMT6_8_8_UINT ||
+                                        rt_info[i].fmt == A830_FMT6_8_8_SINT) && rt_samples_n == 1u;
+                uint32_t arr_pitch = rt_has_backing[i] ? a830_calc_arr_pitch_div64(surf, tile, rt_cpp, rt_rg8_1x) : 0u;
+                uint32_t mrt_regs[6] = {
+                    buf_info,
+                    pitch,
+                    arr_pitch,
+                    (uint32_t)(va & 0xFFFFFFFFu),
+                    (uint32_t)(va >> 32),
+                    use_gmem ? plan->color_gmem_offset[i] : 0u
+                };
+                emit_pkt4_fast(&p, A830_REG_A6XX_RB_MRT_BUF_INFO(i), mrt_regs, 6u);
+                if (rt_ubwc) {
+                    if (!any_rt_ubwc) {
+                        memset(color_flag_regs, 0, sizeof(color_flag_regs));
+                        any_rt_ubwc = true;
+                    }
+                    uint64_t fva = surface_flag_iova(surf);
+                    color_flag_regs[i * 3u + 0u] = (uint32_t)(fva & 0xFFFFFFFFu);
+                    color_flag_regs[i * 3u + 1u] = (uint32_t)(fva >> 32);
+                    color_flag_regs[i * 3u + 2u] = surface_flag_pitch_reg(surf);
+                }
+                emit_reg_fast(&p, A830_REG_A6XX_SP_PS_MRT_REG(i),
+                              a830_gen8_sp_ps_mrt_reg(rt_info[i].fmt, 0u, 0u));
+                if (rt_info[i].is_srgb) {
+                    srgb_mask |= (1u << i);
+                }
+            } else {
+                if (b6_mrt_mode >= 8u && (b6_old_zero_mask & (1u << i)) != 0u) {
+                    continue;
+                }
+                uint32_t zeros[6] = { 0u, 0u, 0u, 0u, 0u, 0u };
+                emit_pkt4_fast(&p, A830_REG_A6XX_RB_MRT_BUF_INFO(i), zeros, 6u);
+                emit_reg_fast(&p, A830_REG_A6XX_SP_PS_MRT_REG(i), 0u);
             }
-            st = a830_pm4_emit_reg(stream, A830_REG_A6XX_SP_PS_MRT_REG(i),
-                                   a830_gen8_sp_ps_mrt_reg(rt_info[i].fmt, 0u, 0u));
-            if (st != A830_OK) return st;
-            if (rt_info[i].is_srgb) {
-                srgb_mask |= (1u << i);
-            }
+        }
+        if (b6_mrt_mode >= 8u) {
+            stream->mrt_zero_mask = (~live_mrt_mask) & 0xFFu;
         } else {
-            if (b6_mrt_mode >= 8u && (b6_old_zero_mask & (1u << i)) != 0u) {
-                /* B4: slot known-zero from a previous pass; registers still
-                 * hold zero, nothing to re-program. */
-                continue;
-            }
-            uint32_t zeros[6] = { 0u, 0u, 0u, 0u, 0u, 0u };
-            st = a830_pm4_emit_pkt4(stream, A830_REG_A6XX_RB_MRT_BUF_INFO(i), zeros, 6u);
-            if (st != A830_OK) return st;
-            st = a830_pm4_emit_reg(stream, A830_REG_A6XX_SP_PS_MRT_REG(i), 0u);
-            if (st != A830_OK) return st;
+            stream->mrt_zero_mask = 0u;
         }
-    }
-    if (b6_mrt_mode >= 8u) {
-        /* After this pass every non-live slot (including pruned sparse slots) is zero. */
-        stream->mrt_zero_mask = (~live_mrt_mask) & 0xFFu;
-    } else {
-        /* agy Non-Blocking (2026-12-16): mode<8 never consults the mask;
-         * clear it so a later 8->0->8 hot-switch on the same stream cannot
-         * reuse a stale mask. */
-        stream->mrt_zero_mask = 0u;
-    }
 
-    st = a830_pm4_emit_reg(stream, A830_REG_GRAS_LRZ_MRT_BUFFER_INFO_0,
-                           (desc->color_count > 0u) ? ((uint32_t)rt_info[0].fmt & 0xFFu) : 0u);
-    if (st != A830_OK) return st;
-    st = a830_pm4_emit_reg(stream, A830_REG_A6XX_RB_DITHER_CNTL, 0u);
-    if (st != A830_OK) return st;
-    st = a830_pm4_emit_reg(stream, A830_REG_A7XX_SP_DITHER_CNTL, 0u);
-    if (st != A830_OK) return st;
-    st = a830_pm4_emit_reg(stream, A830_REG_A6XX_RB_SRGB_CNTL, srgb_mask);
-    if (st != A830_OK) return st;
-    st = a830_pm4_emit_reg(stream, A830_REG_A6XX_SP_SRGB_CNTL, srgb_mask);
-    if (st != A830_OK) return st;
-    st = a830_pm4_emit_reg(stream, A830_REG_GRAS_CL_ARRAY_SIZE, 0u);
-    if (st != A830_OK) return st;
+        emit_reg_fast(&p, A830_REG_GRAS_LRZ_MRT_BUFFER_INFO_0,
+                      (desc->color_count > 0u) ? ((uint32_t)rt_info[0].fmt & 0xFFu) : 0u);
+        emit_reg_fast(&p, A830_REG_A6XX_RB_DITHER_CNTL, 0u);
+        emit_reg_fast(&p, A830_REG_A7XX_SP_DITHER_CNTL, 0u);
+        emit_reg_fast(&p, A830_REG_A6XX_RB_SRGB_CNTL, srgb_mask);
+        emit_reg_fast(&p, A830_REG_A6XX_SP_SRGB_CNTL, srgb_mask);
+        emit_reg_fast(&p, A830_REG_GRAS_CL_ARRAY_SIZE, 0u);
+        emit_reg_fast(&p, A830_REG_A6XX_RB_PS_MRT_CNTL, desc->color_count & 0xFu);
+        emit_reg_fast(&p, A830_REG_A6XX_SP_PS_MRT_CNTL, desc->color_count & 0xFu);
 
-    st = a830_pm4_emit_reg(stream, A830_REG_A6XX_RB_PS_MRT_CNTL, desc->color_count & 0xFu);
-    if (st != A830_OK) return st;
-    st = a830_pm4_emit_reg(stream, A830_REG_A6XX_SP_PS_MRT_CNTL, desc->color_count & 0xFu);
-    if (st != A830_OK) return st;
-
-    /* Depth/stencil binding (A830 requires TILE6_3 on depth/stencil surfaces) */
-    if (depth_present) {
-        enum a830_a6xx_tile_mode dtile = A830_TILE6_3;
-        enum a830_a6xx_depth_format hw_dfmt =
-            (desc->depth_surface.format == A830_FMT_DEPTH16_UNORM) ? A830_DEPTH6_16 : A830_DEPTH6_32;
-        uint64_t zva = depth_has_backing ? surface_iova(&desc->depth_surface) : 0ULL;
-        uint32_t z_pitch = depth_has_backing ? ((desc->depth_surface.stride_bytes >> 6) & 0x3FFFu) : 0u;
-        const uint32_t z_samp = desc->depth_surface.sample_count ? desc->depth_surface.sample_count : eff_samples;
-        const uint32_t z_cpp = dinfo.bpp * z_samp;
-        const uint64_t z_ha = (z_cpp == 1u) ? 32ULL : 16ULL;
-        uint32_t z_ah = (uint32_t)(((uint64_t)desc->depth_surface.height + z_ha - 1ULL) & ~(z_ha - 1ULL));
-        uint32_t z_arr = depth_has_backing
-                             ? (uint32_t)(((((uint64_t)desc->depth_surface.stride_bytes * (uint64_t)z_ah) + 4095ULL) & ~4095ULL) >> 6)
-                             : 0u;
-        uint32_t d_regs[6] = {
-            (uint32_t)hw_dfmt | (((uint32_t)dtile & 0x3u) << 5),
-            z_pitch,
-            z_arr,
-            (uint32_t)(zva & 0xFFFFFFFFu),
-            (uint32_t)(zva >> 32),
-            use_gmem ? plan->depth_gmem_offset : 0u
-        };
-        st = a830_pm4_emit_pkt4(stream, A830_REG_A6XX_RB_DEPTH_BUFFER_INFO, d_regs, 6u);
-        if (st != A830_OK) return st;
-        st = a830_pm4_emit_reg(stream, A830_REG_GRAS_SU_DEPTH_BUFFER_INFO, (uint32_t)hw_dfmt);
-        if (st != A830_OK) return st;
-    } else if (stencil_present) {
-        /* Adreno 830: DEPTH6_NONE disables the entire Z/S unit (including a separate
-         * stencil), so a stencil-only pass keeps the unit alive with DEPTH6_32|TILE6_3
-         * (Mesa Turnip tu_cmd_buffer.cc / pm4-a740 gmem_a740.cpp) or Liquid Glass
-         * stencil icons never render. */
-        uint32_t d_regs[6] = {
-            (uint32_t)A830_DEPTH6_32 | (((uint32_t)A830_TILE6_3 & 0x3u) << 5),
-            0u, 0u, 0u, 0u, 0u
-        };
-        st = a830_pm4_emit_pkt4(stream, A830_REG_A6XX_RB_DEPTH_BUFFER_INFO, d_regs, 6u);
-        if (st != A830_OK) return st;
-        st = a830_pm4_emit_reg(stream, A830_REG_GRAS_SU_DEPTH_BUFFER_INFO, (uint32_t)A830_DEPTH6_32);
-        if (st != A830_OK) return st;
-    } else {
-        uint32_t dz[6] = { 0u, 0u, 0u, 0u, 0u, 0u };
-        st = a830_pm4_emit_pkt4(stream, A830_REG_A6XX_RB_DEPTH_BUFFER_INFO, dz, 6u);
-        if (st != A830_OK) return st;
-        st = a830_pm4_emit_reg(stream, A830_REG_GRAS_SU_DEPTH_BUFFER_INFO, A830_DEPTH6_NONE);
-        if (st != A830_OK) return st;
-    }
-
-    if (stencil_present) {
-        enum a830_a6xx_tile_mode stile = A830_TILE6_3;
-        uint64_t sva = stencil_has_backing ? surface_iova(&desc->stencil_surface) : 0ULL;
-        uint32_t s_pitch = stencil_has_backing ? ((desc->stencil_surface.stride_bytes >> 6) & 0xFFFu) : 0u;
-        const uint32_t s_samp = desc->stencil_surface.sample_count ? desc->stencil_surface.sample_count : eff_samples;
-        const uint32_t s_cpp = sinfo.bpp * s_samp;
-        const bool s_rg8_1x = (sinfo.fmt == A830_FMT6_8_8_UNORM || sinfo.fmt == A830_FMT6_8_8_SNORM ||
-                               sinfo.fmt == A830_FMT6_8_8_UINT || sinfo.fmt == A830_FMT6_8_8_SINT) && s_samp == 1u;
-        const uint64_t s_ha = (s_cpp == 1u || s_rg8_1x) ? 32ULL : 16ULL;
-        uint32_t s_ah = (uint32_t)(((uint64_t)desc->stencil_surface.height + s_ha - 1ULL) & ~(s_ha - 1ULL));
-        uint32_t s_arr = stencil_has_backing
-                             ? (uint32_t)(((((uint64_t)desc->stencil_surface.stride_bytes * (uint64_t)s_ah) + 4095ULL) & ~4095ULL) >> 6)
-                             : 0u;
-        uint32_t s_regs[6] = {
-            1u /* SEPARATE_STENCIL */ | (((uint32_t)stile & 0x3u) << 2),
-            s_pitch,
-            s_arr,
-            (uint32_t)(sva & 0xFFFFFFFFu),
-            (uint32_t)(sva >> 32),
-            use_gmem ? plan->stencil_gmem_offset : 0u
-        };
-        st = a830_pm4_emit_pkt4(stream, A830_REG_A6XX_RB_STENCIL_BUFFER_INFO, s_regs, 6u);
-        if (st != A830_OK) return st;
-    } else {
-        st = a830_pm4_emit_reg(stream, A830_REG_A6XX_RB_STENCIL_BUFFER_INFO, 0u);
-        if (st != A830_OK) return st;
-    }
-
-    /* Program UBWC 5.0 color flag buffer base/pitch registers (0 for non-UBWC slots so stale
-     * addresses from other contexts never fault). Depth/stencil remain uncompressed TILE6_3. */
-    uint32_t depth_flag_zeros[3] = { 0u, 0u, 0u };
-    st = a830_pm4_emit_pkt4(stream, A830_REG_A6XX_RB_DEPTH_FLAG_BUFFER_BASE, depth_flag_zeros, 3u);
-    if (st != A830_OK) return st;
-
-    st = a830_pm4_emit_pkt4(stream, A830_REG_A6XX_RB_COLOR_FLAG_BUFFER(0), color_flag_regs, 24u);
-    if (st != A830_OK) return st;
-
-    /* Phase 8: Mesa 26.3.3 bit-exact Gen8 A830 HW LRZ setup on 1x LOAD_CLEAR depth passes.
-     * In GMEM tile-loop mode, only initialize/clear LRZ once (on the first tile or SYSMEM). */
-    const bool is_lrz_first_tile = (!use_gmem) ||
-        (gphase == A830_GMEM_PHASE_LEGACY_FULL && tile_x == 0u && tile_y == 0u) ||
-        (gphase == A830_GMEM_PHASE_PASS_ONLY);
-    if (is_lrz_first_tile) {
-        stream->lrz_valid          = 0u;
-        stream->lrz_dir            = 0u;
-        stream->lrz_write_disabled = 0u;
-        stream->lrz_depth_fmt      = 0u;
-        stream->lrz_clear_dir      = 0u;
-        static int s_lrz_dis_cached = -1;
-        int lrz_dis_val = __atomic_load_n(&s_lrz_dis_cached, __ATOMIC_RELAXED);
-        if (lrz_dis_val < 0) {
-            const char *e = getenv("A830_DISABLE_LRZ");
-            lrz_dis_val = (e != NULL && e[0] == '1') ? 1 : 0;
-            __atomic_store_n(&s_lrz_dis_cached, lrz_dis_val, __ATOMIC_RELAXED);
-        }
-        const bool lrz_disabled_env = (lrz_dis_val != 0);
-        const bool lrz_clear_ok = (desc->clear_depth == 0.0 || desc->clear_depth == 1.0);
-        a830_lrz_layout_t lrz_lay;
-        if (!lrz_disabled_env && depth_present && !stencil_present &&
-            desc->lrz_va != 0ULL && (desc->lrz_va & 0xFFULL) == 0ULL &&
-            desc->sample_count <= 1u && desc->depth_load_action == A830_LOAD_CLEAR &&
-            lrz_clear_ok &&
-            a830_compute_lrz_layout(desc->render_width, desc->render_height, 1u, &lrz_lay)) {
+        /* Depth/stencil binding (A830 requires TILE6_3 on depth/stencil surfaces) */
+        if (depth_present) {
+            enum a830_a6xx_tile_mode dtile = A830_TILE6_3;
             enum a830_a6xx_depth_format hw_dfmt =
                 (desc->depth_surface.format == A830_FMT_DEPTH16_UNORM) ? A830_DEPTH6_16 : A830_DEPTH6_32;
-            uint64_t lrz_va    = desc->lrz_va;
-            uint64_t lrz_fc_va = lrz_va + (uint64_t)lrz_lay.lrz_fc_offset;
-            uint32_t lrz_base[2] = { (uint32_t)(lrz_va & 0xFFFFFFFFu), (uint32_t)(lrz_va >> 32) };
-            uint32_t lrz_fc[2]   = { (uint32_t)(lrz_fc_va & 0xFFFFFFFFu), (uint32_t)(lrz_fc_va >> 32) };
-            uint32_t lrz_pitch_reg =
-                (((lrz_lay.lrz_pitch * 2u) >> 6) & 0xFFu) |
-                ((((lrz_lay.lrz_layer_size) >> 8) & 0x7FFFFu) << 10);
-            uint32_t lrz_cb_cntl = (((lrz_lay.lrz_buffer_size) >> 8) & 0xFFFFFFu) << 8;
-            st = a830_pm4_emit_pkt4(stream, A830_REG_GRAS_LRZ_BUFFER_BASE, lrz_base, 2u);
-            if (st != A830_OK) return st;
-            st = a830_pm4_emit_pkt4(stream, A830_REG_A6XX_GRAS_LRZ_FAST_CLEAR_BUFFER_BASE, lrz_fc, 2u);
-            if (st != A830_OK) return st;
-            st = a830_pm4_emit_reg(stream, A830_REG_GRAS_LRZ_BUFFER_PITCH, lrz_pitch_reg);
-            if (st != A830_OK) return st;
-            st = a830_pm4_emit_reg(stream, A830_REG_GRAS_LRZ_DEPTH_BUFFER_INFO, (uint32_t)hw_dfmt);
-            if (st != A830_OK) return st;
-            st = a830_pm4_emit_reg(stream, A830_REG_GRAS_LRZ_CB_CNTL, lrz_cb_cntl);
-            if (st != A830_OK) return st;
-            /* a6xx.xml: GRAS_LRZ_BUFFER_SLICE_PITCH is bits [31:8] with shr=8 ((val >> 8) << 8). */
-            st = a830_pm4_emit_reg(stream, A830_REG_GRAS_LRZ_BUFFER_SLICE_PITCH,
-                                   lrz_lay.lrz_slice_pitch & ~0xFFu);
-            if (st != A830_OK) return st;
-            st = a830_pm4_emit_reg(stream, A830_REG_A6XX_GRAS_LRZ_VIEW_INFO, 0u);
-            if (st != A830_OK) return st;
-            st = a830_pm4_emit_reg(stream, A830_REG_GRAS_LRZ_DEPTH_CLEAR, f32_bits((float)desc->clear_depth));
-            if (st != A830_OK) return st;
-            /* Mesa tu_lrz.cc:583: without an on-GPU direction tracking buffer, set FC_ENABLE
-             * (bit 1) ONLY and keep DISABLE_ON_WRONG_DIR (bit 0) = 0; software state machine
-             * tracks per-pass direction strictly. */
-            st = a830_pm4_emit_reg(stream, A830_REG_GRAS_LRZ_CNTL, 1u);
-            if (st != A830_OK) return st;
-            st = a830_pm4_emit_reg(stream, A830_REG_A7XX_GRAS_LRZ_CNTL2, (1u << 1));
-            if (st != A830_OK) return st;
-            st = emit_event7(stream, A830_EV_LRZ_CLEAR);
-            if (st != A830_OK) return st;
-            st = a830_pm4_emit_reg(stream, A830_REG_A6XX_RB_LRZ_CNTL, 1u);
-            if (st != A830_OK) return st;
-            stream->lrz_valid     = 1u;
-            stream->lrz_depth_fmt = (uint8_t)hw_dfmt;
-            stream->lrz_clear_dir = (desc->clear_depth == 0.0) ? 2u : 1u;
+            uint64_t zva = depth_has_backing ? surface_iova(&desc->depth_surface) : 0ULL;
+            uint32_t z_pitch = depth_has_backing ? ((desc->depth_surface.stride_bytes >> 6) & 0x3FFFu) : 0u;
+            const uint32_t z_samp = desc->depth_surface.sample_count ? desc->depth_surface.sample_count : eff_samples;
+            const uint32_t z_cpp = dinfo.bpp * z_samp;
+            const uint64_t z_ha = (z_cpp == 1u) ? 32ULL : 16ULL;
+            uint32_t z_ah = (uint32_t)(((uint64_t)desc->depth_surface.height + z_ha - 1ULL) & ~(z_ha - 1ULL));
+            uint32_t z_arr = depth_has_backing
+                                 ? (uint32_t)(((((uint64_t)desc->depth_surface.stride_bytes * (uint64_t)z_ah) + 4095ULL) & ~4095ULL) >> 6)
+                                 : 0u;
+            uint32_t d_regs[6] = {
+                (uint32_t)hw_dfmt | (((uint32_t)dtile & 0x3u) << 5),
+                z_pitch,
+                z_arr,
+                (uint32_t)(zva & 0xFFFFFFFFu),
+                (uint32_t)(zva >> 32),
+                use_gmem ? plan->depth_gmem_offset : 0u
+            };
+            emit_pkt4_fast(&p, A830_REG_A6XX_RB_DEPTH_BUFFER_INFO, d_regs, 6u);
+            emit_reg_fast(&p, A830_REG_GRAS_SU_DEPTH_BUFFER_INFO, (uint32_t)hw_dfmt);
+        } else if (stencil_present) {
+            uint32_t d_regs[6] = {
+                (uint32_t)A830_DEPTH6_32 | (((uint32_t)A830_TILE6_3 & 0x3u) << 5),
+                0u, 0u, 0u, 0u, 0u
+            };
+            emit_pkt4_fast(&p, A830_REG_A6XX_RB_DEPTH_BUFFER_INFO, d_regs, 6u);
+            emit_reg_fast(&p, A830_REG_GRAS_SU_DEPTH_BUFFER_INFO, (uint32_t)A830_DEPTH6_32);
         } else {
-            st = a830_pm4_emit_reg(stream, A830_REG_GRAS_LRZ_CNTL, 0u);
-            if (st != A830_OK) return st;
-            st = a830_pm4_emit_reg(stream, A830_REG_A7XX_GRAS_LRZ_CNTL2, 0u);
-            if (st != A830_OK) return st;
-            st = a830_pm4_emit_reg(stream, A830_REG_GRAS_LRZ_DEPTH_BUFFER_INFO, 0u);
-            if (st != A830_OK) return st;
-            st = a830_pm4_emit_reg(stream, A830_REG_A6XX_RB_LRZ_CNTL, 0u);
-            if (st != A830_OK) return st;
+            uint32_t dz[6] = { 0u, 0u, 0u, 0u, 0u, 0u };
+            emit_pkt4_fast(&p, A830_REG_A6XX_RB_DEPTH_BUFFER_INFO, dz, 6u);
+            emit_reg_fast(&p, A830_REG_GRAS_SU_DEPTH_BUFFER_INFO, A830_DEPTH6_NONE);
         }
-    } else {
-        /* Subsequent GMEM tiles (TILE_FAST / tile > 0): never leak the prior tile's tail
-         * GRAS_LRZ_CNTL into the next tile's clear/load/resolve window. */
-        st = a830_pm4_emit_reg(stream, A830_REG_GRAS_LRZ_CNTL, 0u);
-        if (st != A830_OK) return st;
-        st = a830_pm4_emit_reg(stream, A830_REG_A7XX_GRAS_LRZ_CNTL2, 0u);
-        if (st != A830_OK) return st;
-        st = a830_pm4_emit_reg(stream, A830_REG_A6XX_RB_LRZ_CNTL, 0u);
-        if (st != A830_OK) return st;
+
+        if (stencil_present) {
+            enum a830_a6xx_tile_mode stile = A830_TILE6_3;
+            uint64_t sva = stencil_has_backing ? surface_iova(&desc->stencil_surface) : 0ULL;
+            uint32_t s_pitch = stencil_has_backing ? ((desc->stencil_surface.stride_bytes >> 6) & 0xFFFu) : 0u;
+            const uint32_t s_samp = desc->stencil_surface.sample_count ? desc->stencil_surface.sample_count : eff_samples;
+            const uint32_t s_cpp = sinfo.bpp * s_samp;
+            const bool s_rg8_1x = (sinfo.fmt == A830_FMT6_8_8_UNORM || sinfo.fmt == A830_FMT6_8_8_SNORM ||
+                                   sinfo.fmt == A830_FMT6_8_8_UINT || sinfo.fmt == A830_FMT6_8_8_SINT) && s_samp == 1u;
+            const uint64_t s_ha = (s_cpp == 1u || s_rg8_1x) ? 32ULL : 16ULL;
+            uint32_t s_ah = (uint32_t)(((uint64_t)desc->stencil_surface.height + s_ha - 1ULL) & ~(s_ha - 1ULL));
+            uint32_t s_arr = stencil_has_backing
+                                 ? (uint32_t)(((((uint64_t)desc->stencil_surface.stride_bytes * (uint64_t)s_ah) + 4095ULL) & ~4095ULL) >> 6)
+                                 : 0u;
+            uint32_t s_regs[6] = {
+                1u /* SEPARATE_STENCIL */ | (((uint32_t)stile & 0x3u) << 2),
+                s_pitch,
+                s_arr,
+                (uint32_t)(sva & 0xFFFFFFFFu),
+                (uint32_t)(sva >> 32),
+                use_gmem ? plan->stencil_gmem_offset : 0u
+            };
+            emit_pkt4_fast(&p, A830_REG_A6XX_RB_STENCIL_BUFFER_INFO, s_regs, 6u);
+        } else {
+            emit_reg_fast(&p, A830_REG_A6XX_RB_STENCIL_BUFFER_INFO, 0u);
+        }
+
+        /* Program UBWC 5.0 color flag buffer base/pitch registers (0 for non-UBWC slots). */
+        uint32_t depth_flag_zeros[3] = { 0u, 0u, 0u };
+        emit_pkt4_fast(&p, A830_REG_A6XX_RB_DEPTH_FLAG_BUFFER_BASE, depth_flag_zeros, 3u);
+        if (any_rt_ubwc) {
+            emit_pkt4_fast(&p, A830_REG_A6XX_RB_COLOR_FLAG_BUFFER(0), color_flag_regs, 24u);
+        } else {
+            p[0] = pm4_type4_hdr_fast(A830_REG_A6XX_RB_COLOR_FLAG_BUFFER(0), 24u);
+            memset(p + 1, 0, 24u * sizeof(uint32_t));
+            p += 25;
+        }
+
+        /* Phase 8: Mesa 26.3.3 bit-exact Gen8 A830 HW LRZ setup on 1x LOAD_CLEAR depth passes. */
+        const bool is_lrz_first_tile = (!use_gmem) ||
+            (gphase == A830_GMEM_PHASE_LEGACY_FULL && tile_x == 0u && tile_y == 0u) ||
+            (gphase == A830_GMEM_PHASE_PASS_ONLY);
+        if (is_lrz_first_tile) {
+            stream->lrz_valid          = 0u;
+            stream->lrz_dir            = 0u;
+            stream->lrz_write_disabled = 0u;
+            stream->lrz_depth_fmt      = 0u;
+            stream->lrz_clear_dir      = 0u;
+            static int s_lrz_dis_cached = -1;
+            int lrz_dis_val = __atomic_load_n(&s_lrz_dis_cached, __ATOMIC_RELAXED);
+            if (lrz_dis_val < 0) {
+                const char *e = getenv("A830_DISABLE_LRZ");
+                lrz_dis_val = (e != NULL && e[0] == '1') ? 1 : 0;
+                __atomic_store_n(&s_lrz_dis_cached, lrz_dis_val, __ATOMIC_RELAXED);
+            }
+            const bool lrz_disabled_env = (lrz_dis_val != 0);
+            const bool lrz_clear_ok = (desc->clear_depth == 0.0 || desc->clear_depth == 1.0);
+            a830_lrz_layout_t lrz_lay;
+            if (!lrz_disabled_env && depth_present && !stencil_present &&
+                desc->lrz_va != 0ULL && (desc->lrz_va & 0xFFULL) == 0ULL &&
+                desc->sample_count <= 1u && desc->depth_load_action == A830_LOAD_CLEAR &&
+                lrz_clear_ok &&
+                a830_compute_lrz_layout(desc->render_width, desc->render_height, 1u, &lrz_lay)) {
+                enum a830_a6xx_depth_format hw_dfmt =
+                    (desc->depth_surface.format == A830_FMT_DEPTH16_UNORM) ? A830_DEPTH6_16 : A830_DEPTH6_32;
+                uint64_t lrz_va    = desc->lrz_va;
+                uint64_t lrz_fc_va = lrz_va + (uint64_t)lrz_lay.lrz_fc_offset;
+                uint32_t lrz_base[2] = { (uint32_t)(lrz_va & 0xFFFFFFFFu), (uint32_t)(lrz_va >> 32) };
+                uint32_t lrz_fc[2]   = { (uint32_t)(lrz_fc_va & 0xFFFFFFFFu), (uint32_t)(lrz_fc_va >> 32) };
+                uint32_t lrz_pitch_reg =
+                    (((lrz_lay.lrz_pitch * 2u) >> 6) & 0xFFu) |
+                    ((((lrz_lay.lrz_layer_size) >> 8) & 0x7FFFFu) << 10);
+                uint32_t lrz_cb_cntl = (((lrz_lay.lrz_buffer_size) >> 8) & 0xFFFFFFu) << 8;
+                emit_pkt4_fast(&p, A830_REG_GRAS_LRZ_BUFFER_BASE, lrz_base, 2u);
+                emit_pkt4_fast(&p, A830_REG_A6XX_GRAS_LRZ_FAST_CLEAR_BUFFER_BASE, lrz_fc, 2u);
+                emit_reg_fast(&p, A830_REG_GRAS_LRZ_BUFFER_PITCH, lrz_pitch_reg);
+                emit_reg_fast(&p, A830_REG_GRAS_LRZ_DEPTH_BUFFER_INFO, (uint32_t)hw_dfmt);
+                emit_reg_fast(&p, A830_REG_GRAS_LRZ_CB_CNTL, lrz_cb_cntl);
+                emit_reg_fast(&p, A830_REG_GRAS_LRZ_BUFFER_SLICE_PITCH,
+                              lrz_lay.lrz_slice_pitch & ~0xFFu);
+                emit_reg_fast(&p, A830_REG_A6XX_GRAS_LRZ_VIEW_INFO, 0u);
+                emit_reg_fast(&p, A830_REG_GRAS_LRZ_DEPTH_CLEAR, f32_bits((float)desc->clear_depth));
+                emit_reg_fast(&p, A830_REG_GRAS_LRZ_CNTL, 1u);
+                emit_reg_fast(&p, A830_REG_A7XX_GRAS_LRZ_CNTL2, (1u << 1));
+                emit_event7_fast(&p, A830_EV_LRZ_CLEAR);
+                emit_reg_fast(&p, A830_REG_A6XX_RB_LRZ_CNTL, 1u);
+                stream->lrz_valid     = 1u;
+                stream->lrz_depth_fmt = (uint8_t)hw_dfmt;
+                stream->lrz_clear_dir = (desc->clear_depth == 0.0) ? 2u : 1u;
+            } else {
+                emit_reg_fast(&p, A830_REG_GRAS_LRZ_CNTL, 0u);
+                emit_reg_fast(&p, A830_REG_A7XX_GRAS_LRZ_CNTL2, 0u);
+                emit_reg_fast(&p, A830_REG_GRAS_LRZ_DEPTH_BUFFER_INFO, 0u);
+                emit_reg_fast(&p, A830_REG_A6XX_RB_LRZ_CNTL, 0u);
+            }
+        } else {
+            emit_reg_fast(&p, A830_REG_GRAS_LRZ_CNTL, 0u);
+            emit_reg_fast(&p, A830_REG_A7XX_GRAS_LRZ_CNTL2, 0u);
+            emit_reg_fast(&p, A830_REG_A6XX_RB_LRZ_CNTL, 0u);
+        }
+
+        blk.p = p;
+        a830_pm4_end_block(stream, &blk);
     }
 
     /* Stage C-C3 2b (AGX-RULING-StageC-C3-2b Q4): fb-fetch bindless set-4 base +
@@ -5322,22 +5183,24 @@ gmem_tile_clear_load:
             }
         }
         if (emitted_resolve) {
-            st = emit_event7(stream, A830_EV_CCU_END_RESOLVE_GROUP);
+            pm4_block_t blk;
+            st = a830_pm4_begin_block(stream, 8u, &blk);
             if (st != A830_OK) return st;
+            uint32_t *p = blk.p;
+            emit_event7_fast(&p, A830_EV_CCU_END_RESOLVE_GROUP);
             if (gphase == A830_GMEM_PHASE_TILE_FAST) {
                 /* P2 Step 1 Q1 (4 Carbon): KMD RB_CCU_CNTL=0x68 handles RB/CCU unresolve
                  * interlock via 0x1f; only fb_fetch (TPL1 direct GMEM txf) needs 0x1a+WFI. */
                 if ((desc->rp_flags & A830_RP_FLAG_USES_FB_FETCH) != 0u) {
-                    st = emit_event7(stream, A830_EV_CCU_RESOLVE_CLEAN);
-                    if (st != A830_OK) return st;
-                    st = a830_pm4_emit_pkt7(stream, A830_CP_WAIT_FOR_IDLE, NULL, 0u);
-                    if (st != A830_OK) return st;
+                    emit_event7_fast(&p, A830_EV_CCU_RESOLVE_CLEAN);
+                    emit_pkt7_0_fast(&p, A830_CP_WAIT_FOR_IDLE);
                     b6_on_wfi(stream);
                 }
             } else {
-                st = emit_event7(stream, A830_EV_CCU_RESOLVE_CLEAN);
-                if (st != A830_OK) return st;
+                emit_event7_fast(&p, A830_EV_CCU_RESOLVE_CLEAN);
             }
+            blk.p = p;
+            a830_pm4_end_block(stream, &blk);
         }
     }
 
@@ -5368,7 +5231,6 @@ static a830_status_t emit_rp_end_internal(a830_pm4_stream_t *stream,
         return A830_ERR_INVALID_ARG;
     }
     a830_status_t st;
-    uint32_t zero = 0u, one = 1u;
     uint32_t b6_mode = a830_pm4_ws_gmem_mode(); /* B6-3a live mode */
     bool depth_present = (desc->depth_surface.bo != NULL) ||
                          ((desc->depth_surface_flags & A830_SURFACE_FLAG_MEMORYLESS) != 0u &&
@@ -5379,11 +5241,14 @@ static a830_status_t emit_rp_end_internal(a830_pm4_stream_t *stream,
 
     if (plan->use_gmem) {
         if (gphase == A830_GMEM_PHASE_PASS_ONLY) {
-            /* P2 Step 1 (4 Carbon): Pass/segment-level GMEM teardown — single 0x1a
-             * resolve clean across all tiles, then restore SYSMEM CCU/VPC and clean/inv UCHE. */
-            st = emit_event7(stream, A830_EV_CCU_RESOLVE_CLEAN);
+            pm4_block_t blk;
+            st = a830_pm4_begin_block(stream, 8u, &blk);
             if (st != A830_OK) return st;
+            uint32_t *p = blk.p;
+            emit_event7_fast(&p, A830_EV_CCU_RESOLVE_CLEAN);
             b6_on_ccu_clean(stream);
+            blk.p = p;
+            a830_pm4_end_block(stream, &blk);
             goto gmem_pass_sysmem_teardown;
         }
 
@@ -5397,16 +5262,21 @@ static a830_status_t emit_rp_end_internal(a830_pm4_stream_t *stream,
         bool resolved_any = false;
         bool emitted_ccu_resolve = false;
 
-        st = emit_event7(stream, A830_EV_CCU_CLEAN_COLOR);
-        if (st != A830_OK) return st;
-        b6_on_ccu_clean(stream);
-        if (depth_present || stencil_present) {
-            st = emit_event7(stream, A830_EV_CCU_CLEAN_DEPTH);
+        {
+            pm4_block_t blk;
+            st = a830_pm4_begin_block(stream, 8u, &blk);
             if (st != A830_OK) return st;
+            uint32_t *p = blk.p;
+            emit_event7_fast(&p, A830_EV_CCU_CLEAN_COLOR);
             b6_on_ccu_clean(stream);
+            if (depth_present || stencil_present) {
+                emit_event7_fast(&p, A830_EV_CCU_CLEAN_DEPTH);
+                b6_on_ccu_clean(stream);
+            }
+            emit_marker_fast(&p, A830_RM6_BIN_RESOLVE, true);
+            blk.p = p;
+            a830_pm4_end_block(stream, &blk);
         }
-        st = emit_marker(stream, A830_RM6_BIN_RESOLVE, true);
-        if (st != A830_OK) return st;
 
         if (has_tile_rect) {
             bool is_unaligned_16x4 = (((rx0 & 15u) | (ry0 & 3u) |
@@ -5556,94 +5426,81 @@ static a830_status_t emit_rp_end_internal(a830_pm4_stream_t *stream,
             }
 
             if (emitted_ccu_resolve) {
-                st = emit_event7(stream, A830_EV_CCU_END_RESOLVE_GROUP);
+                pm4_block_t blk;
+                st = a830_pm4_begin_block(stream, 8u, &blk);
                 if (st != A830_OK) return st;
+                uint32_t *p = blk.p;
+                emit_event7_fast(&p, A830_EV_CCU_END_RESOLVE_GROUP);
+                blk.p = p;
+                a830_pm4_end_block(stream, &blk);
             }
         }
 
         if (gphase == A830_GMEM_PHASE_TILE_FAST) {
-            /* G-P1-1: KMD RB_CCU_CNTL=0x68 + EV_CCU_END_RESOLVE_GROUP (0x1f) hardware-interlocks
-             * GMEM resolve groups across tiles (Turnip Concurrent Resolve). Only fb_fetch passes
-             * (where TPL1 samples GMEM directly) or A830_PM4_GMEM_CONCURRENT_RESOLVE=0 need WFI. */
+            pm4_block_t blk;
+            st = a830_pm4_begin_block(stream, 8u, &blk);
+            if (st != A830_OK) return st;
+            uint32_t *p = blk.p;
             if (((desc->rp_flags & A830_RP_FLAG_USES_FB_FETCH) != 0u) || !concurrent_resolve_enabled()) {
-                st = a830_pm4_emit_pkt7(stream, A830_CP_WAIT_FOR_IDLE, NULL, 0u);
-                if (st != A830_OK) return st;
+                emit_pkt7_0_fast(&p, A830_CP_WAIT_FOR_IDLE);
                 b6_on_wfi(stream);
             }
-            return emit_marker(stream, A830_RM6_BIN_RENDER_END, false);
+            emit_marker_fast(&p, A830_RM6_BIN_RENDER_END, false);
+            blk.p = p;
+            a830_pm4_end_block(stream, &blk);
+            return A830_OK;
         }
 
-        /* B6-3a (mode>=8): skip the trailing CCU_RESOLVE_CLEAN when this
-         * pass-end emitted no resolve work (nothing entered the resolve
-         * path; the following WFI still orders the pre-resolve CCU clean).
-         * mode<8: baseline bytes. */
-        if (!(b6_mode >= 8u && !resolved_any)) {
-            st = emit_event7(stream, A830_EV_CCU_RESOLVE_CLEAN);
+        {
+            pm4_block_t blk;
+            st = a830_pm4_begin_block(stream, 8u, &blk);
             if (st != A830_OK) return st;
-            b6_on_ccu_clean(stream);
+            uint32_t *p = blk.p;
+            if (!(b6_mode >= 8u && !resolved_any)) {
+                emit_event7_fast(&p, A830_EV_CCU_RESOLVE_CLEAN);
+                b6_on_ccu_clean(stream);
+            }
+            emit_pkt7_0_fast(&p, A830_CP_WAIT_FOR_IDLE);
+            b6_on_wfi(stream);
+            emit_marker_fast(&p, A830_RM6_BIN_RENDER_END, false);
+            blk.p = p;
+            a830_pm4_end_block(stream, &blk);
         }
-        st = a830_pm4_emit_pkt7(stream, A830_CP_WAIT_FOR_IDLE, NULL, 0u);
-        if (st != A830_OK) return st;
-        b6_on_wfi(stream);
-        st = emit_marker(stream, A830_RM6_BIN_RENDER_END, false);
-        if (st != A830_OK) return st;
 
 gmem_pass_sysmem_teardown:
+        {
+            pm4_block_t blk;
+            st = a830_pm4_begin_block(stream, 80u, &blk);
+            if (st != A830_OK) return st;
+            uint32_t *p = blk.p;
+            emit_pkt7_1_fast(&p, A830_CP_SET_VISIBILITY_OVERRIDE, 1u);
+            emit_pkt7_1_fast(&p, A830_CP_SET_MODE, 0u);
+            emit_bin_size_a830_fast(&p, 0u, 0u, A830_RENDERING_PASS, true);
+            emit_reg_fast(&p, A830_REG_VSC_BIN_SIZE, 0u);
+            emit_window_offset_fast(&p, 0u, 0u);
+            emit_reg_fast(&p, A830_REG_A7XX_RB_BUFFER_CNTL, 0x3FFu);
+            emit_reg_fast(&p, A830_REG_A7XX_RB_CLEAR_TARGET, 0u);
 
-        /* Restore clean sysmem defaults strictly on BR | CONCURRENT_BIN_DISABLE
-         * after GMEM render pass (matches Turnip tu_emit_cache_flush_ccu + sysmem
-         * defaults; never set VISIBILITY_OVERRIDE=0 without a VSC stream and never
-         * switch to CP_SET_THREAD_BOTH before trailing EV_CACHE_CLEAN / WFI).
-         */
-        st = a830_pm4_emit_pkt7(stream, A830_CP_SET_VISIBILITY_OVERRIDE, &one, 1u);
-        if (st != A830_OK) return st;
-        st = a830_pm4_emit_pkt7(stream, A830_CP_SET_MODE, &zero, 1u);
-        if (st != A830_OK) return st;
-        st = emit_bin_size_a830(stream, 0u, 0u, A830_RENDERING_PASS, true);
-        if (st != A830_OK) return st;
-        st = a830_pm4_emit_reg(stream, A830_REG_VSC_BIN_SIZE, 0u);
-        if (st != A830_OK) return st;
-        /* Reset window offset to (0,0) so the last GMEM tile's bin origin never leaks. */
-        st = emit_window_offset(stream, 0u, 0u);
-        if (st != A830_OK) return st;
-        st = a830_pm4_emit_reg(stream, A830_REG_A7XX_RB_BUFFER_CNTL, 0x3FFu);
-        if (st != A830_OK) return st;
-        st = a830_pm4_emit_reg(stream, A830_REG_A7XX_RB_CLEAR_TARGET, 0u);
-        if (st != A830_OK) return st;
-
-        /* Switching RB_CCU_CACHE_CNTL GMEM -> SYSMEM requires CCU invalidates
-         * before reprogramming CCU/VPC/PC carveouts (tu_cmd_buffer.cc:819-860).
-         * emit_vpc_gmem_carveout returns in BR | CONCURRENT_BIN_DISABLE.
-         */
-        st = emit_event7(stream, A830_EV_CCU_INVALIDATE_COLOR);
-        if (st != A830_OK) return st;
-        b6_on_ccu_inv(stream);
-        st = emit_event7(stream, A830_EV_CCU_INVALIDATE_DEPTH);
-        if (st != A830_OK) return st;
-        b6_on_ccu_inv(stream);
-        if (b6_mode >= 8u) {
-            /* B4: single trailing WFI (Mesa tu6_emit_flushes consolidation).
-             * WFI subsumes WMW for the invalidate writeback ordering. */
-            st = a830_pm4_emit_pkt7(stream, A830_CP_WAIT_FOR_IDLE, NULL, 0u);
-            if (st != A830_OK) return st;
-            b6_on_wfi(stream);
-        } else {
-            st = a830_pm4_emit_pkt7(stream, A830_CP_WAIT_MEM_WRITES, NULL, 0u);
-            if (st != A830_OK) return st;
-            st = a830_pm4_emit_pkt7(stream, A830_CP_WAIT_FOR_IDLE, NULL, 0u);
-            if (st != A830_OK) return st;
-            st = a830_pm4_emit_pkt7(stream, A830_CP_WAIT_FOR_ME, NULL, 0u);
-            if (st != A830_OK) return st;
-            b6_on_wfi(stream);
+            emit_event7_fast(&p, A830_EV_CCU_INVALIDATE_COLOR);
+            b6_on_ccu_inv(stream);
+            emit_event7_fast(&p, A830_EV_CCU_INVALIDATE_DEPTH);
+            b6_on_ccu_inv(stream);
+            if (b6_mode >= 8u) {
+                emit_pkt7_0_fast(&p, A830_CP_WAIT_FOR_IDLE);
+                b6_on_wfi(stream);
+            } else {
+                emit_pkt7_0_fast(&p, A830_CP_WAIT_MEM_WRITES);
+                emit_pkt7_0_fast(&p, A830_CP_WAIT_FOR_IDLE);
+                emit_pkt7_0_fast(&p, A830_CP_WAIT_FOR_ME);
+                b6_on_wfi(stream);
+            }
+            emit_ccu_cntl_fast(&p, stream, false);
+            emit_vpc_gmem_carveout_fast(&p, stream, false);
+            blk.p = p;
+            a830_pm4_end_block(stream, &blk);
         }
-        st = emit_ccu_cntl(stream, false);
-        if (st != A830_OK) return st;
-        st = emit_vpc_gmem_carveout(stream, false);
-        if (st != A830_OK) return st;
     } else {
         const bool defer_end = ((desc->rp_flags & A830_RP_FLAG_DEFER_SYSMEM_END_FLUSH) != 0u);
-        st = a830_pm4_emit_pkt7(stream, A830_CP_SKIP_IB2_ENABLE_GLOBAL, &zero, 1u);
-        if (st != A830_OK) return st;
         bool has_msaa_res = false;
         const uint32_t eff_s = desc->sample_count ? desc->sample_count : 1u;
         for (uint32_t i = 0u; i < desc->color_count; i++) {
@@ -5654,73 +5511,74 @@ gmem_pass_sysmem_teardown:
                 if (smp > 1u || eff_s > 1u) { has_msaa_res = true; break; }
             }
         }
-        /* Phase 7 SYSMEM Turbo (mode>=8 && defer_end && !has_msaa_res): keep written
-         * SYSMEM RT tiles hot in the 3 MiB CCU across consecutive SYSMEM passes; explicit
-         * RB->TPL1 barriers and segment-end clean flush CCU only when a reader or DPU needs it. */
-        if (!defer_end || b6_mode < 8u || has_msaa_res) {
-            st = emit_event7(stream, A830_EV_CCU_CLEAN_COLOR);
+        {
+            pm4_block_t blk;
+            st = a830_pm4_begin_block(stream, 8u, &blk);
             if (st != A830_OK) return st;
-            if (!defer_end) {
-                b6_on_ccu_clean(stream);
-                stream->flags &= ~A830_STREAM_INTERNAL_DEFER_DEPTH;
+            uint32_t *p = blk.p;
+            emit_pkt7_1_fast(&p, A830_CP_SKIP_IB2_ENABLE_GLOBAL, 0u);
+            if (!defer_end || b6_mode < 8u || has_msaa_res) {
+                emit_event7_fast(&p, A830_EV_CCU_CLEAN_COLOR);
+                if (!defer_end) {
+                    b6_on_ccu_clean(stream);
+                    stream->flags &= ~A830_STREAM_INTERNAL_DEFER_DEPTH;
+                }
+                if (depth_present || stencil_present) {
+                    emit_event7_fast(&p, A830_EV_CCU_CLEAN_DEPTH);
+                    if (!defer_end) b6_on_ccu_clean(stream);
+                }
+            } else if (defer_end && b6_mode >= 8u && !has_msaa_res && (depth_present || stencil_present)) {
+                stream->flags |= A830_STREAM_INTERNAL_DEFER_DEPTH;
             }
-            if (depth_present || stencil_present) {
-                st = emit_event7(stream, A830_EV_CCU_CLEAN_DEPTH);
-                if (st != A830_OK) return st;
-                if (!defer_end) b6_on_ccu_clean(stream);
-            }
-        } else if (defer_end && b6_mode >= 8u && !has_msaa_res && (depth_present || stencil_present)) {
-            stream->flags |= A830_STREAM_INTERNAL_DEFER_DEPTH;
+            blk.p = p;
+            a830_pm4_end_block(stream, &blk);
         }
-        /* MAPS-B2: write the MSAA sources into their 1x color_resolve[i] targets (the
-         * CAMetalLayer IOSurfaces) before the SYSMEM pass ends. */
         if (has_msaa_res) {
             st = emit_sysmem_msaa_resolves_a830(stream, desc);
             if (st != A830_OK) return st;
         }
         if (defer_end) {
             if (stream->lrz_valid != 0u) {
-                st = emit_event7(stream, A830_EV_LRZ_CACHE_FLUSH);
+                pm4_block_t blk;
+                st = a830_pm4_begin_block(stream, 16u, &blk);
                 if (st != A830_OK) return st;
-                st = emit_event7(stream, A830_EV_LRZ_CACHE_INVALIDATE);
-                if (st != A830_OK) return st;
-                st = a830_pm4_emit_reg(stream, A830_REG_GRAS_LRZ_CNTL, 0u);
-                if (st != A830_OK) return st;
-                st = a830_pm4_emit_reg(stream, A830_REG_A7XX_GRAS_LRZ_CNTL2, 0u);
-                if (st != A830_OK) return st;
-                st = a830_pm4_emit_reg(stream, A830_REG_A6XX_RB_LRZ_CNTL, 0u);
-                if (st != A830_OK) return st;
+                uint32_t *p = blk.p;
+                emit_event7_fast(&p, A830_EV_LRZ_CACHE_FLUSH);
+                emit_event7_fast(&p, A830_EV_LRZ_CACHE_INVALIDATE);
+                emit_reg_fast(&p, A830_REG_GRAS_LRZ_CNTL, 0u);
+                emit_reg_fast(&p, A830_REG_A7XX_GRAS_LRZ_CNTL2, 0u);
+                emit_reg_fast(&p, A830_REG_A6XX_RB_LRZ_CNTL, 0u);
+                blk.p = p;
+                a830_pm4_end_block(stream, &blk);
                 stream->lrz_valid = 0u;
             }
             return A830_OK;
         }
     }
 
-    if (stream->lrz_valid != 0u) {
-        st = emit_event7(stream, A830_EV_LRZ_CACHE_FLUSH);
+    {
+        pm4_block_t blk;
+        st = a830_pm4_begin_block(stream, 24u, &blk);
         if (st != A830_OK) return st;
-        st = emit_event7(stream, A830_EV_LRZ_CACHE_INVALIDATE);
-        if (st != A830_OK) return st;
-        st = a830_pm4_emit_reg(stream, A830_REG_GRAS_LRZ_CNTL, 0u);
-        if (st != A830_OK) return st;
-        st = a830_pm4_emit_reg(stream, A830_REG_A7XX_GRAS_LRZ_CNTL2, 0u);
-        if (st != A830_OK) return st;
-        st = a830_pm4_emit_reg(stream, A830_REG_A6XX_RB_LRZ_CNTL, 0u);
-        if (st != A830_OK) return st;
-        stream->lrz_valid = 0u;
+        uint32_t *p = blk.p;
+        if (stream->lrz_valid != 0u) {
+            emit_event7_fast(&p, A830_EV_LRZ_CACHE_FLUSH);
+            emit_event7_fast(&p, A830_EV_LRZ_CACHE_INVALIDATE);
+            emit_reg_fast(&p, A830_REG_GRAS_LRZ_CNTL, 0u);
+            emit_reg_fast(&p, A830_REG_A7XX_GRAS_LRZ_CNTL2, 0u);
+            emit_reg_fast(&p, A830_REG_A6XX_RB_LRZ_CNTL, 0u);
+            stream->lrz_valid = 0u;
+        }
+        emit_event7_fast(&p, A830_EV_CACHE_CLEAN);
+        b6_on_uche_clean(stream);
+        emit_event7_fast(&p, A830_EV_CACHE_INVALIDATE7);
+        b6_on_uche_inv(stream);
+        emit_pkt7_0_fast(&p, A830_CP_WAIT_MEM_WRITES);
+        emit_pkt7_0_fast(&p, A830_CP_WAIT_FOR_IDLE);
+        b6_on_wfi(stream);
+        blk.p = p;
+        a830_pm4_end_block(stream, &blk);
     }
-
-    st = emit_event7(stream, A830_EV_CACHE_CLEAN);
-    if (st != A830_OK) return st;
-    b6_on_uche_clean(stream);
-    st = emit_event7(stream, A830_EV_CACHE_INVALIDATE7);
-    if (st != A830_OK) return st;
-    b6_on_uche_inv(stream);
-    st = a830_pm4_emit_pkt7(stream, A830_CP_WAIT_MEM_WRITES, NULL, 0u);
-    if (st != A830_OK) return st;
-    st = a830_pm4_emit_pkt7(stream, A830_CP_WAIT_FOR_IDLE, NULL, 0u);
-    if (st != A830_OK) return st;
-    b6_on_wfi(stream);
     return A830_OK;
 }
 
@@ -5886,82 +5744,76 @@ static a830_status_t emit_draw_blend_state(a830_pm4_stream_t *stream,
      * COMPONENT_ENABLE (0u) rather than enabling 4-channel writes to a null RT VA.
      * Legacy non-CABI direct encoder tests without cabi->has_cabi_mrt keep (0xFu << 7). */
     const uint32_t inactive_mrt_w0 = (cabi && cabi->has_cabi_mrt) ? 0u : (0xFu << 7);
-    if (draw->color_blend_mask == 0u) {
-        st = a830_pm4_emit_reg(stream, A830_REG_A6XX_RB_BLEND_CNTL,
-                               a830_gen8_rb_blend_cntl(0u, 0u, dual_src, a2c, a2o, eff_sample_mask));
-        if (st != A830_OK) return st;
-        st = a830_pm4_emit_reg(stream, A830_REG_A6XX_SP_BLEND_CNTL,
-                               a830_gen8_sp_blend_cntl(0u, 0u, dual_src, a2c, a2o));
-        if (st != A830_OK) return st;
-
-        uint32_t mrt_ctrl[2] = { inactive_mrt_w0, 0u };
-        for (uint32_t i = 0; i < A830_MAX_COLOR_RTS; i++) {
-            st = a830_pm4_emit_pkt4(stream, A830_REG_A6XX_RB_MRT_CONTROL(i), mrt_ctrl, 2u);
-            if (st != A830_OK) return st;
-            st = a830_pm4_emit_reg(stream, A830_REG_SP_MRT_BLEND_CNTL(i), inactive_mrt_w0);
-            if (st != A830_OK) return st;
-        }
-        return A830_OK;
-    }
-
     uint32_t mrt_ctrls[A830_MAX_COLOR_RTS][2];
     uint32_t sp_mrts[A830_MAX_COLOR_RTS];
     uint32_t blend_enable_mask = 0u;
+    if (draw->color_blend_mask != 0u) {
+        for (uint32_t i = 0; i < A830_MAX_COLOR_RTS; i++) {
+            if (draw->color_blend_mask & (1u << i)) {
+                const a830_color_blend_desc_t *cb = &draw->color_blend[i];
+                bool ok = false;
+                enum a830_a3xx_rb_blend_opcode rgb_op = map_blend_op(cb->rgb_op, &ok);
+                if (!ok) return A830_ERR_INVALID_ARG;
+                enum a830_a3xx_rb_blend_opcode alpha_op = map_blend_op(cb->alpha_op, &ok);
+                if (!ok) return A830_ERR_INVALID_ARG;
+                enum a830_rb_factor src_rgb = map_blend_factor(cb->src_rgb, &ok);
+                if (!ok) return A830_ERR_INVALID_ARG;
+                enum a830_rb_factor dst_rgb = map_blend_factor(cb->dst_rgb, &ok);
+                if (!ok) return A830_ERR_INVALID_ARG;
+                enum a830_rb_factor src_a = map_blend_factor(cb->src_alpha, &ok);
+                if (!ok) return A830_ERR_INVALID_ARG;
+                enum a830_rb_factor dst_a = map_blend_factor(cb->dst_alpha, &ok);
+                if (!ok) return A830_ERR_INVALID_ARG;
 
-    for (uint32_t i = 0; i < A830_MAX_COLOR_RTS; i++) {
-        if (draw->color_blend_mask & (1u << i)) {
-            const a830_color_blend_desc_t *cb = &draw->color_blend[i];
-            bool ok = false;
-            enum a830_a3xx_rb_blend_opcode rgb_op = map_blend_op(cb->rgb_op, &ok);
-            if (!ok) return A830_ERR_INVALID_ARG;
-            enum a830_a3xx_rb_blend_opcode alpha_op = map_blend_op(cb->alpha_op, &ok);
-            if (!ok) return A830_ERR_INVALID_ARG;
-            enum a830_rb_factor src_rgb = map_blend_factor(cb->src_rgb, &ok);
-            if (!ok) return A830_ERR_INVALID_ARG;
-            enum a830_rb_factor dst_rgb = map_blend_factor(cb->dst_rgb, &ok);
-            if (!ok) return A830_ERR_INVALID_ARG;
-            enum a830_rb_factor src_a = map_blend_factor(cb->src_alpha, &ok);
-            if (!ok) return A830_ERR_INVALID_ARG;
-            enum a830_rb_factor dst_a = map_blend_factor(cb->dst_alpha, &ok);
-            if (!ok) return A830_ERR_INVALID_ARG;
+                uint32_t en = (cb->blend_enable != 0u) ? 1u : 0u;
+                uint32_t wmask = cb->write_mask & 0xFu;
+                if (en) blend_enable_mask |= (1u << i);
 
-            uint32_t en = (cb->blend_enable != 0u) ? 1u : 0u;
-            uint32_t wmask = cb->write_mask & 0xFu;
-            if (en) blend_enable_mask |= (1u << i);
-
-            mrt_ctrls[i][0] = a830_gen8_rb_mrt_control(en, en, 0u, 0u, wmask);
-            mrt_ctrls[i][1] = a830_gen8_rb_mrt_blend_control(src_rgb, rgb_op, dst_rgb,
-                                                             src_a, alpha_op, dst_a);
-            sp_mrts[i] = a830_gen8_sp_mrt_blend_cntl(en, en, wmask);
-        } else {
-            mrt_ctrls[i][0] = inactive_mrt_w0;
-            mrt_ctrls[i][1] = 0u;
-            sp_mrts[i] = inactive_mrt_w0;
+                mrt_ctrls[i][0] = a830_gen8_rb_mrt_control(en, en, 0u, 0u, wmask);
+                mrt_ctrls[i][1] = a830_gen8_rb_mrt_blend_control(src_rgb, rgb_op, dst_rgb,
+                                                                 src_a, alpha_op, dst_a);
+                sp_mrts[i] = a830_gen8_sp_mrt_blend_cntl(en, en, wmask);
+            } else {
+                mrt_ctrls[i][0] = inactive_mrt_w0;
+                mrt_ctrls[i][1] = 0u;
+                sp_mrts[i] = inactive_mrt_w0;
+            }
         }
     }
 
-    uint32_t bconst[4] = {
-        f32_bits(draw->blend_color[0]),
-        f32_bits(draw->blend_color[1]),
-        f32_bits(draw->blend_color[2]),
-        f32_bits(draw->blend_color[3])
-    };
-    st = a830_pm4_emit_pkt4(stream, A830_REG_A6XX_RB_BLEND_CONSTANT_RED_FP32, bconst, 4u);
+    pm4_block_t blk;
+    st = a830_pm4_begin_block(stream, 56u, &blk);
     if (st != A830_OK) return st;
-
-    st = a830_pm4_emit_reg(stream, A830_REG_A6XX_RB_BLEND_CNTL,
-                           a830_gen8_rb_blend_cntl(blend_enable_mask, 1u, dual_src, a2c, a2o, eff_sample_mask));
-    if (st != A830_OK) return st;
-    st = a830_pm4_emit_reg(stream, A830_REG_A6XX_SP_BLEND_CNTL,
-                           a830_gen8_sp_blend_cntl(blend_enable_mask, 1u, dual_src, a2c, a2o));
-    if (st != A830_OK) return st;
-
-    for (uint32_t i = 0; i < A830_MAX_COLOR_RTS; i++) {
-        st = a830_pm4_emit_pkt4(stream, A830_REG_A6XX_RB_MRT_CONTROL(i), mrt_ctrls[i], 2u);
-        if (st != A830_OK) return st;
-        st = a830_pm4_emit_reg(stream, A830_REG_SP_MRT_BLEND_CNTL(i), sp_mrts[i]);
-        if (st != A830_OK) return st;
+    uint32_t *p = blk.p;
+    if (draw->color_blend_mask == 0u) {
+        emit_reg_fast(&p, A830_REG_A6XX_RB_BLEND_CNTL,
+                      a830_gen8_rb_blend_cntl(0u, 0u, dual_src, a2c, a2o, eff_sample_mask));
+        emit_reg_fast(&p, A830_REG_A6XX_SP_BLEND_CNTL,
+                      a830_gen8_sp_blend_cntl(0u, 0u, dual_src, a2c, a2o));
+        uint32_t mrt_ctrl[2] = { inactive_mrt_w0, 0u };
+        for (uint32_t i = 0; i < A830_MAX_COLOR_RTS; i++) {
+            emit_pkt4_fast(&p, A830_REG_A6XX_RB_MRT_CONTROL(i), mrt_ctrl, 2u);
+            emit_reg_fast(&p, A830_REG_SP_MRT_BLEND_CNTL(i), inactive_mrt_w0);
+        }
+    } else {
+        uint32_t bconst[4] = {
+            f32_bits(draw->blend_color[0]),
+            f32_bits(draw->blend_color[1]),
+            f32_bits(draw->blend_color[2]),
+            f32_bits(draw->blend_color[3])
+        };
+        emit_pkt4_fast(&p, A830_REG_A6XX_RB_BLEND_CONSTANT_RED_FP32, bconst, 4u);
+        emit_reg_fast(&p, A830_REG_A6XX_RB_BLEND_CNTL,
+                      a830_gen8_rb_blend_cntl(blend_enable_mask, 1u, dual_src, a2c, a2o, eff_sample_mask));
+        emit_reg_fast(&p, A830_REG_A6XX_SP_BLEND_CNTL,
+                      a830_gen8_sp_blend_cntl(blend_enable_mask, 1u, dual_src, a2c, a2o));
+        for (uint32_t i = 0; i < A830_MAX_COLOR_RTS; i++) {
+            emit_pkt4_fast(&p, A830_REG_A6XX_RB_MRT_CONTROL(i), mrt_ctrls[i], 2u);
+            emit_reg_fast(&p, A830_REG_SP_MRT_BLEND_CNTL(i), sp_mrts[i]);
+        }
     }
+    blk.p = p;
+    a830_pm4_end_block(stream, &blk);
     return A830_OK;
 }
 
@@ -5976,20 +5828,19 @@ static a830_status_t emit_draw_depth_stencil_state(a830_pm4_stream_t *stream,
     a830_status_t st;
 
     if (!ds_active) {
-        st = a830_pm4_emit_reg(stream, A830_REG_A6XX_RB_DEPTH_CNTL, (1u << 5) | (1u << 8));
+        pm4_block_t blk;
+        st = a830_pm4_begin_block(stream, 16u, &blk);
         if (st != A830_OK) return st;
-        st = a830_pm4_emit_reg(stream, A830_REG_GRAS_SU_DEPTH_CNTL, 0u);
-        if (st != A830_OK) return st;
-        st = a830_pm4_emit_reg(stream, A830_REG_GRAS_SU_DEPTH_PLANE_CNTL,
-                               late_z ? A830_LATE_Z : A830_EARLY_Z);
-        if (st != A830_OK) return st;
-        /* Always emit RB_DEPTH_PLANE_CNTL so an earlier LATE_Z draw cannot leak */
-        st = a830_pm4_emit_reg(stream, A830_REG_A6XX_RB_DEPTH_PLANE_CNTL,
-                               late_z ? A830_LATE_Z : A830_EARLY_Z);
-        if (st != A830_OK) return st;
-        st = a830_pm4_emit_reg(stream, A830_REG_A6XX_RB_STENCIL_CNTL, 0u);
-        if (st != A830_OK) return st;
-        return a830_pm4_emit_reg(stream, A830_REG_GRAS_SU_STENCIL_CNTL, 0u);
+        uint32_t *p = blk.p;
+        emit_reg_fast(&p, A830_REG_A6XX_RB_DEPTH_CNTL, (1u << 5) | (1u << 8));
+        emit_reg_fast(&p, A830_REG_GRAS_SU_DEPTH_CNTL, 0u);
+        emit_reg_fast(&p, A830_REG_GRAS_SU_DEPTH_PLANE_CNTL, late_z ? A830_LATE_Z : A830_EARLY_Z);
+        emit_reg_fast(&p, A830_REG_A6XX_RB_DEPTH_PLANE_CNTL, late_z ? A830_LATE_Z : A830_EARLY_Z);
+        emit_reg_fast(&p, A830_REG_A6XX_RB_STENCIL_CNTL, 0u);
+        emit_reg_fast(&p, A830_REG_GRAS_SU_STENCIL_CNTL, 0u);
+        blk.p = p;
+        a830_pm4_end_block(stream, &blk);
+        return A830_OK;
     }
 
     bool ok = false;
@@ -6035,39 +5886,33 @@ static a830_status_t emit_draw_depth_stencil_state(a830_pm4_stream_t *stream,
 
     /* Preserve A8XX O_DEPTH_01_CLAMP_EN (bit 8) and Z_CLAMP_ENABLE (bit 5) */
     uint32_t rb_depth = a830_gen8_rb_depth_cntl(z_test, z_write, zfunc, 1u, z_read, 0u, 1u);
-    st = a830_pm4_emit_reg(stream, A830_REG_A6XX_RB_DEPTH_CNTL, rb_depth);
-    if (st != A830_OK) return st;
-    st = a830_pm4_emit_reg(stream, A830_REG_GRAS_SU_DEPTH_CNTL,
-                           a830_gen8_gras_su_depth_cntl(z_test));
-    if (st != A830_OK) return st;
-    st = a830_pm4_emit_reg(stream, A830_REG_GRAS_SU_DEPTH_PLANE_CNTL,
-                           late_z ? A830_LATE_Z : A830_EARLY_Z);
-    if (st != A830_OK) return st;
-    st = a830_pm4_emit_reg(stream, A830_REG_A6XX_RB_DEPTH_PLANE_CNTL,
-                           late_z ? A830_LATE_Z : A830_EARLY_Z);
-    if (st != A830_OK) return st;
-
     uint32_t s_en = (ds->stencil_test_enable != 0u) ? 1u : 0u;
     uint32_t rb_stencil = s_en
                               ? a830_gen8_rb_stencil_cntl(1u, 1u, 1u,
                                                           f_func, f_fail, f_zpass, f_zfail,
                                                           b_func, b_fail, b_zpass, b_zfail)
                               : 0u;
-    st = a830_pm4_emit_reg(stream, A830_REG_A6XX_RB_STENCIL_CNTL, rb_stencil);
-    if (st != A830_OK) return st;
-    st = a830_pm4_emit_reg(stream, A830_REG_GRAS_SU_STENCIL_CNTL,
-                           a830_gen8_gras_su_stencil_cntl(s_en));
-    if (st != A830_OK) return st;
 
+    pm4_block_t blk;
+    st = a830_pm4_begin_block(stream, 24u, &blk);
+    if (st != A830_OK) return st;
+    uint32_t *p = blk.p;
+    emit_reg_fast(&p, A830_REG_A6XX_RB_DEPTH_CNTL, rb_depth);
+    emit_reg_fast(&p, A830_REG_GRAS_SU_DEPTH_CNTL, a830_gen8_gras_su_depth_cntl(z_test));
+    emit_reg_fast(&p, A830_REG_GRAS_SU_DEPTH_PLANE_CNTL, late_z ? A830_LATE_Z : A830_EARLY_Z);
+    emit_reg_fast(&p, A830_REG_A6XX_RB_DEPTH_PLANE_CNTL, late_z ? A830_LATE_Z : A830_EARLY_Z);
+    emit_reg_fast(&p, A830_REG_A6XX_RB_STENCIL_CNTL, rb_stencil);
+    emit_reg_fast(&p, A830_REG_GRAS_SU_STENCIL_CNTL, a830_gen8_gras_su_stencil_cntl(s_en));
     if (s_en) {
         uint32_t s_regs[3] = {
             a830_gen8_rb_stencil_ref(draw->stencil_ref_front, draw->stencil_ref_back),
             a830_gen8_rb_stencil_mask(ds->front.read_mask, ds->back.read_mask),
             a830_gen8_rb_stencil_mask(ds->front.write_mask, ds->back.write_mask)
         };
-        st = a830_pm4_emit_pkt4(stream, A830_REG_A6XX_RB_STENCIL_REF_CNTL, s_regs, 3u);
-        if (st != A830_OK) return st;
+        emit_pkt4_fast(&p, A830_REG_A6XX_RB_STENCIL_REF_CNTL, s_regs, 3u);
     }
+    blk.p = p;
+    a830_pm4_end_block(stream, &blk);
     return A830_OK;
 }
 
@@ -6093,25 +5938,37 @@ static a830_status_t emit_cabi_const_spans(a830_pm4_stream_t *stream,
             if ((sp->indirect_va & 0x3FULL) != 0ULL || (sp->dst_vec4 & 3u) != 0u || (eff_cnt & 3u) != 0u) {
                 return A830_ERR_INVALID_ARG;
             }
+            pm4_block_t blk;
+            a830_status_t st = a830_pm4_begin_block(stream, 4u, &blk);
+            if (st != A830_OK) return st;
             uint32_t pkt[3] = {
                 a830_gen8_load_state6_0(sp->dst_vec4, A830_ST6_CONSTANTS, A830_SS6_INDIRECT, sb, eff_cnt),
                 (uint32_t)(sp->indirect_va & 0xFFFFFFFFULL),
                 (uint32_t)(sp->indirect_va >> 32)
             };
-            a830_status_t st = a830_pm4_emit_pkt7(stream, pkt_op, pkt, 3u);
-            if (st != A830_OK) return st;
+            emit_pkt7_fast(&blk.p, pkt_op, pkt, 3u);
+            a830_pm4_end_block(stream, &blk);
         } else if (sp->dwords != NULL) {
             uint32_t rem = eff_cnt;
             uint32_t off = 0u;
             while (rem > 0u) {
                 uint32_t chunk = (rem > 128u) ? 128u : rem;
-                uint32_t pkt[3u + 128u * 4u];
-                pkt[0] = a830_gen8_load_state6_0(sp->dst_vec4 + off, A830_ST6_CONSTANTS, A830_SS6_DIRECT, sb, chunk);
-                pkt[1] = 0u;
-                pkt[2] = 0u;
-                memcpy(&pkt[3], sp->dwords + off * 4u, (size_t)chunk * 16u);
-                a830_status_t st = a830_pm4_emit_pkt7(stream, pkt_op, pkt, 3u + chunk * 4u);
+                uint32_t payload_dw = 3u + chunk * 4u;
+#ifdef A830_PM4_HOST_TEST
+                if (pkt_op > 127u || payload_dw > 0x3FFFu) {
+                    fprintf(stderr, "PM4 emit_cabi_const_spans invalid op=%u cnt=%u\n", pkt_op, payload_dw);
+                    abort();
+                }
+#endif
+                a830_status_t st = stream_reserve(stream, 1u + payload_dw);
                 if (st != A830_OK) return st;
+                uint32_t *p = stream->words + stream->word_count;
+                p[0] = pm4_type7_hdr_fast(pkt_op, payload_dw);
+                p[1] = a830_gen8_load_state6_0(sp->dst_vec4 + off, A830_ST6_CONSTANTS, A830_SS6_DIRECT, sb, chunk);
+                p[2] = 0u;
+                p[3] = 0u;
+                memcpy(p + 4, sp->dwords + off * 4u, (size_t)chunk * 16u);
+                stream->word_count += 1u + payload_dw;
                 off += chunk;
                 rem -= chunk;
             }
@@ -6141,11 +5998,21 @@ static a830_status_t emit_cabi_ubos(a830_pm4_stream_t *stream,
     return A830_OK;
 }
 
-static a830_status_t emit_cabi_pvtmem_a830(a830_pm4_stream_t *stream,
-                                           uint32_t reg_param, uint32_t reg_base,
-                                           uint32_t reg_size, uint32_t reg_stack,
-                                           uint64_t va, uint32_t per_item,
-                                           uint32_t total_sp, uint8_t per_wave) {
+static inline void emit_pvtmem_regs_fast(uint32_t **pp,
+                                         uint32_t reg_param, uint32_t reg_base,
+                                         uint32_t reg_size, uint32_t reg_stack,
+                                         uint32_t param, uint64_t base,
+                                         uint32_t sz, uint32_t stack) {
+    emit_reg_fast(pp, reg_param, param);
+    emit_reg64_fast(pp, reg_base, base);
+    emit_reg_fast(pp, reg_size, sz);
+    emit_reg_fast(pp, reg_stack, stack);
+}
+
+static inline void encode_cabi_pvtmem_a830(uint64_t va, uint32_t per_item,
+                                           uint32_t total_sp, uint8_t per_wave,
+                                           uint32_t *out_param, uint64_t *out_base,
+                                           uint32_t *out_sz, uint32_t *out_stack) {
     uint32_t param = 0u, sz = 0u, stack = 0u;
     uint64_t base = 0ULL;
     if (per_item > 0u && va != 0ULL) {
@@ -6164,13 +6031,10 @@ static a830_status_t emit_cabi_pvtmem_a830(a830_pm4_stream_t *stream,
         sz    = (((eff_total_sp + 4095u) >> 12u) & 0x3FFFFu) | (per_wave ? (1u << 31) : 0u);
         stack = ((eff_total_sp + 2047u) >> 11u) & 0x7FFFFu;
     }
-    a830_status_t st = a830_pm4_emit_reg(stream, reg_param, param);
-    if (st != A830_OK) return st;
-    st = a830_pm4_emit_reg64(stream, reg_base, base);
-    if (st != A830_OK) return st;
-    st = a830_pm4_emit_reg(stream, reg_size, sz);
-    if (st != A830_OK) return st;
-    return a830_pm4_emit_reg(stream, reg_stack, stack);
+    *out_param = param;
+    *out_base  = base;
+    *out_sz    = sz;
+    *out_stack = stack;
 }
 
 static a830_status_t emit_pso_sp_regs_a830(a830_pm4_stream_t *stream,
@@ -6180,52 +6044,60 @@ static a830_status_t emit_pso_sp_regs_a830(a830_pm4_stream_t *stream,
                                            uint64_t fs_iova,
                                            const a830_pm4_cabi_draw_state_t *cabi) {
     a830_status_t st;
+    uint32_t vs_pvt_param = 0u, vs_pvt_sz = 0u, vs_pvt_stack = 0u;
+    uint64_t vs_pvt_base = 0ULL;
+    if (cabi && cabi->has_cabi_pvtmem) {
+        encode_cabi_pvtmem_a830(cabi->vs_pvtmem_va, cabi->vs_pvtmem_size_per_item,
+                                cabi->vs_pvtmem_total_size, cabi->vs_pvtmem_per_wave,
+                                &vs_pvt_param, &vs_pvt_base, &vs_pvt_sz, &vs_pvt_stack);
+    } else {
+        st = a830_pvtmem_encode(vs->pvtmem_size, vs->pvtmem_per_wave, A830_STAGE_VERTEX,
+                                0ULL, &vs_pvt_param, &vs_pvt_base, &vs_pvt_sz, &vs_pvt_stack);
+        if (st != A830_OK) return st;
+    }
+
+    uint32_t fs_pvt_param = 0u, fs_pvt_sz = 0u, fs_pvt_stack = 0u;
+    uint64_t fs_pvt_base = 0ULL;
+    if (fs) {
+        if (cabi && cabi->has_cabi_pvtmem) {
+            encode_cabi_pvtmem_a830(cabi->fs_pvtmem_va, cabi->fs_pvtmem_size_per_item,
+                                    cabi->fs_pvtmem_total_size, cabi->fs_pvtmem_per_wave,
+                                    &fs_pvt_param, &fs_pvt_base, &fs_pvt_sz, &fs_pvt_stack);
+        } else {
+            st = a830_pvtmem_encode(fs->pvtmem_size, fs->pvtmem_per_wave, A830_STAGE_FRAGMENT,
+                                    0ULL, &fs_pvt_param, &fs_pvt_base, &fs_pvt_sz, &fs_pvt_stack);
+            if (st != A830_OK) return st;
+        }
+    }
+
+    pm4_block_t blk;
+    st = a830_pm4_begin_block(stream, 56u, &blk);
+    if (st != A830_OK) return st;
+    uint32_t *p = blk.p;
+
     uint32_t vs_half_fp = (vs->max_half_reg >= 0) ? (uint32_t)(vs->max_half_reg + 1) : 0u;
     uint32_t vs_full_fp = (vs->max_full_reg >= 0) ? (uint32_t)(vs->max_full_reg + 1) : 0u;
-    uint32_t vs_instrlen = vs->instrlen
-                               ? vs->instrlen
-                               : ((vs->code_dwords + 31u) / 32u);
+    uint32_t vs_instrlen = vs->instrlen ? vs->instrlen : ((vs->code_dwords + 31u) / 32u);
     if (vs_instrlen == 0u) vs_instrlen = 1u;
-
     uint32_t vs_merged = cabi ? 1u : (vs->merged_regs ? 1u : 0u);
-    st = a830_pm4_emit_reg(stream, A830_REG_A6XX_SP_VS_CNTL_0,
-                           a830_gen8_sp_vs_cntl_0(vs_half_fp, vs_full_fp,
-                                                  shader_branchstack_hw(vs), vs_merged,
-                                                  0u /* fix6: force early_preamble=0 */));
-    if (st != A830_OK) return st;
-    st = a830_pm4_emit_reg(stream, A830_REG_A6XX_SP_VS_INSTR_SIZE, vs_instrlen);
-    if (st != A830_OK) return st;
-    st = a830_pm4_emit_reg(stream, A830_REG_A6XX_SP_VS_PROGRAM_COUNTER_OFFSET, 0u);
-    if (st != A830_OK) return st;
-    st = a830_pm4_emit_reg64(stream, A830_REG_A6XX_SP_VS_BASE, vs_iova);
-    if (st != A830_OK) return st;
-    if (cabi && cabi->has_cabi_pvtmem) {
-        st = emit_cabi_pvtmem_a830(stream,
-                                   A830_REG_A6XX_SP_VS_PVT_MEM_PARAM,
-                                   A830_REG_A6XX_SP_VS_PVT_MEM_BASE,
-                                   A830_REG_A6XX_SP_VS_PVT_MEM_SIZE,
-                                   A830_REG_A6XX_SP_VS_PVT_MEM_STACK_OFFSET,
-                                   cabi->vs_pvtmem_va, cabi->vs_pvtmem_size_per_item,
-                                   cabi->vs_pvtmem_total_size, cabi->vs_pvtmem_per_wave);
-    } else {
-        st = emit_stage_pvtmem(stream,
-                               A830_REG_A6XX_SP_VS_PVT_MEM_PARAM,
-                               A830_REG_A6XX_SP_VS_PVT_MEM_BASE,
-                               A830_REG_A6XX_SP_VS_PVT_MEM_SIZE,
-                               A830_REG_A6XX_SP_VS_PVT_MEM_STACK_OFFSET,
-                               vs->pvtmem_size, vs->pvtmem_per_wave,
-                               A830_STAGE_VERTEX, 0ULL);
-    }
-    if (st != A830_OK) return st;
-    st = a830_pm4_emit_reg(stream, A830_REG_A7XX_SP_VS_VGS_CNTL, 0u);
-    if (st != A830_OK) return st;
+    emit_reg_fast(&p, A830_REG_A6XX_SP_VS_CNTL_0,
+                  a830_gen8_sp_vs_cntl_0(vs_half_fp, vs_full_fp,
+                                         shader_branchstack_hw(vs), vs_merged, 0u));
+    emit_reg_fast(&p, A830_REG_A6XX_SP_VS_INSTR_SIZE, vs_instrlen);
+    emit_reg_fast(&p, A830_REG_A6XX_SP_VS_PROGRAM_COUNTER_OFFSET, 0u);
+    emit_reg64_fast(&p, A830_REG_A6XX_SP_VS_BASE, vs_iova);
+    emit_pvtmem_regs_fast(&p,
+                          A830_REG_A6XX_SP_VS_PVT_MEM_PARAM,
+                          A830_REG_A6XX_SP_VS_PVT_MEM_BASE,
+                          A830_REG_A6XX_SP_VS_PVT_MEM_SIZE,
+                          A830_REG_A6XX_SP_VS_PVT_MEM_STACK_OFFSET,
+                          vs_pvt_param, vs_pvt_base, vs_pvt_sz, vs_pvt_stack);
+    emit_reg_fast(&p, A830_REG_A7XX_SP_VS_VGS_CNTL, 0u);
 
     if (fs) {
         uint32_t fs_half_fp = (fs->max_half_reg >= 0) ? (uint32_t)(fs->max_half_reg + 1) : 0u;
         uint32_t fs_full_fp = (fs->max_full_reg >= 0) ? (uint32_t)(fs->max_full_reg + 1) : 0u;
-        uint32_t fs_instrlen = fs->instrlen
-                                   ? fs->instrlen
-                                   : ((fs->code_dwords + 31u) / 32u);
+        uint32_t fs_instrlen = fs->instrlen ? fs->instrlen : ((fs->code_dwords + 31u) / 32u);
         if (fs_instrlen == 0u) fs_instrlen = 1u;
 
         uint32_t non_pos_var = 0u;
@@ -6245,101 +6117,47 @@ static a830_status_t emit_pso_sp_regs_a830(a830_pm4_stream_t *stream,
                                     : (fs->need_pixlod ? 1u : 0u);
         uint32_t fs_merged    = cabi ? 1u : (fs->merged_regs ? 1u : 0u);
 
-        st = a830_pm4_emit_reg(stream, A830_REG_A6XX_SP_PS_CNTL_0,
-                               a830_gen8_sp_ps_cntl_0(fs_half_fp, fs_full_fp,
-                                                      shader_branchstack_hw(fs), fs->double_threadsize,
-                                                      has_varyings ? 1u : 0u,
-                                                      fs_full_quad, fs_pixlod,
-                                                      0u /* fix6: force early_preamble=0 */,
-                                                      fs_merged));
-        if (st != A830_OK) return st;
-        st = a830_pm4_emit_reg(stream, A830_REG_RB_PS_CNTL,
-                               (fs_pixlod ? 1u : 0u) |
-                               (fs_full_quad ? (1u << 1) : 0u));
-        if (st != A830_OK) return st;
-        st = a830_pm4_emit_reg(stream, A830_REG_A6XX_SP_PS_INSTR_SIZE, fs_instrlen);
-        if (st != A830_OK) return st;
-        st = a830_pm4_emit_reg(stream, A830_REG_A6XX_SP_PS_PROGRAM_COUNTER_OFFSET, 0u);
-        if (st != A830_OK) return st;
-        st = a830_pm4_emit_reg64(stream, A830_REG_A6XX_SP_PS_BASE, fs_iova);
-        if (st != A830_OK) return st;
-        if (cabi && cabi->has_cabi_pvtmem) {
-            st = emit_cabi_pvtmem_a830(stream,
-                                       A830_REG_A6XX_SP_PS_PVT_MEM_PARAM,
-                                       A830_REG_A6XX_SP_PS_PVT_MEM_BASE,
-                                       A830_REG_A6XX_SP_PS_PVT_MEM_SIZE,
-                                       A830_REG_A6XX_SP_PS_PVT_MEM_STACK_OFFSET,
-                                       cabi->fs_pvtmem_va, cabi->fs_pvtmem_size_per_item,
-                                       cabi->fs_pvtmem_total_size, cabi->fs_pvtmem_per_wave);
-        } else {
-            st = emit_stage_pvtmem(stream,
-                                   A830_REG_A6XX_SP_PS_PVT_MEM_PARAM,
-                                   A830_REG_A6XX_SP_PS_PVT_MEM_BASE,
-                                   A830_REG_A6XX_SP_PS_PVT_MEM_SIZE,
-                                   A830_REG_A6XX_SP_PS_PVT_MEM_STACK_OFFSET,
-                                   fs->pvtmem_size, fs->pvtmem_per_wave,
-                                   A830_STAGE_FRAGMENT, 0ULL);
-        }
-        if (st != A830_OK) return st;
-        st = a830_pm4_emit_reg(stream, A830_REG_A7XX_SP_SP_VGS_CNTL_PS, 0u);
-        if (st != A830_OK) return st;
-        st = a830_pm4_emit_reg(stream, A830_REG_A7XX_SP_RENDER_CNTL, 0u);
-        if (st != A830_OK) return st;
+        emit_reg_fast(&p, A830_REG_A6XX_SP_PS_CNTL_0,
+                      a830_gen8_sp_ps_cntl_0(fs_half_fp, fs_full_fp,
+                                             shader_branchstack_hw(fs), fs->double_threadsize,
+                                             has_varyings ? 1u : 0u,
+                                             fs_full_quad, fs_pixlod, 0u, fs_merged));
+        emit_reg_fast(&p, A830_REG_RB_PS_CNTL,
+                      (fs_pixlod ? 1u : 0u) | (fs_full_quad ? (1u << 1) : 0u));
+        emit_reg_fast(&p, A830_REG_A6XX_SP_PS_INSTR_SIZE, fs_instrlen);
+        emit_reg_fast(&p, A830_REG_A6XX_SP_PS_PROGRAM_COUNTER_OFFSET, 0u);
+        emit_reg64_fast(&p, A830_REG_A6XX_SP_PS_BASE, fs_iova);
+        emit_pvtmem_regs_fast(&p,
+                              A830_REG_A6XX_SP_PS_PVT_MEM_PARAM,
+                              A830_REG_A6XX_SP_PS_PVT_MEM_BASE,
+                              A830_REG_A6XX_SP_PS_PVT_MEM_SIZE,
+                              A830_REG_A6XX_SP_PS_PVT_MEM_STACK_OFFSET,
+                              fs_pvt_param, fs_pvt_base, fs_pvt_sz, fs_pvt_stack);
+        emit_reg_fast(&p, A830_REG_A7XX_SP_SP_VGS_CNTL_PS, 0u);
+        emit_reg_fast(&p, A830_REG_A7XX_SP_RENDER_CNTL, 0u);
     } else {
-        st = a830_pm4_emit_reg(stream, A830_REG_A6XX_SP_PS_CNTL_0, 0u);
-        if (st != A830_OK) return st;
-        st = a830_pm4_emit_reg(stream, A830_REG_RB_PS_CNTL, 0u);
-        if (st != A830_OK) return st;
-        st = a830_pm4_emit_reg(stream, A830_REG_A7XX_SP_RENDER_CNTL, 1u /* fs_disable */);
-        if (st != A830_OK) return st;
+        emit_reg_fast(&p, A830_REG_A6XX_SP_PS_CNTL_0, 0u);
+        emit_reg_fast(&p, A830_REG_RB_PS_CNTL, 0u);
+        emit_reg_fast(&p, A830_REG_A7XX_SP_RENDER_CNTL, 1u /* fs_disable */);
     }
-    return A830_OK;
-}
-
-static a830_status_t emit_prim_restart_a830(a830_pm4_stream_t *stream,
-                                            const a830_draw_desc_t *draw) {
-    bool use_prim_restart = false;
-    if (draw->indexed != 0u) {
-        if (draw->prim_restart_explicit != 0u) {
-            use_prim_restart = (draw->prim_restart_enable != 0u);
-        } else {
-            use_prim_restart = (draw->primitive_type == A830_PRIM_TRIANGLE_STRIP ||
-                                draw->primitive_type == A830_PRIM_LINE_STRIP);
-        }
-    }
-    const uint32_t pc_cntl_val = use_prim_restart ? 1u : 0u; /* PRIMITIVE_RESTART bit 0 */
-    a830_status_t st = a830_pm4_emit_reg(stream, A830_REG_VPC_PC_CNTL, pc_cntl_val);
-    if (st != A830_OK) return st;
-    st = a830_pm4_emit_reg(stream, A830_REG_PC_CNTL, pc_cntl_val);
-    if (st != A830_OK) return st;
-    if (use_prim_restart) {
-        const uint32_t restart_idx = (draw->prim_restart_explicit != 0u && draw->prim_restart_has_custom != 0u)
-            ? ((draw->index_type == 0u) ? (draw->prim_restart_custom_index & 0xFFFFu) : draw->prim_restart_custom_index)
-            : ((draw->index_type == 0u) ? 0xFFFFu : 0xFFFFFFFFu);
-        st = a830_pm4_emit_reg(stream, A830_REG_PC_RESTART_INDEX, restart_idx);
-        if (st != A830_OK) return st;
-    }
+    blk.p = p;
+    a830_pm4_end_block(stream, &blk);
     return A830_OK;
 }
 
 static a830_status_t emit_pso_linkage_mrt_a830(a830_pm4_stream_t *stream,
                                                const a830_ir3_shader_t *fs,
                                                const a830_pm4_cabi_draw_state_t *cabi) {
-    a830_status_t st;
-    /* 4. Full A830 VS -> VPC -> PS Linkage from pre-packed A830RenderPipeline* payloads */
-    st = a830_pm4_emit_reg(stream, A830_REG_VPC_SO_MAPPING_WPTR, 0u);
+    pm4_block_t blk;
+    a830_status_t st = a830_pm4_begin_block(stream, 144u, &blk);
     if (st != A830_OK) return st;
-    st = a830_pm4_emit_reg(stream, A830_REG_VPC_SO_CNTL, 0u);
-    if (st != A830_OK) return st;
-    st = a830_pm4_emit_reg(stream, A830_REG_PC_DGEN_SO_CNTL, 0u);
-    if (st != A830_OK) return st;
+    uint32_t *p = blk.p;
 
-    st = a830_pm4_emit_pkt4(stream, A830_REG_VPC_VARYING_INTERP_MODE(0),
-                            cabi->vpc_interp_mode, 8u);
-    if (st != A830_OK) return st;
-    st = a830_pm4_emit_pkt4(stream, A830_REG_VPC_VARYING_REPLACE_MODE(0),
-                            cabi->vpc_ps_repl_mode, 8u);
-    if (st != A830_OK) return st;
+    emit_reg_fast(&p, A830_REG_VPC_SO_MAPPING_WPTR, 0u);
+    emit_reg_fast(&p, A830_REG_VPC_SO_CNTL, 0u);
+    emit_reg_fast(&p, A830_REG_PC_DGEN_SO_CNTL, 0u);
+    emit_pkt4_fast(&p, A830_REG_VPC_VARYING_INTERP_MODE(0), cabi->vpc_interp_mode, 8u);
+    emit_pkt4_fast(&p, A830_REG_VPC_VARYING_REPLACE_MODE(0), cabi->vpc_ps_repl_mode, 8u);
 
     uint32_t sp_out_cnt = cabi->sp_out_reg_count;
     if (sp_out_cnt == 0u) sp_out_cnt = 1u;
@@ -6347,55 +6165,41 @@ static a830_status_t emit_pso_linkage_mrt_a830(a830_pm4_stream_t *stream,
     uint32_t sp_dst_cnt = cabi->sp_vpc_dst_count;
     if (sp_dst_cnt == 0u) sp_dst_cnt = 1u;
     if (sp_dst_cnt > 8u) sp_dst_cnt = 8u;
-    st = a830_pm4_emit_pkt4(stream, A830_REG_A6XX_SP_VS_OUTPUT_REG(0),
-                            cabi->vs_out_reg, sp_out_cnt);
-    if (st != A830_OK) return st;
-    st = a830_pm4_emit_pkt4(stream, A830_REG_A6XX_SP_VS_VPC_DEST_REG(0),
-                            cabi->vs_vpc_dst, sp_dst_cnt);
-    if (st != A830_OK) return st;
+    emit_pkt4_fast(&p, A830_REG_A6XX_SP_VS_OUTPUT_REG(0), cabi->vs_out_reg, sp_out_cnt);
+    emit_pkt4_fast(&p, A830_REG_A6XX_SP_VS_VPC_DEST_REG(0), cabi->vs_vpc_dst, sp_dst_cnt);
 
     uint32_t eff_stride = cabi->vpc_stride ? cabi->vpc_stride : 4u;
     uint32_t eff_vs_out = cabi->vs_out_count ? cabi->vs_out_count : 1u;
     uint32_t en_var     = (fs && cabi->has_varyings) ? 1u : 0u;
 
-    st = a830_pm4_emit_reg(stream, A830_REG_VPC_VS_CNTL,
-                           (eff_stride & 0xFFu) |
-                           ((cabi->pos_loc & 0xFFu) << 8) |
-                           ((cabi->psize_loc & 0xFFu) << 16));
-    if (st != A830_OK) return st;
-    st = a830_pm4_emit_reg(stream, A830_REG_VPC_VS_CLIP_CULL_CNTL,
-                           (cabi->clip_mask & 0xFFu) |
-                           ((cabi->clip_dist_03_loc & 0xFFu) << 8) |
-                           ((cabi->clip_dist_47_loc & 0xFFu) << 16));
-    if (st != A830_OK) return st;
-    st = a830_pm4_emit_reg(stream, A830_REG_VPC_VS_SIV_CNTL,
-                           (cabi->layer_loc & 0xFFu) |
-                           ((cabi->viewport_loc & 0xFFu) << 8) |
-                           (0xFFu << 16));
-    if (st != A830_OK) return st;
-    st = a830_pm4_emit_reg(stream, A830_REG_GRAS_SU_VS_SIV_CNTL,
-                           ((cabi->layer_loc != 255u) ? 1u : 0u) |
-                           ((cabi->viewport_loc != 255u) ? (1u << 1) : 0u));
-    if (st != A830_OK) return st;
-    st = a830_pm4_emit_reg(stream, A830_REG_A6XX_SP_VS_OUTPUT_CNTL, eff_vs_out & 0x3Fu);
-    if (st != A830_OK) return st;
-
-    st = a830_pm4_emit_reg(stream, A830_REG_VPC_PS_CNTL,
-                           (cabi->num_nonpos_var & 0xFFu) |
-                           ((cabi->primid_loc & 0xFFu) << 8) |
-                           (en_var << 16) |
-                           ((cabi->viewid_loc & 0xFFu) << 24));
-    if (st != A830_OK) return st;
-    st = a830_pm4_emit_reg(stream, A830_REG_PC_VS_CNTL,
-                           (eff_stride & 0xFFu) |
-                           (cabi->has_psize ? (1u << 8) : 0u) |
-                           ((cabi->layer_loc != 255u) ? (1u << 9) : 0u) |
-                           ((cabi->viewport_loc != 255u) ? (1u << 10) : 0u) |
-                           ((cabi->clip_mask & 0xFFu) << 16));
-    if (st != A830_OK) return st;
-    st = a830_pm4_emit_reg(stream, A830_REG_PC_PS_CNTL,
-                           (cabi->primid_loc != 255u) ? 1u : 0u);
-    if (st != A830_OK) return st;
+    emit_reg_fast(&p, A830_REG_VPC_VS_CNTL,
+                  (eff_stride & 0xFFu) |
+                  ((cabi->pos_loc & 0xFFu) << 8) |
+                  ((cabi->psize_loc & 0xFFu) << 16));
+    emit_reg_fast(&p, A830_REG_VPC_VS_CLIP_CULL_CNTL,
+                  (cabi->clip_mask & 0xFFu) |
+                  ((cabi->clip_dist_03_loc & 0xFFu) << 8) |
+                  ((cabi->clip_dist_47_loc & 0xFFu) << 16));
+    emit_reg_fast(&p, A830_REG_VPC_VS_SIV_CNTL,
+                  (cabi->layer_loc & 0xFFu) |
+                  ((cabi->viewport_loc & 0xFFu) << 8) |
+                  (0xFFu << 16));
+    emit_reg_fast(&p, A830_REG_GRAS_SU_VS_SIV_CNTL,
+                  ((cabi->layer_loc != 255u) ? 1u : 0u) |
+                  ((cabi->viewport_loc != 255u) ? (1u << 1) : 0u));
+    emit_reg_fast(&p, A830_REG_A6XX_SP_VS_OUTPUT_CNTL, eff_vs_out & 0x3Fu);
+    emit_reg_fast(&p, A830_REG_VPC_PS_CNTL,
+                  (cabi->num_nonpos_var & 0xFFu) |
+                  ((cabi->primid_loc & 0xFFu) << 8) |
+                  (en_var << 16) |
+                  ((cabi->viewid_loc & 0xFFu) << 24));
+    emit_reg_fast(&p, A830_REG_PC_VS_CNTL,
+                  (eff_stride & 0xFFu) |
+                  (cabi->has_psize ? (1u << 8) : 0u) |
+                  ((cabi->layer_loc != 255u) ? (1u << 9) : 0u) |
+                  ((cabi->viewport_loc != 255u) ? (1u << 10) : 0u) |
+                  ((cabi->clip_mask & 0xFFu) << 16));
+    emit_reg_fast(&p, A830_REG_PC_PS_CNTL, (cabi->primid_loc != 255u) ? 1u : 0u);
 
     uint32_t vm[4] = { 0u, 0u, 0u, 0u };
     if (cabi->has_varmask) {
@@ -6410,8 +6214,7 @@ static a830_status_t emit_pso_linkage_mrt_a830(a830_pm4_stream_t *stream,
         }
     }
     uint32_t lm_disable[4] = { ~vm[0], ~vm[1], ~vm[2], ~vm[3] };
-    st = a830_pm4_emit_pkt4(stream, A830_REG_VPC_VARYING_LM_TRANSFER_CNTL(0), lm_disable, 4u);
-    if (st != A830_OK) return st;
+    emit_pkt4_fast(&p, A830_REG_VPC_VARYING_LM_TRANSFER_CNTL(0), lm_disable, 4u);
 
     uint32_t ij0 = cabi->ij_regid[0] & 0xFFu;
     uint32_t ij1 = cabi->ij_regid[1] & 0xFFu;
@@ -6429,14 +6232,10 @@ static a830_status_t emit_pso_linkage_mrt_a830(a830_pm4_stream_t *stream,
     bool any_ij_valid = (ij0 != 0xFCu) || (ij1 != 0xFCu) || (ij2 != 0xFCu) ||
                         (ij3 != 0xFCu) || (ij4 != 0xFCu) || (ij5 != 0xFCu) ||
                         (ij6 != 0xFCu);
-    st = a830_pm4_emit_reg(stream, A830_REG_A6XX_SP_PS_INITIAL_TEX_LOAD_CNTL,
-                           a830_gen8_sp_ps_initial_tex_load_cntl(
-                               0u, any_ij_valid ? 0u : 1u, 0u));
-    if (st != A830_OK) return st;
-    st = a830_pm4_emit_reg(stream, A830_REG_A7XX_SP_LB_PARAM_LIMIT, 0x7u);
-    if (st != A830_OK) return st;
-    st = a830_pm4_emit_reg(stream, A830_REG_RB_LB_PARAM_LIMIT, 0x7u);
-    if (st != A830_OK) return st;
+    emit_reg_fast(&p, A830_REG_A6XX_SP_PS_INITIAL_TEX_LOAD_CNTL,
+                  a830_gen8_sp_ps_initial_tex_load_cntl(0u, any_ij_valid ? 0u : 1u, 0u));
+    emit_reg_fast(&p, A830_REG_A7XX_SP_LB_PARAM_LIMIT, 0x7u);
+    emit_reg_fast(&p, A830_REG_RB_LB_PARAM_LIMIT, 0x7u);
 
     uint32_t prog_id[4] = {
         a830_gen8_sp_reg_prog_id_0(face_r, samp_r, smask_r, ij3),
@@ -6444,15 +6243,10 @@ static a830_status_t emit_pso_linkage_mrt_a830(a830_pm4_stream_t *stream,
         a830_gen8_sp_reg_prog_id_2(ij1, ij6, cxy_r, czw_r),
         a830_gen8_sp_reg_prog_id_3(0xFCu, 0xFCu)
     };
-    st = a830_pm4_emit_pkt4(stream, A830_REG_A7XX_SP_REG_PROG_ID_0, prog_id, 4u);
-    if (st != A830_OK) return st;
-
-    st = a830_pm4_emit_reg(stream, A830_REG_A7XX_SP_PS_CNTL_1,
-                           a830_gen8_sp_ps_cntl_1(cabi->ps_sysval_regs, 1u, 1u));
-    if (st != A830_OK) return st;
-    st = a830_pm4_emit_reg(stream, A830_REG_SP_PS_WAVE_CNTL,
-                           a830_gen8_sp_ps_wave_cntl(en_var));
-    if (st != A830_OK) return st;
+    emit_pkt4_fast(&p, A830_REG_A7XX_SP_REG_PROG_ID_0, prog_id, 4u);
+    emit_reg_fast(&p, A830_REG_A7XX_SP_PS_CNTL_1,
+                  a830_gen8_sp_ps_cntl_1(cabi->ps_sysval_regs, 1u, 1u));
+    emit_reg_fast(&p, A830_REG_SP_PS_WAVE_CNTL, a830_gen8_sp_ps_wave_cntl(en_var));
 
     uint32_t sample_sh   = (cabi->sample_shading || samp_r != 0xFCu || ij1 != 0xFCu || ij6 != 0xFCu) ? 1u : 0u;
     uint32_t fcoord_mode = sample_sh ? 3u : 0u;
@@ -6468,86 +6262,69 @@ static a830_status_t emit_pso_linkage_mrt_a830(a830_pm4_stream_t *stream,
     uint32_t ij_ls       = ((ij6 != 0xFCu) || (crhw_en && sample_sh)) ? 1u : 0u;
     uint32_t fcmask      = cabi->fragcoord_compmask & 0xFu;
 
-    st = a830_pm4_emit_reg(stream, A830_REG_GRAS_CL_INTERP_CNTL,
-                           a830_gen8_gras_cl_interp_cntl(
-                               ij_pp, ij_pc, ij_ps, ij_lp, ij_lc, ij_ls,
-                               fcmask, faceness, crhw_en));
-    if (st != A830_OK) return st;
-    st = a830_pm4_emit_reg(stream, A830_REG_A6XX_RB_INTERP_CNTL,
-                           a830_gen8_rb_interp_cntl(
-                               ij_pp, ij_pc, ij_ps, ij_lp, ij_lc, ij_ls,
-                               fcmask, en_var));
-    if (st != A830_OK) return st;
-    st = a830_pm4_emit_reg(stream, A830_REG_A6XX_RB_PS_INPUT_CNTL,
-                           a830_gen8_rb_ps_input_cntl(
-                               smask_en, cabi->post_depth_cov ? 1u : 0u,
-                               faceness, sampleid_en, fcoord_mode, crhw_en, 0u));
-    if (st != A830_OK) return st;
-    st = a830_pm4_emit_reg(stream, A830_REG_A6XX_RB_PS_SAMPLEFREQ_CNTL, sample_sh);
-    if (st != A830_OK) return st;
-    st = a830_pm4_emit_reg(stream, A830_REG_GRAS_LRZ_PS_INPUT_CNTL,
-                           a830_gen8_gras_lrz_ps_input_cntl(sampleid_en, fcoord_mode));
-    if (st != A830_OK) return st;
-    st = a830_pm4_emit_reg(stream, A830_REG_A6XX_GRAS_LRZ_PS_SAMPLEFREQ_CNTL, sample_sh);
-    if (st != A830_OK) return st;
+    emit_reg_fast(&p, A830_REG_GRAS_CL_INTERP_CNTL,
+                  a830_gen8_gras_cl_interp_cntl(
+                      ij_pp, ij_pc, ij_ps, ij_lp, ij_lc, ij_ls,
+                      fcmask, faceness, crhw_en));
+    emit_reg_fast(&p, A830_REG_A6XX_RB_INTERP_CNTL,
+                  a830_gen8_rb_interp_cntl(
+                      ij_pp, ij_pc, ij_ps, ij_lp, ij_lc, ij_ls,
+                      fcmask, en_var));
+    emit_reg_fast(&p, A830_REG_A6XX_RB_PS_INPUT_CNTL,
+                  a830_gen8_rb_ps_input_cntl(
+                      smask_en, cabi->post_depth_cov ? 1u : 0u,
+                      faceness, sampleid_en, fcoord_mode, crhw_en, 0u));
+    emit_reg_fast(&p, A830_REG_A6XX_RB_PS_SAMPLEFREQ_CNTL, sample_sh);
+    emit_reg_fast(&p, A830_REG_GRAS_LRZ_PS_INPUT_CNTL,
+                  a830_gen8_gras_lrz_ps_input_cntl(sampleid_en, fcoord_mode));
+    emit_reg_fast(&p, A830_REG_A6XX_GRAS_LRZ_PS_SAMPLEFREQ_CNTL, sample_sh);
 
     if (cabi->has_cabi_mrt) {
         uint32_t d_reg = cabi->fs_depth_regid & 0xFFu;
         uint32_t m_reg = cabi->fs_smask_regid & 0xFFu;
         uint32_t s_reg = cabi->fs_stencilref_regid & 0xFFu;
-        st = a830_pm4_emit_reg(stream, A830_REG_A6XX_SP_PS_OUTPUT_CNTL,
-                               (cabi->fs_dual_src_blend ? 1u : 0u) |
-                               (d_reg << 8) | (m_reg << 16) | (s_reg << 24));
-        if (st != A830_OK) return st;
-        st = a830_pm4_emit_pkt4(stream, A830_REG_A6XX_SP_PS_OUTPUT_REG(0), cabi->frag_out_reg, 8u);
-        if (st != A830_OK) return st;
-        st = a830_pm4_emit_reg(stream, A830_REG_A6XX_SP_PS_OUTPUT_MASK, cabi->out_mask);
-        if (st != A830_OK) return st;
-        st = a830_pm4_emit_reg(stream, A830_REG_A7XX_SP_PS_OUTPUT_CONST_CNTL,
-                               (cabi->out_const_mask != 0u) ? 1u : 0u);
-        if (st != A830_OK) return st;
-        st = a830_pm4_emit_reg(stream, A830_REG_A7XX_SP_PS_OUTPUT_CONST_MASK, cabi->out_const_mask);
-        if (st != A830_OK) return st;
-        st = a830_pm4_emit_reg(stream, A830_REG_A6XX_RB_PS_OUTPUT_CNTL,
-                               (cabi->fs_dual_src_blend ? 1u : 0u) |
-                               ((d_reg != 0xFCu) ? (1u << 1) : 0u) |
-                               ((m_reg != 0xFCu) ? (1u << 2) : 0u) |
-                               ((s_reg != 0xFCu) ? (1u << 3) : 0u));
-        if (st != A830_OK) return st;
-        st = a830_pm4_emit_reg(stream, A830_REG_A6XX_RB_PS_OUTPUT_MASK, cabi->out_mask);
-        if (st != A830_OK) return st;
-        st = a830_pm4_emit_reg(stream, A830_REG_A6XX_SP_PS_MRT_CNTL, cabi->mrt_count & 0xFu);
-        if (st != A830_OK) return st;
-        st = a830_pm4_emit_reg(stream, A830_REG_A6XX_RB_PS_MRT_CNTL, cabi->mrt_count & 0xFu);
-        if (st != A830_OK) return st;
+        emit_reg_fast(&p, A830_REG_A6XX_SP_PS_OUTPUT_CNTL,
+                      (cabi->fs_dual_src_blend ? 1u : 0u) |
+                      (d_reg << 8) | (m_reg << 16) | (s_reg << 24));
+        emit_pkt4_fast(&p, A830_REG_A6XX_SP_PS_OUTPUT_REG(0), cabi->frag_out_reg, 8u);
+        emit_reg_fast(&p, A830_REG_A6XX_SP_PS_OUTPUT_MASK, cabi->out_mask);
+        emit_reg_fast(&p, A830_REG_A7XX_SP_PS_OUTPUT_CONST_CNTL,
+                      (cabi->out_const_mask != 0u) ? 1u : 0u);
+        emit_reg_fast(&p, A830_REG_A7XX_SP_PS_OUTPUT_CONST_MASK, cabi->out_const_mask);
+        emit_reg_fast(&p, A830_REG_A6XX_RB_PS_OUTPUT_CNTL,
+                      (cabi->fs_dual_src_blend ? 1u : 0u) |
+                      ((d_reg != 0xFCu) ? (1u << 1) : 0u) |
+                      ((m_reg != 0xFCu) ? (1u << 2) : 0u) |
+                      ((s_reg != 0xFCu) ? (1u << 3) : 0u));
+        emit_reg_fast(&p, A830_REG_A6XX_RB_PS_OUTPUT_MASK, cabi->out_mask);
+        emit_reg_fast(&p, A830_REG_A6XX_SP_PS_MRT_CNTL, cabi->mrt_count & 0xFu);
+        emit_reg_fast(&p, A830_REG_A6XX_RB_PS_MRT_CNTL, cabi->mrt_count & 0xFu);
     }
+    blk.p = p;
+    a830_pm4_end_block(stream, &blk);
     return A830_OK;
 }
 
 a830_status_t a830_pm4_emit_fb_fetch_barrier(a830_pm4_stream_t *stream,
                                              bool use_gmem) {
     if (!stream) return A830_ERR_INVALID_ARG;
-    a830_status_t st;
+    pm4_block_t blk;
+    a830_status_t st = a830_pm4_begin_block(stream, 16u, &blk);
+    if (st != A830_OK) return st;
+    uint32_t *p = blk.p;
     if (use_gmem) {
-        /* Gen8 A8XX native GMEM subpass/fb_fetch barrier (Mesa 26.3.3
-         * tu_cmd_buffer.cc:441-496, 5898-5906, 6095-6139, 6339): RB writes go
-         * directly to GMEM (no CCU), and DEBUG_LABEL + SUBPASS_SLICE_FENCE (0x36)
-         * + DEBUG_LABEL invalidates only the UCHE GMEM aperture and syncs FS to RB
-         * per-slice without full UCHE invalidation or full-GPU CP_WAIT_FOR_IDLE. */
-        st = emit_event7(stream, A830_EV_DEBUG_LABEL);
-        if (st != A830_OK) return st;
-        st = emit_event7(stream, A830_EV_SUBPASS_SLICE_FENCE);
-        if (st != A830_OK) return st;
-        return emit_event7(stream, A830_EV_DEBUG_LABEL);
+        emit_event7_fast(&p, A830_EV_DEBUG_LABEL);
+        emit_event7_fast(&p, A830_EV_SUBPASS_SLICE_FENCE);
+        emit_event7_fast(&p, A830_EV_DEBUG_LABEL);
+    } else {
+        emit_event7_fast(&p, A830_EV_CCU_FLUSH_COLOR);
+        emit_event7_fast(&p, A830_EV_CACHE_CLEAN);
+        emit_event7_fast(&p, A830_EV_CACHE_INVALIDATE7);
+        emit_pkt7_0_fast(&p, A830_CP_WAIT_FOR_IDLE);
     }
-    /* SYSMEM fb_fetch barrier: flush CCU color + UCHE clean/inv + WFI. */
-    st = emit_event7(stream, A830_EV_CCU_FLUSH_COLOR);
-    if (st != A830_OK) return st;
-    st = emit_event7(stream, A830_EV_CACHE_CLEAN);
-    if (st != A830_OK) return st;
-    st = emit_event7(stream, A830_EV_CACHE_INVALIDATE7);
-    if (st != A830_OK) return st;
-    return a830_pm4_emit_pkt7(stream, A830_CP_WAIT_FOR_IDLE, NULL, 0u);
+    blk.p = p;
+    a830_pm4_end_block(stream, &blk);
+    return A830_OK;
 }
 
 a830_status_t a830_pm4_emit_pso_immutable_a830(a830_pm4_stream_t *stream,
@@ -6643,7 +6420,6 @@ a830_status_t a830_pm4_emit_draw_with_cabi_state(a830_pm4_stream_t *stream, cons
     bool has_poly_offset = (draw->depth_bias != 0.0f ||
                             draw->depth_bias_slope_scale != 0.0f ||
                             draw->depth_bias_clamp != 0.0f);
-    /* G-P2-1: Negative viewport height (ANGLE OpenGL Y-flip) or negative width inverts screen winding. */
     bool flip_winding = ((draw->viewport.width < 0.0) != (draw->viewport.height < 0.0));
     bool eff_cw = (draw->winding == A830_WINDING_CW);
     if (flip_winding) eff_cw = !eff_cw;
@@ -6653,73 +6429,35 @@ a830_status_t a830_pm4_emit_draw_with_cabi_state(a830_pm4_stream_t *stream, cons
         eff_cw ? 1u : 0u,
         1u, /* linehalfwidth 1.0px */
         has_poly_offset ? 1u : 0u);
-    st = a830_pm4_emit_reg(stream, A830_REG_GRAS_SU_CNTL, su_cntl);
-    if (st != A830_OK) return st;
     uint32_t poly_regs[3] = {
         f32_bits(draw->depth_bias_slope_scale),
         f32_bits(draw->depth_bias),
         f32_bits(draw->depth_bias_clamp)
     };
-    st = a830_pm4_emit_pkt4(stream, A830_REG_GRAS_SU_POLY_OFFSET_SCALE, poly_regs, 3u);
-    if (st != A830_OK) return st;
-    st = a830_pm4_emit_reg(stream, A830_REG_GRAS_SU_STEREO_CNTL, 0u);
-    if (st != A830_OK) return st;
-
-    /* GRAS_CL_CNTL (a6xx.xml a6xx_gras_cl_cntl, A8XX- @0x8200): CLIP_DISABLE(0) |
-     * ZNEAR_CLIP_DISABLE(1) | ZFAR_CLIP_DISABLE(2) | Z_CLAMP_ENABLE(5) | ZERO_GB_SCALE_Z(6,
-     * [0,1] Z unless the dynamic/GL state asks for [-1,1]) | VP_CLIP_CODE_IGNORE(7) |
-     * VP_XFORM_DISABLE(8) | PERSP_DIVISION_DISABLE(9). The clip/xform encoding follows
-     * pm4-a740 sysmem_3d.cpp:3585-3597 (Mesa tu_pipeline.cc:3127-3133, 3562-3571). */
     bool neg1_to_1 = (cabi && cabi->has_cabi_linkage && cabi->depth_clip_neg1_to_1 != 0u);
     bool vp_xform_dis = (cabi && cabi->has_cabi_linkage && cabi->vp_xform_disable != 0u);
     bool znear_dis = (cabi && cabi->has_cabi_linkage && cabi->znear_clip_disable != 0u);
     bool zfar_dis = (cabi && cabi->has_cabi_linkage && cabi->zfar_clip_disable != 0u);
-    uint32_t cl_cntl = (vp_xform_dis ? 0u : (1u << 5))       /* Z_CLAMP_ENABLE = !vp_xform_disable */
-                     | (neg1_to_1 ? 0u : (1u << 6))          /* ZERO_GB_SCALE_Z */
-                     | (1u << 7)                              /* VP_CLIP_CODE_IGNORE */
+    uint32_t cl_cntl = (vp_xform_dis ? 0u : (1u << 5))
+                     | (neg1_to_1 ? 0u : (1u << 6))
+                     | (1u << 7)
                      | (znear_dis ? (1u << 1) : 0u)
                      | (zfar_dis ? (1u << 2) : 0u)
                      | (vp_xform_dis ? ((1u << 0) | (1u << 8) | (1u << 9)) : 0u);
-    st = a830_pm4_emit_reg(stream, A830_REG_GRAS_CL_CNTL, cl_cntl);
-    if (st != A830_OK) return st;
-
     uint32_t poly_mode = (cabi && cabi->has_cabi_linkage && cabi->fill_mode == 1u)
-                             ? 1u /* POLYMODE6_LINES */
+                             ? 1u
                              : (uint32_t)A830_POLYMODE6_TRIANGLES;
     uint32_t rast_stream = (cabi && cabi->has_cabi_linkage && cabi->raster_discard) ? (1u << 2) : 0u;
-    st = a830_pm4_emit_reg(stream, A830_REG_VPC_RAST_CNTL, poly_mode);
-    if (st != A830_OK) return st;
-    st = a830_pm4_emit_reg(stream, A830_REG_PC_DGEN_RAST_CNTL, poly_mode);
-    if (st != A830_OK) return st;
-    st = a830_pm4_emit_reg(stream, A830_REG_GRAS_RAST_CNTL, poly_mode);
-    if (st != A830_OK) return st;
-    st = a830_pm4_emit_reg(stream, A830_REG_VPC_PS_RAST_CNTL, poly_mode);
-    if (st != A830_OK) return st;
-    st = a830_pm4_emit_reg(stream, A830_REG_VPC_RAST_STREAM_CNTL, rast_stream);
-    if (st != A830_OK) return st;
-    st = a830_pm4_emit_reg(stream, A830_REG_A7XX_RB_RENDER_CNTL,
-                           draw->fs ? 0u : (1u << 7) /* FS_DISABLE */);
-    if (st != A830_OK) return st;
-    st = a830_pm4_emit_reg(stream, A830_REG_GRAS_SU_RENDER_CNTL, 0u);
-    if (st != A830_OK) return st;
-    st = a830_pm4_emit_reg(stream, A830_REG_PC_DGEN_SU_CONSERVATIVE_RAS_CNTL, 0u);
-    if (st != A830_OK) return st;
-    st = a830_pm4_emit_reg(stream, A830_REG_GRAS_SU_CONSERVATIVE_RAS_CNTL, 0u);
-    if (st != A830_OK) return st;
     uint32_t single_prim_mode = 0u;
     bool draw_fb_fetch = (draw->fs && draw->fs->uses_fb_fetch) || (cabi && cabi->fb_fetch_ntex > 0u);
     bool draw_uav_store = (cabi && cabi->fs_uses_uav_store != 0u);
     if (draw_uav_store || (draw_fb_fetch && (!cabi || cabi->rp_use_gmem == 0u))) {
-        single_prim_mode = 1u; /* FLUSH_PER_OVERLAP_AND_OVERWRITE (SYSMEM fb_fetch / UAV store) */
+        single_prim_mode = 1u;
     } else if (draw_fb_fetch) {
-        single_prim_mode = 3u; /* FLUSH_PER_OVERLAP (GMEM fb_fetch) */
+        single_prim_mode = 3u;
     }
-    st = a830_pm4_emit_reg(stream, A830_REG_GRAS_SC_CNTL,
-                           a830_gen8_gras_sc_cntl(single_prim_mode, 0u));
-    if (st != A830_OK) return st;
 
     float xscale = (float)(draw->viewport.width * 0.5);
-    /* fix7: Metal clip-space Y points up while screen Y points down -> negative YSCALE */
     float yscale = -(float)(draw->viewport.height * 0.5);
     float xoff   = (float)draw->viewport.origin_x + xscale;
     float yoff   = (float)draw->viewport.origin_y + (float)(draw->viewport.height * 0.5);
@@ -6727,38 +6465,23 @@ a830_status_t a830_pm4_emit_draw_with_cabi_state(a830_pm4_stream_t *stream, cons
     float zfar   = (float)draw->viewport.zfar;
     float zscale = neg1_to_1 ? (0.5f * (zfar - znear)) : (zfar - znear);
     float zoff   = neg1_to_1 ? (0.5f * (znear + zfar)) : znear;
-
     uint32_t vp_regs[6] = {
         f32_bits(xoff), f32_bits(xscale),
         f32_bits(yoff), f32_bits(yscale),
         f32_bits(zoff), f32_bits(zscale)
     };
-    st = a830_pm4_emit_pkt4(stream, A830_REG_GRAS_CL_VIEWPORT(0), vp_regs, 6u);
-    if (st != A830_OK) return st;
-
     float zmin = (znear < zfar) ? znear : zfar;
     float zmax = (znear > zfar) ? znear : zfar;
     uint32_t zclamp[2] = { f32_bits(zmin), f32_bits(zmax) };
-    st = a830_pm4_emit_pkt4(stream, A830_REG_GRAS_CL_VIEWPORT_ZCLAMP(0), zclamp, 2u);
-    if (st != A830_OK) return st;
-    st = a830_pm4_emit_reg(stream, A830_REG_RB_VIEWPORT_ZCLAMP_MIN(0), zclamp[0]);
-    if (st != A830_OK) return st;
-    st = a830_pm4_emit_reg(stream, A830_REG_RB_VIEWPORT_ZCLAMP_MAX(0), zclamp[1]);
-    if (st != A830_OK) return st;
     uint32_t gbh = draw->has_explicit_guardband ? (draw->guardband_horz & 0x1FFu)
                                                 : calc_a830_guardband_adj(xoff, xscale);
     uint32_t gbv = draw->has_explicit_guardband ? (draw->guardband_vert & 0x1FFu)
                                                 : calc_a830_guardband_adj(yoff, yscale);
-    st = a830_pm4_emit_reg(stream, A830_REG_GRAS_CL_GUARDBAND_CLIP_ADJ,
-                           (gbh & 0x1FFu) | ((gbv & 0x1FFu) << 10u));
-    if (st != A830_OK) return st;
 
     uint32_t sc_x1 = draw->scissor.x;
     uint32_t sc_y1 = draw->scissor.y;
     uint32_t sc_x2 = (draw->scissor.width > 0u) ? (sc_x1 + draw->scissor.width - 1u) : 0u;
     uint32_t sc_y2 = (draw->scissor.height > 0u) ? (sc_y1 + draw->scissor.height - 1u) : 0u;
-    /* G-P0-9: Empty 0x0 scissor with UAV side effects encodes inverted degenerate rect (1,1)..(0,0),
-     * NEVER full-screen 0x7FFF! (Non-UAV 0x0 scissor draws are already elided in pm4_a830_cabi.cpp.) */
     if (draw->scissor.width == 0u || draw->scissor.height == 0u) {
         sc_x1 = 1u;
         sc_y1 = 1u;
@@ -6769,12 +6492,7 @@ a830_status_t a830_pm4_emit_draw_with_cabi_state(a830_pm4_stream_t *stream, cons
         a830_gen8_pack_xy16(sc_x1, sc_y1),
         a830_gen8_pack_xy16(sc_x2, sc_y2)
     };
-    st = a830_pm4_emit_pkt4(stream, A830_REG_GRAS_SC_SCREEN_SCISSOR(0), sc_regs, 2u);
-    if (st != A830_OK) return st;
 
-    /* Mesa 26.3.3 tu_pipeline.cc:2636-2666 (tu6_emit_viewport): GRAS_SC_VIEWPORT_SCISSOR(0)
-     * MUST be derived independently from draw->viewport (GRAS_CL_CNTL sets VP_CLIP_CODE_IGNORE),
-     * supporting negative width/height and emitting inverted empty (1,1)..(0,0) when degenerate. */
     const float vp_ox = (float)draw->viewport.origin_x;
     const float vp_oy = (float)draw->viewport.origin_y;
     const float vp_w  = (float)draw->viewport.width;
@@ -6806,25 +6524,44 @@ a830_status_t a830_pm4_emit_draw_with_cabi_state(a830_pm4_stream_t *stream, cons
         a830_gen8_pack_xy16(vp_min_x, vp_min_y),
         a830_gen8_pack_xy16(vp_max_x, vp_max_y)
     };
-    st = a830_pm4_emit_pkt4(stream, A830_REG_GRAS_SC_VIEWPORT_SCISSOR(0), vp_sc_regs, 2u);
-    if (st != A830_OK) return st;
 
-    /* fix9 (4 Carbon Q2): preserve pass MSAA sample count instead of clobbering to 1x per draw */
     uint32_t draw_eff_samples = (cabi && cabi->rp_sample_count > 1u) ? (uint32_t)cabi->rp_sample_count : 1u;
     enum a830_a3xx_msaa_samples draw_msaa = map_msaa_samples_u32(draw_eff_samples);
     uint32_t draw_dest_msaa = ((uint32_t)draw_msaa & 0x3u) | ((draw_eff_samples <= 1u) ? (1u << 2) : 0u);
-    st = a830_pm4_emit_reg(stream, A830_REG_A6XX_TPL1_RAS_MSAA_CNTL, (uint32_t)draw_msaa);
+
+    pm4_block_t blk;
+    st = a830_pm4_begin_block(stream, 80u, &blk);
     if (st != A830_OK) return st;
-    st = a830_pm4_emit_reg(stream, A830_REG_A6XX_TPL1_DEST_MSAA_CNTL, draw_dest_msaa);
-    if (st != A830_OK) return st;
-    st = a830_pm4_emit_reg(stream, A830_REG_GRAS_SC_RAS_MSAA_CNTL, (uint32_t)draw_msaa);
-    if (st != A830_OK) return st;
-    st = a830_pm4_emit_reg(stream, A830_REG_GRAS_SC_DEST_MSAA_CNTL, draw_dest_msaa);
-    if (st != A830_OK) return st;
-    st = a830_pm4_emit_reg(stream, A830_REG_A6XX_RB_RAS_MSAA_CNTL, (uint32_t)draw_msaa);
-    if (st != A830_OK) return st;
-    st = a830_pm4_emit_reg(stream, A830_REG_A6XX_RB_DEST_MSAA_CNTL, draw_dest_msaa);
-    if (st != A830_OK) return st;
+    uint32_t *p = blk.p;
+    emit_reg_fast(&p, A830_REG_GRAS_SU_CNTL, su_cntl);
+    emit_pkt4_fast(&p, A830_REG_GRAS_SU_POLY_OFFSET_SCALE, poly_regs, 3u);
+    emit_reg_fast(&p, A830_REG_GRAS_SU_STEREO_CNTL, 0u);
+    emit_reg_fast(&p, A830_REG_GRAS_CL_CNTL, cl_cntl);
+    emit_reg_fast(&p, A830_REG_VPC_RAST_CNTL, poly_mode);
+    emit_reg_fast(&p, A830_REG_PC_DGEN_RAST_CNTL, poly_mode);
+    emit_reg_fast(&p, A830_REG_GRAS_RAST_CNTL, poly_mode);
+    emit_reg_fast(&p, A830_REG_VPC_PS_RAST_CNTL, poly_mode);
+    emit_reg_fast(&p, A830_REG_VPC_RAST_STREAM_CNTL, rast_stream);
+    emit_reg_fast(&p, A830_REG_A7XX_RB_RENDER_CNTL, draw->fs ? 0u : (1u << 7));
+    emit_reg_fast(&p, A830_REG_GRAS_SU_RENDER_CNTL, 0u);
+    emit_reg_fast(&p, A830_REG_PC_DGEN_SU_CONSERVATIVE_RAS_CNTL, 0u);
+    emit_reg_fast(&p, A830_REG_GRAS_SU_CONSERVATIVE_RAS_CNTL, 0u);
+    emit_reg_fast(&p, A830_REG_GRAS_SC_CNTL, a830_gen8_gras_sc_cntl(single_prim_mode, 0u));
+    emit_pkt4_fast(&p, A830_REG_GRAS_CL_VIEWPORT(0), vp_regs, 6u);
+    emit_pkt4_fast(&p, A830_REG_GRAS_CL_VIEWPORT_ZCLAMP(0), zclamp, 2u);
+    emit_reg_fast(&p, A830_REG_RB_VIEWPORT_ZCLAMP_MIN(0), zclamp[0]);
+    emit_reg_fast(&p, A830_REG_RB_VIEWPORT_ZCLAMP_MAX(0), zclamp[1]);
+    emit_reg_fast(&p, A830_REG_GRAS_CL_GUARDBAND_CLIP_ADJ, (gbh & 0x1FFu) | ((gbv & 0x1FFu) << 10u));
+    emit_pkt4_fast(&p, A830_REG_GRAS_SC_SCREEN_SCISSOR(0), sc_regs, 2u);
+    emit_pkt4_fast(&p, A830_REG_GRAS_SC_VIEWPORT_SCISSOR(0), vp_sc_regs, 2u);
+    emit_reg_fast(&p, A830_REG_A6XX_TPL1_RAS_MSAA_CNTL, (uint32_t)draw_msaa);
+    emit_reg_fast(&p, A830_REG_A6XX_TPL1_DEST_MSAA_CNTL, draw_dest_msaa);
+    emit_reg_fast(&p, A830_REG_GRAS_SC_RAS_MSAA_CNTL, (uint32_t)draw_msaa);
+    emit_reg_fast(&p, A830_REG_GRAS_SC_DEST_MSAA_CNTL, draw_dest_msaa);
+    emit_reg_fast(&p, A830_REG_A6XX_RB_RAS_MSAA_CNTL, (uint32_t)draw_msaa);
+    emit_reg_fast(&p, A830_REG_A6XX_RB_DEST_MSAA_CNTL, draw_dest_msaa);
+    blk.p = p;
+    a830_pm4_end_block(stream, &blk);
 
     st = emit_draw_blend_state(stream, draw, cabi);
     if (st != A830_OK) return st;
@@ -6832,119 +6569,8 @@ a830_status_t a830_pm4_emit_draw_with_cabi_state(a830_pm4_stream_t *stream, cons
     bool extra_late_z = (cabi && cabi->has_cabi_linkage && cabi->force_late_z != 0u);
     st = emit_draw_depth_stencil_state(stream, draw, extra_late_z);
     if (st != A830_OK) return st;
-    if (stream->lrz_valid != 0u) {
-        const a830_depth_stencil_desc_t *ds = &draw->depth_stencil;
-        const bool z_test  = (ds->depth_test_enable != 0u);
-        const bool z_write = (ds->depth_write_enable != 0u);
-        const bool late_z  = extra_late_z || (draw->fs && draw->fs->writes_pos);
-        bool any_blend = false;
-        for (uint32_t bi = 0u; bi < A830_MAX_COLOR_RTS; ++bi) {
-            if ((draw->color_blend_mask & (1u << bi)) != 0u && draw->color_blend[bi].blend_enable != 0u) {
-                any_blend = true;
-                break;
-            }
-        }
-        bool draw_use_lrz = z_test && !ds->stencil_test_enable && !late_z;
-        uint8_t want_dir = 0u;
-        bool lrz_w = false;
-        bool cmp_ok = false;
-        enum a830_adreno_compare_func hw_zfunc = map_compare_func(ds->depth_compare_func, &cmp_ok);
-        if (draw_use_lrz && cmp_ok) {
-            switch (ds->depth_compare_func) {
-            case A830_COMPARE_LESS:
-            case A830_COMPARE_LESS_EQUAL:
-                want_dir = 1u; /* LESS */
-                break;
-            case A830_COMPARE_GREATER:
-            case A830_COMPARE_GREATER_EQUAL:
-                want_dir = 2u; /* GREATER */
-                break;
-            case A830_COMPARE_EQUAL:
-            case A830_COMPARE_NEVER:
-                /* Mesa tu_lrz.cc:1422-1428: always temporarily disable LRZ on EQUAL/NEVER
-                 * so coplanar multi-pass geometry (e.g. VectorKit water/mask passes) is never
-                 * conservatively rejected by coarse LRZ tiles. */
-                draw_use_lrz = false;
-                break;
-            default:
-                /* ALWAYS / NOT_EQUAL: if writing depth, invalidate LRZ for rest of RP */
-                if (z_write) {
-                    stream->lrz_valid = 0u;
-                }
-                draw_use_lrz = false;
-                break;
-            }
-            if (draw_use_lrz) {
-                const uint8_t active_dir = (stream->lrz_dir != 0u) ? stream->lrz_dir : stream->lrz_clear_dir;
-                if (active_dir != 0u && want_dir != active_dir) {
-                    /* Depth direction opposes cleared depth or prior pass direction. */
-                    if (z_write) {
-                        stream->lrz_valid = 0u;
-                    }
-                    draw_use_lrz = false;
-                }
-            }
-            if (draw_use_lrz) {
-                if (z_write && any_blend) {
-                    stream->lrz_write_disabled = 1u;
-                }
-                lrz_w = z_write && (stream->lrz_write_disabled == 0u);
-                if (stream->lrz_dir == 0u && lrz_w) {
-                    stream->lrz_dir = want_dir;
-                }
-            }
-        } else if (z_write && (ds->stencil_test_enable || late_z)) {
-            stream->lrz_write_disabled = 1u;
-        }
-        if (draw_use_lrz && stream->lrz_valid != 0u) {
-            /* a6xx.xml a6xx_gras_lrz_cntl:
-             * bit 0: ENABLE, bit 1: LRZ_WRITE, bit 2: GREATER, bit 4: Z_WRITE_ENABLE,
-             * bits 6..7: DIR (LRZ_DIR_LE=1, LRZ_DIR_GE=2), bits 11..13: Z_FUNC.
-             * GRAS_LRZ_CNTL2: FC_ENABLE (bit 1) only; DISABLE_ON_WRONG_DIR (bit 0) = 0
-             * because direction tracking is handled in software without a GPU dir buffer. */
-            const uint32_t lrz_cntl =
-                1u /* ENABLE */ |
-                (lrz_w ? (1u << 1) : 0u) |
-                ((want_dir == 2u) ? (1u << 2) : 0u) |
-                (z_write ? (1u << 4) : 0u) |
-                (((uint32_t)want_dir & 0x3u) << 6) |
-                (((uint32_t)hw_zfunc & 0x7u) << 11);
-            st = a830_pm4_emit_reg(stream, A830_REG_GRAS_LRZ_CNTL, lrz_cntl);
-            if (st != A830_OK) return st;
-            st = a830_pm4_emit_reg(stream, A830_REG_A7XX_GRAS_LRZ_CNTL2, (1u << 1));
-            if (st != A830_OK) return st;
-            st = a830_pm4_emit_reg(stream, A830_REG_GRAS_LRZ_DEPTH_BUFFER_INFO, (uint32_t)stream->lrz_depth_fmt);
-            if (st != A830_OK) return st;
-            st = a830_pm4_emit_reg(stream, A830_REG_A6XX_RB_LRZ_CNTL, 1u);
-            if (st != A830_OK) return st;
-        } else {
-            st = a830_pm4_emit_reg(stream, A830_REG_GRAS_LRZ_CNTL, 0u);
-            if (st != A830_OK) return st;
-            st = a830_pm4_emit_reg(stream, A830_REG_A7XX_GRAS_LRZ_CNTL2, 0u);
-            if (st != A830_OK) return st;
-            st = a830_pm4_emit_reg(stream, A830_REG_GRAS_LRZ_DEPTH_BUFFER_INFO, 0u);
-            if (st != A830_OK) return st;
-            st = a830_pm4_emit_reg(stream, A830_REG_A6XX_RB_LRZ_CNTL, 0u);
-            if (st != A830_OK) return st;
-        }
-    } else {
-        st = a830_pm4_emit_reg(stream, A830_REG_GRAS_LRZ_CNTL, 0u);
-        if (st != A830_OK) return st;
-        st = a830_pm4_emit_reg(stream, A830_REG_A7XX_GRAS_LRZ_CNTL2, 0u);
-        if (st != A830_OK) return st;
-        st = a830_pm4_emit_reg(stream, A830_REG_GRAS_LRZ_DEPTH_BUFFER_INFO, 0u);
-        if (st != A830_OK) return st;
-        st = a830_pm4_emit_reg(stream, A830_REG_A6XX_RB_LRZ_CNTL, 0u);
-        if (st != A830_OK) return st;
-    }
-    st = a830_pm4_emit_reg(stream, A830_REG_A6XX_RB_VRS_CONFIG, 0u);
-    if (st != A830_OK) return st;
-    st = a830_pm4_emit_reg(stream, A830_REG_A7XX_SP_VRS_CONFIG, 0u);
-    if (st != A830_OK) return st;
-    st = a830_pm4_emit_reg(stream, A830_REG_GRAS_VRS_CONFIG, 0u);
-    if (st != A830_OK) return st;
 
-    /* 2. VS & FS Program Registers (A8XX SP_*_BASE direct, SP_*_CONST_CONFIG >> 2) */
+    /* 2. LRZ + VRS + optional SP config registers */
     const a830_ir3_shader_t *vs = draw->vs;
     const a830_ir3_shader_t *fs = draw->fs;
 
@@ -6977,41 +6603,109 @@ a830_status_t a830_pm4_emit_draw_with_cabi_state(a830_pm4_stream_t *stream, cons
     const bool skip_sp_cfg = (cabi != NULL && cabi->skip_sp_config != 0u && !has_fs_tex);
     const bool skip_pso_imm = (cabi != NULL && cabi->skip_pso_immutable != 0u);
 
-    if (!skip_sp_cfg) {
-        st = a830_pm4_emit_reg(stream, A830_REG_SP_UPDATE_CNTL,
-                               A830_GEN8_SP_UPDATE_CNTL_VS_STATE |
-                               (fs ? A830_GEN8_SP_UPDATE_CNTL_FS_STATE : 0u));
-        if (st != A830_OK) return st;
-        st = a830_pm4_emit_reg(stream, A830_REG_A7XX_SP_VS_CONST_CONFIG,
-                               a830_gen8_sp_const_config(vs_constlen, 1u));
-        if (st != A830_OK) return st;
-        st = a830_pm4_emit_reg(stream, A830_REG_A7XX_SP_HS_CONST_CONFIG, 0u);
-        if (st != A830_OK) return st;
-        st = a830_pm4_emit_reg(stream, A830_REG_A7XX_SP_DS_CONST_CONFIG, 0u);
-        if (st != A830_OK) return st;
-        st = a830_pm4_emit_reg(stream, A830_REG_A7XX_SP_GS_CONST_CONFIG, 0u);
-        if (st != A830_OK) return st;
-        st = a830_pm4_emit_reg(stream, A830_REG_A7XX_SP_PS_CONST_CONFIG,
-                               fs ? a830_gen8_sp_const_config(fs_constlen, 1u) : 0u);
-        if (st != A830_OK) return st;
-
-        uint32_t vs_ntex = 0u;
-        uint32_t vs_bindless = vs->uses_bindless ? 0xFu : 0u;
-        st = a830_pm4_emit_reg(stream, A830_REG_A6XX_SP_VS_CONFIG,
-                               a830_gen8_sp_xs_config(1u, vs_ntex, 0u, 0u, vs_bindless));
-        if (st != A830_OK) return st;
-        st = a830_pm4_emit_reg(stream, A830_REG_A6XX_SP_HS_CONFIG, 0u);
-        if (st != A830_OK) return st;
-        st = a830_pm4_emit_reg(stream, A830_REG_A6XX_SP_DS_CONFIG, 0u);
-        if (st != A830_OK) return st;
-        st = a830_pm4_emit_reg(stream, A830_REG_A6XX_SP_GS_CONFIG, 0u);
-        if (st != A830_OK) return st;
-
-        uint32_t fs_bindless = (fs && fs->uses_bindless) ? 0xFu : 0u;
-        st = a830_pm4_emit_reg(stream, A830_REG_A6XX_SP_PS_CONFIG,
-                               fs ? a830_gen8_sp_xs_config(1u, sp_ps_ntex, fs_nsamp, 0u, fs_bindless) : 0u);
-        if (st != A830_OK) return st;
+    st = a830_pm4_begin_block(stream, 48u, &blk);
+    if (st != A830_OK) return st;
+    p = blk.p;
+    if (stream->lrz_valid != 0u) {
+        const a830_depth_stencil_desc_t *ds = &draw->depth_stencil;
+        const bool z_test  = (ds->depth_test_enable != 0u);
+        const bool z_write = (ds->depth_write_enable != 0u);
+        const bool late_z  = extra_late_z || (draw->fs && draw->fs->writes_pos);
+        bool any_blend = false;
+        for (uint32_t bi = 0u; bi < A830_MAX_COLOR_RTS; ++bi) {
+            if ((draw->color_blend_mask & (1u << bi)) != 0u && draw->color_blend[bi].blend_enable != 0u) {
+                any_blend = true;
+                break;
+            }
+        }
+        bool draw_use_lrz = z_test && !ds->stencil_test_enable && !late_z;
+        uint8_t want_dir = 0u;
+        bool lrz_w = false;
+        bool cmp_ok = false;
+        enum a830_adreno_compare_func hw_zfunc = map_compare_func(ds->depth_compare_func, &cmp_ok);
+        if (draw_use_lrz && cmp_ok) {
+            switch (ds->depth_compare_func) {
+            case A830_COMPARE_LESS:
+            case A830_COMPARE_LESS_EQUAL:
+                want_dir = 1u;
+                break;
+            case A830_COMPARE_GREATER:
+            case A830_COMPARE_GREATER_EQUAL:
+                want_dir = 2u;
+                break;
+            case A830_COMPARE_EQUAL:
+            case A830_COMPARE_NEVER:
+                draw_use_lrz = false;
+                break;
+            default:
+                if (z_write) stream->lrz_valid = 0u;
+                draw_use_lrz = false;
+                break;
+            }
+            if (draw_use_lrz) {
+                const uint8_t active_dir = (stream->lrz_dir != 0u) ? stream->lrz_dir : stream->lrz_clear_dir;
+                if (active_dir != 0u && want_dir != active_dir) {
+                    if (z_write) stream->lrz_valid = 0u;
+                    draw_use_lrz = false;
+                }
+            }
+            if (draw_use_lrz) {
+                if (z_write && any_blend) stream->lrz_write_disabled = 1u;
+                lrz_w = z_write && (stream->lrz_write_disabled == 0u);
+                if (stream->lrz_dir == 0u && lrz_w) stream->lrz_dir = want_dir;
+            }
+        } else if (z_write && (ds->stencil_test_enable || late_z)) {
+            stream->lrz_write_disabled = 1u;
+        }
+        if (draw_use_lrz && stream->lrz_valid != 0u) {
+            const uint32_t lrz_cntl =
+                1u |
+                (lrz_w ? (1u << 1) : 0u) |
+                ((want_dir == 2u) ? (1u << 2) : 0u) |
+                (z_write ? (1u << 4) : 0u) |
+                (((uint32_t)want_dir & 0x3u) << 6) |
+                (((uint32_t)hw_zfunc & 0x7u) << 11);
+            emit_reg_fast(&p, A830_REG_GRAS_LRZ_CNTL, lrz_cntl);
+            emit_reg_fast(&p, A830_REG_A7XX_GRAS_LRZ_CNTL2, (1u << 1));
+            emit_reg_fast(&p, A830_REG_GRAS_LRZ_DEPTH_BUFFER_INFO, (uint32_t)stream->lrz_depth_fmt);
+            emit_reg_fast(&p, A830_REG_A6XX_RB_LRZ_CNTL, 1u);
+        } else {
+            emit_reg_fast(&p, A830_REG_GRAS_LRZ_CNTL, 0u);
+            emit_reg_fast(&p, A830_REG_A7XX_GRAS_LRZ_CNTL2, 0u);
+            emit_reg_fast(&p, A830_REG_GRAS_LRZ_DEPTH_BUFFER_INFO, 0u);
+            emit_reg_fast(&p, A830_REG_A6XX_RB_LRZ_CNTL, 0u);
+        }
+    } else {
+        emit_reg_fast(&p, A830_REG_GRAS_LRZ_CNTL, 0u);
+        emit_reg_fast(&p, A830_REG_A7XX_GRAS_LRZ_CNTL2, 0u);
+        emit_reg_fast(&p, A830_REG_GRAS_LRZ_DEPTH_BUFFER_INFO, 0u);
+        emit_reg_fast(&p, A830_REG_A6XX_RB_LRZ_CNTL, 0u);
     }
+    emit_reg_fast(&p, A830_REG_A6XX_RB_VRS_CONFIG, 0u);
+    emit_reg_fast(&p, A830_REG_A7XX_SP_VRS_CONFIG, 0u);
+    emit_reg_fast(&p, A830_REG_GRAS_VRS_CONFIG, 0u);
+    if (!skip_sp_cfg) {
+        emit_reg_fast(&p, A830_REG_SP_UPDATE_CNTL,
+                      A830_GEN8_SP_UPDATE_CNTL_VS_STATE |
+                      (fs ? A830_GEN8_SP_UPDATE_CNTL_FS_STATE : 0u));
+        emit_reg_fast(&p, A830_REG_A7XX_SP_VS_CONST_CONFIG, a830_gen8_sp_const_config(vs_constlen, 1u));
+        emit_reg_fast(&p, A830_REG_A7XX_SP_HS_CONST_CONFIG, 0u);
+        emit_reg_fast(&p, A830_REG_A7XX_SP_DS_CONST_CONFIG, 0u);
+        emit_reg_fast(&p, A830_REG_A7XX_SP_GS_CONST_CONFIG, 0u);
+        emit_reg_fast(&p, A830_REG_A7XX_SP_PS_CONST_CONFIG,
+                      fs ? a830_gen8_sp_const_config(fs_constlen, 1u) : 0u);
+        uint32_t vs_bindless = vs->uses_bindless ? 0xFu : 0u;
+        emit_reg_fast(&p, A830_REG_A6XX_SP_VS_CONFIG,
+                      a830_gen8_sp_xs_config(1u, 0u, 0u, 0u, vs_bindless));
+        emit_reg_fast(&p, A830_REG_A6XX_SP_HS_CONFIG, 0u);
+        emit_reg_fast(&p, A830_REG_A6XX_SP_DS_CONFIG, 0u);
+        emit_reg_fast(&p, A830_REG_A6XX_SP_GS_CONFIG, 0u);
+        uint32_t fs_bindless = (fs && fs->uses_bindless) ? 0xFu : 0u;
+        emit_reg_fast(&p, A830_REG_A6XX_SP_PS_CONFIG,
+                      fs ? a830_gen8_sp_xs_config(1u, sp_ps_ntex, fs_nsamp, 0u, fs_bindless) : 0u);
+    }
+    blk.p = p;
+    a830_pm4_end_block(stream, &blk);
 
     if (!skip_pso_imm) {
         st = emit_pso_sp_regs_a830(stream, vs, fs, draw->vs_iova, draw->fs_iova, cabi);
@@ -7055,54 +6749,85 @@ a830_status_t a830_pm4_emit_draw_with_cabi_state(a830_pm4_stream_t *stream, cons
     }
     if (cabi && fs && fb_ntex > 0u) {
         uint32_t ntex = fb_ntex;
-        st = a830_pm4_emit_reg64(stream, A830_REG_A6XX_SP_PS_SAMPLER_BASE, 0ULL);
-        if (st != A830_OK) return st;
-        if (cabi->fb_fetch_use_indirect) {
-            /* fix7: real 64B-aligned intra-BO VA via backend ib2_patches (0x48a9e402 + 0x70348003) */
-            uint32_t base_lo_off = stream->word_count + 1u;
-            st = a830_pm4_emit_reg64(stream, A830_REG_A6XX_SP_PS_TEXMEMOBJ_BASE, 0ULL);
+        if (cabi->fb_fetch_indirect_iova != 0ULL) {
+            uint64_t fva = cabi->fb_fetch_indirect_iova;
+            st = a830_pm4_begin_block(stream, 16u, &blk);
             if (st != A830_OK) return st;
-            st = a830_pm4_emit_reg(stream, A830_REG_A6XX_SP_PS_TSIZE, ntex & 0xFFu);
+            p = blk.p;
+            emit_reg64_fast(&p, A830_REG_A6XX_SP_PS_SAMPLER_BASE, 0ULL);
+            emit_reg64_fast(&p, A830_REG_A6XX_SP_PS_TEXMEMOBJ_BASE, fva);
+            emit_reg_fast(&p, A830_REG_A6XX_SP_PS_TSIZE, ntex & 0xFFu);
+            uint32_t pkt[3] = {
+                a830_gen8_load_state6_0(0u, A830_ST6_CONSTANTS, A830_SS6_INDIRECT, A830_SB6_FS_TEX, ntex),
+                (uint32_t)(fva & 0xFFFFFFFFULL),
+                (uint32_t)(fva >> 32)
+            };
+            emit_pkt7_fast(&p, A830_CP_LOAD_STATE6_FRAG, pkt, 3u);
+            blk.p = p;
+            a830_pm4_end_block(stream, &blk);
+        } else if (cabi->fb_fetch_use_indirect) {
+            st = a830_pm4_begin_block(stream, 16u, &blk);
             if (st != A830_OK) return st;
-            uint32_t load_lo_off = stream->word_count + 2u;
+            p = blk.p;
+            emit_reg64_fast(&p, A830_REG_A6XX_SP_PS_SAMPLER_BASE, 0ULL);
+            uint32_t base_lo_off = (uint32_t)(p - stream->words) + 1u;
+            emit_reg64_fast(&p, A830_REG_A6XX_SP_PS_TEXMEMOBJ_BASE, 0ULL);
+            emit_reg_fast(&p, A830_REG_A6XX_SP_PS_TSIZE, ntex & 0xFFu);
+            uint32_t load_lo_off = (uint32_t)(p - stream->words) + 2u;
             uint32_t pkt[3] = {
                 a830_gen8_load_state6_0(0u, A830_ST6_CONSTANTS, A830_SS6_INDIRECT, A830_SB6_FS_TEX, ntex),
                 0u,
                 0u
             };
-            st = a830_pm4_emit_pkt7(stream, A830_CP_LOAD_STATE6_FRAG, pkt, 3u);
-            if (st != A830_OK) return st;
+            emit_pkt7_fast(&p, A830_CP_LOAD_STATE6_FRAG, pkt, 3u);
+            blk.p = p;
+            a830_pm4_end_block(stream, &blk);
             if (cabi->out_fb_base_patch_off) *cabi->out_fb_base_patch_off = base_lo_off;
             if (cabi->out_fb_load_patch_off) *cabi->out_fb_load_patch_off = load_lo_off;
         } else {
-            uint32_t pkt[3u + 8u * 16u];
-            st = a830_pm4_emit_reg64(stream, A830_REG_A6XX_SP_PS_TEXMEMOBJ_BASE, 0ULL);
+            uint32_t payload_dw = 3u + ntex * 16u;
+#ifdef A830_PM4_HOST_TEST
+            if (payload_dw > 0x3FFFu) {
+                fprintf(stderr, "PM4 fb_fetch direct payload overflow cnt=%u\n", payload_dw);
+                abort();
+            }
+#endif
+            st = a830_pm4_begin_block(stream, 9u + payload_dw, &blk);
             if (st != A830_OK) return st;
-            st = a830_pm4_emit_reg(stream, A830_REG_A6XX_SP_PS_TSIZE, ntex & 0xFFu);
-            if (st != A830_OK) return st;
-            pkt[0] = a830_gen8_load_state6_0(0u, A830_ST6_CONSTANTS, A830_SS6_DIRECT, A830_SB6_FS_TEX, ntex);
-            pkt[1] = 0u;
-            pkt[2] = 0u;
-            memcpy(&pkt[3], cabi->fb_fetch_tex_desc, (size_t)ntex * 16u * sizeof(uint32_t));
-            st = a830_pm4_emit_pkt7(stream, A830_CP_LOAD_STATE6_FRAG, pkt, 3u + ntex * 16u);
-            if (st != A830_OK) return st;
+            p = blk.p;
+            emit_reg64_fast(&p, A830_REG_A6XX_SP_PS_SAMPLER_BASE, 0ULL);
+            emit_reg64_fast(&p, A830_REG_A6XX_SP_PS_TEXMEMOBJ_BASE, 0ULL);
+            emit_reg_fast(&p, A830_REG_A6XX_SP_PS_TSIZE, ntex & 0xFFu);
+            p[0] = pm4_type7_hdr_fast(A830_CP_LOAD_STATE6_FRAG, payload_dw);
+            p[1] = a830_gen8_load_state6_0(0u, A830_ST6_CONSTANTS, A830_SS6_DIRECT, A830_SB6_FS_TEX, ntex);
+            p[2] = 0u;
+            p[3] = 0u;
+            memcpy(p + 4, cabi->fb_fetch_tex_desc, (size_t)ntex * 16u * sizeof(uint32_t));
+            blk.p = p + 1u + payload_dw;
+            a830_pm4_end_block(stream, &blk);
         }
     }
 
     if (cabi && cabi->has_cabi_linkage) {
-        /* Always program per-draw dynamic primitive restart even when immutable PSO linkage is cached/skipped. */
-        st = emit_prim_restart_a830(stream, draw);
+        st = a830_pm4_begin_block(stream, 8u, &blk);
         if (st != A830_OK) return st;
+        p = blk.p;
+        emit_prim_restart_fast(&p, draw);
+        blk.p = p;
+        a830_pm4_end_block(stream, &blk);
         if (!skip_pso_imm) {
             st = emit_pso_linkage_mrt_a830(stream, fs, cabi);
             if (st != A830_OK) return st;
-        } /* !skip_pso_imm */
+        }
 
         /* 5. VFD vertex buffers + fetch/dest + sysvals (vertex_id / instance_id) */
         uint32_t vtx_regid  = cabi->vfd_vertex_regid & 0xFFu;
         uint32_t inst_regid = cabi->vfd_instance_regid & 0xFFu;
         uint32_t attr_cnt   = (cabi->has_cabi_vfd && cabi->vfd_attr_count <= 16u)
                                   ? cabi->vfd_attr_count : 0u;
+        st = a830_pm4_begin_block(stream, 192u, &blk);
+        if (st != A830_OK) return st;
+        p = blk.p;
         if (attr_cnt > 0u) {
             uint32_t bind_cnt = (cabi->vfd_binding_count <= 16u) ? cabi->vfd_binding_count : 16u;
             for (uint32_t bi = 0u; bi < bind_cnt; bi++) {
@@ -7113,29 +6838,21 @@ a830_status_t a830_pm4_emit_draw_with_cabi_state(a830_pm4_stream_t *stream, cons
                     cabi->vfd_vb_size[bi],
                     cabi->vfd_vb_stride[bi]
                 };
-                st = a830_pm4_emit_pkt4(stream, A830_REG_A6XX_VFD_VERTEX_BUFFER_BASE(bi), vb_regs, 4u);
-                if (st != A830_OK) return st;
+                emit_pkt4_fast(&p, A830_REG_A6XX_VFD_VERTEX_BUFFER_BASE(bi), vb_regs, 4u);
             }
             for (uint32_t ai = 0u; ai < attr_cnt; ai++) {
                 uint32_t fetch[2] = {
                     cabi->vfd_fetch_instr[ai],
                     cabi->vfd_fetch_step_rate[ai]
                 };
-                st = a830_pm4_emit_pkt4(stream, A830_REG_A6XX_VFD_FETCH_INSTR_INSTR(ai), fetch, 2u);
-                if (st != A830_OK) return st;
-                st = a830_pm4_emit_reg(stream, A830_REG_A6XX_VFD_DEST_CNTL_INSTR(ai),
-                                       cabi->vfd_dest_cntl[ai]);
-                if (st != A830_OK) return st;
+                emit_pkt4_fast(&p, A830_REG_A6XX_VFD_FETCH_INSTR_INSTR(ai), fetch, 2u);
+                emit_reg_fast(&p, A830_REG_A6XX_VFD_DEST_CNTL_INSTR(ai), cabi->vfd_dest_cntl[ai]);
             }
         }
-        st = a830_pm4_emit_reg(stream, A830_REG_A6XX_VFD_CNTL_0,
-                               (attr_cnt & 0x3Fu) | ((attr_cnt & 0x3Fu) << 8));
-        if (st != A830_OK) return st;
+        emit_reg_fast(&p, A830_REG_A6XX_VFD_CNTL_0, (attr_cnt & 0x3Fu) | ((attr_cnt & 0x3Fu) << 8));
         uint32_t sideband_cnt = ((vtx_regid != 0xFCu) ? 1u : 0u) +
                                 ((inst_regid != 0xFCu) ? 1u : 0u);
-        st = a830_pm4_emit_reg(stream, A830_REG_PC_VS_INPUT_CNTL,
-                               a830_gen8_pc_vs_input_cntl(attr_cnt, sideband_cnt));
-        if (st != A830_OK) return st;
+        emit_reg_fast(&p, A830_REG_PC_VS_INPUT_CNTL, a830_gen8_pc_vs_input_cntl(attr_cnt, sideband_cnt));
         uint32_t vfd_sys[6] = {
             vtx_regid | (inst_regid << 8) | 0xFCFC0000u,
             0x0000FCFCu,
@@ -7144,8 +6861,9 @@ a830_status_t a830_pm4_emit_draw_with_cabi_state(a830_pm4_stream_t *stream, cons
             0x0000FCFCu,
             (cabi->primid_loc != 255u) ? 1u : 0u
         };
-        st = a830_pm4_emit_pkt4(stream, A830_REG_A6XX_VFD_CNTL_1, vfd_sys, 6u);
-        if (st != A830_OK) return st;
+        emit_pkt4_fast(&p, A830_REG_A6XX_VFD_CNTL_1, vfd_sys, 6u);
+        blk.p = p;
+        a830_pm4_end_block(stream, &blk);
     } else {
     /* 4. VS -> VPC -> PS Linkage */
     uint32_t link_regid[32] = { 0 };
@@ -7242,8 +6960,8 @@ a830_status_t a830_pm4_emit_draw_with_cabi_state(a830_pm4_stream_t *stream, cons
     uint32_t sp_dst_cnt = (link_cnt + 3u) / 4u;
     uint32_t sp_out[16];
     uint32_t sp_dst[8];
-    memset(sp_out, 0, sizeof(sp_out));
-    memset(sp_dst, 0, sizeof(sp_dst));
+    memset(sp_out, 0, (size_t)sp_out_cnt * sizeof(uint32_t));
+    memset(sp_dst, 0, (size_t)sp_dst_cnt * sizeof(uint32_t));
     for (uint32_t i = 0; i < link_cnt; i++) {
         uint32_t half_val = (link_regid[i] & 0xFFu) | ((link_mask[i] & 0xFu) << 8);
         sp_out[i / 2u] |= (half_val << ((i & 1u) * 16u));
@@ -7276,8 +6994,12 @@ a830_status_t a830_pm4_emit_draw_with_cabi_state(a830_pm4_stream_t *stream, cons
                            ((nonpos_count > 0u) ? (1u << 16) : 0u) |
                            (0xFFu << 24) /* viewidloc */);
     if (st != A830_OK) return st;
-    st = emit_prim_restart_a830(stream, draw);
+    st = a830_pm4_begin_block(stream, 8u, &blk);
     if (st != A830_OK) return st;
+    p = blk.p;
+    emit_prim_restart_fast(&p, draw);
+    blk.p = p;
+    a830_pm4_end_block(stream, &blk);
     st = a830_pm4_emit_reg(stream, A830_REG_PC_VS_CNTL,
                            (max_loc & 0xFFu) | ((psize_loc != 0xFFu) ? (1u << 8) : 0u));
     if (st != A830_OK) return st;
@@ -7611,23 +7333,21 @@ a830_status_t a830_pm4_emit_draw_with_cabi_state(a830_pm4_stream_t *stream, cons
     if (st != A830_OK) return st;
     }
     uint32_t vtx_offset = draw->indexed ? (uint32_t)draw->base_vertex : draw->vertex_start;
-    st = a830_pm4_emit_reg(stream, A830_REG_A6XX_VFD_INDEX_OFFSET, vtx_offset);
-    if (st != A830_OK) return st;
-    st = a830_pm4_emit_reg(stream, A830_REG_A6XX_VFD_INSTANCE_START_OFFSET, draw->base_instance);
-    if (st != A830_OK) return st;
-
-    if (cabi && cabi->ib1_draw_breadcrumb != 0u) {
-        uint32_t tag = cabi->ib1_draw_breadcrumb;
-        st = a830_pm4_emit_pkt7(stream, A830_CP_NOP, &tag, 1u);
-        if (st != A830_OK) return st;
-    }
-    /* 6. Draw call trigger (direct CP_DRAW_INDX_OFFSET or indirect CP_DRAW_INDIRECT_MULTI / CP_DRAW[_INDX]_INDIRECT) */
     const bool use_ind_multi = draw->is_indirect &&
                                indirect_multi_enabled() &&
                                draw->vs &&
                                draw->vs->driver_params_words > 0u &&
                                draw->vs->driver_params_vec4_offset < 512u;
+
     if (draw->is_indirect) {
+        st = a830_pm4_begin_block(stream, 24u, &blk);
+        if (st != A830_OK) return st;
+        p = blk.p;
+        emit_reg_fast(&p, A830_REG_A6XX_VFD_INDEX_OFFSET, vtx_offset);
+        emit_reg_fast(&p, A830_REG_A6XX_VFD_INSTANCE_START_OFFSET, draw->base_instance);
+        if (cabi && cabi->ib1_draw_breadcrumb != 0u) {
+            emit_pkt7_1_fast(&p, A830_CP_NOP, cabi->ib1_draw_breadcrumb);
+        }
         uint64_t ind_va = draw->indirect_iova + draw->indirect_offset;
         uint32_t draw_cnt = (draw->indirect_draw_count > 0u) ? draw->indirect_draw_count : 1u;
         if (draw->indexed) {
@@ -7644,54 +7364,42 @@ a830_status_t a830_pm4_emit_draw_with_cabi_state(a830_pm4_stream_t *stream, cons
             uint32_t dc0 = a830_gen8_drawcall_0(di_prim, A830_DI_SRC_SEL_DMA, A830_IGNORE_VISIBILITY, isz);
             if (use_ind_multi) {
                 uint32_t stride = (draw->indirect_stride >= 20u) ? draw->indirect_stride : 20u;
-                uint32_t w1 = 4u /* INDIRECT_OP_INDEXED */ |
-                              ((draw->vs->driver_params_vec4_offset & 0x1FFu) << 8u);
+                uint32_t w1 = 4u | ((draw->vs->driver_params_vec4_offset & 0x1FFu) << 8u);
                 uint32_t pkt[9] = {
-                    dc0,
-                    w1,
-                    draw_cnt,
-                    (uint32_t)(ib_va & 0xFFFFFFFFu),
-                    (uint32_t)(ib_va >> 32),
-                    max_indices,
-                    (uint32_t)(ind_va & 0xFFFFFFFFu),
-                    (uint32_t)(ind_va >> 32),
-                    stride
+                    dc0, w1, draw_cnt,
+                    (uint32_t)(ib_va & 0xFFFFFFFFu), (uint32_t)(ib_va >> 32), max_indices,
+                    (uint32_t)(ind_va & 0xFFFFFFFFu), (uint32_t)(ind_va >> 32), stride
                 };
-                return a830_pm4_emit_pkt7(stream, A830_CP_DRAW_INDIRECT_MULTI, pkt, 9u);
+                emit_pkt7_fast(&p, A830_CP_DRAW_INDIRECT_MULTI, pkt, 9u);
+            } else {
+                uint32_t pkt[6] = {
+                    dc0,
+                    (uint32_t)(ib_va & 0xFFFFFFFFu), (uint32_t)(ib_va >> 32), max_indices,
+                    (uint32_t)(ind_va & 0xFFFFFFFFu), (uint32_t)(ind_va >> 32)
+                };
+                emit_pkt7_fast(&p, A830_CP_DRAW_INDX_INDIRECT, pkt, 6u);
             }
-            uint32_t pkt[6] = {
-                dc0,
-                (uint32_t)(ib_va & 0xFFFFFFFFu),
-                (uint32_t)(ib_va >> 32),
-                max_indices,
-                (uint32_t)(ind_va & 0xFFFFFFFFu),
-                (uint32_t)(ind_va >> 32)
-            };
-            return a830_pm4_emit_pkt7(stream, A830_CP_DRAW_INDX_INDIRECT, pkt, 6u);
         } else {
             uint32_t dc0 = a830_gen8_drawcall_0(di_prim, A830_DI_SRC_SEL_AUTO_INDEX,
                                                 A830_IGNORE_VISIBILITY, A830_INDEX4_SIZE_32_BIT);
             if (use_ind_multi) {
                 uint32_t stride = (draw->indirect_stride >= 16u) ? draw->indirect_stride : 16u;
-                uint32_t w1 = 2u /* INDIRECT_OP_NORMAL */ |
-                              ((draw->vs->driver_params_vec4_offset & 0x1FFu) << 8u);
+                uint32_t w1 = 2u | ((draw->vs->driver_params_vec4_offset & 0x1FFu) << 8u);
                 uint32_t pkt[6] = {
-                    dc0,
-                    w1,
-                    draw_cnt,
-                    (uint32_t)(ind_va & 0xFFFFFFFFu),
-                    (uint32_t)(ind_va >> 32),
-                    stride
+                    dc0, w1, draw_cnt,
+                    (uint32_t)(ind_va & 0xFFFFFFFFu), (uint32_t)(ind_va >> 32), stride
                 };
-                return a830_pm4_emit_pkt7(stream, A830_CP_DRAW_INDIRECT_MULTI, pkt, 6u);
+                emit_pkt7_fast(&p, A830_CP_DRAW_INDIRECT_MULTI, pkt, 6u);
+            } else {
+                uint32_t pkt[3] = {
+                    dc0, (uint32_t)(ind_va & 0xFFFFFFFFu), (uint32_t)(ind_va >> 32)
+                };
+                emit_pkt7_fast(&p, A830_CP_DRAW_INDIRECT, pkt, 3u);
             }
-            uint32_t pkt[3] = {
-                dc0,
-                (uint32_t)(ind_va & 0xFFFFFFFFu),
-                (uint32_t)(ind_va >> 32)
-            };
-            return a830_pm4_emit_pkt7(stream, A830_CP_DRAW_INDIRECT, pkt, 3u);
         }
+        blk.p = p;
+        a830_pm4_end_block(stream, &blk);
+        return A830_OK;
     } else if (draw->indexed) {
         enum a830_a4xx_index_size isz = (draw->index_type == 0u)
                                             ? A830_INDEX4_SIZE_16_BIT
@@ -7704,58 +7412,75 @@ a830_status_t a830_pm4_emit_draw_with_cabi_state(a830_pm4_stream_t *stream, cons
             max_indices = (avail_elems > 0xFFFFFFFFULL) ? 0xFFFFFFFFu : (uint32_t)avail_elems;
         }
         uint32_t dc0 = a830_gen8_drawcall_0(di_prim, A830_DI_SRC_SEL_DMA, A830_IGNORE_VISIBILITY, isz);
-        /* G-P1-1 (A830 ~32,768 degenerate-triangle GMEM hang workaround): in VISIBILITY_OVERRIDE=1
-         * GMEM mode, chunk indexed TriangleList draws > 65,535 indices into 49,152-index (16,384-tri) slices. */
         if (cabi && cabi->rp_use_gmem != 0u &&
             draw->primitive_type == A830_PRIM_TRIANGLE &&
             draw->vertex_count > 65535u) {
+            st = a830_pm4_begin_block(stream, 8u, &blk);
+            if (st != A830_OK) return st;
+            p = blk.p;
+            emit_reg_fast(&p, A830_REG_A6XX_VFD_INDEX_OFFSET, vtx_offset);
+            emit_reg_fast(&p, A830_REG_A6XX_VFD_INSTANCE_START_OFFSET, draw->base_instance);
+            if (cabi->ib1_draw_breadcrumb != 0u) emit_pkt7_1_fast(&p, A830_CP_NOP, cabi->ib1_draw_breadcrumb);
+            blk.p = p;
+            a830_pm4_end_block(stream, &blk);
             uint32_t done = 0u;
             while (done < draw->vertex_count) {
                 uint32_t chunk = draw->vertex_count - done;
                 if (chunk > 49152u) chunk = 49152u;
-                uint32_t pkt[7] = {
-                    dc0,
-                    draw->instance_count,
-                    chunk,
-                    draw->vertex_start + done,
-                    (uint32_t)(ib_va & 0xFFFFFFFFu),
-                    (uint32_t)(ib_va >> 32),
-                    max_indices
-                };
-                st = a830_pm4_emit_pkt7(stream, A830_CP_DRAW_INDX_OFFSET, pkt, 7u);
+                st = a830_pm4_begin_block(stream, 8u, &blk);
                 if (st != A830_OK) return st;
+                uint32_t pkt[7] = {
+                    dc0, draw->instance_count, chunk, draw->vertex_start + done,
+                    (uint32_t)(ib_va & 0xFFFFFFFFu), (uint32_t)(ib_va >> 32), max_indices
+                };
+                emit_pkt7_fast(&blk.p, A830_CP_DRAW_INDX_OFFSET, pkt, 7u);
+                a830_pm4_end_block(stream, &blk);
                 done += chunk;
             }
             return A830_OK;
         }
+        st = a830_pm4_begin_block(stream, 16u, &blk);
+        if (st != A830_OK) return st;
+        p = blk.p;
+        emit_reg_fast(&p, A830_REG_A6XX_VFD_INDEX_OFFSET, vtx_offset);
+        emit_reg_fast(&p, A830_REG_A6XX_VFD_INSTANCE_START_OFFSET, draw->base_instance);
+        if (cabi && cabi->ib1_draw_breadcrumb != 0u) emit_pkt7_1_fast(&p, A830_CP_NOP, cabi->ib1_draw_breadcrumb);
         uint32_t pkt[7] = {
-            dc0,
-            draw->instance_count,
-            draw->vertex_count,
-            draw->vertex_start,
-            (uint32_t)(ib_va & 0xFFFFFFFFu),
-            (uint32_t)(ib_va >> 32),
-            max_indices
+            dc0, draw->instance_count, draw->vertex_count, draw->vertex_start,
+            (uint32_t)(ib_va & 0xFFFFFFFFu), (uint32_t)(ib_va >> 32), max_indices
         };
-        return a830_pm4_emit_pkt7(stream, A830_CP_DRAW_INDX_OFFSET, pkt, 7u);
+        emit_pkt7_fast(&p, A830_CP_DRAW_INDX_OFFSET, pkt, 7u);
+        blk.p = p;
+        a830_pm4_end_block(stream, &blk);
+        return A830_OK;
     } else {
         uint32_t dc0 = a830_gen8_drawcall_0(di_prim, A830_DI_SRC_SEL_AUTO_INDEX,
                                             A830_IGNORE_VISIBILITY, A830_INDEX4_SIZE_32_BIT);
         if (cabi && cabi->rp_use_gmem != 0u &&
             draw->primitive_type == A830_PRIM_TRIANGLE &&
             draw->vertex_count > 65535u) {
+            st = a830_pm4_begin_block(stream, 8u, &blk);
+            if (st != A830_OK) return st;
+            p = blk.p;
+            emit_reg_fast(&p, A830_REG_A6XX_VFD_INDEX_OFFSET, vtx_offset);
+            emit_reg_fast(&p, A830_REG_A6XX_VFD_INSTANCE_START_OFFSET, draw->base_instance);
+            if (cabi->ib1_draw_breadcrumb != 0u) emit_pkt7_1_fast(&p, A830_CP_NOP, cabi->ib1_draw_breadcrumb);
+            blk.p = p;
+            a830_pm4_end_block(stream, &blk);
             uint32_t done = 0u;
             while (done < draw->vertex_count) {
                 uint32_t chunk = draw->vertex_count - done;
                 if (chunk > 49152u) chunk = 49152u;
                 uint32_t cur_vstart = draw->vertex_start + done;
-                st = a830_pm4_emit_reg(stream, A830_REG_A6XX_VFD_INDEX_OFFSET, cur_vstart);
+                st = a830_pm4_begin_block(stream, 4u, &blk);
                 if (st != A830_OK) return st;
+                emit_reg_fast(&blk.p, A830_REG_A6XX_VFD_INDEX_OFFSET, cur_vstart);
+                a830_pm4_end_block(stream, &blk);
                 if (draw->vs && draw->vs->driver_params_words > 0u) {
                     uint32_t dp_vec4 = (draw->vs->driver_params_words + 3u) / 4u;
                     if (dp_vec4 <= 4u) {
                         uint32_t dp[16];
-                        memset(dp, 0, sizeof(dp));
+                        memset(dp, 0, (size_t)dp_vec4 * 4u * sizeof(uint32_t));
                         dp[0] = cur_vstart;
                         dp[1] = draw->base_instance;
                         if (dp_vec4 >= 2u) {
@@ -7769,23 +7494,26 @@ a830_status_t a830_pm4_emit_draw_with_cabi_state(a830_pm4_stream_t *stream, cons
                         if (st != A830_OK) return st;
                     }
                 }
-                uint32_t pkt[3] = {
-                    dc0,
-                    draw->instance_count,
-                    chunk
-                };
-                st = a830_pm4_emit_pkt7(stream, A830_CP_DRAW_INDX_OFFSET, pkt, 3u);
+                st = a830_pm4_begin_block(stream, 4u, &blk);
                 if (st != A830_OK) return st;
+                uint32_t pkt[3] = { dc0, draw->instance_count, chunk };
+                emit_pkt7_fast(&blk.p, A830_CP_DRAW_INDX_OFFSET, pkt, 3u);
+                a830_pm4_end_block(stream, &blk);
                 done += chunk;
             }
             return A830_OK;
         }
-        uint32_t pkt[3] = {
-            dc0,
-            draw->instance_count,
-            draw->vertex_count
-        };
-        return a830_pm4_emit_pkt7(stream, A830_CP_DRAW_INDX_OFFSET, pkt, 3u);
+        st = a830_pm4_begin_block(stream, 12u, &blk);
+        if (st != A830_OK) return st;
+        p = blk.p;
+        emit_reg_fast(&p, A830_REG_A6XX_VFD_INDEX_OFFSET, vtx_offset);
+        emit_reg_fast(&p, A830_REG_A6XX_VFD_INSTANCE_START_OFFSET, draw->base_instance);
+        if (cabi && cabi->ib1_draw_breadcrumb != 0u) emit_pkt7_1_fast(&p, A830_CP_NOP, cabi->ib1_draw_breadcrumb);
+        uint32_t pkt[3] = { dc0, draw->instance_count, draw->vertex_count };
+        emit_pkt7_fast(&p, A830_CP_DRAW_INDX_OFFSET, pkt, 3u);
+        blk.p = p;
+        a830_pm4_end_block(stream, &blk);
+        return A830_OK;
     }
 }
 a830_status_t a830_pm4_emit_draw(a830_pm4_stream_t *stream, const a830_draw_desc_t *draw) {
@@ -7844,20 +7572,11 @@ a830_status_t a830_pm4_emit_compute_dispatch(a830_pm4_stream_t *stream,
 
     a830_status_t st;
 
-    /* 1. Optional pre-dispatch memory barrier */
-    if (disp->memory_barrier_mask != 0u) {
-        st = emit_event7(stream, A830_EV_CACHE_CLEAN);
-        if (st != A830_OK) return st;
-        st = emit_event7(stream, A830_EV_CACHE_INVALIDATE7);
-        if (st != A830_OK) return st;
-        st = a830_pm4_emit_pkt7(stream, A830_CP_WAIT_MEM_WRITES, NULL, 0u);
-        if (st != A830_OK) return st;
-        st = a830_pm4_emit_pkt7(stream, A830_CP_WAIT_FOR_IDLE, NULL, 0u);
-        if (st != A830_OK) return st;
-    }
-
-    /* 2. Switch pipeline marker to RM6_COMPUTE */
-    st = emit_marker(stream, A830_RM6_COMPUTE, false);
+    /* 1. Optional pre-dispatch memory barrier + 2. RM6_COMPUTE + 4. SP_CS_* registers */
+    uint32_t cs_pvt_param = 0u, cs_pvt_sz = 0u, cs_pvt_stack = 0u;
+    uint64_t cs_pvt_base = 0ULL;
+    st = a830_pvtmem_encode(cs->pvtmem_size, cs->pvtmem_per_wave, A830_STAGE_COMPUTE,
+                            0ULL, &cs_pvt_param, &cs_pvt_base, &cs_pvt_sz, &cs_pvt_stack);
     if (st != A830_OK) return st;
 
     /* 3. Compute texture/sampler/non-bindless UAV counts */
@@ -7888,7 +7607,6 @@ a830_status_t a830_pm4_emit_compute_dispatch(a830_pm4_stream_t *stream,
         }
     }
 
-    /* 4. SP_CS_* Compute State Registers */
     uint32_t cs_half_fp = (cs->max_half_reg >= 0) ? (uint32_t)(cs->max_half_reg + 1) : 0u;
     uint32_t cs_full_fp = (cs->max_full_reg >= 0) ? (uint32_t)(cs->max_full_reg + 1) : 0u;
     uint32_t cs_instrlen = cs->instrlen ? cs->instrlen : ((cs->code_dwords + 31u) / 32u);
@@ -7908,61 +7626,49 @@ a830_status_t a830_pm4_emit_compute_dispatch(a830_pm4_stream_t *stream,
                       (disp->threads_per_tg[1] % 4u == 0u) ? 5u :
                       (disp->threads_per_tg[1] % 2u == 0u) ? 9u : 17u;
 
-    st = a830_pm4_emit_reg(stream, A830_REG_SP_UPDATE_CNTL,
-                           A830_GEN8_SP_UPDATE_CNTL_CS_STATE);
+    pm4_block_t blk;
+    st = a830_pm4_begin_block(stream, 72u, &blk);
     if (st != A830_OK) return st;
-    st = a830_pm4_emit_reg(stream, A830_REG_A7XX_SP_CS_CONST_CONFIG,
-                           a830_gen8_sp_const_config(cs->constlen_vec4, 1u));
-    if (st != A830_OK) return st;
-    st = a830_pm4_emit_reg(stream, A830_REG_A6XX_SP_CS_CONFIG,
-                           a830_gen8_sp_xs_config(1u, cs_ntex, cs_nsamp, cs_nuav,
-                                                  cs->uses_bindless ? 0xFu : 0u));
-    if (st != A830_OK) return st;
-    st = a830_pm4_emit_reg(stream, A830_REG_SP_PS_WAVE_CNTL, 0u);
-    if (st != A830_OK) return st;
-    st = a830_pm4_emit_reg(stream, A830_REG_SP_CS_HYSTERESIS, 0u);
-    if (st != A830_OK) return st;
-    st = a830_pm4_emit_reg(stream, A830_REG_A7XX_SP_CS_VGS_CNTL, 0u);
-    if (st != A830_OK) return st;
-
-    st = a830_pm4_emit_reg(stream, A830_REG_A6XX_SP_CS_CNTL_0,
-                           a830_gen8_sp_cs_cntl_0(cs_half_fp, cs_full_fp,
-                                                  shader_branchstack_hw(cs), thrsz_cs, 0u,
-                                                  cs->early_preamble ? 1u : 0u,
-                                                  cs->merged_regs ? 1u : 0u));
-    if (st != A830_OK) return st;
-    st = a830_pm4_emit_reg(stream, A830_REG_A6XX_SP_CS_CNTL_1,
-                           a830_gen8_sp_cs_cntl_1(shared_chunks, cram_mode, 0u));
-    if (st != A830_OK) return st;
-    st = a830_pm4_emit_reg(stream, A830_REG_A6XX_SP_CS_INSTR_SIZE, cs_instrlen);
-    if (st != A830_OK) return st;
-    st = a830_pm4_emit_reg(stream, A830_REG_A6XX_SP_CS_PROGRAM_COUNTER_OFFSET, 0u);
-    if (st != A830_OK) return st;
-    st = a830_pm4_emit_reg64(stream, A830_REG_A6XX_SP_CS_BASE, disp->cs_iova);
-    if (st != A830_OK) return st;
-
-    /* Stage C C.5: scratch_iova=0 until the metal_spi grow-only pool is wired
-     * (204); emit_stage_pvtmem then zero-disables, preserving prior behavior.
-     * CS is the only stage where pvtmem_per_wave is honored (PERWAVEMEMLAYOUT). */
-    st = emit_stage_pvtmem(stream,
-                           A830_REG_A6XX_SP_CS_PVT_MEM_PARAM,
-                           A830_REG_A6XX_SP_CS_PVT_MEM_BASE,
-                           A830_REG_A6XX_SP_CS_PVT_MEM_SIZE,
-                           A830_REG_A6XX_SP_CS_PVT_MEM_STACK_OFFSET,
-                           cs->pvtmem_size, cs->pvtmem_per_wave,
-                           A830_STAGE_COMPUTE, 0ULL);
-    if (st != A830_OK) return st;
-
-    st = a830_pm4_emit_reg(stream, A830_REG_A6XX_SP_CS_WIE_CNTL_0,
-                           a830_gen8_sp_cs_wie_cntl_0(wgid_reg, 0xFCu, 0xFCu, lid_reg));
-    if (st != A830_OK) return st;
-    st = a830_pm4_emit_reg(stream, A830_REG_A7XX_SP_CS_WIE_CNTL_1,
-                           a830_gen8_sp_cs_wie_cntl_1(lin_lid_reg, thrsz_cs, 0u,
-                                                      A830_WORKITEMRASTORDER_TILED));
-    if (st != A830_OK) return st;
-    st = a830_pm4_emit_reg(stream, A830_REG_A7XX_SP_CS_WGE_CNTL,
-                           a830_gen8_sp_cs_wge_cntl(lin_lid_reg, thrsz_cs, 1u, 4u, tile_h));
-    if (st != A830_OK) return st;
+    uint32_t *p = blk.p;
+    if (disp->memory_barrier_mask != 0u) {
+        emit_event7_fast(&p, A830_EV_CACHE_CLEAN);
+        emit_event7_fast(&p, A830_EV_CACHE_INVALIDATE7);
+        emit_pkt7_0_fast(&p, A830_CP_WAIT_MEM_WRITES);
+        emit_pkt7_0_fast(&p, A830_CP_WAIT_FOR_IDLE);
+    }
+    emit_marker_fast(&p, A830_RM6_COMPUTE, false);
+    emit_reg_fast(&p, A830_REG_SP_UPDATE_CNTL, A830_GEN8_SP_UPDATE_CNTL_CS_STATE);
+    emit_reg_fast(&p, A830_REG_A7XX_SP_CS_CONST_CONFIG,
+                  a830_gen8_sp_const_config(cs->constlen_vec4, 1u));
+    emit_reg_fast(&p, A830_REG_A6XX_SP_CS_CONFIG,
+                  a830_gen8_sp_xs_config(1u, cs_ntex, cs_nsamp, cs_nuav,
+                                         cs->uses_bindless ? 0xFu : 0u));
+    emit_reg_fast(&p, A830_REG_SP_PS_WAVE_CNTL, 0u);
+    emit_reg_fast(&p, A830_REG_SP_CS_HYSTERESIS, 0u);
+    emit_reg_fast(&p, A830_REG_A7XX_SP_CS_VGS_CNTL, 0u);
+    emit_reg_fast(&p, A830_REG_A6XX_SP_CS_CNTL_0,
+                  a830_gen8_sp_cs_cntl_0(cs_half_fp, cs_full_fp,
+                                         shader_branchstack_hw(cs), thrsz_cs, 0u,
+                                         cs->early_preamble ? 1u : 0u,
+                                         cs->merged_regs ? 1u : 0u));
+    emit_reg_fast(&p, A830_REG_A6XX_SP_CS_CNTL_1,
+                  a830_gen8_sp_cs_cntl_1(shared_chunks, cram_mode, 0u));
+    emit_reg_fast(&p, A830_REG_A6XX_SP_CS_INSTR_SIZE, cs_instrlen);
+    emit_reg_fast(&p, A830_REG_A6XX_SP_CS_PROGRAM_COUNTER_OFFSET, 0u);
+    emit_reg64_fast(&p, A830_REG_A6XX_SP_CS_BASE, disp->cs_iova);
+    emit_pvtmem_regs_fast(&p,
+                          A830_REG_A6XX_SP_CS_PVT_MEM_PARAM,
+                          A830_REG_A6XX_SP_CS_PVT_MEM_BASE,
+                          A830_REG_A6XX_SP_CS_PVT_MEM_SIZE,
+                          A830_REG_A6XX_SP_CS_PVT_MEM_STACK_OFFSET,
+                          cs_pvt_param, cs_pvt_base, cs_pvt_sz, cs_pvt_stack);
+    emit_reg_fast(&p, A830_REG_A6XX_SP_CS_WIE_CNTL_0,
+                  a830_gen8_sp_cs_wie_cntl_0(wgid_reg, 0xFCu, 0xFCu, lid_reg));
+    emit_reg_fast(&p, A830_REG_A7XX_SP_CS_WIE_CNTL_1,
+                  a830_gen8_sp_cs_wie_cntl_1(lin_lid_reg, thrsz_cs, 0u,
+                                             A830_WORKITEMRASTORDER_TILED));
+    emit_reg_fast(&p, A830_REG_A7XX_SP_CS_WGE_CNTL,
+                  a830_gen8_sp_cs_wge_cntl(lin_lid_reg, thrsz_cs, 1u, 4u, tile_h));
 
     uint32_t ndrange[7] = {
         a830_gen8_sp_cs_ndrange_0(3u,
@@ -7976,8 +7682,7 @@ a830_status_t a830_pm4_emit_compute_dispatch(a830_pm4_stream_t *stream,
         disp->threads_per_tg[2] * disp->threadgroups[2],
         0u
     };
-    st = a830_pm4_emit_pkt4(stream, A830_REG_A7XX_SP_CS_NDRANGE_0, ndrange, 7u);
-    if (st != A830_OK) return st;
+    emit_pkt4_fast(&p, A830_REG_A7XX_SP_CS_NDRANGE_0, ndrange, 7u);
 
     uint32_t kgroup[4] = {
         disp->threadgroups[0],
@@ -7987,8 +7692,9 @@ a830_status_t a830_pm4_emit_compute_dispatch(a830_pm4_stream_t *stream,
                                   disp->threads_per_tg[1] - 1u,
                                   disp->threads_per_tg[2] - 1u)
     };
-    st = a830_pm4_emit_pkt4(stream, A830_REG_A7XX_SP_CS_KERNEL_GROUP_X, kgroup, 4u);
-    if (st != A830_OK) return st;
+    emit_pkt4_fast(&p, A830_REG_A7XX_SP_CS_KERNEL_GROUP_X, kgroup, 4u);
+    blk.p = p;
+    a830_pm4_end_block(stream, &blk);
 
     /* 5. UBOs / Immediates / CS Driver Params */
     st = emit_shader_const_ranges(stream, cs, disp->buffers, disp->buffer_mask, NULL, disp);
@@ -8005,21 +7711,17 @@ a830_status_t a830_pm4_emit_compute_dispatch(a830_pm4_stream_t *stream,
                                  NULL, NULL, &desc_used_bytes);
         if (st != A830_OK) return st;
     } else {
-        st = a830_pm4_emit_reg64(stream, A830_REG_A6XX_SP_CS_SAMPLER_BASE, 0u);
+        st = a830_pm4_begin_block(stream, 16u, &blk);
         if (st != A830_OK) return st;
-        st = a830_pm4_emit_reg64(stream, A830_REG_A6XX_SP_CS_TEXMEMOBJ_BASE, 0u);
-        if (st != A830_OK) return st;
-        st = a830_pm4_emit_reg(stream, A830_REG_A6XX_SP_CS_TSIZE, 0u);
-        if (st != A830_OK) return st;
+        p = blk.p;
+        emit_reg64_fast(&p, A830_REG_A6XX_SP_CS_SAMPLER_BASE, 0u);
+        emit_reg64_fast(&p, A830_REG_A6XX_SP_CS_TEXMEMOBJ_BASE, 0u);
+        emit_reg_fast(&p, A830_REG_A6XX_SP_CS_TSIZE, 0u);
+        blk.p = p;
+        a830_pm4_end_block(stream, &blk);
     }
 
     if (cs_nuav > 0u) {
-        uint32_t uav_dwords[A830_MAX_STAGE_BUFFERS * A830_TEX_DESC_DWORDS];
-        for (uint32_t i = 0; i < cs_nuav; i++) {
-            const a830_bound_buffer_t *ub = &disp->buffers[uav_slots[i]];
-            pack_buffer_uav_desc_a830(ub->iova, ub->size,
-                                      &uav_dwords[i * A830_TEX_DESC_DWORDS]);
-        }
         uint32_t uav_bytes = cs_nuav * A830_TEX_DESC_DWORDS * 4u;
         if (disp->descriptor_bo_iova != 0u && disp->descriptor_bo_cpu != NULL) {
             if ((disp->descriptor_bo_iova & 0x3FULL) != 0u ||
@@ -8027,35 +7729,61 @@ a830_status_t a830_pm4_emit_compute_dispatch(a830_pm4_stream_t *stream,
                 uav_bytes > disp->descriptor_bo_size - desc_used_bytes) {
                 return A830_ERR_CAPACITY;
             }
+            uint32_t *dst_uav = (uint32_t *)((uint8_t *)disp->descriptor_bo_cpu + desc_used_bytes);
+            for (uint32_t i = 0; i < cs_nuav; i++) {
+                const a830_bound_buffer_t *ub = &disp->buffers[uav_slots[i]];
+                pack_buffer_uav_desc_a830(ub->iova, ub->size, &dst_uav[i * A830_TEX_DESC_DWORDS]);
+            }
             uint64_t uav_va = disp->descriptor_bo_iova + desc_used_bytes;
-            memcpy((uint8_t *)disp->descriptor_bo_cpu + desc_used_bytes, uav_dwords, uav_bytes);
-            st = a830_pm4_emit_reg64(stream, A830_REG_A7XX_SP_CS_UAV_BASE, uav_va);
+            st = a830_pm4_begin_block(stream, 8u, &blk);
             if (st != A830_OK) return st;
-            st = a830_pm4_emit_reg(stream, A830_REG_A6XX_SP_CS_USIZE, cs_nuav & 0x7Fu);
-            if (st != A830_OK) return st;
+            p = blk.p;
+            emit_reg64_fast(&p, A830_REG_A7XX_SP_CS_UAV_BASE, uav_va);
+            emit_reg_fast(&p, A830_REG_A6XX_SP_CS_USIZE, cs_nuav & 0x7Fu);
+            blk.p = p;
+            a830_pm4_end_block(stream, &blk);
         } else {
-            st = a830_pm4_emit_reg64(stream, A830_REG_A7XX_SP_CS_UAV_BASE, 0u);
-            if (st != A830_OK) return st;
-            st = a830_pm4_emit_reg(stream, A830_REG_A6XX_SP_CS_USIZE, cs_nuav & 0x7Fu);
-            if (st != A830_OK) return st;
             uint32_t uav_dw_cnt = cs_nuav * A830_TEX_DESC_DWORDS;
-            uint32_t pkt[3u + A830_MAX_STAGE_BUFFERS * A830_TEX_DESC_DWORDS];
-            pkt[0] = a830_gen8_load_state6_0(0u, A830_ST6_UAV, A830_SS6_DIRECT,
-                                             A830_SB6_CS_SHADER, cs_nuav);
-            pkt[1] = 0u;
-            pkt[2] = 0u;
-            memcpy(&pkt[3], uav_dwords, (size_t)uav_dw_cnt * sizeof(uint32_t));
-            st = a830_pm4_emit_pkt7(stream, A830_CP_LOAD_STATE6_FRAG, pkt, 3u + uav_dw_cnt);
+            uint32_t payload_dw = 3u + uav_dw_cnt;
+#ifdef A830_PM4_HOST_TEST
+            if (payload_dw > 0x3FFFu) {
+                fprintf(stderr, "PM4 compute uav payload overflow cnt=%u\n", payload_dw);
+                abort();
+            }
+#endif
+            st = a830_pm4_begin_block(stream, 6u + payload_dw, &blk);
             if (st != A830_OK) return st;
+            p = blk.p;
+            emit_reg64_fast(&p, A830_REG_A7XX_SP_CS_UAV_BASE, 0u);
+            emit_reg_fast(&p, A830_REG_A6XX_SP_CS_USIZE, cs_nuav & 0x7Fu);
+            p[0] = pm4_type7_hdr_fast(A830_CP_LOAD_STATE6_FRAG, payload_dw);
+            p[1] = a830_gen8_load_state6_0(0u, A830_ST6_UAV, A830_SS6_DIRECT,
+                                           A830_SB6_CS_SHADER, cs_nuav);
+            p[2] = 0u;
+            p[3] = 0u;
+            p += 4;
+            for (uint32_t i = 0; i < cs_nuav; i++) {
+                const a830_bound_buffer_t *ub = &disp->buffers[uav_slots[i]];
+                pack_buffer_uav_desc_a830(ub->iova, ub->size, p);
+                p += A830_TEX_DESC_DWORDS;
+            }
+            blk.p = p;
+            a830_pm4_end_block(stream, &blk);
         }
     } else {
-        st = a830_pm4_emit_reg64(stream, A830_REG_A7XX_SP_CS_UAV_BASE, 0u);
+        st = a830_pm4_begin_block(stream, 8u, &blk);
         if (st != A830_OK) return st;
-        st = a830_pm4_emit_reg(stream, A830_REG_A6XX_SP_CS_USIZE, 0u);
-        if (st != A830_OK) return st;
+        p = blk.p;
+        emit_reg64_fast(&p, A830_REG_A7XX_SP_CS_UAV_BASE, 0u);
+        emit_reg_fast(&p, A830_REG_A6XX_SP_CS_USIZE, 0u);
+        blk.p = p;
+        a830_pm4_end_block(stream, &blk);
     }
 
-    /* 7. Dispatch CS threadgroups (direct CP_EXEC_CS or indirect CP_EXEC_CS_INDIRECT) */
+    /* 7. Dispatch CS threadgroups + 8. Post-dispatch coherence barrier */
+    st = a830_pm4_begin_block(stream, 16u, &blk);
+    if (st != A830_OK) return st;
+    p = blk.p;
     if (disp->is_indirect) {
         uint64_t ind_va = disp->indirect_iova + disp->indirect_offset;
         uint32_t exec_pkt[4] = {
@@ -8066,7 +7794,7 @@ a830_status_t a830_pm4_emit_compute_dispatch(a830_pm4_stream_t *stream,
                                             disp->threads_per_tg[1] - 1u,
                                             disp->threads_per_tg[2] - 1u)
         };
-        st = a830_pm4_emit_pkt7(stream, A830_CP_EXEC_CS_INDIRECT, exec_pkt, 4u);
+        emit_pkt7_fast(&p, A830_CP_EXEC_CS_INDIRECT, exec_pkt, 4u);
     } else {
         uint32_t exec_pkt[4] = {
             0u,
@@ -8074,18 +7802,14 @@ a830_status_t a830_pm4_emit_compute_dispatch(a830_pm4_stream_t *stream,
             disp->threadgroups[1],
             disp->threadgroups[2]
         };
-        st = a830_pm4_emit_pkt7(stream, A830_CP_EXEC_CS, exec_pkt, 4u);
+        emit_pkt7_fast(&p, A830_CP_EXEC_CS, exec_pkt, 4u);
     }
-    if (st != A830_OK) return st;
-
-    /* 8. Post-dispatch coherence barrier */
-    st = emit_event7(stream, A830_EV_CACHE_CLEAN);
-    if (st != A830_OK) return st;
-    st = emit_event7(stream, A830_EV_CACHE_INVALIDATE7);
-    if (st != A830_OK) return st;
-    st = a830_pm4_emit_pkt7(stream, A830_CP_WAIT_MEM_WRITES, NULL, 0u);
-    if (st != A830_OK) return st;
-    st = a830_pm4_emit_pkt7(stream, A830_CP_WAIT_FOR_IDLE, NULL, 0u);
-    if (st != A830_OK) return st;
-    return a830_pm4_emit_pkt7(stream, A830_CP_WAIT_FOR_ME, NULL, 0u);
+    emit_event7_fast(&p, A830_EV_CACHE_CLEAN);
+    emit_event7_fast(&p, A830_EV_CACHE_INVALIDATE7);
+    emit_pkt7_0_fast(&p, A830_CP_WAIT_MEM_WRITES);
+    emit_pkt7_0_fast(&p, A830_CP_WAIT_FOR_IDLE);
+    emit_pkt7_0_fast(&p, A830_CP_WAIT_FOR_ME);
+    blk.p = p;
+    a830_pm4_end_block(stream, &blk);
+    return A830_OK;
 }

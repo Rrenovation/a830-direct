@@ -100,6 +100,23 @@ typedef struct A830Pm4FlexStats {
 } A830Pm4FlexStats;
 
 
+typedef struct A830Pm4OutputSink {
+    void *user_ctx;
+    /* Allocates a 64B-aligned IB1 direct-write buffer of at least min_dwords (if possible).
+     * Returns CPU pointer (NULL on OOM), sets *out_cap_dwords and *out_iova. */
+    uint32_t *(*alloc_ib1)(void *user_ctx, uint32_t min_dwords,
+                           uint32_t *out_cap_dwords, uint64_t *out_iova);
+    /* Commits the first used_dwords of the active IB1 buffer (used_dwords == 0 cancels). */
+    int (*commit_ib1)(void *user_ctx, uint32_t *ptr, uint64_t iova,
+                      uint32_t used_dwords, uint32_t seg_flags);
+    /* Allocates a 64B-aligned IB2 direct-write buffer for GMEM body / fb_fetch desc. */
+    uint32_t *(*alloc_ib2)(void *user_ctx, uint32_t min_dwords,
+                           uint32_t *out_cap_dwords, uint64_t *out_iova);
+    /* Commits the first used_dwords of the active IB2 buffer. */
+    int (*commit_ib2)(void *user_ctx, uint32_t *ptr, uint64_t iova,
+                      uint32_t used_dwords);
+} A830Pm4OutputSink;
+
 /* Active Gen8 (A830) C ABI entry points */
 /* Zero-copy in-process borrowed emitter directly consuming A830CommandRecord[] + payload[]. */
 A830EmitStatus a830_pm4_emit_records_inprocess_borrowed(const A830CommandRecord *commands,
@@ -111,6 +128,17 @@ A830EmitStatus a830_pm4_emit_records_inprocess_borrowed(const A830CommandRecord 
                                                          uint64_t batch_id,
                                                          const A830Pm4EmitConfig *config,
                                                          A830Pm4SegmentedResult *out_result);
+A830EmitStatus a830_pm4_emit_records_to_sink(
+    const A830CommandRecord *cmds,
+    uint32_t cmd_count,
+    const uint8_t *payload_bytes,
+    uint32_t payload_byte_count,
+    uint32_t batch_flags,
+    uint64_t batch_id,
+    uint64_t address_space_generation,
+    const A830Pm4EmitConfig *cfg,
+    const A830Pm4OutputSink *sink,
+    uint32_t *out_segment_count);
 void a830_pm4_release_borrowed(void);
 const char *a830_pm4_last_error_detail(void);
 int a830_pm4_take_last_failure(char *site, uint32_t cap, uint32_t *out_ci, uint32_t *out_op);

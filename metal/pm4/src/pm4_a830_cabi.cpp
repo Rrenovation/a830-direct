@@ -734,6 +734,7 @@ struct PassFbFetchInfo {
     uint32_t color_count = 0u;
     uint32_t valid_mask = 0u;
     uint32_t ib2_base_off = UINT32_MAX;
+    uint64_t indirect_iova = 0ULL;
     uint32_t tex_desc[8][16]{};
 };
 
@@ -909,6 +910,11 @@ struct EmitContext {
     uint32_t max_dwords_per_ib = kDefaultMaxDwordsPerIb;
     uint32_t max_bos_per_ib = kDefaultMaxBosPerIb;
     uint32_t max_relocs_per_ib = kDefaultMaxRelocsPerIb;
+    const A830Pm4OutputSink *sink = nullptr;
+    uint32_t *cur_ib1_ptr = nullptr;
+    uint64_t cur_ib1_iova = 0ULL;
+    uint32_t cur_ib1_cap = 0u;
+    uint32_t committed_ib1_segs = 0u;
     bool skip_reloc_tables = false;
     bool cs_uche_dirty = false;
     bool ccu_or_a2d_dirty = false;
@@ -980,6 +986,11 @@ struct EmitContext {
         max_dwords_per_ib = kDefaultMaxDwordsPerIb;
         max_bos_per_ib = kDefaultMaxBosPerIb;
         max_relocs_per_ib = kDefaultMaxRelocsPerIb;
+        sink = nullptr;
+        cur_ib1_ptr = nullptr;
+        cur_ib1_iova = 0ULL;
+        cur_ib1_cap = 0u;
+        committed_ib1_segs = 0u;
         skip_reloc_tables = false;
         cs_uche_dirty = false;
         ccu_or_a2d_dirty = false;
@@ -1024,7 +1035,10 @@ thread_local EmitContext t_emit_ctx{};
 
 static inline bool ensure_stream_scratch_capacity(EmitContext &ctx, uint32_t need_extra_words) {
     const uint64_t req64 = static_cast<uint64_t>(ctx.stream.word_count) + static_cast<uint64_t>(need_extra_words);
-    if (req64 > static_cast<uint64_t>(ctx.max_dwords_per_ib)) {
+    const uint32_t eff_limit = (ctx.sink != nullptr && !ctx.recording_gmem_ib2)
+        ? ctx.cur_ib1_cap
+        : ctx.max_dwords_per_ib;
+    if (req64 > static_cast<uint64_t>(eff_limit)) {
         return false;
     }
     const uint32_t req = static_cast<uint32_t>(req64);
@@ -1032,6 +1046,9 @@ static inline bool ensure_stream_scratch_capacity(EmitContext &ctx, uint32_t nee
         return true;
     }
     if (!ctx.recording_gmem_ib2) {
+        if (ctx.sink != nullptr) {
+            return false;
+        }
         uint64_t new_cap64 = std::max<uint64_t>(ctx.scratch.size(), kInitialScratchDwords);
         while (new_cap64 < req64) {
             new_cap64 = std::min<uint64_t>(new_cap64 * 2ULL, static_cast<uint64_t>(ctx.max_dwords_per_ib));
@@ -1042,6 +1059,9 @@ static inline bool ensure_stream_scratch_capacity(EmitContext &ctx, uint32_t nee
         ctx.stream.words = ctx.scratch.data();
         ctx.stream.word_capacity = static_cast<uint32_t>(ctx.scratch.size());
     } else {
+        if (ctx.sink != nullptr && ctx.stream.words != ctx.gmem_ib2_body.data()) {
+            return false;
+        }
         uint64_t new_cap64 = std::max<uint64_t>(ctx.gmem_ib2_body.size(), kInitialScratchDwords);
         while (new_cap64 < req64) {
             new_cap64 = std::min<uint64_t>(new_cap64 * 2ULL, static_cast<uint64_t>(ctx.max_dwords_per_ib));
@@ -1070,7 +1090,7 @@ static inline uint32_t bo_ref_hash_slot(const A830ResourceToken &tok, uint32_t m
     return static_cast<uint32_t>(h) & mask;
 }
 
-static a830_status_t begin_segment(EmitContext &ctx) {
+static a830_status_t begin_segment(EmitContext &ctx, uint32_t min_dwords = 512u) {
     ctx.cur_seg_start = static_cast<uint32_t>(ctx.words.size());
     ctx.cur_seg_bo_start = static_cast<uint32_t>(ctx.bo_refs.size());
     ctx.cur_seg_rel_start = static_cast<uint32_t>(ctx.relocs.size());
@@ -1093,17 +1113,39 @@ static a830_status_t begin_segment(EmitContext &ctx) {
     ctx.bo_ref_hash_overflow = false;
     ctx.active_sds_va = 0ULL;
     ctx.active_sds_dwords = 0u;
-    const uint32_t init_cap = std::min<uint32_t>(
-        ctx.max_dwords_per_ib,
-        std::max<uint32_t>(static_cast<uint32_t>(ctx.scratch.size()), kInitialScratchDwords));
-    if (ctx.scratch.size() < init_cap) {
-        ctx.scratch.resize(init_cap);
+    if (ctx.sink != nullptr) {
+        const uint32_t req_dw = std::min<uint32_t>(
+            ctx.max_dwords_per_ib,
+            std::max<uint32_t>(min_dwords, 256u));
+        uint32_t cap_dw = 0u;
+        uint64_t ib1_iova = 0ULL;
+        uint32_t *ptr = ctx.sink->alloc_ib1(ctx.sink->user_ctx, req_dw, &cap_dw, &ib1_iova);
+        if (!ptr || cap_dw == 0u) {
+            if (ptr) {
+                (void)ctx.sink->commit_ib1(ctx.sink->user_ctx, ptr, ib1_iova, 0u, 0u);
+            }
+            return A830_ERR_CAPACITY;
+        }
+        ctx.cur_ib1_ptr = ptr;
+        ctx.cur_ib1_iova = ib1_iova;
+        ctx.cur_ib1_cap = std::min<uint32_t>(cap_dw, ctx.max_dwords_per_ib);
+        ctx.cmd_bo.handle = 1ULL;
+        ctx.cmd_bo.iova = ib1_iova;
+        ctx.cmd_bo.size = static_cast<uint64_t>(ctx.cur_ib1_cap) * 4ULL;
+        a830_pm4_init(&ctx.stream, ptr, ctx.cur_ib1_cap, &ctx.cmd_bo, ib1_iova);
+    } else {
+        const uint32_t init_cap = std::min<uint32_t>(
+            ctx.max_dwords_per_ib,
+            std::max<uint32_t>(static_cast<uint32_t>(ctx.scratch.size()), kInitialScratchDwords));
+        if (ctx.scratch.size() < init_cap) {
+            ctx.scratch.resize(init_cap);
+        }
+        ctx.cmd_bo.handle = 1ULL;
+        ctx.cmd_bo.iova = UINT64_C(0x20000000) + static_cast<uint64_t>(ctx.ib_index) * 0x100000ULL;
+        ctx.cmd_bo.size = static_cast<uint64_t>(ctx.max_dwords_per_ib) * 4ULL;
+        a830_pm4_init(&ctx.stream, ctx.scratch.data(), static_cast<uint32_t>(ctx.scratch.size()),
+                      &ctx.cmd_bo, ctx.cmd_bo.iova);
     }
-    ctx.cmd_bo.handle = 1ULL;
-    ctx.cmd_bo.iova = UINT64_C(0x20000000) + static_cast<uint64_t>(ctx.ib_index) * 0x100000ULL;
-    ctx.cmd_bo.size = static_cast<uint64_t>(ctx.max_dwords_per_ib) * 4ULL;
-    a830_pm4_init(&ctx.stream, ctx.scratch.data(), static_cast<uint32_t>(ctx.scratch.size()),
-                  &ctx.cmd_bo, ctx.cmd_bo.iova);
     /* Fresh IB segment: the preamble below re-programs SP_MODE_CNTL, so the hoisted compute
      * constants must be emitted again inside this segment. */
     ctx.sp_const_regs_emitted = false;
@@ -1113,22 +1155,23 @@ static a830_status_t begin_segment(EmitContext &ctx) {
 }
 
 static A830EmitStatus flush_segment(EmitContext &ctx) {
-    if (ctx.stream.word_count == 0u) return A830_EMIT_OK;
-    /* Stage B.3 (segment-end CCU + UCHE clean, Turnip vkEndCommandBuffer parity):
-     * Next IB1 segment (this or another process) opens with CCU_INVALIDATE_COLOR/DEPTH;
-     * always clean dirty CCU color/depth (out-of-pass A2D blits / SYSMEM passes) AND UCHE
-     * before closing a top-level segment so DRAM/SLC observes every write coherently.
-     */
+    if (ctx.stream.word_count == 0u) {
+        if (ctx.sink != nullptr && ctx.cur_ib1_ptr != nullptr) {
+            (void)ctx.sink->commit_ib1(ctx.sink->user_ctx, ctx.cur_ib1_ptr, ctx.cur_ib1_iova, 0u, 0u);
+            ctx.cur_ib1_ptr = nullptr;
+            ctx.cur_ib1_iova = 0ULL;
+            ctx.cur_ib1_cap = 0u;
+        }
+        return A830_EMIT_OK;
+    }
+    const uint32_t eff_limit = (ctx.sink != nullptr) ? ctx.cur_ib1_cap : ctx.max_dwords_per_ib;
     const bool has_uncleaned_blit =
         ((ctx.cur_seg_flags & A830_IB_SEG_CONTAINS_BLIT) != 0u) && !ctx.barrier_ccu_cleaned && ctx.ccu_or_a2d_dirty;
     const bool need_ccu_color = (ctx.ccu_color_dirty && !ctx.barrier_ccu_cleaned) || has_uncleaned_blit;
     const bool need_ccu_depth = ctx.ccu_depth_dirty && !ctx.barrier_ccu_cleaned;
-    // Mesa tu_cmd_buffer.cc:5485-5505: segment end cleans UCHE only for genuine UCHE writes
-    // (cs_uche_dirty / cp_mem_write_dirty); CCU RB/A2D writes are cleaned via CCU_CLEAN_*, and no
-    // trailing UCHE invalidate is needed because this segment has no further TPL1 consumers.
     const bool need_uche = (ctx.cs_uche_dirty || ctx.cp_mem_write_dirty) && !ctx.barrier_uche_cleaned;
     if (ctx.sysmem_end_flush_deferred &&
-        ctx.stream.word_count + 24u <= ctx.max_dwords_per_ib &&
+        ctx.stream.word_count + 24u <= eff_limit &&
         ensure_stream_scratch_capacity(ctx, 24u)) {
         ctx.cur_seg_flags |= A830_IB_SEG_HAS_POST_BARRIER;
         const bool clean_c = ctx.ccu_color_dirty && !ctx.barrier_ccu_cleaned;
@@ -1150,7 +1193,7 @@ static A830EmitStatus flush_segment(EmitContext &ctx) {
         ctx.barrier_wfi_done = true;
     } else if (!ctx.sysmem_end_flush_deferred &&
                (need_ccu_color || need_ccu_depth || need_uche) &&
-               ctx.stream.word_count + 24u <= ctx.max_dwords_per_ib &&
+               ctx.stream.word_count + 24u <= eff_limit &&
                ensure_stream_scratch_capacity(ctx, 24u)) {
         ctx.cur_seg_flags |= A830_IB_SEG_HAS_POST_BARRIER;
         (void)a830_pm4_emit_segment_end_clean(&ctx.stream, need_ccu_color, need_ccu_depth, need_uche);
@@ -1167,7 +1210,7 @@ static A830EmitStatus flush_segment(EmitContext &ctx) {
         ctx.barrier_wfi_done = true;
     }
     if (ctx.active_sds_va != 0ULL &&
-        ctx.stream.word_count + 4u <= ctx.max_dwords_per_ib &&
+        ctx.stream.word_count + 4u <= eff_limit &&
         ensure_stream_scratch_capacity(ctx, 4u)) {
         const uint32_t dis_ds[3] = { PM4_A830_CP_SET_DRAW_STATE_DISABLE_ALL, 0u, 0u };
         (void)a830_pm4_emit_pkt7(&ctx.stream, A830_CP_SET_DRAW_STATE, dis_ds, 3u);
@@ -1175,10 +1218,6 @@ static A830EmitStatus flush_segment(EmitContext &ctx) {
         ctx.active_sds_dwords = 0u;
     }
     uint32_t pkt_cnt = 0u;
-    /* fix14 §2 A4: the O(N) packet walk over the whole segment is pure debug scaffolding on the
-     * 13,641-submit GB7 hot path, so production only runs it when explicitly asked
-     * (A830_V2_PM4_VALIDATE=1). Host unit tests keep it fully ON by default (`A830_PM4_HOST_TEST`), so
-     * every emitted PM4 packet stays covered by the host gate; `A830_V2_PM4_VALIDATE=0` still opts out. */
     static const bool sPm4Validate = []() {
         const char *e = std::getenv("NM_V2_PM4_VALIDATE");
 #if defined(A830_PM4_HOST_TEST)
@@ -1187,13 +1226,34 @@ static A830EmitStatus flush_segment(EmitContext &ctx) {
         return e && e[0] == '1';
 #endif
     }();
-    if (sPm4Validate) {
+#if defined(A830_PM4_HOST_TEST)
+    const bool do_validate = sPm4Validate;
+#else
+    const bool do_validate = sPm4Validate && (ctx.sink == nullptr);
+#endif
+    if (do_validate) {
         const a830_status_t vst = a830_pm4_validate(ctx.stream.words, ctx.stream.word_count, &pkt_cnt);
         if (vst != A830_OK) {
             return map_a830_status(vst);
         }
     } else {
         (void)pkt_cnt;
+    }
+    if (ctx.sink != nullptr) {
+        uint32_t *ptr = ctx.cur_ib1_ptr;
+        const uint64_t iova = ctx.cur_ib1_iova;
+        const uint32_t used = ctx.stream.word_count;
+        const uint32_t flags = ctx.cur_seg_flags;
+        ctx.cur_ib1_ptr = nullptr;
+        ctx.cur_ib1_iova = 0ULL;
+        ctx.cur_ib1_cap = 0u;
+        ctx.stream.word_count = 0u;
+        if (ctx.sink->commit_ib1(ctx.sink->user_ctx, ptr, iova, used, flags) != 0) {
+            return A830_EMIT_ERR_OUT_OF_CAPACITY;
+        }
+        ctx.ib_index++;
+        ctx.committed_ib1_segs++;
+        return A830_EMIT_OK;
     }
     ctx.words.insert(ctx.words.end(), ctx.stream.words, ctx.stream.words + ctx.stream.word_count);
     A830IbSegmentDesc seg{};
@@ -1258,10 +1318,18 @@ static void add_cmd_refs(EmitContext &ctx,
 }
 
 static A830EmitStatus ensure_room_or_split(EmitContext &ctx, uint32_t need_dwords, uint32_t new_bos) {
+    if (ctx.recording_gmem_ib2) {
+        return ensure_stream_scratch_capacity(ctx, need_dwords + 24u)
+            ? A830_EMIT_OK
+            : A830_EMIT_ERR_OUT_OF_CAPACITY;
+    }
     const uint32_t cur_bos = static_cast<uint32_t>(ctx.bo_refs.size()) - ctx.cur_seg_bo_start;
+    const uint32_t eff_limit = (ctx.sink != nullptr)
+        ? std::min<uint32_t>(ctx.max_dwords_per_ib, ctx.stream.word_capacity)
+        : ctx.max_dwords_per_ib;
     /* Stage B.3: Always reserve 24 dwords of tail headroom for flush_segment's CCU + UCHE clean. */
     if (static_cast<uint64_t>(ctx.stream.word_count) + static_cast<uint64_t>(need_dwords) + 24ULL <=
-            static_cast<uint64_t>(ctx.max_dwords_per_ib) &&
+            static_cast<uint64_t>(eff_limit) &&
         cur_bos + new_bos <= ctx.max_bos_per_ib) {
         if (!ensure_stream_scratch_capacity(ctx, need_dwords + 24u)) {
             return A830_EMIT_ERR_OUT_OF_CAPACITY;
@@ -1270,7 +1338,7 @@ static A830EmitStatus ensure_room_or_split(EmitContext &ctx, uint32_t need_dword
     }
     A830EmitStatus st = flush_segment(ctx);
     if (st != A830_EMIT_OK) return st;
-    const a830_status_t bst = begin_segment(ctx);
+    const a830_status_t bst = begin_segment(ctx, need_dwords + 256u);
     if (bst != A830_OK) return map_a830_status(bst);
     if (!ensure_stream_scratch_capacity(ctx, need_dwords + 24u)) {
         return A830_EMIT_ERR_OUT_OF_CAPACITY;
@@ -1632,7 +1700,8 @@ static uint32_t estimate_draw_ib_dwords(EmitContext &ctx, const a830_draw_desc_t
      * batch-level and resolved per segment by the patch table), plus optional
      * fb_fetch barrier + CP_SET_DRAW_STATE packet. */
     dw += 16u;
-    if (fb_info && fb_info->active && fb_info->ib2_base_off != UINT32_MAX) dw += 8u * 20u + 16u;
+    if (fb_info && fb_info->active &&
+        (fb_info->ib2_base_off != UINT32_MAX || fb_info->indirect_iova != 0ULL)) dw += 8u * 20u + 16u;
     if (!draw.is_indirect && draw.primitive_type == A830_PRIM_TRIANGLE && draw.vertex_count > 65535u) {
         const uint64_t chunks = (static_cast<uint64_t>(draw.vertex_count) + 49151ULL) / 49152ULL;
         dw += static_cast<uint32_t>(std::min<uint64_t>(chunks * 32ULL, 131072ULL));
@@ -1658,7 +1727,7 @@ static a830_status_t emit_configured_draw_a830(EmitContext &ctx,
     const bool rp_use_gmem = (pipe_st && pipe_st->valid && pipe_st->tmpl.rp_use_gmem != 0u);
     uint32_t fb_ntex = 0u;
     if (draw.fs && draw.fs->uses_fb_fetch && fb_info && fb_info->active &&
-        fb_info->ib2_base_off != UINT32_MAX) {
+        (fb_info->ib2_base_off != UINT32_MAX || fb_info->indirect_iova != 0ULL)) {
         for (uint32_t rt = 0u; rt < 8u; ++rt) {
             if ((draw.fs->fb_fetch_mask & (1u << rt)) != 0u) fb_ntex = rt + 1u;
         }
@@ -1811,15 +1880,20 @@ static a830_status_t emit_configured_draw_a830(EmitContext &ctx,
 
     cabi.fb_fetch_ntex = 0u;
     cabi.fb_fetch_use_indirect = 0u;
+    cabi.fb_fetch_indirect_iova = 0ULL;
     cabi.out_fb_base_patch_off = nullptr;
     cabi.out_fb_load_patch_off = nullptr;
     uint32_t fb_base_patch_off = UINT32_MAX;
     uint32_t fb_load_patch_off = UINT32_MAX;
     if (fb_ntex > 0u) {
         cabi.fb_fetch_ntex = fb_ntex;
-        cabi.fb_fetch_use_indirect = 1u;
-        cabi.out_fb_base_patch_off = &fb_base_patch_off;
-        cabi.out_fb_load_patch_off = &fb_load_patch_off;
+        if (fb_info->indirect_iova != 0ULL) {
+            cabi.fb_fetch_indirect_iova = fb_info->indirect_iova;
+        } else {
+            cabi.fb_fetch_use_indirect = 1u;
+            cabi.out_fb_base_patch_off = &fb_base_patch_off;
+            cabi.out_fb_load_patch_off = &fb_load_patch_off;
+        }
     }
 
     cabi.ib1_draw_breadcrumb = 0xD4A00000u | ((pass_idx & 0xFFu) << 12u) | (draw_idx & 0xFFFu);
@@ -2023,13 +2097,13 @@ static A830EmitStatus replay_pass_commands(EmitContext &ctx,
         if (has_ds) ctx.ccu_depth_dirty = true;
         ctx.barrier_ccu_cleaned = false;
         ctx.barrier_uche_cleaned = false;
-        const size_t segs_before = ctx.segments.size();
+        const uint32_t segs_before = ctx.ib_index;
         /* fix16 R2-B2: new_bos=0 — the replay loop head already added this command's refs
          * to cur_bos, so charging a re-attach estimate here would falsely halve the
          * current segment's BO budget; the BO-limit split still fires via
          * cur_bos > max_bos_per_ib inside ensure_room_or_split. */
         const A830EmitStatus st = ensure_room_or_split(ctx, need_dwords + 256u, 0u);
-        if (ctx.segments.size() == segs_before) {
+        if (ctx.ib_index == segs_before) {
             /* Room after all — undo the forced-clean marks. */
             ctx.ccu_or_a2d_dirty = sv_ccu;
             ctx.ccu_color_dirty = sv_col;
@@ -3464,7 +3538,9 @@ static A830EmitStatus emit_records_core(const A830CommandBatchHeader &hdr,
                                       const uint8_t *payload_base,
                                       const A830Pm4EmitConfig *config,
                                       bool borrowed,
-                                      A830Pm4SegmentedResult *out_result);
+                                      const A830Pm4OutputSink *sink,
+                                      A830Pm4SegmentedResult *out_result,
+                                      uint32_t *out_segment_count);
 
 static A830EmitStatus emit_records_core(const A830CommandBatchHeader &hdr,
                                       const A830CommandRecord *commands,
@@ -3474,7 +3550,9 @@ static A830EmitStatus emit_records_core(const A830CommandBatchHeader &hdr,
                                       const uint8_t *payload_base,
                                       const A830Pm4EmitConfig *config,
                                       bool borrowed,
-                                      A830Pm4SegmentedResult *out_result) {
+                                      const A830Pm4OutputSink *sink,
+                                      A830Pm4SegmentedResult *out_result,
+                                      uint32_t *out_segment_count) {
     /* Phase 7: SM8750 UBWC 5.0 (A830_LAYOUT_UBWC_4) is enabled on A830 color surfaces. */
     for (uint32_t ri = 0u; ri < hdr.resource_count; ++ri) {
         if (resources[ri].layout != A830_LAYOUT_LINEAR &&
@@ -3485,9 +3563,7 @@ static A830EmitStatus emit_records_core(const A830CommandBatchHeader &hdr,
     }
 
     EmitContext &ctx = t_emit_ctx;
-    if (borrowed) {
-        /* G-P0-1: Reclaim retained thread_local capacities via std::swap BEFORE reset_for_new_batch()
-         * clears sizes (steady-state 0 malloc / 0 free across 200+ submits/s!). */
+    if (borrowed && !sink) {
         if (t_borrowed_words.capacity() > ctx.words.capacity()) std::swap(ctx.words, t_borrowed_words);
         if (t_borrowed_segs.capacity() > ctx.segments.capacity()) std::swap(ctx.segments, t_borrowed_segs);
         if (t_borrowed_bos.capacity() > ctx.bo_refs.capacity()) std::swap(ctx.bo_refs, t_borrowed_bos);
@@ -3498,7 +3574,20 @@ static A830EmitStatus emit_records_core(const A830CommandBatchHeader &hdr,
         t_borrowed_active = false;
     }
     ctx.reset_for_new_batch();
-    if (ctx.words.capacity() < kInitialScratchDwords) {
+    ctx.sink = sink;
+    struct SinkGuard {
+        EmitContext &c;
+        ~SinkGuard() {
+            if (c.sink != nullptr && c.cur_ib1_ptr != nullptr) {
+                (void)c.sink->commit_ib1(c.sink->user_ctx, c.cur_ib1_ptr, c.cur_ib1_iova, 0u, 0u);
+                c.cur_ib1_ptr = nullptr;
+                c.cur_ib1_iova = 0ULL;
+                c.cur_ib1_cap = 0u;
+            }
+            c.sink = nullptr;
+        }
+    } sink_guard{ctx};
+    if (!sink && ctx.words.capacity() < kInitialScratchDwords) {
         ctx.words.reserve(kInitialScratchDwords);
     }
     if (config) {
@@ -3508,6 +3597,9 @@ static A830EmitStatus emit_records_core(const A830CommandBatchHeader &hdr,
         }
         if (config->max_relocs_per_ib > 0u) ctx.max_relocs_per_ib = config->max_relocs_per_ib;
         ctx.skip_reloc_tables = (config->flags & A830_PM4_EMIT_FLAG_NO_RELOC_TABLES) != 0u;
+    }
+    if (sink) {
+        ctx.skip_reloc_tables = true;
     }
 
     if (!ctx.skip_reloc_tables && hdr.fence_count > 0u) {
@@ -3559,10 +3651,10 @@ static A830EmitStatus emit_records_core(const A830CommandBatchHeader &hdr,
 
     auto ensure_room_or_split_cs = [&](uint32_t need_dwords, uint32_t new_bos,
                                        const A830CommandRecord &cmd) -> A830EmitStatus {
-        const size_t segs_before = ctx.segments.size();
+        const uint32_t segs_before = ctx.ib_index;
         const A830EmitStatus est = ensure_room_or_split(ctx, need_dwords, new_bos);
         if (est != A830_EMIT_OK) return est;
-        if (ctx.segments.size() > segs_before) {
+        if (ctx.ib_index > segs_before) {
             if (cur_cs.valid) {
                 cur_cs.pipeline_dirty = true;
                 cur_cs.wie_wge_emitted = false;
@@ -3862,8 +3954,11 @@ static A830EmitStatus emit_records_core(const A830CommandBatchHeader &hdr,
                 break;
             }
             case A830_CMD_BIND_COMPUTE_PIPELINE: {
-                if (cmd.resource_count < 1u) {
+                if (resources != nullptr && cmd.resource_count < 1u) {
                     return fail_at(A830_EMIT_ERR_INVALID_ARGUMENT, __FILE__, __LINE__, ci, cmd.opcode, "cs missing res");
+                }
+                if (resources == nullptr && cmd.payload_bytes < sizeof(A830ComputeReflection)) {
+                    return fail_at(A830_EMIT_ERR_INVALID_ARGUMENT, __FILE__, __LINE__, ci, cmd.opcode, "cs missing refl");
                 }
                 const uint64_t shader_va = cmd.inline_args[0];
                 if (shader_va == 0ULL || (shader_va & 0x1FULL) != 0ULL) {
@@ -3883,7 +3978,7 @@ static A830EmitStatus emit_records_core(const A830CommandBatchHeader &hdr,
                 next_cs.full_regs = full_regs;
                 next_cs.half_regs = half_regs;
                 next_cs.branchstack = bstack;
-                const uint64_t rbytes = resources[cmd.resource_start].gpu_addr.size_bytes;
+                const uint64_t rbytes = (resources != nullptr) ? resources[cmd.resource_start].gpu_addr.size_bytes : 0ULL;
                 next_cs.instrlen = rbytes ? static_cast<uint32_t>(std::max<uint64_t>((rbytes + 127ULL) / 128ULL, 1ULL)) : 1u;
                 next_cs.shared_size_bytes = 0u;
                 next_cs.shared_size_blocks = 1u;
@@ -4705,6 +4800,7 @@ static A830EmitStatus emit_records_core(const A830CommandBatchHeader &hdr,
                     config != nullptr &&
                     (config->flags & A830_PM4_EMIT_FLAG_GMEM_IB2) != 0u &&
                     a830_gmem_ib2_enabled() &&
+                    (!ctx.sink || ctx.sink->alloc_ib2 != nullptr) &&
                     num_tiles >= 2u &&
                     pass_draws >= 1u &&
                     (!pass_has_subpass_scissor || num_tiles <= 16u);
@@ -4726,14 +4822,17 @@ static A830EmitStatus emit_records_core(const A830CommandBatchHeader &hdr,
                 }
                 const bool msaa_sysmem_clear =
                     (gplan.use_gmem == 0u) && (rp.sample_count > 1u) && any_load_clear;
+                const uint32_t pre_split_lim = ctx.sink ? ctx.cur_ib1_cap : ctx.max_dwords_per_ib;
                 if (ctx.stream.word_count > 128u &&
                     (msaa_sysmem_clear ||
-                     static_cast<uint64_t>(ctx.stream.word_count) + est_dw > static_cast<uint64_t>(ctx.max_dwords_per_ib))) {
+                     static_cast<uint64_t>(ctx.stream.word_count) + est_dw > static_cast<uint64_t>(pre_split_lim))) {
                     const A830EmitStatus fst = flush_segment(ctx);
                     if (fst != A830_EMIT_OK) {
                         return fail_at(fst, __FILE__, __LINE__, ci, cmd.opcode, "rp pre-split");
                     }
-                    const a830_status_t bst = begin_segment(ctx);
+                    const uint32_t pre_min = static_cast<uint32_t>(
+                        std::min<uint64_t>(est_dw + 256ULL, static_cast<uint64_t>(ctx.max_dwords_per_ib)));
+                    const a830_status_t bst = begin_segment(ctx, pre_min);
                     if (bst != A830_OK) {
                         return fail_at(map_a830_status(bst), __FILE__, __LINE__, ci, cmd.opcode, "rp pre-split");
                     }
@@ -4786,13 +4885,31 @@ static A830EmitStatus emit_records_core(const A830CommandBatchHeader &hdr,
                                             sizeof(fb_info.tex_desc[rt]));
                             }
                         }
-                        while ((ctx.ib2_words.size() & 15u) != 0u) {
-                            ctx.ib2_words.push_back(0u);
+                        if (ctx.sink != nullptr) {
+                            if (!ctx.sink->alloc_ib2) {
+                                return fail_at(A830_EMIT_ERR_OUT_OF_CAPACITY, __FILE__, __LINE__, ci, cmd.opcode, "sink missing alloc_ib2");
+                            }
+                            uint32_t fb_cap = 0u;
+                            uint64_t fb_iova = 0ULL;
+                            uint32_t *fb_ptr = ctx.sink->alloc_ib2(ctx.sink->user_ctx, 8u * 16u, &fb_cap, &fb_iova);
+                            if (!fb_ptr || fb_cap < 8u * 16u || fb_iova == 0ULL || (fb_iova & 63ULL) != 0ULL) {
+                                if (fb_ptr) (void)ctx.sink->commit_ib2(ctx.sink->user_ctx, fb_ptr, fb_iova, 0u);
+                                return fail_at(A830_EMIT_ERR_OUT_OF_CAPACITY, __FILE__, __LINE__, ci, cmd.opcode, "sink fb_fetch alloc_ib2");
+                            }
+                            std::memcpy(fb_ptr, &fb_info.tex_desc[0][0], 8u * 16u * sizeof(uint32_t));
+                            if (ctx.sink->commit_ib2(ctx.sink->user_ctx, fb_ptr, fb_iova, 8u * 16u) != 0) {
+                                return fail_at(A830_EMIT_ERR_OUT_OF_CAPACITY, __FILE__, __LINE__, ci, cmd.opcode, "sink fb_fetch commit_ib2");
+                            }
+                            fb_info.indirect_iova = fb_iova;
+                        } else {
+                            while ((ctx.ib2_words.size() & 15u) != 0u) {
+                                ctx.ib2_words.push_back(0u);
+                            }
+                            fb_info.ib2_base_off = static_cast<uint32_t>(ctx.ib2_words.size());
+                            ctx.ib2_words.insert(ctx.ib2_words.end(),
+                                                 &fb_info.tex_desc[0][0],
+                                                 &fb_info.tex_desc[0][0] + 8u * 16u);
                         }
-                        fb_info.ib2_base_off = static_cast<uint32_t>(ctx.ib2_words.size());
-                        ctx.ib2_words.insert(ctx.ib2_words.end(),
-                                             &fb_info.tex_desc[0][0],
-                                             &fb_info.tex_desc[0][0] + 8u * 16u);
                     } else {
                         fb_info.active = false;
                     }
@@ -4900,52 +5017,140 @@ static A830EmitStatus emit_records_core(const A830CommandBatchHeader &hdr,
                         bool ib2_used_sds = false;
                         bool gmem_tiles_used_sds = false;
                         uint32_t gmem_ib2_off = 0u;
+                        uint64_t gmem_ib2_iova = 0ULL;
                         uint32_t gmem_ib2_cnt = 0u;
                         GfxStateShadow post_ib2_gfx = pass_entry_gfx;
                         if (want_gmem_ib2) {
                             const a830_pm4_stream_t saved_ib1_stream = ctx.stream;
                             const uint64_t saved_sds_va = ctx.active_sds_va;
                             const uint32_t saved_sds_dw = ctx.active_sds_dwords;
-                            if (ctx.gmem_ib2_body.size() < kInitialScratchDwords) {
-                                ctx.gmem_ib2_body.resize(kInitialScratchDwords);
-                            }
                             ctx.gmem_ib2_self_patches.clear();
                             ctx.recording_gmem_ib2 = true;
                             ctx.gmem_ib2_used_sds = false;
                             ctx.active_sds_va = 0ULL;
                             ctx.active_sds_dwords = 0u;
-                            a830_pm4_init(&ctx.stream, ctx.gmem_ib2_body.data(),
-                                          static_cast<uint32_t>(ctx.gmem_ib2_body.size()),
-                                          &ctx.cmd_bo, ctx.cmd_bo.iova);
+
+                            bool direct_ib2 = false;
+                            uint32_t *direct_ib2_ptr = nullptr;
+                            uint32_t direct_ib2_cap = 0u;
+                            uint64_t direct_ib2_iova = 0ULL;
+                            if (ctx.sink != nullptr && ctx.sink->alloc_ib2 != nullptr) {
+                                const uint32_t est_ib2_dw = std::min<uint32_t>(
+                                    ctx.max_dwords_per_ib,
+                                    std::max<uint32_t>(256u, pass_draws * 384u + 512u));
+                                direct_ib2_ptr = ctx.sink->alloc_ib2(
+                                    ctx.sink->user_ctx, est_ib2_dw, &direct_ib2_cap, &direct_ib2_iova);
+                                if (direct_ib2_ptr && direct_ib2_cap > 0u &&
+                                    direct_ib2_iova != 0ULL && (direct_ib2_iova & 63ULL) == 0ULL) {
+                                    direct_ib2 = true;
+                                    a830_pm4_init(&ctx.stream, direct_ib2_ptr,
+                                                  std::min<uint32_t>(direct_ib2_cap, ctx.max_dwords_per_ib),
+                                                  &ctx.cmd_bo, direct_ib2_iova);
+                                } else if (direct_ib2_ptr) {
+                                    (void)ctx.sink->commit_ib2(ctx.sink->user_ctx, direct_ib2_ptr, direct_ib2_iova, 0u);
+                                    direct_ib2_ptr = nullptr;
+                                }
+                            }
+                            if (!direct_ib2) {
+                                if (ctx.gmem_ib2_body.size() < kInitialScratchDwords) {
+                                    ctx.gmem_ib2_body.resize(kInitialScratchDwords);
+                                }
+                                a830_pm4_init(&ctx.stream, ctx.gmem_ib2_body.data(),
+                                              static_cast<uint32_t>(ctx.gmem_ib2_body.size()),
+                                              &ctx.cmd_bo, ctx.cmd_bo.iova);
+                            }
                             ctx.gfx = pass_entry_gfx;
                             ctx.gfx.bl_dirty_mask = 0xFFu;
-                            const A830EmitStatus ib2_rst = replay_pass_commands(
+                            A830EmitStatus ib2_rst = replay_pass_commands(
                                 ctx, rp_pl, rp, commands, ci, end_ci, payload_base,
                                 resources, hdr.resource_count, relocs, hdr.reloc_count,
                                 &fb_info, pass_idx, nullptr);
-                            const uint32_t rec_cnt = ctx.stream.word_count;
+                            uint32_t rec_cnt = ctx.stream.word_count;
+                            if (direct_ib2 && ib2_rst == A830_EMIT_ERR_OUT_OF_CAPACITY) {
+                                (void)ctx.sink->commit_ib2(ctx.sink->user_ctx, direct_ib2_ptr, direct_ib2_iova, 0u);
+                                direct_ib2 = false;
+                                direct_ib2_ptr = nullptr;
+                                ctx.gmem_ib2_self_patches.clear();
+                                ctx.gmem_ib2_used_sds = false;
+                                ctx.active_sds_va = 0ULL;
+                                ctx.active_sds_dwords = 0u;
+                                if (ctx.gmem_ib2_body.size() < kInitialScratchDwords) {
+                                    ctx.gmem_ib2_body.resize(kInitialScratchDwords);
+                                }
+                                a830_pm4_init(&ctx.stream, ctx.gmem_ib2_body.data(),
+                                              static_cast<uint32_t>(ctx.gmem_ib2_body.size()),
+                                              &ctx.cmd_bo, ctx.cmd_bo.iova);
+                                ctx.gfx = pass_entry_gfx;
+                                ctx.gfx.bl_dirty_mask = 0xFFu;
+                                ib2_rst = replay_pass_commands(
+                                    ctx, rp_pl, rp, commands, ci, end_ci, payload_base,
+                                    resources, hdr.resource_count, relocs, hdr.reloc_count,
+                                    &fb_info, pass_idx, nullptr);
+                                rec_cnt = ctx.stream.word_count;
+                            }
                             ib2_used_sds = ctx.gmem_ib2_used_sds || (ctx.active_sds_va != 0ULL);
                             post_ib2_gfx = ctx.gfx;
                             ctx.recording_gmem_ib2 = false;
                             ctx.stream = saved_ib1_stream;
                             ctx.active_sds_va = saved_sds_va;
                             ctx.active_sds_dwords = saved_sds_dw;
-                            if (ib2_rst != A830_EMIT_OK) return ib2_rst;
-                            if (rec_cnt <= 0x000FFFFFu &&
+                            if (ib2_rst != A830_EMIT_OK) {
+                                if (direct_ib2) {
+                                    (void)ctx.sink->commit_ib2(ctx.sink->user_ctx, direct_ib2_ptr, direct_ib2_iova, 0u);
+                                }
+                                return ib2_rst;
+                            }
+                            const bool fits_ib2 =
+                                rec_cnt <= 0x000FFFFFu &&
                                 rec_cnt + kGmemPassBeginWords + kGmemTileBookendWords + kGmemPassEndReserveWords + 64u <=
-                                    ctx.max_dwords_per_ib) {
-                                use_recorded_ib2 = true;
-                                gmem_ib2_cnt = rec_cnt;
-                                if (rec_cnt > 0u) {
-                                    gmem_ib2_off = static_cast<uint32_t>(ctx.ib2_words.size());
-                                    ctx.ib2_words.insert(ctx.ib2_words.end(),
-                                                         ctx.gmem_ib2_body.data(),
-                                                         ctx.gmem_ib2_body.data() + rec_cnt);
-                                    for (auto sp : ctx.gmem_ib2_self_patches) {
-                                        sp.ib1_word_offset += gmem_ib2_off;
-                                        ctx.ib2_patches.push_back(sp);
+                                    ctx.max_dwords_per_ib;
+                            if (direct_ib2) {
+                                if (fits_ib2 && rec_cnt > 0u) {
+                                    if (ctx.sink->commit_ib2(ctx.sink->user_ctx, direct_ib2_ptr, direct_ib2_iova, rec_cnt) != 0) {
+                                        return fail_at(A830_EMIT_ERR_OUT_OF_CAPACITY, __FILE__, __LINE__, ci, cmd.opcode, "sink gmem ib2 commit");
                                     }
-                                    ctx.gmem_ib2_self_patches.clear();
+                                    use_recorded_ib2 = true;
+                                    gmem_ib2_iova = direct_ib2_iova;
+                                    gmem_ib2_cnt = rec_cnt;
+                                } else {
+                                    (void)ctx.sink->commit_ib2(ctx.sink->user_ctx, direct_ib2_ptr, direct_ib2_iova, 0u);
+                                    if (fits_ib2 && rec_cnt == 0u) {
+                                        use_recorded_ib2 = true;
+                                        gmem_ib2_cnt = 0u;
+                                    }
+                                }
+                            } else if (fits_ib2) {
+                                if (ctx.sink != nullptr && ctx.sink->alloc_ib2 != nullptr) {
+                                    if (rec_cnt > 0u) {
+                                        uint32_t fb_cap = 0u;
+                                        uint64_t fb_iova = 0ULL;
+                                        uint32_t *fb_ptr = ctx.sink->alloc_ib2(ctx.sink->user_ctx, rec_cnt, &fb_cap, &fb_iova);
+                                        if (!fb_ptr || fb_cap < rec_cnt || fb_iova == 0ULL || (fb_iova & 63ULL) != 0ULL) {
+                                            if (fb_ptr) (void)ctx.sink->commit_ib2(ctx.sink->user_ctx, fb_ptr, fb_iova, 0u);
+                                            return fail_at(A830_EMIT_ERR_OUT_OF_CAPACITY, __FILE__, __LINE__, ci, cmd.opcode, "sink gmem ib2 fallback alloc");
+                                        }
+                                        std::memcpy(fb_ptr, ctx.gmem_ib2_body.data(), static_cast<size_t>(rec_cnt) * sizeof(uint32_t));
+                                        if (ctx.sink->commit_ib2(ctx.sink->user_ctx, fb_ptr, fb_iova, rec_cnt) != 0) {
+                                            return fail_at(A830_EMIT_ERR_OUT_OF_CAPACITY, __FILE__, __LINE__, ci, cmd.opcode, "sink gmem ib2 fallback commit");
+                                        }
+                                        gmem_ib2_iova = fb_iova;
+                                    }
+                                    use_recorded_ib2 = true;
+                                    gmem_ib2_cnt = rec_cnt;
+                                } else {
+                                    use_recorded_ib2 = true;
+                                    gmem_ib2_cnt = rec_cnt;
+                                    if (rec_cnt > 0u) {
+                                        gmem_ib2_off = static_cast<uint32_t>(ctx.ib2_words.size());
+                                        ctx.ib2_words.insert(ctx.ib2_words.end(),
+                                                             ctx.gmem_ib2_body.data(),
+                                                             ctx.gmem_ib2_body.data() + rec_cnt);
+                                        for (auto sp : ctx.gmem_ib2_self_patches) {
+                                            sp.ib1_word_offset += gmem_ib2_off;
+                                            ctx.ib2_patches.push_back(sp);
+                                        }
+                                        ctx.gmem_ib2_self_patches.clear();
+                                    }
                                 }
                             }
                         }
@@ -4966,8 +5171,9 @@ static A830EmitStatus emit_records_core(const A830CommandBatchHeader &hdr,
                                     static_cast<uint64_t>(kGmemTileBookendWords) +
                                     per_tile_body +
                                     static_cast<uint64_t>(kGmemPassEndReserveWords) + 24ULL;
+                                const uint32_t tile_lim = ctx.sink ? ctx.cur_ib1_cap : ctx.max_dwords_per_ib;
                                 if (static_cast<uint64_t>(ctx.stream.word_count) + need64 >
-                                    static_cast<uint64_t>(ctx.max_dwords_per_ib)) {
+                                    static_cast<uint64_t>(tile_lim)) {
                                     if (gmem_pass_open) {
                                         if (!ensure_stream_scratch_capacity(ctx, kGmemPassEndReserveWords + 24u)) {
                                             return fail_at(A830_EMIT_ERR_OUT_OF_CAPACITY, __FILE__, __LINE__, ci, cmd.opcode, "gmem_end_split cap");
@@ -5008,21 +5214,31 @@ static A830EmitStatus emit_records_core(const A830CommandBatchHeader &hdr,
                                     if (pst != A830_OK) return fail_at(map_a830_status(pst), __FILE__, __LINE__, ci, cmd.opcode, "gmem_pass_begin");
                                     gmem_pass_open = true;
                                 }
-                                const size_t seg_cnt_before = ctx.segments.size();
+                                const uint32_t seg_cnt_before = ctx.ib_index;
                                 pst = a830_pm4_emit_gmem_tile_begin_fast(&ctx.stream, &rp, &gplan, tx, ty);
                                 if (pst != A830_OK) return fail_at(map_a830_status(pst), __FILE__, __LINE__, ci, cmd.opcode, "tile_begin_fast");
                                 if (use_recorded_ib2) {
                                     if (gmem_ib2_cnt > 0u) {
-                                        const uint32_t ib2_patch_off = ctx.stream.word_count + 1u;
-                                        const uint32_t ib_pkt[3] = { 0u, 0u, gmem_ib2_cnt };
-                                        pst = a830_pm4_emit_pkt7(&ctx.stream, A830_CP_INDIRECT_BUFFER, ib_pkt, 3u);
-                                        if (pst != A830_OK) return fail_at(map_a830_status(pst), __FILE__, __LINE__, ci, cmd.opcode, "gmem_ib2_pkt");
-                                        A830Pm4Ib2Patch p{};
-                                        p.segment_index = ctx.ib_index;
-                                        p.ib1_word_offset = ib2_patch_off;
-                                        p.ib2_word_offset = gmem_ib2_off;
-                                        p.ib2_word_count = gmem_ib2_cnt;
-                                        ctx.ib2_patches.push_back(p);
+                                        if (ctx.sink != nullptr && gmem_ib2_iova != 0ULL) {
+                                            const uint32_t ib_pkt[3] = {
+                                                static_cast<uint32_t>(gmem_ib2_iova & 0xFFFFFFFFULL),
+                                                static_cast<uint32_t>(gmem_ib2_iova >> 32),
+                                                gmem_ib2_cnt
+                                            };
+                                            pst = a830_pm4_emit_pkt7(&ctx.stream, A830_CP_INDIRECT_BUFFER, ib_pkt, 3u);
+                                            if (pst != A830_OK) return fail_at(map_a830_status(pst), __FILE__, __LINE__, ci, cmd.opcode, "gmem_ib2_pkt");
+                                        } else {
+                                            const uint32_t ib2_patch_off = ctx.stream.word_count + 1u;
+                                            const uint32_t ib_pkt[3] = { 0u, 0u, gmem_ib2_cnt };
+                                            pst = a830_pm4_emit_pkt7(&ctx.stream, A830_CP_INDIRECT_BUFFER, ib_pkt, 3u);
+                                            if (pst != A830_OK) return fail_at(map_a830_status(pst), __FILE__, __LINE__, ci, cmd.opcode, "gmem_ib2_pkt");
+                                            A830Pm4Ib2Patch p{};
+                                            p.segment_index = ctx.ib_index;
+                                            p.ib1_word_offset = ib2_patch_off;
+                                            p.ib2_word_offset = gmem_ib2_off;
+                                            p.ib2_word_count = gmem_ib2_cnt;
+                                            ctx.ib2_patches.push_back(p);
+                                        }
                                         seg_charged_ib2 = true;
                                         if (ib2_used_sds) gmem_tiles_used_sds = true;
                                     }
@@ -5041,7 +5257,7 @@ static A830EmitStatus emit_records_core(const A830CommandBatchHeader &hdr,
                                         resources, hdr.resource_count, relocs, hdr.reloc_count, &fb_info, pass_idx, &tclip);
                                     if (rst != A830_EMIT_OK) return rst;
                                 }
-                                if (ctx.segments.size() != seg_cnt_before) {
+                                if (ctx.ib_index != seg_cnt_before) {
                                     return fail_at(A830_EMIT_ERR_OUT_OF_CAPACITY, __FILE__, __LINE__, ci, cmd.opcode, "mid_tile_split");
                                 }
                                 pst = a830_pm4_emit_gmem_tile_end_fast(&ctx.stream, &rp, &gplan, tx, ty);
@@ -5070,8 +5286,9 @@ static A830EmitStatus emit_records_core(const A830CommandBatchHeader &hdr,
                                 const uint64_t tile_est64 = 512ULL + static_cast<uint64_t>(pass_draws) * 384ULL;
                                 const uint32_t tile_need = static_cast<uint32_t>(
                                     std::min<uint64_t>(tile_est64, static_cast<uint64_t>(max_seg)));
+                                const uint32_t legacy_lim = ctx.sink ? ctx.cur_ib1_cap : ctx.max_dwords_per_ib;
                                 if (ctx.stream.word_count > 128u &&
-                                    ctx.stream.word_count + tile_need + 24u > ctx.max_dwords_per_ib) {
+                                    ctx.stream.word_count + tile_need + 24u > legacy_lim) {
                                     const A830EmitStatus sst = ensure_room_or_split(ctx, tile_need, 0u);
                                     if (sst != A830_EMIT_OK) {
                                         return fail_at(sst, __FILE__, __LINE__, ci, cmd.opcode, "tile split");
@@ -5105,12 +5322,21 @@ static A830EmitStatus emit_records_core(const A830CommandBatchHeader &hdr,
                     }
                 } else {
                     A830_PM4_STAT_INC(g_sysmem_emitted);
-                    const uint32_t max_rem = (ctx.max_dwords_per_ib > ctx.stream.word_count)
-                        ? (ctx.max_dwords_per_ib - ctx.stream.word_count)
+                    const uint32_t sys_lim = ctx.sink ? ctx.cur_ib1_cap : ctx.max_dwords_per_ib;
+                    const uint32_t max_rem = (sys_lim > ctx.stream.word_count)
+                        ? (sys_lim - ctx.stream.word_count)
                         : 0u;
                     const uint32_t rp_beg_need = msaa_sysmem_clear
                         ? std::min<uint32_t>(max_rem, 32768u)
                         : 512u;
+                    if (ctx.sink != nullptr && !msaa_sysmem_clear &&
+                        ctx.stream.word_count + rp_beg_need + 24u > sys_lim) {
+                        const A830EmitStatus sst = ensure_room_or_split(ctx, rp_beg_need, 0u);
+                        if (sst != A830_EMIT_OK) {
+                            return fail_at(sst, __FILE__, __LINE__, ci, cmd.opcode, "sysmem rp_begin split");
+                        }
+                        ctx.cur_seg_flags |= A830_IB_SEG_CONTAINS_RENDER_PASS;
+                    }
                     if (!ensure_stream_scratch_capacity(ctx, rp_beg_need)) {
                         return fail_at(A830_EMIT_ERR_OUT_OF_CAPACITY, __FILE__, __LINE__, ci, cmd.opcode, "sysmem rp_begin cap");
                     }
@@ -5125,7 +5351,10 @@ static A830EmitStatus emit_records_core(const A830CommandBatchHeader &hdr,
                         resources, hdr.resource_count, relocs, hdr.reloc_count, &fb_info, pass_idx, nullptr);
                     if (rst != A830_EMIT_OK) return rst;
                     if (!ensure_stream_scratch_capacity(ctx, 128u)) {
-                        return fail_at(A830_EMIT_ERR_OUT_OF_CAPACITY, __FILE__, __LINE__, ci, cmd.opcode, "sysmem rp_end cap");
+                        const A830EmitStatus sst = ensure_room_or_split(ctx, 128u, 0u);
+                        if (sst != A830_EMIT_OK) {
+                            return fail_at(sst, __FILE__, __LINE__, ci, cmd.opcode, "sysmem rp_end cap");
+                        }
                     }
                     pst = a830_pm4_emit_render_pass_end_planned(&ctx.stream, &rp, &gplan);
                     if (pst != A830_OK) return fail_at(map_a830_status(pst), __FILE__, __LINE__, ci, cmd.opcode, "rp_end");
@@ -5781,6 +6010,11 @@ static A830EmitStatus emit_records_core(const A830CommandBatchHeader &hdr,
         return fail_at(fl_st, __FILE__, __LINE__, 0u, 0u, "final flush/validate");
     }
 
+    if (sink != nullptr) {
+        if (out_segment_count) *out_segment_count = ctx.committed_ib1_segs;
+        return A830_EMIT_OK;
+    }
+
     if (borrowed) {
         std::swap(t_borrowed_words, ctx.words);
         std::swap(t_borrowed_segs, ctx.segments);
@@ -5878,7 +6112,40 @@ A830EmitStatus a830_pm4_emit_records_inprocess_borrowed(const A830CommandRecord 
     hdr.command_count            = command_count;
     hdr.commands_bytes           = command_count * static_cast<uint32_t>(sizeof(A830CommandRecord));
     hdr.payload_bytes            = static_cast<uint32_t>(payload_bytes);
-    return emit_records_core(hdr, commands, nullptr, nullptr, nullptr, payload, config, true, out_result);
+    return emit_records_core(hdr, commands, nullptr, nullptr, nullptr, payload, config, true, nullptr, out_result, nullptr);
+}
+
+A830EmitStatus a830_pm4_emit_records_to_sink(
+    const A830CommandRecord *cmds,
+    uint32_t cmd_count,
+    const uint8_t *payload_bytes,
+    uint32_t payload_byte_count,
+    uint32_t batch_flags,
+    uint64_t batch_id,
+    uint64_t address_space_generation,
+    const A830Pm4EmitConfig *cfg,
+    const A830Pm4OutputSink *sink,
+    uint32_t *out_segment_count) {
+    t_fail = FailSiteState{};
+    if (out_segment_count) *out_segment_count = 0u;
+    if (!sink || !sink->alloc_ib1 || !sink->commit_ib1 ||
+        (sink->alloc_ib2 != nullptr && !sink->commit_ib2) ||
+        (cmd_count > 0u && !cmds) || (payload_byte_count > 0u && !payload_bytes)) {
+        return fail_at(A830_EMIT_ERR_INVALID_ARGUMENT, __FILE__, __LINE__, 0u, 0u, "null sink arg");
+    }
+    A830CommandBatchHeader hdr{};
+    hdr.magic                    = A830_COMMAND_BATCH_MAGIC;
+    hdr.abi_major                = A830_COMMAND_BATCH_ABI_MAJOR;
+    hdr.abi_minor                = A830_COMMAND_BATCH_ABI_MINOR;
+    hdr.header_bytes             = static_cast<uint32_t>(sizeof(A830CommandBatchHeader));
+    hdr.backend_kind             = A830_BACKEND_XNU_ADRENO;
+    hdr.flags                    = batch_flags;
+    hdr.address_space_generation = address_space_generation;
+    hdr.batch_id                 = batch_id;
+    hdr.command_count            = cmd_count;
+    hdr.commands_bytes           = cmd_count * static_cast<uint32_t>(sizeof(A830CommandRecord));
+    hdr.payload_bytes            = payload_byte_count;
+    return emit_records_core(hdr, cmds, nullptr, nullptr, nullptr, payload_bytes, cfg, false, sink, nullptr, out_segment_count);
 }
 
 void a830_pm4_release_borrowed(void) {
