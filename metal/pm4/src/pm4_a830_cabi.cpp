@@ -2660,7 +2660,7 @@ static A830EmitStatus replay_pass_commands_tpl(EmitContext &ctx,
     draw.primitive_type = A830_PRIM_TRIANGLE;
     draw.instance_count = 1u;
     draw.cull_mode = A830_CULL_NONE;
-    draw.winding = A830_WINDING_CCW;
+    draw.winding = A830_WINDING_CW; // Metal default: MTLWindingClockwise
     /* MAPS-B1: Metal defaults — before any A830_CMD_SET_DEPTH_STENCIL_STATE the stencil faces
      * are ALWAYS/KEEP with full masks (pm4-a740 sysmem_3d.cpp:3483-3535 convention), never
      * zero-initialized FUNC_NEVER/mask-0 that would kill every fragment. */

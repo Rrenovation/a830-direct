@@ -1832,6 +1832,179 @@ void test_typed_batch_bit_exact_equivalence() {
                 sizeof(a830::pm4::A830TypedCmd), typedSegs, sTyped.ib2Cursor);
 }
 
+void test_metal_default_winding_cw_and_cull() {
+    auto find_last_reg = [](const uint32_t *words, uint32_t count, uint32_t target, uint32_t *out) -> bool {
+        bool found = false;
+        uint32_t i = 0u;
+        while (i < count) {
+            const uint32_t hdr = words[i];
+            if ((hdr >> 28) == 4u) {
+                const uint32_t reg = (hdr >> 8) & 0x3FFFFu;
+                const uint32_t cnt = hdr & 0x7Fu;
+                if (target >= reg && target < reg + cnt && i + 1u + (target - reg) < count) {
+                    *out = words[i + 1u + (target - reg)];
+                    found = true;
+                }
+                i += 1u + cnt;
+            } else if ((hdr >> 28) == 7u) {
+                i += 1u + (hdr & 0x7FFFu);
+            } else {
+                ++i;
+            }
+        }
+        return found;
+    };
+
+    struct SimpleArenaSink {
+        std::vector<uint32_t> ib1;
+        uint32_t cursor = 0u;
+        uint32_t used   = 0u;
+        void reset() {
+            ib1.assign(16384u, 0xDEADBEEFu);
+            cursor = 0u;
+            used   = 0u;
+        }
+        static uint32_t *allocIb1(void *u, uint32_t minDw, uint32_t *outCap, uint64_t *outIova) {
+            auto *s = static_cast<SimpleArenaSink *>(u);
+            s->cursor = (s->cursor + 15u) & ~15u;
+            const uint32_t cap = std::max<uint32_t>(minDw, 8192u);
+            assert(s->cursor + cap <= s->ib1.size());
+            *outCap  = cap;
+            *outIova = 0x88000000ULL + static_cast<uint64_t>(s->cursor) * 4ULL;
+            return s->ib1.data() + s->cursor;
+        }
+        static int commitIb1(void *u, uint32_t *, uint64_t, uint32_t usedDw, uint32_t) {
+            auto *s = static_cast<SimpleArenaSink *>(u);
+            assert(usedDw > 0u);
+            s->used = usedDw;
+            s->cursor += (usedDw + 15u) & ~15u;
+            return 0;
+        }
+    };
+
+    A830AirReflection vs{}, fs{};
+    vs.instrlen_blocks = 1u; vs.constlen_vec4s = 4u; vs.full_reg_footprint = 4u;
+    vs.branchstack = 2u; vs.vs_vertex_id_regid = 0u;
+    vs.vs_instance_id_regid = A830_AIR_INVALID_REGID; vs.vs_pos_regid = 0u;
+    fs.instrlen_blocks = 1u; fs.constlen_vec4s = 4u; fs.full_reg_footprint = 4u;
+    fs.branchstack = 2u; fs.fs_mrt_regid[0] = 0u; fs.fs_mrt_written_mask = 1u;
+    fs.fs_depth_regid = A830_AIR_INVALID_REGID; fs.fs_smask_out_regid = A830_AIR_INVALID_REGID;
+    fs.fs_face_regid = A830_AIR_INVALID_REGID; fs.fs_sample_id_regid = A830_AIR_INVALID_REGID;
+    fs.fs_sample_mask_in_regid = A830_AIR_INVALID_REGID;
+    fs.fs_coord_xy_regid = A830_AIR_INVALID_REGID; fs.fs_coord_zw_regid = A830_AIR_INVALID_REGID;
+    fs.fs_stencilref_regid = A830_AIR_INVALID_REGID;
+    for (int k = 0; k < 7; ++k) fs.fs_ij_regid[k] = A830_AIR_INVALID_REGID;
+
+    A830AirVsFsLinkage link{};
+    link.stride_in_vpc = 4u; link.pos_loc = 0u;
+    link.psize_loc = 0xFFu; link.layer_loc = 0xFFu; link.viewport_loc = 0xFFu;
+    link.primid_loc = 0xFFu; link.viewid_loc = 0xFFu;
+    link.clip_dist_03_loc = 0xFFu; link.clip_dist_47_loc = 0xFFu;
+    link.vs_out_count = 1u; link.sp_out_reg_count = 1u; link.sp_vpc_dst_count = 1u;
+    link.vs_out_reg[0] = 0u | (0xFu << 8); link.vs_vpc_dst[0] = 0u;
+
+    const auto pipe = a830::pm4::buildNmRenderPipelineBundle(
+        0x84000000ULL, vs, 0x84001000ULL, &fs, &link, 1u, 1u, nullptr);
+    assert(pipe.pl.front_facing_cw == 1u);
+    assert(pipe.pl.cull_mode == A830_CB_CULL_NONE);
+
+    A830RenderPassBeginPayload rp{};
+    rp.color_count            = 1u;
+    rp.render_width           = 64u;
+    rp.render_height          = 64u;
+    rp.sample_count           = 1u;
+    rp.render_mode            = A830_RENDER_MODE_SYSMEM;
+    rp.colors[0].va           = 0x83000000ULL;
+    rp.colors[0].size_bytes   = 64ULL * 64ULL * 4ULL;
+    rp.colors[0].width        = 64u;
+    rp.colors[0].height       = 64u;
+    rp.colors[0].stride_bytes = 256u;
+    rp.colors[0].pixel_format = A830_CB_FMT_BGRA8_UNORM;
+    rp.colors[0].layout       = A830_LAYOUT_LINEAR;
+    rp.colors[0].load_action  = A830_LOAD_ACTION_CLEAR;
+    rp.colors[0].store_action = A830_STORE_ACTION_STORE;
+    rp.colors[0].sample_count = 1u;
+
+    A830ViewportScissorPayload vp{};
+    vp.width = 64.0f; vp.height = 64.0f; vp.znear = 0.0f; vp.zfar = 1.0f;
+    vp.scissor_w = 64u; vp.scissor_h = 64u; vp.viewport_count = 1u;
+
+    A830Pm4EmitConfig cfg{};
+    cfg.max_dwords_per_ib  = 8192u;
+    cfg.max_bo_refs_per_ib = 512u;
+
+    struct Case {
+        const char *name;
+        bool        callSetCull;
+        uint32_t    cullMode;
+        bool        frontCw;
+        uint32_t    expectLow3; // bit0=CULL_FRONT, bit1=CULL_BACK, bit2=FRONT_CW
+    };
+    const Case kCases[] = {
+        { "default-CW-no-cull",          false, A830_CB_CULL_NONE,  true,  0x4u },
+        { "default-CW-cull-front",       true,  A830_CB_CULL_FRONT, true,  0x5u }, // MercuryPosterExtension rasterizeBackground
+        { "CW-cull-back",                true,  A830_CB_CULL_BACK,  true,  0x6u },
+        { "explicit-CCW-no-cull",        true,  A830_CB_CULL_NONE,  false, 0x0u },
+        { "explicit-CCW-cull-front",     true,  A830_CB_CULL_FRONT, false, 0x1u },
+    };
+
+    for (const Case &tc : kCases) {
+        a830::pm4::A830Pm4BatchBuilder bb;
+        bb.reset(1ULL, 500ULL, false);
+        bb.beginRenderPass(rp);
+        bb.bindRenderPipeline(pipe);
+        bb.setViewportScissor(vp);
+        if (tc.callSetCull) {
+            bb.setCullAndFrontFace(tc.cullMode, tc.frontCw);
+        }
+        bb.drawPrimitives(A830_CB_PRIM_TRIANGLE_LIST, 0u, 3u, 1u, 0u);
+        bb.endRenderPass();
+
+        a830::pm4::A830TypedBatch tb;
+        tb.reset(1ULL, 500ULL, false);
+        tb.beginRenderPass(rp);
+        tb.bindRenderPipeline(&pipe);
+        tb.setViewportScissor(vp);
+        if (tc.callSetCull) {
+            tb.setCullAndFrontFace(tc.cullMode, tc.frontCw);
+        }
+        tb.drawPrimitives(A830_CB_PRIM_TRIANGLE_LIST, 0u, 3u, 1u, 0u);
+        tb.endRenderPass();
+
+        SimpleArenaSink sBb{}, sTb{};
+        sBb.reset();
+        sTb.reset();
+        uint32_t segBb = 0u, segTb = 0u;
+        A830Pm4OutputSink sink{};
+        sink.alloc_ib1  = SimpleArenaSink::allocIb1;
+        sink.commit_ib1 = SimpleArenaSink::commitIb1;
+
+        sink.user_ctx = &sBb;
+        assert(a830_pm4_emit_records_to_sink(
+                   bb.commandsData(), static_cast<uint32_t>(bb.commandCount()),
+                   bb.payloadData(), static_cast<uint32_t>(bb.payloadBytes()),
+                   bb.batchFlags(), bb.batchId(), bb.asGen(), &cfg, &sink, &segBb) == A830_EMIT_OK);
+        sink.user_ctx = &sTb;
+        assert(a830_pm4_emit_typed_batch_to_sink(
+                   tb, tb.asGen(), &cfg, &sink, &segTb) == A830_EMIT_OK);
+
+        assert(segBb == 1u && segTb == 1u);
+        assert(sBb.used == sTb.used);
+        assert(std::memcmp(sBb.ib1.data(), sTb.ib1.data(),
+                           static_cast<size_t>(sBb.used) * sizeof(uint32_t)) == 0);
+
+        uint32_t suCntl = 0u;
+        assert(find_last_reg(sBb.ib1.data(), sBb.used, A830_REG_GRAS_SU_CNTL, &suCntl));
+        if ((suCntl & 0x7u) != tc.expectLow3) {
+            std::fprintf(stderr, "FAIL %s: GRAS_SU_CNTL=0x%x low3=0x%x expect=0x%x\n",
+                         tc.name, suCntl, suCntl & 0x7u, tc.expectLow3);
+            assert(false);
+        }
+    }
+
+    std::printf("  [PASS] test_metal_default_winding_cw_and_cull (default=0x4, CW+front=0x5, CW+back=0x6, CCW=0x0/0x1, typed==batch!)\n");
+}
+
 } // namespace
 
 int main() {
@@ -1847,6 +2020,7 @@ int main() {
     test_k90_1206x2622_4tile_gmem_ib2_fbfetch();
     test_sink_bit_exact_equivalence();
     test_typed_batch_bit_exact_equivalence();
+    test_metal_default_winding_cw_and_cull();
     std::printf("ALL PHASE 3 PM4-A830 HOST TESTS PASSED!\n");
     return 0;
 }

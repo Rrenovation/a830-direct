@@ -33,7 +33,7 @@ static inline uint32_t a830RenderModeEnvOverride() {
     if (!self) return nil;
     _cmdBuf = cmdBuf;
     _cullMode = A830_CB_CULL_NONE;
-    _frontCw = NO;
+    _frontCw = YES; // Metal spec default frontFacingWinding is MTLWindingClockwise.
     _depthBias = 0.0f;
     _depthSlopeScale = 0.0f;
     _depthBiasClamp = 0.0f;

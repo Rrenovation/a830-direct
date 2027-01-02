@@ -131,7 +131,7 @@ inline A830RenderPipelineBundle buildNmRenderPipelineBundle(
     }
 
     pl.cull_mode        = A830_CB_CULL_NONE;
-    pl.front_facing_cw  = 0u;
+    pl.front_facing_cw  = 1u; // Metal default: MTLWindingClockwise
     pl.fill_mode        = 0u;
     pl.sample_count     = sampleCount ? sampleCount : 1u;
     pl.color_write_mask = 0xFu;
