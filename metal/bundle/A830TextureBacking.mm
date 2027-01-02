@@ -333,7 +333,7 @@
 }
 
 - (void)emitGpuYuvToRgbOnCommandBuffer:(A830DirectMetalCommandBuffer *)cb flushBatch:(BOOL)flushBatch {
-    if (![self isGpuYuvToRgb] || !cb || !cb->_queue || !_iosurface) return;
+    if (![self isGpuYuvToRgb] || !cb || !a830CmdBufQueue(cb) || !_iosurface) return;
     std::lock_guard<std::mutex> g(_syncLock);
     const uint32_t seed = IOSurfaceGetSeed(_iosurface);
     if (seed == _lastSeed) return;
@@ -381,7 +381,7 @@
     std::memcpy(&pushConsts[12], c3, sizeof(c3));
     std::memcpy(&pushConsts[16], c4, sizeof(c4));
 
-    const auto slice = [cb->_queue allocIbSlice:128u forCmdBuf:cb];
+    const auto slice = [a830CmdBufQueue(cb) allocIbSlice:128u forCmdBuf:cb];
     if (!slice.valid()) return;
     a830::pm4::Pm4Writer wr(slice.cpuPtr, slice.capacityDwords);
     a830::gen8::emitA830ComputeContextInit(wr);

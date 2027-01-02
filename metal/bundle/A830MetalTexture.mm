@@ -91,7 +91,7 @@ static inline uint8_t mtlSwizzleToNm(MTLTextureSwizzle s) {
     }();
 
     A830DirectMetalCommandQueue *pq = dev ? dev->_primaryQueue : nil;
-    const uint32_t ctrl = a830RuntimeCtrlFlags(pq ? pq->_stat : nullptr);
+    const uint32_t ctrl = a830RuntimeCtrlFlags(pq ? a830QueueStat(pq) : nullptr);
 
     // Populate pure data-driven backing plan input (zero process-name special-casing!)
     a830::pm4::A830TexturePlanInput planIn{};
@@ -270,7 +270,7 @@ static inline uint8_t mtlSwizzleToNm(MTLTextureSwizzle s) {
             if (!bk) return nil;
             _backing = bk;
         } else if (plan.adapter == a830::pm4::A830PlannedAdapter::CpuLinearStride) {
-            if (a830DebugQcEnabledForStat(pq ? pq->_stat : nullptr)) {
+            if (a830DebugQcEnabledForStat(pq ? a830QueueStat(pq) : nullptr)) {
                 a830LogDiag("[A830DirectMetal] shadow-iosurf sid=%u %lux%lu mtlFmt=%lu bpr=%lu reqAlign=%u plane=%lu planeOff=%llu planes=%zu yuv=%d",
                             IOSurfaceGetID(surface), (unsigned long)_width, (unsigned long)_height,
                             (unsigned long)_pixelFormat, (unsigned long)surfaceBpr,
@@ -342,8 +342,8 @@ static inline uint8_t mtlSwizzleToNm(MTLTextureSwizzle s) {
                     bk->_ubwcNeedsInit = NO; // Kernel authoritative active UBWC5 already initialized
                 }
             }
-            bk->_observedLayoutEpoch = (pq && pq->_stat)
-                ? __atomic_load_n(&pq->_stat->layout_epoch, __ATOMIC_ACQUIRE) : 0u;
+            bk->_observedLayoutEpoch = (pq && a830QueueStat(pq))
+                ? __atomic_load_n(&a830QueueStat(pq)->layout_epoch, __ATOMIC_ACQUIRE) : 0u;
             _backing = bk;
         }
     } else {
@@ -623,7 +623,7 @@ static inline uint8_t mtlSwizzleToNm(MTLTextureSwizzle s) {
 }
 
 - (void)a830PrepareGpuReadOnCommandBuffer:(A830DirectMetalCommandBuffer *)cb {
-    const A830StatPage *st = (cb && cb->_queue) ? cb->_queue->_stat : nullptr;
+    const A830StatPage *st = (cb && a830CmdBufQueue(cb)) ? a830QueueStat(a830CmdBufQueue(cb)) : nullptr;
     [_backing syncIOSurfaceLayoutFromKernel:st];
     if ([_backing needsCpuSync]) [_backing syncFromIOSurface];
     else if ([_backing isGpuYuvToRgb]) [_backing emitGpuYuvToRgbOnCommandBuffer:cb];
@@ -634,7 +634,7 @@ static inline uint8_t mtlSwizzleToNm(MTLTextureSwizzle s) {
                           fullOverwrite:(BOOL)fullOverwrite
                              canPromote:(BOOL)canPromote
                              loadAction:(MTLLoadAction)loadAction {
-    const A830StatPage *st = (cb && cb->_queue) ? cb->_queue->_stat : nullptr;
+    const A830StatPage *st = (cb && a830CmdBufQueue(cb)) ? a830QueueStat(a830CmdBufQueue(cb)) : nullptr;
     [_backing prepareIOSurfaceForWrite:st fullOverwrite:fullOverwrite canPromote:canPromote];
     [_backing ensureUbwcInitOnCommandBuffer:cb fullOverwrite:fullOverwrite];
     if (loadAction == MTLLoadActionLoad) {
@@ -728,7 +728,7 @@ static inline A830EmitStatus a830EmitTextureDesc(const A830TextureDescParams *tp
         _hwTexDescValid     = YES;
     } else {
         A830DirectMetalDevice *dev = _backing->_device;
-        const A830StatPage *stPage = (dev && dev->_primaryQueue) ? dev->_primaryQueue->_stat : nullptr;
+        const A830StatPage *stPage = (dev && dev->_primaryQueue) ? a830QueueStat(dev->_primaryQueue) : nullptr;
         if ((a830RuntimeCtrlFlags(stPage) & A830_CTRL_EMIT_DUMP) != 0u) {
             a830DebugDumpPackTexFail(&tp, static_cast<uint32_t>(_pixelFormat),
                                      static_cast<uint32_t>([self swizzleKey]),

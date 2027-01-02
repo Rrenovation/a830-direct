@@ -20,7 +20,7 @@
     if (!self) return nil;
     _cmdBuf = cmdBuf;
     [_cmdBuf flushPendingBatch];
-    _ibSlice = [cmdBuf->_queue allocIbSlice:8192u forCmdBuf:cmdBuf];
+    _ibSlice = [a830CmdBufQueue(cmdBuf) allocIbSlice:8192u forCmdBuf:cmdBuf];
     _writer.reset(_ibSlice.cpuPtr, _ibSlice.capacityDwords);
     std::memset(_bufferBaseIovas, 0, sizeof(_bufferBaseIovas));
     std::memset(_bufferBaseSizes, 0, sizeof(_bufferBaseSizes));
@@ -163,7 +163,7 @@
                              detail:@"A830DirectMetal compute threadgroup exceeds maxTotalThreadsPerThreadgroup"];
         return;
     }
-    _cmdBuf->_hasGpuBufferWrites = YES;
+    a830CmdBufMarkGpuWrite(_cmdBuf);
 
     if (!_ctxInited) {
         a830::gen8::emitA830ComputeContextInit(_writer);
@@ -233,7 +233,7 @@
         const uint32_t dstVec4Off = _pipeline->_csNumWorkgroupsConstId / 4u;
         if (indirectIova != 0ULL) {
             void *slabRaw = nullptr;
-            const uint64_t slabIova = [_cmdBuf->_queue allocScratchSlab:64u
+            const uint64_t slabIova = [a830CmdBufQueue(_cmdBuf) allocScratchSlab:64u
                                                             outCpuPtr:&slabRaw
                                                              zeroInit:YES
                                                            forCmdBuf:_cmdBuf];
@@ -435,7 +435,7 @@
     }
 
     if (__builtin_expect(gA830TraceFilter.active ||
-                           ((a830RuntimeCtrlFlags(_cmdBuf->_queue->_stat) & A830_CTRL_LOG_COMPUTE) != 0u), 0)) {
+                           ((a830RuntimeCtrlFlags(a830QueueStat(a830CmdBufQueue(_cmdBuf))) & A830_CTRL_LOG_COMPUTE) != 0u), 0)) {
         A830DirectMetalTexture *bt = nil;
         for (uint32_t i = 0u; i < 32u; ++i) {
             A830DirectMetalTexture *t = _csTextures[i];

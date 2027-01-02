@@ -720,8 +720,8 @@ static inline uint32_t a830BoFlagClass(uint32_t poolFlags) {
     }
     A830DevicePoolState *ps = _poolState;
     const bool reqLinear = (importFlags & A830_IMPORT_REQUIRE_LINEAR) != 0u;
-    const uint32_t curEpoch = (_primaryQueue && _primaryQueue->_stat)
-        ? __atomic_load_n(&_primaryQueue->_stat->layout_epoch, __ATOMIC_ACQUIRE)
+    const uint32_t curEpoch = (_primaryQueue && a830QueueStat(_primaryQueue))
+        ? __atomic_load_n(&a830QueueStat(_primaryQueue)->layout_epoch, __ATOMIC_ACQUIRE)
         : 0u;
     {
         std::lock_guard<std::mutex> g(_iosurfCacheLock);
@@ -745,8 +745,8 @@ static inline uint32_t a830BoFlagClass(uint32_t poolFlags) {
     if (!a830ImportIOSurfaceBo(conn, ctxHandle, surface, importFlags, imported, &importedLayout)) {
         return NO;
     }
-    const uint32_t postEpoch = (_primaryQueue && _primaryQueue->_stat)
-        ? __atomic_load_n(&_primaryQueue->_stat->layout_epoch, __ATOMIC_ACQUIRE)
+    const uint32_t postEpoch = (_primaryQueue && a830QueueStat(_primaryQueue))
+        ? __atomic_load_n(&a830QueueStat(_primaryQueue)->layout_epoch, __ATOMIC_ACQUIRE)
         : curEpoch;
     // 0 = not handled yet, 1 = inserted into cache (ownership moved), 2 = reused existing entry
     // (duplicate `imported` must be freed outside lock), 3 = pass-through to caller (`outCached = NO`).
@@ -855,8 +855,8 @@ static inline uint32_t a830BoFlagClass(uint32_t poolFlags) {
     if (!surface || !conn || !ctxHandle) return NO;
     const uint32_t sid = IOSurfaceGetID(surface);
     const uint64_t allocSz = static_cast<uint64_t>(IOSurfaceGetAllocSize(surface));
-    const uint32_t curEpoch = (_primaryQueue && _primaryQueue->_stat)
-        ? __atomic_load_n(&_primaryQueue->_stat->layout_epoch, __ATOMIC_ACQUIRE)
+    const uint32_t curEpoch = (_primaryQueue && a830QueueStat(_primaryQueue))
+        ? __atomic_load_n(&a830QueueStat(_primaryQueue)->layout_epoch, __ATOMIC_ACQUIRE)
         : 0u;
     A830DevicePoolState *ps = _poolState;
     if (curEpoch != 0u) {
@@ -872,8 +872,8 @@ static inline uint32_t a830BoFlagClass(uint32_t poolFlags) {
     if (!a830ImportIOSurfaceBo(conn, ctxHandle, surface, 0u, dupBo, &freshLayout)) {
         return NO;
     }
-    const uint32_t postEpoch = (_primaryQueue && _primaryQueue->_stat)
-        ? __atomic_load_n(&_primaryQueue->_stat->layout_epoch, __ATOMIC_ACQUIRE)
+    const uint32_t postEpoch = (_primaryQueue && a830QueueStat(_primaryQueue))
+        ? __atomic_load_n(&a830QueueStat(_primaryQueue)->layout_epoch, __ATOMIC_ACQUIRE)
         : curEpoch;
     {
         std::lock_guard<std::mutex> g(_iosurfCacheLock);
@@ -1579,7 +1579,7 @@ static inline uint32_t a830BoFlagClass(uint32_t poolFlags) {
 // ---- Heaps & Shared Events (QuartzCore / RenderBox) ----
 - (id<MTLHeap>)newHeapWithDescriptor:(MTLHeapDescriptor *)descriptor {
     id<MTLHeap> h = reinterpret_cast<id<MTLHeap>>([[A830DirectMetalHeap alloc] initWithA830Device:self descriptor:descriptor]);
-    if (a830DebugQcEnabledForStat(_primaryQueue ? _primaryQueue->_stat : nullptr)) {
+    if (a830DebugQcEnabledForStat(_primaryQueue ? a830QueueStat(_primaryQueue) : nullptr)) {
         a830LogDiag("[A830Dbg] newHeap sz=%lu sm=%lu type=%lu -> %p",
                 (unsigned long)descriptor.size, (unsigned long)descriptor.storageMode,
                 (unsigned long)descriptor.type, (__bridge void *)h);
@@ -1702,7 +1702,7 @@ static inline uint32_t a830BoFlagClass(uint32_t poolFlags) {
 
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)desc {
     id<MTLTexture> t = reinterpret_cast<id<MTLTexture>>([[A830DirectMetalTexture alloc] initWithDevice:self conn:_boConn ctxHandle:_boCtxHandle descriptor:desc iosurface:nullptr plane:0]);
-    if (a830DebugQcEnabledForStat(_primaryQueue ? _primaryQueue->_stat : nullptr)) {
+    if (a830DebugQcEnabledForStat(_primaryQueue ? a830QueueStat(_primaryQueue) : nullptr)) {
         a830LogDiag("[A830Dbg] newTex %lux%lu fmt=%lu type=%lu usage=0x%lx sm=%lu -> %p",
                 (unsigned long)desc.width, (unsigned long)desc.height, (unsigned long)desc.pixelFormat,
                 (unsigned long)desc.textureType, (unsigned long)desc.usage, (unsigned long)desc.storageMode,
@@ -1715,7 +1715,7 @@ static inline uint32_t a830BoFlagClass(uint32_t poolFlags) {
                                  iosurface:(IOSurfaceRef)iosurface
                                      plane:(NSUInteger)plane {
     id<MTLTexture> t = reinterpret_cast<id<MTLTexture>>([[A830DirectMetalTexture alloc] initWithDevice:self conn:_boConn ctxHandle:_boCtxHandle descriptor:desc iosurface:iosurface plane:plane]);
-    if (a830DebugQcEnabledForStat(_primaryQueue ? _primaryQueue->_stat : nullptr)) {
+    if (a830DebugQcEnabledForStat(_primaryQueue ? a830QueueStat(_primaryQueue) : nullptr)) {
         a830LogDiag("[A830Dbg] newTexIOSurf %lux%lu fmt=%lu plane=%lu surf=%p -> %p",
                 (unsigned long)desc.width, (unsigned long)desc.height, (unsigned long)desc.pixelFormat,
                 (unsigned long)plane, iosurface, (__bridge void *)t);

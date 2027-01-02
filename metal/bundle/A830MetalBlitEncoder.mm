@@ -26,7 +26,7 @@ static void a830DbgLogBlitOp(const char *op, A830DirectMetalTexture *st, A830Dir
         st ? (unsigned)st->_width : 0u, st ? (unsigned)st->_height : 0u, sf, stl, sub, ssid,
         dt ? (unsigned)dt->_width : 0u, dt ? (unsigned)dt->_height : 0u, df, dtl, dub, dsid, sx, sy, w, h);
 }
-#define A830_BLIT_TRACE(...) do { if (__builtin_expect(gA830TraceFilter.active || ((a830RuntimeCtrlFlags(_cmdBuf->_queue->_stat) & A830_CTRL_LOG_BLIT) != 0u), 0)) a830DbgLogBlitOp(__VA_ARGS__); } while (0)
+#define A830_BLIT_TRACE(...) do { if (__builtin_expect(gA830TraceFilter.active || ((a830RuntimeCtrlFlags(a830QueueStat(a830CmdBufQueue(_cmdBuf))) & A830_CTRL_LOG_BLIT) != 0u), 0)) a830DbgLogBlitOp(__VA_ARGS__); } while (0)
 
 @implementation A830DirectMetalBlitEncoder
 
@@ -58,7 +58,7 @@ static void a830DbgLogBlitOp(const char *op, A830DirectMetalTexture *st, A830Dir
     const uint64_t va = [b a830Iova] + range.location;
     if ((va & 3ULL) == 0ULL && (range.length & 3u) == 0u) {
         a830CmdBufBatch(_cmdBuf).blitFillBuffer(va, range.length, value);
-        _cmdBuf->_hasGpuBufferWrites = YES;
+        a830CmdBufMarkGpuWrite(_cmdBuf);
     } else if ([b contents] && range.location + range.length <= [b length]) {
         std::memset(reinterpret_cast<uint8_t *>([b contents]) + range.location, value, range.length);
         __atomic_thread_fence(__ATOMIC_SEQ_CST);
@@ -77,7 +77,7 @@ static void a830DbgLogBlitOp(const char *op, A830DirectMetalTexture *st, A830Dir
     const uint64_t dva = [db a830Iova] + dstOff;
     if ((sva & 3ULL) == 0ULL && (dva & 3ULL) == 0ULL && (size & 3u) == 0u) {
         a830CmdBufBatch(_cmdBuf).blitCopyBuffer(sva, dva, size);
-        _cmdBuf->_hasGpuBufferWrites = YES;
+        a830CmdBufMarkGpuWrite(_cmdBuf);
     } else if ([sb contents] && [db contents] && srcOff + size <= [sb length] && dstOff + size <= [db length]) {
         std::memcpy(reinterpret_cast<uint8_t *>([db contents]) + dstOff,
                     reinterpret_cast<const uint8_t *>([sb contents]) + srcOff, size);
@@ -123,11 +123,11 @@ static void a830DbgLogBlitOp(const char *op, A830DirectMetalTexture *st, A830Dir
     // CPU staging reads sb->_bo.cpuPtr: ensure prior GPU work submitted on this queue (even from
     // earlier command buffers) has retired. Zero syscall / zero wait when the queue is idle.
     if (srcUnalignedForA2d && texAlignedForA2d && size.height > 1 &&
-        !_cmdBuf->_hasGpuBufferWrites && sb->_bo.cpuPtr != nullptr && sb->_device != nil) {
-        A830DirectMetalCommandQueue *cq = [_cmdBuf->_queue canonicalPrimaryQueue];
+        !a830CmdBufHasGpuWrites(_cmdBuf) && sb->_bo.cpuPtr != nullptr && sb->_device != nil) {
+        A830DirectMetalCommandQueue *cq = [a830CmdBufQueue(_cmdBuf) canonicalPrimaryQueue];
         const uint64_t lastF = [cq lastSubmittedFence];
         if (lastF > 0ULL) {
-            const uint64_t doneF = __atomic_load_n(&cq->_stat->done_fence, __ATOMIC_ACQUIRE);
+            const uint64_t doneF = __atomic_load_n(&a830QueueStat(cq)->done_fence, __ATOMIC_ACQUIRE);
             if (doneF < lastF) {
                 [cq waitForFenceSeq:lastF scheduledOnly:NO];
             }
@@ -151,7 +151,7 @@ static void a830DbgLogBlitOp(const char *op, A830DirectMetalTexture *st, A830Dir
             void *stgCpu = nullptr;
             A830DirectMetalBuffer *stg = nil;
             if (stgBytes <= 262144ULL) {
-                stgIova = [_cmdBuf->_queue allocScratchSlab:static_cast<uint32_t>(stgBytes)
+                stgIova = [a830CmdBufQueue(_cmdBuf) allocScratchSlab:static_cast<uint32_t>(stgBytes)
                                                   outCpuPtr:&stgCpu
                                                    zeroInit:NO
                                                   forCmdBuf:_cmdBuf];
@@ -236,7 +236,7 @@ static void a830DbgLogBlitOp(const char *op, A830DirectMetalTexture *st, A830Dir
     uint32_t lvlW     = (a830TexWidth(st) >> srcLevel) ? static_cast<uint32_t>(a830TexWidth(st) >> srcLevel) : 1u;
     uint32_t lvlH     = (a830TexHeight(st) >> srcLevel) ? static_cast<uint32_t>(a830TexHeight(st) >> srcLevel) : 1u;
     if ([_cmdBuf isDirtyRtIova:a830BackingBo(sbk).iova] || [_cmdBuf isDirtyRtIova:texVa]) {
-        a830CmdBufBatch(_cmdBuf).barrierRbToTpl1(_cmdBuf->_dirtyRtHasDepth);
+        a830CmdBufBatch(_cmdBuf).barrierRbToTpl1(a830CmdBufDirtyRtHasDepth(_cmdBuf));
         [_cmdBuf clearDirtyRts];
     }
     if ([st a830IsGpuRotated]) {
@@ -261,7 +261,7 @@ static void a830DbgLogBlitOp(const char *op, A830DirectMetalTexture *st, A830Dir
     cp.tex_layout        = [st a830EffectiveLayout];
     A830_BLIT_TRACE("T2B", st, nil, static_cast<uint32_t>(srcOrig.x), static_cast<uint32_t>(srcOrig.y), static_cast<uint32_t>(size.width), static_cast<uint32_t>(size.height));
     a830CmdBufBatch(_cmdBuf).blitCopyTextureToBuffer(cp);
-    _cmdBuf->_hasGpuBufferWrites = YES;
+    a830CmdBufMarkGpuWrite(_cmdBuf);
 }
 
 - (void)copyFromTexture:(id<MTLTexture>)src sourceSlice:(NSUInteger)srcSlice
@@ -315,12 +315,11 @@ static void a830DbgLogBlitOp(const char *op, A830DirectMetalTexture *st, A830Dir
 
     const BOOL alignedForA2d = ((sBase & 63ULL) == 0ULL && (dBase & 63ULL) == 0ULL &&
                                 (sPitch & 63u) == 0u && (dPitch & 63u) == 0u);
-    const BOOL cbCleanForCpuCopy = (a830CmdBufBatch(_cmdBuf).commandCount() == 0u && _cmdBuf->_ibs.empty() &&
-                                    !_cmdBuf->_hasGpuBufferWrites && _cmdBuf->_dirtyRtCount == 0u &&
-                                    !_cmdBuf->_dirtyRtOverflow);
+    const BOOL cbCleanForCpuCopy = (a830CmdBufBatch(_cmdBuf).commandCount() == 0u && a830CmdBufIbsEmpty(_cmdBuf) &&
+                                    !a830CmdBufHasGpuWrites(_cmdBuf) && !a830CmdBufDirtyRtAny(_cmdBuf));
     if (alignedForA2d) {
         if ([_cmdBuf isDirtyRtIova:a830BackingBo(sbk).iova] || [_cmdBuf isDirtyRtIova:sBase]) {
-            a830CmdBufBatch(_cmdBuf).barrierRbToTpl1(_cmdBuf->_dirtyRtHasDepth);
+            a830CmdBufBatch(_cmdBuf).barrierRbToTpl1(a830CmdBufDirtyRtHasDepth(_cmdBuf));
             [_cmdBuf clearDirtyRts];
         }
     }
@@ -353,9 +352,9 @@ static void a830DbgLogBlitOp(const char *op, A830DirectMetalTexture *st, A830Dir
                ![st a830IsGpuRotated] && ![dt a830IsGpuRotated] && cbCleanForCpuCopy) {
         // CPU linear memcpy fallback for sub-64B-aligned copy: wait for prior in-flight GPU work on
         // this queue to retire first (zero syscall when queue is already idle).
-        A830DirectMetalCommandQueue *cq = [_cmdBuf->_queue canonicalPrimaryQueue];
+        A830DirectMetalCommandQueue *cq = [a830CmdBufQueue(_cmdBuf) canonicalPrimaryQueue];
         const uint64_t lastF = [cq lastSubmittedFence];
-        if (lastF > 0ULL && __atomic_load_n(&cq->_stat->done_fence, __ATOMIC_ACQUIRE) < lastF) {
+        if (lastF > 0ULL && __atomic_load_n(&a830QueueStat(cq)->done_fence, __ATOMIC_ACQUIRE) < lastF) {
             [cq waitForFenceSeq:lastF scheduledOnly:NO];
         }
         const uint32_t sbpp = pixelFormatBytesPerPixel(st->_pixelFormat);
@@ -442,7 +441,7 @@ static void a830DbgLogBlitOp(const char *op, A830DirectMetalTexture *st, A830Dir
              mipFmt == A830_CB_FMT_RGB9E5_FLOAT) return;
     [_cmdBuf retainResourceIfNeeded:t];
     if ([_cmdBuf isDirtyRtIova:a830BackingBo(tbk).iova]) {
-        a830CmdBufBatch(_cmdBuf).barrierRbToTpl1(_cmdBuf->_dirtyRtHasDepth);
+        a830CmdBufBatch(_cmdBuf).barrierRbToTpl1(a830CmdBufDirtyRtHasDepth(_cmdBuf));
         [_cmdBuf clearDirtyRts];
     }
     A830MipmapGenPayload mp{};
@@ -473,7 +472,7 @@ static void a830DbgLogBlitOp(const char *op, A830DirectMetalTexture *st, A830Dir
     if (!dbkUbwc.ubwc || !dbkUbwc.valid || sIova == 0ULL || dIova == 0ULL) {
         return NO;
     }
-    auto slice = [_cmdBuf->_queue allocIbSlice:128u forCmdBuf:_cmdBuf];
+    auto slice = [a830CmdBufQueue(_cmdBuf) allocIbSlice:128u forCmdBuf:_cmdBuf];
     if (!slice.valid()) return NO;
     a830::pm4::Pm4Writer w(slice.cpuPtr, slice.capacityDwords);
     if (!a830::gen8::emitA830A2dLinearToUbwc5(

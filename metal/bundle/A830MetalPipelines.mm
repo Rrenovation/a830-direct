@@ -878,7 +878,7 @@ static NSArray *a830BuildReflectionBindings(const A830AirReflection &r) {
     if (reflection) {
         NSArray *bindings = a830BuildReflectionBindings(compiled.reflection);
         *reflection = [[A830DirectMetalComputeReflection alloc] initWithBindings:bindings];
-        if (a830DebugQcEnabledForStat(_primaryQueue ? _primaryQueue->_stat : nullptr) &&
+        if (a830DebugQcEnabledForStat(_primaryQueue ? a830QueueStat(_primaryQueue) : nullptr) &&
             (!*reflection || bindings.count == 0)) {
             a830LogDiag("[A830DirectMetal] CS refl diag: fn=%s r.bind=%u built=%lu refl=%p",
                     computeFunction.name ? [computeFunction.name UTF8String] : "(null)",
@@ -1365,7 +1365,7 @@ static NSArray *a830BuildReflectionBindings(const A830AirReflection &r) {
                 }
             }
             pso->_hasRealShaders = YES;
-            if (a830DebugQcEnabledForStat(_primaryQueue ? _primaryQueue->_stat : nullptr)) {
+            if (a830DebugQcEnabledForStat(_primaryQueue ? a830QueueStat(_primaryQueue) : nullptr)) {
                 a830LogDiag("[A830Dbg] PSO vs=%s fs=%s vfdB=%zu vfdA=%zu vsBind=%zu vsInlSmp=%zu fsBind=%zu fsInlSmp=%zu mrt0Blend=%u(sRGB=%u,dRGB=%u)",
                         vsFn.name ? [vsFn.name UTF8String] : "?",
                         fsFn.name ? [fsFn.name UTF8String] : "?",

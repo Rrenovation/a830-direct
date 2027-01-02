@@ -895,7 +895,7 @@ static inline void a830MapRenderBarrier(MTLBarrierScope scope,
         if (_ownRtIovas[k] == tva) return; // Self-RT read uses fb-fetch path
     }
     if ([_cmdBuf isDirtyRtIova:tva]) {
-        a830CmdBufBatch(_cmdBuf).insertPrePassRbToTpl1BarrierForPass(_passIdx, _cmdBuf->_dirtyRtHasDepth);
+        a830CmdBufBatch(_cmdBuf).insertPrePassRbToTpl1BarrierForPass(_passIdx, a830CmdBufDirtyRtHasDepth(_cmdBuf));
         _prePassBarrierInserted = YES;
         [_cmdBuf clearDirtyRts];
     }
@@ -1027,7 +1027,7 @@ static inline void a830MapRenderBarrier(MTLBarrierScope scope,
         _vsBindlessDirty = YES;
     }
     if (t) {
-        if (_cmdBuf->_dirtyRtCount != 0u || _cmdBuf->_dirtyRtOverflow) [self checkDirtyRtTextureRead:t];
+        if (a830CmdBufDirtyRtAny(_cmdBuf)) [self checkDirtyRtTextureRead:t];
         [self prepareTextureForShaderRead:t isVertexStage:YES];
         a830RetainResourceFast(_cmdBuf, tex);
     }
@@ -1041,7 +1041,7 @@ static inline void a830MapRenderBarrier(MTLBarrierScope scope,
         _fsBindlessDirty = YES;
     }
     if (t) {
-        if (_cmdBuf->_dirtyRtCount != 0u || _cmdBuf->_dirtyRtOverflow) [self checkDirtyRtTextureRead:t];
+        if (a830CmdBufDirtyRtAny(_cmdBuf)) [self checkDirtyRtTextureRead:t];
         [self prepareTextureForShaderRead:t isVertexStage:NO];
         a830RetainResourceFast(_cmdBuf, tex);
     }
@@ -1244,7 +1244,7 @@ static inline void a830MapRenderBarrier(MTLBarrierScope scope,
                         if (_stibWriteCount < 4u) {
                             _stibWriteIovas[_stibWriteCount++] = writeIova;
                         } else {
-                            _cmdBuf->_dirtyRtOverflow = true;
+                            a830CmdBufSetDirtyRtOverflow(_cmdBuf);
                         }
                     }
                     hasUcheWrite = true;

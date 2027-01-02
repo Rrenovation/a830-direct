@@ -362,7 +362,7 @@
     batch.reset(1ULL, 1ULL, true);
     ret.clear();
     std::lock_guard<std::mutex> g(_batchPoolLock);
-    if (_batchPool.size() < 8u) {
+    if (_batchPool.size() < 8u && batch.withinPoolCap()) {
         _batchPool.push_back(std::move(batch));
     }
     if (_retVecPool.size() < 8u && ret.capacity() <= 4096u) {
@@ -382,10 +382,8 @@
     }
     if (!cb) return;
     std::lock_guard<std::mutex> g(_arenaLock);
-    const uint8_t sMask = cb->_scratchSliceMask;
-    const uint8_t iMask = cb->_ibSliceMask;
-    cb->_scratchSliceMask = 0u;
-    cb->_ibSliceMask = 0u;
+    uint8_t sMask = 0u, iMask = 0u;
+    a830CmdBufTakeSliceMasks(cb, &sMask, &iMask);
     for (uint32_t s = 0u; s < 8u; ++s) {
         if (sMask & (1u << s)) {
             if (fence > _scratchSliceFence[s]) _scratchSliceFence[s] = fence;
@@ -480,8 +478,7 @@
                     if (!spill && waitFence == 0ULL) {
                         _ibCursorDw = allocDw + aligned;
                         if (cb != nil) {
-                            if ((cb->_ibSliceMask & (1u << targetSlice)) == 0u) {
-                                cb->_ibSliceMask |= static_cast<uint8_t>(1u << targetSlice);
+                            if (a830CmdBufMarkIbSlice(cb, targetSlice)) {
                                 _ibSliceActive[targetSlice]++;
                             }
                         } else {
@@ -622,8 +619,7 @@
                     if (!spill && waitFence == 0ULL) {
                         _scratchCursor = allocOff + aligned;
                         if (cb != nil) {
-                            if ((cb->_scratchSliceMask & (1u << targetSlice)) == 0u) {
-                                cb->_scratchSliceMask |= static_cast<uint8_t>(1u << targetSlice);
+                            if (a830CmdBufMarkScratchSlice(cb, targetSlice)) {
                                 _scratchSliceActive[targetSlice]++;
                             }
                         } else {

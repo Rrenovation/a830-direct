@@ -317,7 +317,7 @@ static bool a830EmitFenceDirectToCommandBuffer(A830DirectMetalCommandBuffer *cmd
         [_queue finishCommandBufferSlices:self fence:0ULL];
     }
     if (_gpuTsSlotId != UINT32_MAX) {
-        if (A830DirectMetalDevice *dev = _queue ? _queue->_device : nil) {
+        if (A830DirectMetalDevice *dev = _queue ? a830QueueDevice(_queue) : nil) {
             [dev a830FreeEventSlot:_gpuTsSlotId];
         }
         _gpuTsSlotId = UINT32_MAX;
@@ -756,7 +756,7 @@ static bool a830EmitFenceDirectToCommandBuffer(A830DirectMetalCommandBuffer *cmd
     }
     [self a830ReturnQueueSlot];
 
-    dispatch_queue_t handlerQ = _queue ? _queue->_handlerQueue : dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0);
+    dispatch_queue_t handlerQ = _queue ? a830QueueHandlerQueue(_queue) : dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0);
     A830DirectMetalCommandBuffer *strongSelf = self;
     if (schedCopy && schedCopy.count > 0) {
         dispatch_async(handlerQ, ^{
@@ -802,7 +802,7 @@ static bool a830EmitFenceDirectToCommandBuffer(A830DirectMetalCommandBuffer *cmd
     bool tsStartSubmitted = false;
     uint64_t tsEndIova = 0ULL;
     if (ibCount > 0u && (a830RuntimeCtrlFlags(a830QueueStat(_queue)) & A830_CTRL_GPU_TIMESTAMPS) != 0u) {
-        A830DirectMetalDevice *dev = _queue->_device;
+        A830DirectMetalDevice *dev = a830QueueDevice(_queue);
         if (dev && [dev a830AllocEventSlotOutIova:&_gpuTsGpuVa outCpuPtr:&_gpuTsCpuPtr outSlotId:&_gpuTsSlotId]) {
             __atomic_store_n(&_gpuTsCpuPtr[0], 0ULL, __ATOMIC_RELEASE);
             __atomic_store_n(&_gpuTsCpuPtr[1], 0ULL, __ATOMIC_RELEASE);
@@ -1043,7 +1043,7 @@ static bool a830EmitFenceDirectToCommandBuffer(A830DirectMetalCommandBuffer *cmd
     }
     _submitCond.notify_all();
 
-    dispatch_queue_t handlerQ = _queue->_handlerQueue;
+    dispatch_queue_t handlerQ = a830QueueHandlerQueue(_queue);
     if (schedCopy && schedCopy.count > 0) {
         if (a830ProfEnabled()) gA830Prof.hasSchedCb.fetch_add(1ULL, std::memory_order_relaxed);
         A830DirectMetalCommandBuffer *strongSelf = self;
@@ -1060,7 +1060,7 @@ static bool a830EmitFenceDirectToCommandBuffer(A830DirectMetalCommandBuffer *cmd
     if (needsComplete) {
         if (a830ProfEnabled()) gA830Prof.hasCompCb.fetch_add(1ULL, std::memory_order_relaxed);
         A830DirectMetalCommandBuffer *strongSelf = self;
-        dispatch_async(_queue->_fenceWaitQueue, ^{
+        dispatch_async(a830QueueFenceWaitQueue(_queue), ^{
             [strongSelf a830FinishOnFenceThread:handlerQ];
         });
     }
@@ -1100,7 +1100,7 @@ static inline void a830ReleaseEventSignals(std::vector<A830PendingEventSignal> &
     os_unfair_lock_unlock(&_cbLock);
     if (alreadyScheduled) {
         A830DirectMetalCommandBuffer *strongSelf = self;
-        dispatch_async(_queue->_handlerQueue, ^{
+        dispatch_async(a830QueueHandlerQueue(_queue), ^{
             const void *prev = sA830DeliveringCb;
             sA830DeliveringCb = (__bridge const void *)strongSelf;
             copied(reinterpret_cast<id<MTLCommandBuffer>>(strongSelf));
@@ -1123,7 +1123,7 @@ static inline void a830ReleaseEventSignals(std::vector<A830PendingEventSignal> &
     os_unfair_lock_unlock(&_cbLock);
     if (alreadyCompleted) {
         A830DirectMetalCommandBuffer *strongSelf = self;
-        dispatch_async(_queue->_handlerQueue, ^{
+        dispatch_async(a830QueueHandlerQueue(_queue), ^{
             const void *prev = sA830DeliveringCb;
             sA830DeliveringCb = (__bridge const void *)strongSelf;
             copied(reinterpret_cast<id<MTLCommandBuffer>>(strongSelf));
@@ -1161,7 +1161,7 @@ static inline void a830ReleaseEventSignals(std::vector<A830PendingEventSignal> &
     (void)pqKey;
 
     // Fast path: no unresolved external waits and no earlier deferred commits on this queue -> 100% inline.
-    bool needDefer = !_pendingWaits.empty() || _queue->_deferredInFlight.load(std::memory_order_acquire) != 0u;
+    bool needDefer = !_pendingWaits.empty() || a830QueueDeferredInFlight(_queue).load(std::memory_order_acquire) != 0u;
     if (!needDefer) {
         [self a830PerformInlineCommit];
         return;
@@ -1169,7 +1169,7 @@ static inline void a830ReleaseEventSignals(std::vector<A830PendingEventSignal> &
 
     // All pending waits already satisfied at commit time (or producer already submitted on canonical ring,
     // and value fits in 32-bit CP_WAIT_REG_MEM)? Emit small pre-wait IB1(s) before _ibs and submit inline!
-    bool allReady = (_queue->_deferredInFlight.load(std::memory_order_acquire) == 0u);
+    bool allReady = (a830QueueDeferredInFlight(_queue).load(std::memory_order_acquire) == 0u);
     if (allReady) {
         for (const auto &w : _pendingWaits) {
             if (!w.event) continue;
@@ -1191,10 +1191,10 @@ static inline void a830ReleaseEventSignals(std::vector<A830PendingEventSignal> &
 
     // Deferred path: NEVER block the calling thread (same thread may set event.signaledValue right after commit,
     // or submit the producer CB on another queue). Per-queue serial _deferredCommitQueue preserves queue order.
-    _queue->_deferredInFlight.fetch_add(1u, std::memory_order_acq_rel);
+    a830QueueDeferredInFlight(_queue).fetch_add(1u, std::memory_order_acq_rel);
     A830DirectMetalCommandBuffer *strongSelf = self;
     A830DirectMetalCommandQueue *queue = _queue;
-    dispatch_async(queue->_deferredCommitQueue, ^{
+    dispatch_async(a830QueueDeferredQueue(queue), ^{
         @autoreleasepool {
             // 1. Resolve every pending external wait on CPU (condition variable, zero busy-wait).
             // Only mark useGpuWait when producer's CP_MEM_WRITE is already in canonical primary ring (and <= UINT32_MAX).
@@ -1219,18 +1219,18 @@ static inline void a830ReleaseEventSignals(std::vector<A830PendingEventSignal> &
             if (timedOut) {
                 // Bug #2 fail-fast: NEVER submit _ibs or trigger _pendingSignals on timeout!
                 [strongSelf a830FailCommitWithCode:MTLCommandBufferErrorTimeout];
-                queue->_deferredInFlight.fetch_sub(1u, std::memory_order_acq_rel);
+                a830QueueDeferredInFlight(queue).fetch_sub(1u, std::memory_order_acq_rel);
                 return;
             }
 
             // 2. Emit hardware CP_WAIT_REG_MEM IB1s for all producer-submitted waits before _ibs.
             if (![strongSelf a830PrependReadyWaitsIb]) {
                 [strongSelf a830FailCommitWithCode:MTLCommandBufferErrorInternal];
-                queue->_deferredInFlight.fetch_sub(1u, std::memory_order_acq_rel);
+                a830QueueDeferredInFlight(queue).fetch_sub(1u, std::memory_order_acq_rel);
                 return;
             }
             [strongSelf a830PerformInlineCommit];
-            queue->_deferredInFlight.fetch_sub(1u, std::memory_order_acq_rel);
+            a830QueueDeferredInFlight(queue).fetch_sub(1u, std::memory_order_acq_rel);
         }
     });
 }
@@ -1294,7 +1294,7 @@ static inline void a830ReleaseEventSignals(std::vector<A830PendingEventSignal> &
                 _gpuEndTime   = static_cast<double>(endTicks) / 19200000.0;
             }
             if (_gpuTsSlotId != UINT32_MAX) {
-                if (A830DirectMetalDevice *dev = _queue->_device) {
+                if (A830DirectMetalDevice *dev = a830QueueDevice(_queue)) {
                     [dev a830FreeEventSlot:_gpuTsSlotId];
                 }
                 _gpuTsSlotId = UINT32_MAX;
@@ -1436,7 +1436,7 @@ static inline void a830ReleaseEventSignals(std::vector<A830PendingEventSignal> &
         return;
     }
     // Synchronous commit with no async completion handlers dispatched: finalize inline.
-    [self a830FinishOnFenceThread:_queue->_handlerQueue];
+    [self a830FinishOnFenceThread:a830QueueHandlerQueue(_queue)];
 }
 
 @end

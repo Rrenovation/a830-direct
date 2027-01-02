@@ -25,7 +25,7 @@ struct A830CmdBufBumpAllocs {
 };
 
 @interface A830DirectMetalCommandQueue : _MTLCommandQueue {
-@public
+@package
     A830DirectMetalDevice        *_device;
     io_connect_t                  _conn;       // Shared A830DirectUserClient from device
     uint32_t                      _ctxHandle;
@@ -125,7 +125,7 @@ struct A830CmdBufBumpAllocs {
 @end
 
 @interface A830DirectMetalCommandBuffer : _MTLCommandBuffer {
-@public
+@package
     A830DirectMetalCommandQueue   *_queue;
     a830::pm4::A830TypedBatch      _batch;
     std::vector<A830RecordedIb>    _ibs;
@@ -248,14 +248,43 @@ struct A830CmdBufBumpAllocs {
 - (void)waitUntilCompleted;
 @end
 
-// Zero-overhead inline accessors (single ldr, zero objc_msgSend).
+// Zero-overhead inline accessors (single ldr/str, zero objc_msgSend).
 static inline const A830StatPage *a830QueueStat(A830DirectMetalCommandQueue *q) { return q->_stat; }
 static inline io_connect_t a830QueueConn(A830DirectMetalCommandQueue *q) { return q->_conn; }
 static inline uint32_t a830QueueCtx(A830DirectMetalCommandQueue *q) { return q->_ctxHandle; }
+static inline A830DirectMetalDevice *a830QueueDevice(A830DirectMetalCommandQueue *q) { return q->_device; }
+static inline dispatch_queue_t a830QueueHandlerQueue(A830DirectMetalCommandQueue *q) { return q->_handlerQueue; }
+static inline dispatch_queue_t a830QueueFenceWaitQueue(A830DirectMetalCommandQueue *q) { return q->_fenceWaitQueue; }
+static inline dispatch_queue_t a830QueueDeferredQueue(A830DirectMetalCommandQueue *q) { return q->_deferredCommitQueue; }
+static inline std::atomic<uint32_t> &a830QueueDeferredInFlight(A830DirectMetalCommandQueue *q) { return q->_deferredInFlight; }
 
 static inline a830::pm4::A830TypedBatch &a830CmdBufBatch(A830DirectMetalCommandBuffer *cb) { return cb->_batch; }
 static inline A830DirectMetalCommandQueue *a830CmdBufQueue(A830DirectMetalCommandBuffer *cb) { return cb->_queue; }
 static inline A830CmdBufBumpAllocs &a830CmdBufBump(A830DirectMetalCommandBuffer *cb) { return cb->_bump; }
+static inline void a830CmdBufMarkGpuWrite(A830DirectMetalCommandBuffer *cb) { cb->_hasGpuBufferWrites = YES; }
+static inline BOOL a830CmdBufHasGpuWrites(A830DirectMetalCommandBuffer *cb) { return cb->_hasGpuBufferWrites; }
+static inline bool a830CmdBufDirtyRtAny(A830DirectMetalCommandBuffer *cb) { return cb->_dirtyRtCount != 0u || cb->_dirtyRtOverflow; }
+static inline bool a830CmdBufDirtyRtHasDepth(A830DirectMetalCommandBuffer *cb) { return cb->_dirtyRtHasDepth; }
+static inline void a830CmdBufSetDirtyRtOverflow(A830DirectMetalCommandBuffer *cb) { cb->_dirtyRtOverflow = true; }
+static inline bool a830CmdBufIbsEmpty(A830DirectMetalCommandBuffer *cb) { return cb->_ibs.empty(); }
+static inline bool a830CmdBufMarkIbSlice(A830DirectMetalCommandBuffer *cb, uint32_t slice) {
+    const uint8_t bit = static_cast<uint8_t>(1u << slice);
+    if ((cb->_ibSliceMask & bit) != 0u) return false;
+    cb->_ibSliceMask |= bit;
+    return true;
+}
+static inline bool a830CmdBufMarkScratchSlice(A830DirectMetalCommandBuffer *cb, uint32_t slice) {
+    const uint8_t bit = static_cast<uint8_t>(1u << slice);
+    if ((cb->_scratchSliceMask & bit) != 0u) return false;
+    cb->_scratchSliceMask |= bit;
+    return true;
+}
+static inline void a830CmdBufTakeSliceMasks(A830DirectMetalCommandBuffer *cb, uint8_t *outScratchMask, uint8_t *outIbMask) {
+    *outScratchMask = cb->_scratchSliceMask;
+    *outIbMask = cb->_ibSliceMask;
+    cb->_scratchSliceMask = 0u;
+    cb->_ibSliceMask = 0u;
+}
 
 // Hot-path per-CB inline helpers (zero indirect call).
 inline void a830RetainResourceFast(A830DirectMetalCommandBuffer *cb, id res) {
