@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Ported from snwct/NativeMetal_SM8750 tools/nm-emit-replay/replay_emit_dump.cpp.
-// Replay offline A830CB01 / A830CB02 command-batch emit dumps and A830TX01 texture-descriptor
+// Replay offline A830CB01 / A830CB02 / A830IB01 command-batch emit dumps and A830TX01 texture-descriptor
 // dumps against liba830_pm4_static.a on host Linux.
 //
 //   build: scripts/build-metal-linux.sh
@@ -12,6 +12,7 @@
 #include <vector>
 
 #include "a830_pm4/a830_emit_dump.h"
+#include "a830_pm4/a830_pm4_encoder.h"
 #include "a830_pm4/descriptors_a830.h"
 #include "a830_pm4/pm4_a830_cabi.h"
 
@@ -113,6 +114,40 @@ int replay_cb02(const char *path, const std::vector<uint8_t> &d) {
     return (st == A830_EMIT_OK) ? 0 : 1;
 }
 
+int replay_ib01(const char *path, const std::vector<uint8_t> &d) {
+    if (d.size() < sizeof(A830EmitDumpIb01Header)) {
+        std::printf("%s: truncated A830IB01 header (%zu bytes)\n", path, d.size());
+        return 1;
+    }
+    A830EmitDumpIb01Header hdr{};
+    std::memcpy(&hdr, d.data(), sizeof(hdr));
+    const uint64_t ib1_bytes = static_cast<uint64_t>(hdr.ib1Dwords) * 4ULL;
+    const uint64_t ib2_bytes = static_cast<uint64_t>(hdr.ib2Dwords) * 4ULL;
+    if (sizeof(hdr) + ib1_bytes + ib2_bytes > d.size() ||
+        hdr.ib1Dwords > (UINT32_MAX / 4u) ||
+        hdr.ib2Dwords > (UINT32_MAX / 4u)) {
+        std::printf("%s: malformed A830IB01 body (ib1Dw=%u ib2Dw=%u file=%zu)\n",
+                    path, hdr.ib1Dwords, hdr.ib2Dwords, d.size());
+        return 1;
+    }
+    uint32_t pkt_cnt = 0u;
+    a830_status_t vst = A830_OK;
+    if (hdr.ib1Dwords > 0u) {
+        std::vector<uint32_t> ib1(hdr.ib1Dwords);
+        std::memcpy(ib1.data(), d.data() + sizeof(hdr), static_cast<size_t>(ib1_bytes));
+        vst = a830_pm4_validate(ib1.data(), hdr.ib1Dwords, &pkt_cnt);
+    }
+    std::printf("%s: format=A830IB01 device_status=%d host_validate=%d pkts=%u "
+                "ib1Dw=%u ib2Dw=%u segs=%u passes=%u draws=%u maxDw=%u "
+                "batchId=%llu ib1Iova=0x%llx flags=0x%x\n",
+                path, hdr.emitStatus, static_cast<int>(vst), pkt_cnt,
+                hdr.ib1Dwords, hdr.ib2Dwords, hdr.segCount, hdr.passCount,
+                hdr.drawCount, hdr.maxDwordsPerIb,
+                static_cast<unsigned long long>(hdr.batchId),
+                static_cast<unsigned long long>(hdr.firstIb1Iova), hdr.flags);
+    return (vst == A830_OK && hdr.emitStatus == 0) ? 0 : 1;
+}
+
 int replay_tx01(const char *path, const std::vector<uint8_t> &d) {
     if (d.size() < sizeof(A830EmitDumpTx01)) {
         std::printf("%s: truncated A830TX01 dump (%zu bytes)\n", path, d.size());
@@ -154,7 +189,9 @@ int main(int argc, char **argv) {
             ++failures;
             continue;
         }
-        if (std::memcmp(d.data(), A830_EMIT_DUMP_MAGIC_CB02, 8u) == 0) {
+        if (std::memcmp(d.data(), A830_EMIT_DUMP_MAGIC_IB01, 8u) == 0) {
+            failures += replay_ib01(argv[i], d);
+        } else if (std::memcmp(d.data(), A830_EMIT_DUMP_MAGIC_CB02, 8u) == 0) {
             failures += replay_cb02(argv[i], d);
         } else if (std::memcmp(d.data(), A830_EMIT_DUMP_MAGIC_CB01, 8u) == 0) {
             failures += replay_cb01(argv[i], d);

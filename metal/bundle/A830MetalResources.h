@@ -212,7 +212,6 @@ struct A830SharedEventWaiter {
 - (void)emitGpuRotateLoadOnCommandBuffer:(A830DirectMetalCommandBuffer *)cb;
 - (void)emitGpuRotateStoreOnCommandBuffer:(A830DirectMetalCommandBuffer *)cb;
 - (void)emitGpuYuvToRgbOnCommandBuffer:(A830DirectMetalCommandBuffer *)cb;
-- (void)emitGpuYuvToRgbOnCommandBuffer:(A830DirectMetalCommandBuffer *)cb flushBatch:(BOOL)flushBatch;
 - (void)syncIOSurfaceLayoutFromKernel:(const A830StatPage *)stat;
 - (void)prepareIOSurfaceForWrite:(const A830StatPage *)stat
                    fullOverwrite:(BOOL)fullOverwrite

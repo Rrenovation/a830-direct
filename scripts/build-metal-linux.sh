@@ -165,9 +165,12 @@ build_nm_pm4_archive() {
   local extra_flags=("$@")
 
   local archive="$out_dir/liba830_pm4_static.a"
+  local cabi_archive="$out_dir/liba830_pm4_cabi_host.a"
   mkdir -p "$out_dir"
   local need_rebuild=0
   if [ ! -f "$archive" ]; then
+    need_rebuild=1
+  elif "$ar" t "$archive" 2>/dev/null | grep -qx 'pm4_a830_cabi.o'; then
     need_rebuild=1
   else
     for src in \
@@ -175,10 +178,11 @@ build_nm_pm4_archive() {
       "$A830_PM4_DIR/include/a830_pm4/a830_contract.h" \
       "$A830_PM4_DIR/include/a830_pm4/a830_hw_regs.h" \
       "$A830_PM4_DIR/include/a830_pm4/pm4_a830_regs_ext.h" \
-      "$A830_PM4_DIR/include/a830_pm4/pm4_a830_cabi.h" \
-      "$A830_PM4_DIR/a830_pm4_batch_builder.hpp" \
-      "$A830_PM4_DIR/include/a830_pm4/a830_typed_batch.hpp" \
+      "$A830_PM4_DIR/include/a830_pm4/a830_mtl_bridge.hpp" \
       "$A830_PM4_DIR/include/a830_pm4/a830_emit_dump.h" \
+      "$A830_PM4_DIR/include/a830_pm4/pso_sds_a830.h" \
+      "$A830_PM4_DIR/include/a830_pm4/a830_blit_ops.h" \
+      "$A830_PM4_DIR/include/a830_pm4/render_pass_a830.h" \
       "$A830_PM4_DIR/src/a830_pm4_encoder_internal.h" \
       "$A830_PM4_DIR/src/a830_pm4_core.c" \
       "$A830_PM4_DIR/src/a830_pm4_a2d.c" \
@@ -188,44 +192,78 @@ build_nm_pm4_archive() {
       "$A830_PM4_DIR/include/a830_pm4/layout_a830.h" \
       "$A830_PM4_DIR/src/descriptors_a830.cpp" \
       "$A830_PM4_DIR/src/gmem_a830.cpp" \
-      "$A830_PM4_DIR/src/pm4_a830_cabi.cpp"; do
+      "$A830_PM4_DIR/src/pso_sds_a830.cpp" \
+      "$A830_PM4_DIR/src/a830_blit_ops.cpp" \
+      "$A830_PM4_DIR/src/render_pass_a830.cpp"; do
       if [ "$src" -nt "$archive" ]; then need_rebuild=1; break; fi
     done
   fi
-
-  if [ "$need_rebuild" = 0 ]; then
-    echo "    Reusing cached ${archive#$REPO_ROOT/}"
-    return 0
+  if [ "$mode" = "ios" ]; then
+    rm -f "$out_dir/pm4_a830_cabi.o" "$cabi_archive"
   fi
 
-  echo "    Compiling pure C/C++20 Gen8 pm4-a830 (${mode}, ZERO Rust)..."
+  local need_cabi_rebuild=0
+  if [ "$mode" = "host" ]; then
+    if [ ! -f "$cabi_archive" ] || [ "$need_rebuild" = 1 ]; then
+      need_cabi_rebuild=1
+    else
+      for src in \
+        "$A830_PM4_DIR/include/a830_pm4/pm4_a830_cabi.h" \
+        "$A830_PM4_DIR/a830_pm4_batch_builder.hpp" \
+        "$A830_PM4_DIR/include/a830_pm4/a830_typed_batch.hpp" \
+        "$A830_PM4_DIR/src/pm4_a830_cabi.cpp"; do
+        if [ "$src" -nt "$cabi_archive" ]; then need_cabi_rebuild=1; break; fi
+      done
+    fi
+  fi
+
   local c_flags=("${extra_flags[@]}" -std=c11 -O3 -fPIC -DNDEBUG -Wall -Wextra -Wno-unused-parameter
     -I"$A830_PM4_DIR/include")
   local cxx_flags=("${extra_flags[@]}" -std=c++20 -O3 -fPIC -DNDEBUG -Wall -Wextra -Wno-unused-parameter
-    -I"$REPO_ROOT/abi" -I"$A830_PM4_DIR/include"
-    -I"$A830_PM4_DIR/include")
+    -I"$REPO_ROOT/abi" -I"$A830_PM4_DIR/include")
 
-  local pids=()
-  "$cc"  "${c_flags[@]}"   -c "$A830_PM4_DIR/src/a830_pm4_core.c"    -o "$out_dir/a830_pm4_core.o" & pids+=("$!")
-  "$cc"  "${c_flags[@]}"   -c "$A830_PM4_DIR/src/a830_pm4_a2d.c"     -o "$out_dir/a830_pm4_a2d.o" & pids+=("$!")
-  "$cc"  "${c_flags[@]}"   -c "$A830_PM4_DIR/src/a830_pm4_gmem.c"    -o "$out_dir/a830_pm4_gmem.o" & pids+=("$!")
-  "$cc"  "${c_flags[@]}"   -c "$A830_PM4_DIR/src/a830_pm4_3d.c"      -o "$out_dir/a830_pm4_3d.o" & pids+=("$!")
-  "$cc"  "${c_flags[@]}"   -c "$A830_PM4_DIR/src/a830_pm4_compute.c" -o "$out_dir/a830_pm4_compute.o" & pids+=("$!")
-  "$cxx" "${cxx_flags[@]}" -c "$A830_PM4_DIR/src/descriptors_a830.cpp"             -o "$out_dir/descriptors_a830.o" & pids+=("$!")
-  "$cxx" "${cxx_flags[@]}" -c "$A830_PM4_DIR/src/gmem_a830.cpp"                    -o "$out_dir/gmem_a830.o" & pids+=("$!")
-  "$cxx" "${cxx_flags[@]}" -c "$A830_PM4_DIR/src/pm4_a830_cabi.cpp"                -o "$out_dir/pm4_a830_cabi.o" & pids+=("$!")
+  if [ "$need_rebuild" = 0 ]; then
+    echo "    Reusing cached ${archive#$REPO_ROOT/}"
+  else
+    echo "    Compiling pure C/C++20 Gen8 pm4-a830 (${mode}, ZERO Rust, NO pm4_a830_cabi)..."
+    local pids=()
+    "$cc"  "${c_flags[@]}"   -c "$A830_PM4_DIR/src/a830_pm4_core.c"    -o "$out_dir/a830_pm4_core.o" & pids+=("$!")
+    "$cc"  "${c_flags[@]}"   -c "$A830_PM4_DIR/src/a830_pm4_a2d.c"     -o "$out_dir/a830_pm4_a2d.o" & pids+=("$!")
+    "$cc"  "${c_flags[@]}"   -c "$A830_PM4_DIR/src/a830_pm4_gmem.c"    -o "$out_dir/a830_pm4_gmem.o" & pids+=("$!")
+    "$cc"  "${c_flags[@]}"   -c "$A830_PM4_DIR/src/a830_pm4_3d.c"      -o "$out_dir/a830_pm4_3d.o" & pids+=("$!")
+    "$cc"  "${c_flags[@]}"   -c "$A830_PM4_DIR/src/a830_pm4_compute.c" -o "$out_dir/a830_pm4_compute.o" & pids+=("$!")
+    "$cxx" "${cxx_flags[@]}" -c "$A830_PM4_DIR/src/descriptors_a830.cpp"             -o "$out_dir/descriptors_a830.o" & pids+=("$!")
+    "$cxx" "${cxx_flags[@]}" -c "$A830_PM4_DIR/src/gmem_a830.cpp"                    -o "$out_dir/gmem_a830.o" & pids+=("$!")
+    "$cxx" "${cxx_flags[@]}" -c "$A830_PM4_DIR/src/pso_sds_a830.cpp"                 -o "$out_dir/pso_sds_a830.o" & pids+=("$!")
+    "$cxx" "${cxx_flags[@]}" -c "$A830_PM4_DIR/src/a830_blit_ops.cpp"                -o "$out_dir/a830_blit_ops.o" & pids+=("$!")
+    "$cxx" "${cxx_flags[@]}" -c "$A830_PM4_DIR/src/render_pass_a830.cpp"             -o "$out_dir/render_pass_a830.o" & pids+=("$!")
 
-  local rc=0
-  for p in "${pids[@]}"; do wait "$p" || rc=1; done
-  [ "$rc" = 0 ] || { echo "ERROR: a830_pm4 ${mode} compilation failed!" >&2; exit 1; }
+    local rc=0
+    for p in "${pids[@]}"; do wait "$p" || rc=1; done
+    [ "$rc" = 0 ] || { echo "ERROR: a830_pm4 ${mode} compilation failed!" >&2; exit 1; }
 
-  rm -f "$archive"
-  "$ar" rcs "$archive" \
-    "$out_dir/a830_pm4_core.o" "$out_dir/a830_pm4_a2d.o" \
-    "$out_dir/a830_pm4_gmem.o" "$out_dir/a830_pm4_3d.o" \
-    "$out_dir/a830_pm4_compute.o" \
-    "$out_dir/descriptors_a830.o" "$out_dir/gmem_a830.o" "$out_dir/pm4_a830_cabi.o"
-  ls -lh "$archive"
+    rm -f "$archive"
+    "$ar" rcs "$archive" \
+      "$out_dir/a830_pm4_core.o" "$out_dir/a830_pm4_a2d.o" \
+      "$out_dir/a830_pm4_gmem.o" "$out_dir/a830_pm4_3d.o" \
+      "$out_dir/a830_pm4_compute.o" \
+      "$out_dir/descriptors_a830.o" "$out_dir/gmem_a830.o" \
+      "$out_dir/pso_sds_a830.o" "$out_dir/a830_blit_ops.o" \
+      "$out_dir/render_pass_a830.o"
+    ls -lh "$archive"
+  fi
+
+  if [ "$mode" = "host" ]; then
+    if [ "$need_cabi_rebuild" = 0 ]; then
+      echo "    Reusing cached ${cabi_archive#$REPO_ROOT/}"
+    else
+      echo "    Compiling host-only pm4_a830_cabi -> liba830_pm4_cabi_host.a..."
+      "$cxx" "${cxx_flags[@]}" -c "$A830_PM4_DIR/src/pm4_a830_cabi.cpp" -o "$out_dir/pm4_a830_cabi.o"
+      rm -f "$cabi_archive"
+      "$ar" rcs "$cabi_archive" "$out_dir/pm4_a830_cabi.o"
+      ls -lh "$cabi_archive"
+    fi
+  fi
 }
 
 echo "==> [1/5] Ensuring pure static Mesa ${MESA_REF} ir3 + nir archives..."
@@ -284,16 +322,19 @@ if [ "$SKIP_HOST" = 0 ]; then
     -o "$OUT_DIR/test-air-compiler-gen8-host"
   clang++ -O2 -fuse-ld=lld \
     "$OUT_DIR/test_pm4_encoder_a830_host.o" \
+    "$REPO_ROOT/build/a830-pm4-host/liba830_pm4_cabi_host.a" \
     "$REPO_ROOT/build/a830-pm4-host/liba830_pm4_static.a" \
     -lm -lpthread \
     -o "$OUT_DIR/test-pm4-encoder-a830-host"
   clang++ -O2 -fuse-ld=lld \
     "$OUT_DIR/test_pm4_ubwc5_compositor_host.o" \
+    "$REPO_ROOT/build/a830-pm4-host/liba830_pm4_cabi_host.a" \
     "$REPO_ROOT/build/a830-pm4-host/liba830_pm4_static.a" \
     -lm -lpthread \
     -o "$OUT_DIR/test-pm4-ubwc5-compositor-host"
   clang++ -O2 -fuse-ld=lld \
     "$OUT_DIR/replay_emit_dump_host.o" \
+    "$REPO_ROOT/build/a830-pm4-host/liba830_pm4_cabi_host.a" \
     "$REPO_ROOT/build/a830-pm4-host/liba830_pm4_static.a" \
     -lm -lpthread \
     -o "$OUT_DIR/a830-emit-replay-host"
@@ -488,6 +529,16 @@ for BIN in \
       --info-plist "$OUT_DIR/A830DirectMetal.bundle/Info.plist" "$BIN"
     chmod 0755 "$BIN"
     python3 "$SIGN" --verify --info-plist "$OUT_DIR/A830DirectMetal.bundle/Info.plist" "$BIN"
+    if CAPI_HITS="$(llvm-nm "$BIN" 2>/dev/null | grep -E 'a830_pm4_emit_(typed_batch|records|fence_direct)' || true)"; [ -n "$CAPI_HITS" ]; then
+      echo "ERROR: Forbidden legacy CABI emitter symbol(s) found in $BIN:" >&2
+      echo "$CAPI_HITS" >&2
+      exit 1
+    fi
+    if llvm-ar t "$REPO_ROOT/build/a830-pm4-ios-arm64e/liba830_pm4_static.a" | grep -qx 'pm4_a830_cabi.o'; then
+      echo "ERROR: pm4_a830_cabi.o must not be present in production liba830_pm4_static.a!" >&2
+      exit 1
+    fi
+    echo "    [PASS] A830DirectMetal: 0 legacy a830_pm4_emit_(typed_batch|records|fence_direct) symbols"
   else
     chmod 0755 "$BIN"
     python3 "$SIGN" --cdhash --identifier "$(basename "$BIN")" "$BIN"
@@ -512,5 +563,7 @@ for BIN in \
 done
 
 echo "==> [5/5] Summary:"
+ls -lh "$REPO_ROOT/build/a830-pm4-ios-arm64e/liba830_pm4_static.a"
+stat -c '    liba830_pm4_static.a (ios-arm64e): %s bytes' "$REPO_ROOT/build/a830-pm4-ios-arm64e/liba830_pm4_static.a"
 ls -lh "$OUT_DIR" "$OUT_DIR/A830DirectMetal.bundle"
-echo "PASS: Full local Linux M2 arm64e build & hard gates (0 forbidden dylibs, 0 @try, CTR_COUNT=0)!"
+echo "PASS: Full local Linux M2 arm64e build & hard gates (0 forbidden dylibs, 0 @try, 0 legacy CABI syms, CTR_COUNT=0)!"

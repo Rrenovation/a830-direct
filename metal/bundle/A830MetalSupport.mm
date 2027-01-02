@@ -222,8 +222,6 @@ A830_INTERNAL void a830ProfDumpAndReset(const char *tag) {
     const uint64_t sbn = gA830Prof.setBytesNs.exchange(0, std::memory_order_relaxed);
     const uint64_t slk = gA830Prof.scratchLockCalls.exchange(0, std::memory_order_relaxed);
     const uint64_t dpn = gA830Prof.drawPrepNs.exchange(0, std::memory_order_relaxed);
-    A830Pm4FlexStats fl{};
-    a830_pm4_get_flex_stats(&fl);
     const double div = cbs ? static_cast<double>(cbs) : 1.0;
     const char *prog = getprogname() ? getprogname() : "?";
     char profBuf1[240], profBuf2[240];
@@ -236,12 +234,11 @@ A830_INTERNAL void a830ProfDumpAndReset(const char *tag) {
             (retn / 1000.0) / div, retc / div);
     std::snprintf(profBuf2, sizeof(profBuf2),
             "[A830Prof2 %s %s] reap=%.0f pm4=%.0f copy=%.0f cm=%.0f scLk=%.1f "
-            "bo=%.0f(h=%llu,a=%llu) sw=%.0f(%llu) flex(g=%llu,s=%llu)",
+            "bo=%.0f(h=%llu,a=%llu) sw=%.0f(%llu)",
             tag, prog,
             (reapn / 1000.0) / div, (pe / 1000.0) / div, (ic / 1000.0) / div, (cm / 1000.0) / div,
             slk / div, (ban / 1000.0) / div, (unsigned long long)bph, (unsigned long long)bac,
-            (swn / 1000.0) / div, (unsigned long long)swc,
-            (unsigned long long)fl.gmem, (unsigned long long)fl.sysmem);
+            (swn / 1000.0) / div, (unsigned long long)swc);
     (void)p; (void)bb; (void)ibs; (void)wf; (void)wfc; (void)dwc; (void)dwcn;
     (void)dws; (void)dwsn; (void)t63; (void)lrt; (void)hsc; (void)hcc; (void)pwc; (void)pwn;
     os_log_error(OS_LOG_DEFAULT, "%{public}s | %{public}s", profBuf1, profBuf2);

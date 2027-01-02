@@ -4,582 +4,6 @@
 #include "A830MetalQueue.h"
 #include "A830MetalEncoders.h"
 #include "a830_gen8_regs.hpp"
-#include "a830_pm4/pm4_a830_regs_ext.h"
-
-static bool a830BlitMapNmFormat(uint16_t a830Fmt, a830_pixel_format_t *out) {
-    switch (a830Fmt) {
-        case A830_CB_FMT_A8_UNORM:               *out = A830_FMT_A8_UNORM; return true;
-        case A830_CB_FMT_R8_UNORM:               *out = A830_FMT_R8_UNORM; return true;
-        case A830_CB_FMT_R8_SNORM:               *out = A830_FMT_R8_SNORM; return true;
-        case A830_CB_FMT_R8_UINT:                *out = A830_FMT_R8_UINT; return true;
-        case A830_CB_FMT_R8_SINT:                *out = A830_FMT_R8_SINT; return true;
-        case A830_CB_FMT_R16_UNORM:              *out = A830_FMT_R16_UNORM; return true;
-        case A830_CB_FMT_R16_SNORM:              *out = A830_FMT_R16_SNORM; return true;
-        case A830_CB_FMT_R16_UINT:               *out = A830_FMT_R16_UINT; return true;
-        case A830_CB_FMT_R16_SINT:               *out = A830_FMT_R16_SINT; return true;
-        case A830_CB_FMT_R16_FLOAT:              *out = A830_FMT_R16_FLOAT; return true;
-        case A830_CB_FMT_RG8_UNORM:              *out = A830_FMT_RG8_UNORM; return true;
-        case A830_CB_FMT_RG8_SNORM:              *out = A830_FMT_RG8_SNORM; return true;
-        case A830_CB_FMT_RG8_UINT:               *out = A830_FMT_RG8_UINT; return true;
-        case A830_CB_FMT_RG8_SINT:               *out = A830_FMT_RG8_SINT; return true;
-        case A830_CB_FMT_B5G6R5_UNORM:           *out = A830_FMT_B5G6R5_UNORM; return true;
-        case A830_CB_FMT_A1BGR5_UNORM:           *out = A830_FMT_A1BGR5_UNORM; return true;
-        case A830_CB_FMT_ABGR4_UNORM:            *out = A830_FMT_ABGR4_UNORM; return true;
-        case A830_CB_FMT_BGR5A1_UNORM:           *out = A830_FMT_BGR5A1_UNORM; return true;
-        case A830_CB_FMT_R32_UINT:               *out = A830_FMT_R32_UINT; return true;
-        case A830_CB_FMT_R32_SINT:               *out = A830_FMT_R32_SINT; return true;
-        case A830_CB_FMT_R32_FLOAT:              *out = A830_FMT_R32_FLOAT; return true;
-        case A830_CB_FMT_RG16_UNORM:             *out = A830_FMT_RG16_UNORM; return true;
-        case A830_CB_FMT_RG16_SNORM:             *out = A830_FMT_RG16_SNORM; return true;
-        case A830_CB_FMT_RG16_UINT:              *out = A830_FMT_RG16_UINT; return true;
-        case A830_CB_FMT_RG16_SINT:              *out = A830_FMT_RG16_SINT; return true;
-        case A830_CB_FMT_RG16_FLOAT:             *out = A830_FMT_RG16_FLOAT; return true;
-        case A830_CB_FMT_RGBA8_UNORM:            *out = A830_FMT_RGBA8_UNORM; return true;
-        case A830_CB_FMT_RGBA8_UNORM_SRGB:       *out = A830_FMT_RGBA8_SRGB; return true;
-        case A830_CB_FMT_RGBA8_SNORM:            *out = A830_FMT_RGBA8_SNORM; return true;
-        case A830_CB_FMT_RGBA8_UINT:             *out = A830_FMT_RGBA8_UINT; return true;
-        case A830_CB_FMT_RGBA8_SINT:             *out = A830_FMT_RGBA8_SINT; return true;
-        case A830_CB_FMT_BGRA8_UNORM:            *out = A830_FMT_BGRA8_UNORM; return true;
-        case A830_CB_FMT_BGRA8_UNORM_SRGB:       *out = A830_FMT_BGRA8_SRGB; return true;
-        case A830_CB_FMT_RGB10A2_UNORM:          *out = A830_FMT_RGB10A2_UNORM; return true;
-        case A830_CB_FMT_RGB10A2_UINT:           *out = A830_FMT_RGB10A2_UINT; return true;
-        case A830_CB_FMT_RG11B10_FLOAT:          *out = A830_FMT_RG11B10_FLOAT; return true;
-        case A830_CB_FMT_BGR10A2_UNORM:          *out = A830_FMT_BGR10A2_UNORM; return true;
-        case A830_CB_FMT_RG32_UINT:              *out = A830_FMT_RG32_UINT; return true;
-        case A830_CB_FMT_RG32_SINT:              *out = A830_FMT_RG32_SINT; return true;
-        case A830_CB_FMT_RG32_FLOAT:             *out = A830_FMT_RG32_FLOAT; return true;
-        case A830_CB_FMT_RGBA16_UNORM:           *out = A830_FMT_RGBA16_UNORM; return true;
-        case A830_CB_FMT_RGBA16_SNORM:           *out = A830_FMT_RGBA16_SNORM; return true;
-        case A830_CB_FMT_RGBA16_UINT:            *out = A830_FMT_RGBA16_UINT; return true;
-        case A830_CB_FMT_RGBA16_SINT:            *out = A830_FMT_RGBA16_SINT; return true;
-        case A830_CB_FMT_RGBA16_FLOAT:           *out = A830_FMT_RGBA16_FLOAT; return true;
-        case A830_CB_FMT_RGBA32_UINT:            *out = A830_FMT_RGBA32_UINT; return true;
-        case A830_CB_FMT_RGBA32_SINT:            *out = A830_FMT_RGBA32_SINT; return true;
-        case A830_CB_FMT_RGBA32_FLOAT:           *out = A830_FMT_RGBA32_FLOAT; return true;
-        case A830_CB_FMT_DEPTH16_UNORM:          *out = A830_FMT_DEPTH16_UNORM; return true;
-        case A830_CB_FMT_DEPTH32_FLOAT:          *out = A830_FMT_DEPTH32_FLOAT; return true;
-        case A830_CB_FMT_STENCIL8:               *out = A830_FMT_STENCIL8; return true;
-        case A830_CB_FMT_DEPTH32_FLOAT_STENCIL8: *out = A830_FMT_DEPTH32_STENCIL8; return true;
-        default:                                 return false;
-    }
-}
-
-static bool a830BlitResolveB2tFormat(uint16_t a830Fmt, a830_pixel_format_t *outPf,
-                                     uint32_t *outBw, uint32_t *outBh, uint32_t *outBlockBytes) {
-    uint32_t bw = 1u, bh = 1u, bb = 0u;
-    a830_pixel_format_t pf = A830_FMT_INVALID;
-    switch (a830Fmt) {
-        case A830_CB_FMT_BC1_RGBA:
-        case A830_CB_FMT_BC1_RGBA_SRGB:
-        case A830_CB_FMT_BC4_R_UNORM:
-        case A830_CB_FMT_BC4_R_SNORM:
-        case A830_CB_FMT_EAC_R11_UNORM:
-        case A830_CB_FMT_EAC_R11_SNORM:
-        case A830_CB_FMT_ETC2_RGB8:
-        case A830_CB_FMT_ETC2_RGB8_SRGB:
-        case A830_CB_FMT_ETC2_RGB8A1:
-        case A830_CB_FMT_ETC2_RGB8A1_SRGB:
-            bw = 4u; bh = 4u; bb = 8u; pf = A830_FMT_RG32_UINT; break;
-        case A830_CB_FMT_BC2_RGBA:
-        case A830_CB_FMT_BC2_RGBA_SRGB:
-        case A830_CB_FMT_BC3_RGBA:
-        case A830_CB_FMT_BC3_RGBA_SRGB:
-        case A830_CB_FMT_BC5_RG_UNORM:
-        case A830_CB_FMT_BC5_RG_SNORM:
-        case A830_CB_FMT_BC6H_RGB_FLOAT:
-        case A830_CB_FMT_BC6H_RGB_UFLOAT:
-        case A830_CB_FMT_BC7_RGBA_UNORM:
-        case A830_CB_FMT_BC7_RGBA_UNORM_SRGB:
-        case A830_CB_FMT_EAC_RG11_UNORM:
-        case A830_CB_FMT_EAC_RG11_SNORM:
-        case A830_CB_FMT_EAC_RGBA8:
-        case A830_CB_FMT_EAC_RGBA8_SRGB:
-            bw = 4u; bh = 4u; bb = 16u; pf = A830_FMT_RGBA32_UINT; break;
-        case A830_CB_FMT_ASTC_4X4_SRGB:   case A830_CB_FMT_ASTC_4X4_LDR:   case A830_CB_FMT_ASTC_4X4_HDR:
-            bw = 4u; bh = 4u; bb = 16u; pf = A830_FMT_RGBA32_UINT; break;
-        case A830_CB_FMT_ASTC_5X4_SRGB:   case A830_CB_FMT_ASTC_5X4_LDR:   case A830_CB_FMT_ASTC_5X4_HDR:
-            bw = 5u; bh = 4u; bb = 16u; pf = A830_FMT_RGBA32_UINT; break;
-        case A830_CB_FMT_ASTC_5X5_SRGB:   case A830_CB_FMT_ASTC_5X5_LDR:   case A830_CB_FMT_ASTC_5X5_HDR:
-            bw = 5u; bh = 5u; bb = 16u; pf = A830_FMT_RGBA32_UINT; break;
-        case A830_CB_FMT_ASTC_6X5_SRGB:   case A830_CB_FMT_ASTC_6X5_LDR:   case A830_CB_FMT_ASTC_6X5_HDR:
-            bw = 6u; bh = 5u; bb = 16u; pf = A830_FMT_RGBA32_UINT; break;
-        case A830_CB_FMT_ASTC_6X6_SRGB:   case A830_CB_FMT_ASTC_6X6_LDR:   case A830_CB_FMT_ASTC_6X6_HDR:
-            bw = 6u; bh = 6u; bb = 16u; pf = A830_FMT_RGBA32_UINT; break;
-        case A830_CB_FMT_ASTC_8X5_SRGB:   case A830_CB_FMT_ASTC_8X5_LDR:   case A830_CB_FMT_ASTC_8X5_HDR:
-            bw = 8u; bh = 5u; bb = 16u; pf = A830_FMT_RGBA32_UINT; break;
-        case A830_CB_FMT_ASTC_8X6_SRGB:   case A830_CB_FMT_ASTC_8X6_LDR:   case A830_CB_FMT_ASTC_8X6_HDR:
-            bw = 8u; bh = 6u; bb = 16u; pf = A830_FMT_RGBA32_UINT; break;
-        case A830_CB_FMT_ASTC_8X8_SRGB:   case A830_CB_FMT_ASTC_8X8_LDR:   case A830_CB_FMT_ASTC_8X8_HDR:
-            bw = 8u; bh = 8u; bb = 16u; pf = A830_FMT_RGBA32_UINT; break;
-        case A830_CB_FMT_ASTC_10X5_SRGB:  case A830_CB_FMT_ASTC_10X5_LDR:  case A830_CB_FMT_ASTC_10X5_HDR:
-            bw = 10u; bh = 5u; bb = 16u; pf = A830_FMT_RGBA32_UINT; break;
-        case A830_CB_FMT_ASTC_10X6_SRGB:  case A830_CB_FMT_ASTC_10X6_LDR:  case A830_CB_FMT_ASTC_10X6_HDR:
-            bw = 10u; bh = 6u; bb = 16u; pf = A830_FMT_RGBA32_UINT; break;
-        case A830_CB_FMT_ASTC_10X8_SRGB:  case A830_CB_FMT_ASTC_10X8_LDR:  case A830_CB_FMT_ASTC_10X8_HDR:
-            bw = 10u; bh = 8u; bb = 16u; pf = A830_FMT_RGBA32_UINT; break;
-        case A830_CB_FMT_ASTC_10X10_SRGB: case A830_CB_FMT_ASTC_10X10_LDR: case A830_CB_FMT_ASTC_10X10_HDR:
-            bw = 10u; bh = 10u; bb = 16u; pf = A830_FMT_RGBA32_UINT; break;
-        case A830_CB_FMT_ASTC_12X10_SRGB: case A830_CB_FMT_ASTC_12X10_LDR: case A830_CB_FMT_ASTC_12X10_HDR:
-            bw = 12u; bh = 10u; bb = 16u; pf = A830_FMT_RGBA32_UINT; break;
-        case A830_CB_FMT_ASTC_12X12_SRGB: case A830_CB_FMT_ASTC_12X12_LDR: case A830_CB_FMT_ASTC_12X12_HDR:
-            bw = 12u; bh = 12u; bb = 16u; pf = A830_FMT_RGBA32_UINT; break;
-        case A830_CB_FMT_R8_UNORM_SRGB:
-        case A830_CB_FMT_STENCIL8:
-            bw = 1u; bh = 1u; bb = 1u; pf = A830_FMT_R8_UINT; break;
-        case A830_CB_FMT_RG8_UNORM_SRGB:
-        case A830_CB_FMT_B5G6R5_UNORM:
-        case A830_CB_FMT_A1BGR5_UNORM:
-        case A830_CB_FMT_ABGR4_UNORM:
-        case A830_CB_FMT_BGR5A1_UNORM:
-        case A830_CB_FMT_DEPTH16_UNORM:
-            bw = 1u; bh = 1u; bb = 2u; pf = A830_FMT_R16_UINT; break;
-        case A830_CB_FMT_RGBA8_UNORM_SRGB:
-        case A830_CB_FMT_BGRA8_UNORM_SRGB:
-        case A830_CB_FMT_RGB10A2_UNORM:
-        case A830_CB_FMT_RGB10A2_UINT:
-        case A830_CB_FMT_BGR10A2_UNORM:
-        case A830_CB_FMT_RGB9E5_FLOAT:
-        case A830_CB_FMT_RG11B10_FLOAT:
-        case A830_CB_FMT_DEPTH32_FLOAT:
-            bw = 1u; bh = 1u; bb = 4u; pf = A830_FMT_R32_UINT; break;
-        default:
-            return false;
-    }
-    *outPf = pf;
-    *outBw = bw;
-    *outBh = bh;
-    *outBlockBytes = bb;
-    return true;
-}
-
-static inline a830_pixel_format_t a830BlitAliasA2dFmt(a830_pixel_format_t fmt) {
-    if (fmt == A830_FMT_DEPTH16_UNORM)  return A830_FMT_R16_UINT;
-    if (fmt == A830_FMT_DEPTH32_FLOAT)  return A830_FMT_R32_UINT;
-    if (fmt == A830_FMT_STENCIL8)       return A830_FMT_R8_UINT;
-    if (fmt == A830_FMT_R8_SNORM)       return A830_FMT_R8_UNORM;
-    if (fmt == A830_FMT_RG8_SNORM)      return A830_FMT_RG8_UNORM;
-    if (fmt == A830_FMT_RGBA8_SNORM)    return A830_FMT_RGBA8_UNORM;
-    if (fmt == A830_FMT_R16_SNORM)      return A830_FMT_R16_UNORM;
-    if (fmt == A830_FMT_RG16_SNORM)     return A830_FMT_RG16_UNORM;
-    if (fmt == A830_FMT_RGBA16_SNORM)   return A830_FMT_RGBA16_UNORM;
-    return fmt;
-}
-
-static bool a830BlitPopulateUbwcFields(uint16_t a830Fmt, uint16_t layout, a830_surface_desc_t *surf) {
-    if (layout != A830_LAYOUT_UBWC_4 || surf->bo->iova == 0ULL) return true;
-    A830Ubwc4Layout ul{};
-    const A830EmitStatus ust = a830_validate_ubwc4_surface(
-        surf->bo->iova + surf->offset, surf->bo->size, (surf->bo->size != 0ULL) ? 1u : 0u,
-        surf->width, surf->height, surf->stride_bytes, a830Fmt,
-        surf->sample_count ? surf->sample_count : 1u,
-        surf->mip_levels ? surf->mip_levels : 1u,
-        surf->array_layers ? surf->array_layers : 1u, &ul);
-    if (ust != A830_EMIT_OK) return false;
-    surf->tiled                 = 1u;
-    surf->ubwc                  = 1u;
-    surf->stride_bytes          = ul.pixel_pitch;
-    surf->ubwc_flag_pitch       = ul.flag_pitch;
-    surf->ubwc_flag_array_pitch = ul.flag_layer_size;
-    surf->ubwc_pixel_offset     = ul.pixel_offset;
-    return true;
-}
-
-static BOOL a830BlitFlushCcuBeforeMe(A830DirectMetalCommandBuffer *cb) {
-    if (!a830CmdBufDirectCcuColorDirty(cb) && !a830CmdBufDirectCcuDepthDirty(cb)) return YES;
-    a830_pm4_stream_t *s = nullptr;
-    if (!a830CmdBufEnsureDirectIb1(cb, 40u, &s)) return NO;
-    if (a830_pm4_emit_gmem_sysmem_barrier(s, false,
-            a830CmdBufDirectCcuColorDirty(cb), a830CmdBufDirectCcuDepthDirty(cb), false) != A830_OK) {
-        return NO;
-    }
-    a830CmdBufCommitDirectIb1(cb);
-    a830CmdBufDirectClearCcuDirty(cb);
-    return YES;
-}
-
-static BOOL a830BlitFlushUcheBeforeA2d(A830DirectMetalCommandBuffer *cb) {
-    if (!a830CmdBufDirectUcheDirty(cb)) return YES;
-    a830_pm4_stream_t *s = nullptr;
-    if (!a830CmdBufEnsureDirectIb1(cb, 24u, &s)) return NO;
-    if (a830_pm4_emit_rb_to_tpl1_barrier(s, false, false, true, true) != A830_OK) return NO;
-    a830CmdBufCommitDirectIb1(cb);
-    a830CmdBufDirectClearUcheDirty(cb);
-    return YES;
-}
-
-static BOOL a830BlitEmitDirtyRtBarrier(A830DirectMetalCommandBuffer *cb) {
-    a830_pm4_stream_t *s = nullptr;
-    if (!a830CmdBufEnsureDirectIb1(cb, 24u, &s)) return NO;
-    const bool flushUche = a830CmdBufDirectUcheDirty(cb);
-    if (a830_pm4_emit_rb_to_tpl1_barrier(s, true, a830CmdBufDirtyRtHasDepth(cb), flushUche, flushUche) != A830_OK) {
-        return NO;
-    }
-    a830CmdBufCommitDirectIb1(cb);
-    a830CmdBufDirectClearCcuDirty(cb);
-    if (flushUche) a830CmdBufDirectClearUcheDirty(cb);
-    [cb clearDirtyRts];
-    return YES;
-}
-
-static BOOL a830BlitEmitMemCopyM2m(A830DirectMetalCommandBuffer *cb,
-                                   uint64_t srcVa, uint64_t dstVa, uint64_t sizeBytes) {
-    if (sizeBytes > 0ULL && !a830BlitFlushCcuBeforeMe(cb)) return NO;
-    uint64_t copied = 0ULL;
-    while (copied < sizeBytes) {
-        a830_pm4_stream_t *s = nullptr;
-        if (!a830CmdBufEnsureDirectIb1(cb, 12u, &s)) return NO;
-        const bool is64 = (((srcVa + copied) & 7ULL) == 0ULL) &&
-                          (((dstVa + copied) & 7ULL) == 0ULL) &&
-                          ((sizeBytes - copied) >= 8ULL);
-        const uint64_t step = is64 ? 8ULL : 4ULL;
-        const uint64_t d = dstVa + copied;
-        const uint64_t sv = srcVa + copied;
-        const uint32_t pkt[5] = {
-            (is64 ? (1u << 29u) : 0u) | ((copied == 0ULL) ? (1u << 30u) : 0u),
-            static_cast<uint32_t>(d & 0xFFFFFFFFULL),
-            static_cast<uint32_t>(d >> 32u),
-            static_cast<uint32_t>(sv & 0xFFFFFFFFULL),
-            static_cast<uint32_t>(sv >> 32u),
-        };
-        if (a830_pm4_emit_pkt7(s, PM4_A830_PKT_CP_MEM_TO_MEM, pkt, 5u) != A830_OK) return NO;
-        a830CmdBufCommitDirectIb1(cb);
-        a830CmdBufDirectMarkUcheDirty(cb);
-        copied += step;
-    }
-    return YES;
-}
-
-static BOOL a830BlitEmitMemCopyDirect(A830DirectMetalCommandBuffer *cb,
-                                      uint64_t srcVa, uint64_t dstVa, uint64_t sizeBytes) {
-    if (srcVa == 0ULL || dstVa == 0ULL || (srcVa & 3ULL) != 0ULL ||
-        (dstVa & 3ULL) != 0ULL || sizeBytes == 0ULL || (sizeBytes & 3ULL) != 0ULL) {
-        return NO;
-    }
-    if (sizeBytes >= 64ULL && ((srcVa & 63ULL) == (dstVa & 63ULL))) {
-        uint64_t curSrc = srcVa;
-        uint64_t curDst = dstVa;
-        uint64_t rem = sizeBytes;
-        const uint64_t head = (64ULL - (curDst & 63ULL)) & 63ULL;
-        if (head > 0ULL && head <= rem) {
-            if (!a830BlitEmitMemCopyM2m(cb, curSrc, curDst, head)) return NO;
-            curSrc += head; curDst += head; rem -= head;
-        }
-        if (rem >= 64ULL && !a830BlitFlushUcheBeforeA2d(cb)) return NO;
-        while (rem >= 64ULL) {
-            const uint32_t rowBytes = (rem >= 4096ULL) ? 4096u : static_cast<uint32_t>(rem & ~63ULL);
-            const uint32_t height   = (rem >= 4096ULL) ? static_cast<uint32_t>(std::min<uint64_t>(rem / 4096ULL, 4096ULL)) : 1u;
-            const uint32_t width    = rowBytes / 16u;
-            const uint64_t chunk    = static_cast<uint64_t>(rowBytes) * static_cast<uint64_t>(height);
-            a830_pm4_stream_t *s = nullptr;
-            if (!a830CmdBufEnsureDirectIb1(cb, 112u, &s)) return NO;
-            a830_bo_t sbo{}, dbo{};
-            sbo.handle = 1ULL; sbo.iova = curSrc;
-            dbo.handle = 2ULL; dbo.iova = curDst;
-            a830_surface_desc_t ss{}, ds{};
-            ss.bo = &sbo; ss.width = width; ss.height = height; ss.stride_bytes = rowBytes; ss.format = A830_FMT_RGBA32_UINT; ss.sample_count = 1u;
-            ds.bo = &dbo; ds.width = width; ds.height = height; ds.stride_bytes = rowBytes; ds.format = A830_FMT_RGBA32_UINT; ds.sample_count = 1u;
-            a830_rect_t r{0u, 0u, width, height};
-            if (a830_pm4_emit_blit_2d_surfaces(s, &ss, &r, &ds, &r, false) != A830_OK) return NO;
-            a830CmdBufCommitDirectIb1(cb);
-            a830CmdBufDirectMarkCcuColorDirty(cb);
-            curSrc += chunk; curDst += chunk; rem -= chunk;
-        }
-        return (rem > 0ULL) ? a830BlitEmitMemCopyM2m(cb, curSrc, curDst, rem) : YES;
-    }
-    return a830BlitEmitMemCopyM2m(cb, srcVa, dstVa, sizeBytes);
-}
-
-static BOOL a830BlitEmitMemFillDirect(A830DirectMetalCommandBuffer *cb,
-                                      uint64_t dstVa, uint64_t sizeBytes, uint8_t value) {
-    if (dstVa == 0ULL || (dstVa & 3ULL) != 0ULL || sizeBytes == 0ULL || (sizeBytes & 3ULL) != 0ULL) {
-        return NO;
-    }
-    const uint32_t fillDw = static_cast<uint32_t>(value) * 0x01010101u;
-    uint64_t curDst = dstVa;
-    uint64_t rem = sizeBytes;
-    if (rem >= 4096ULL) {
-        const uint64_t head = (64ULL - (curDst & 63ULL)) & 63ULL;
-        if (head > 0ULL && head <= rem) {
-            if (!a830BlitFlushCcuBeforeMe(cb)) return NO;
-            const uint32_t dwCnt = static_cast<uint32_t>(head / 4ULL);
-            a830_pm4_stream_t *s = nullptr;
-            if (!a830CmdBufEnsureDirectIb1(cb, 4u + dwCnt, &s)) return NO;
-            uint32_t pkt[2 + 16]{};
-            pkt[0] = static_cast<uint32_t>(curDst & 0xFFFFFFFFULL);
-            pkt[1] = static_cast<uint32_t>(curDst >> 32u);
-            for (uint32_t k = 0u; k < dwCnt; ++k) pkt[2u + k] = fillDw;
-            if (a830_pm4_emit_pkt7(s, A830_CP_MEM_WRITE, pkt, 2u + dwCnt) != A830_OK) return NO;
-            a830CmdBufCommitDirectIb1(cb);
-            a830CmdBufDirectMarkUcheDirty(cb);
-            curDst += head; rem -= head;
-        }
-        if (rem >= 4096ULL && !a830BlitFlushUcheBeforeA2d(cb)) return NO;
-        const float ch = static_cast<float>(value) / 255.0f;
-        const float rgba[4] = { ch, ch, ch, ch };
-        while (rem >= 4096ULL) {
-            const uint32_t rowBytes = 4096u;
-            const uint32_t height   = static_cast<uint32_t>(std::min<uint64_t>(rem / rowBytes, 4096ULL));
-            const uint64_t chunk    = static_cast<uint64_t>(rowBytes) * static_cast<uint64_t>(height);
-            a830_pm4_stream_t *s = nullptr;
-            if (!a830CmdBufEnsureDirectIb1(cb, 96u, &s)) return NO;
-            a830_bo_t dbo{};
-            dbo.handle = 1ULL; dbo.iova = curDst;
-            a830_surface_desc_t surf{};
-            surf.bo = &dbo; surf.width = rowBytes / 4u; surf.height = height;
-            surf.stride_bytes = rowBytes; surf.format = A830_FMT_RGBA8_UNORM; surf.sample_count = 1u;
-            a830_rect_t rect{0u, 0u, surf.width, surf.height};
-            if (a830_pm4_emit_clear_2d(s, &surf, &rect, rgba) != A830_OK) return NO;
-            a830CmdBufCommitDirectIb1(cb);
-            a830CmdBufDirectMarkCcuColorDirty(cb);
-            curDst += chunk; rem -= chunk;
-        }
-    }
-    const uint64_t totalDw = rem / 4ULL;
-    if (totalDw > 0ULL && !a830BlitFlushCcuBeforeMe(cb)) return NO;
-    uint64_t written = 0ULL;
-    uint32_t pkt[2 + 64]{};
-    while (written < totalDw) {
-        const uint32_t chunk = static_cast<uint32_t>(std::min<uint64_t>(totalDw - written, 64ULL));
-        a830_pm4_stream_t *s = nullptr;
-        if (!a830CmdBufEnsureDirectIb1(cb, 4u + chunk, &s)) return NO;
-        const uint64_t cur = curDst + written * 4ULL;
-        pkt[0] = static_cast<uint32_t>(cur & 0xFFFFFFFFULL);
-        pkt[1] = static_cast<uint32_t>(cur >> 32u);
-        for (uint32_t k = 0u; k < chunk; ++k) pkt[2u + k] = fillDw;
-        if (a830_pm4_emit_pkt7(s, A830_CP_MEM_WRITE, pkt, 2u + chunk) != A830_OK) return NO;
-        a830CmdBufCommitDirectIb1(cb);
-        a830CmdBufDirectMarkUcheDirty(cb);
-        written += chunk;
-    }
-    return YES;
-}
-
-static BOOL a830BlitEmitBufTexDirect(A830DirectMetalCommandBuffer *cb,
-                                     bool toTex,
-                                     const A830BufferTextureCopyPayload &cp) {
-    a830_pixel_format_t pf{};
-    uint32_t b2tBw = 1u, b2tBh = 1u, b2tBlockBytes = 0u;
-    if (!a830BlitMapNmFormat(cp.pixel_format, &pf) &&
-        !a830BlitResolveB2tFormat(cp.pixel_format, &pf, &b2tBw, &b2tBh, &b2tBlockBytes)) {
-        return NO;
-    }
-    pf = a830BlitAliasA2dFmt(pf);
-    if ((cp.origin_x % b2tBw) != 0u || (cp.origin_y % b2tBh) != 0u) return NO;
-    const uint32_t txOrigX = cp.origin_x / b2tBw;
-    const uint32_t txOrigY = cp.origin_y / b2tBh;
-    const uint32_t txCopyW = (cp.copy_width + b2tBw - 1u) / b2tBw;
-    const uint32_t txCopyH = (cp.copy_height + b2tBh - 1u) / b2tBh;
-    const uint32_t txTexW  = (cp.tex_width + b2tBw - 1u) / b2tBw;
-    const uint32_t txTexH  = (cp.tex_height + b2tBh - 1u) / b2tBh;
-    a830_format_info_t finfo{};
-    if (a830_map_pixel_format(pf, &finfo) != A830_OK || finfo.bpp == 0u) return NO;
-    const uint64_t cpp64 = static_cast<uint64_t>(finfo.bpp);
-    const bool a2dAligned =
-        ((cp.buf_va & 63ULL) == 0ULL) && ((cp.tex_va & 63ULL) == 0ULL) &&
-        ((cp.buf_bytes_per_row & 63u) == 0u) && ((cp.tex_bytes_per_row & 63u) == 0u);
-    const bool tex64bAligned =
-        ((cp.tex_va | static_cast<uint64_t>(cp.tex_bytes_per_row)) & 63ULL) == 0ULL;
-    const bool bufPixelAligned =
-        ((cpp64 & (cpp64 - 1ULL)) == 0ULL) &&
-        (((cp.buf_va | static_cast<uint64_t>(cp.buf_bytes_per_row)) & (cpp64 - 1ULL)) == 0ULL);
-
-    if (!a2dAligned &&
-        (cp.tex_layout == A830_LAYOUT_TILED_6_3 || cp.tex_layout == A830_LAYOUT_UBWC_4 ||
-         (cp.tex_layout == A830_LAYOUT_LINEAR && tex64bAligned && bufPixelAligned))) {
-        if (!tex64bAligned || !a830BlitFlushUcheBeforeA2d(cb)) return NO;
-        const uint32_t isTiled = (cp.tex_layout == A830_LAYOUT_TILED_6_3 || cp.tex_layout == A830_LAYOUT_UBWC_4) ? 1u : 0u;
-        for (uint32_t row = 0u; row < txCopyH; ++row) {
-            const uint64_t rowVaBase = cp.buf_va + static_cast<uint64_t>(row) * cp.buf_bytes_per_row;
-            const bool isLastRow = (row + 1u == txCopyH);
-            uint32_t done = 0u;
-            while (done < txCopyW) {
-                const uint64_t va = rowVaBase + static_cast<uint64_t>(done) * cpp64;
-                if ((va & (cpp64 - 1ULL)) != 0ULL) return NO;
-                const uint64_t alignedVa = va & ~63ULL;
-                const uint32_t x = static_cast<uint32_t>((va & 63ULL) / cpp64);
-                const uint32_t texX = txOrigX + done;
-                uint32_t segW = txCopyW - done;
-                if (segW > 16384u - x) segW = 16384u - x;
-                if (toTex) {
-                    if (texX >= 16384u) return NO;
-                    if (segW > 16384u - texX) segW = 16384u - texX;
-                }
-                if (segW == 0u) return NO;
-                a830_pm4_stream_t *s = nullptr;
-                if (!a830CmdBufEnsureDirectIb1(cb, 112u, &s)) return NO;
-                const uint32_t bufPitch = static_cast<uint32_t>(((static_cast<uint64_t>(x + segW) * cpp64) + 63ULL) & ~63ULL);
-                a830_bo_t rbbo{}, rtbo{};
-                rbbo.handle = 1ULL; rbbo.iova = alignedVa;
-                rtbo.handle = 2ULL; rtbo.iova = cp.tex_va; rtbo.size = cp.tex_size_bytes;
-                a830_surface_desc_t rbs{}, rts{};
-                rbs.bo = &rbbo; rbs.width = x + segW; rbs.height = 1u; rbs.stride_bytes = bufPitch; rbs.format = pf; rbs.sample_count = 1u;
-                rts.bo = &rtbo; rts.width = txTexW; rts.height = txTexH; rts.stride_bytes = cp.tex_bytes_per_row; rts.format = pf; rts.sample_count = 1u; rts.tiled = isTiled;
-                if (!a830BlitPopulateUbwcFields(cp.pixel_format, cp.tex_layout, &rts)) return NO;
-                a830_rect_t rbr{x, 0u, segW, 1u};
-                a830_rect_t rtr{texX, txOrigY + row, segW, 1u};
-                const bool rowSync = (cp.tex_layout == A830_LAYOUT_UBWC_4) || (isLastRow && (done + segW == txCopyW));
-                const a830_status_t st = toTex
-                    ? a830_pm4_emit_blit_2d_surfaces_ex(s, &rbs, &rbr, &rts, &rtr, false, rowSync)
-                    : a830_pm4_emit_blit_2d_surfaces_ex(s, &rts, &rtr, &rbs, &rbr, false, rowSync);
-                if (st != A830_OK) return NO;
-                a830CmdBufCommitDirectIb1(cb);
-                done += segW;
-            }
-        }
-        a830CmdBufDirectMarkCcuColorDirty(cb);
-        return YES;
-    }
-
-    if (!a2dAligned && cp.tex_layout == A830_LAYOUT_LINEAR) {
-        const uint64_t rowBytes = static_cast<uint64_t>(txCopyW) * finfo.bpp;
-        const uint64_t texXOff  = static_cast<uint64_t>(txOrigX) * finfo.bpp;
-        if (((rowBytes | cp.buf_va | cp.tex_va | texXOff | cp.buf_bytes_per_row | cp.tex_bytes_per_row) & 3ULL) != 0ULL) {
-            return NO;
-        }
-        for (uint32_t row = 0u; row < txCopyH; ++row) {
-            const uint64_t bRow = cp.buf_va + static_cast<uint64_t>(row) * cp.buf_bytes_per_row;
-            const uint64_t tRow = cp.tex_va + static_cast<uint64_t>(txOrigY + row) * cp.tex_bytes_per_row + texXOff;
-            if (!a830BlitEmitMemCopyDirect(cb, toTex ? bRow : tRow, toTex ? tRow : bRow, rowBytes)) return NO;
-        }
-        return YES;
-    }
-
-    if (!a830BlitFlushUcheBeforeA2d(cb)) return NO;
-    a830_bo_t bbo{}, tbo{};
-    bbo.handle = 1ULL; bbo.iova = cp.buf_va;
-    tbo.handle = 2ULL; tbo.iova = cp.tex_va; tbo.size = cp.tex_size_bytes;
-    a830_surface_desc_t bs{}, ts{};
-    bs.bo = &bbo; bs.width = txCopyW; bs.height = txCopyH; bs.stride_bytes = cp.buf_bytes_per_row; bs.format = pf; bs.sample_count = 1u;
-    ts.bo = &tbo; ts.width = txTexW; ts.height = txTexH; ts.stride_bytes = cp.tex_bytes_per_row; ts.format = pf; ts.sample_count = 1u;
-    ts.tiled = (cp.tex_layout == A830_LAYOUT_TILED_6_3 || cp.tex_layout == A830_LAYOUT_UBWC_4) ? 1u : 0u;
-    if (!a830BlitPopulateUbwcFields(cp.pixel_format, cp.tex_layout, &ts)) return NO;
-    const bool texCanOffsetFold = (cp.tex_layout == A830_LAYOUT_LINEAR && !ts.tiled && ts.ubwc == 0u);
-    uint32_t xDone = 0u;
-    while (xDone < txCopyW) {
-        const uint64_t segBufVa = cp.buf_va + static_cast<uint64_t>(xDone) * cpp64;
-        const uint64_t alignedVa = segBufVa & ~63ULL;
-        const uint32_t bufX = static_cast<uint32_t>((segBufVa & 63ULL) / cpp64);
-        const uint32_t rawTexX = txOrigX + xDone;
-        uint32_t texRectX = rawTexX;
-        uint64_t texOffDelta = 0ULL;
-        uint32_t segW = txCopyW - xDone;
-        if (toTex) {
-            if (rawTexX >= 16384u) {
-                if (!texCanOffsetFold) return NO;
-                const uint32_t foldPx = (cpp64 <= 4096ULL) ? (4096u / static_cast<uint32_t>(cpp64)) : 1u;
-                const uint32_t foldedTexX = foldPx ? (rawTexX / foldPx) * foldPx : 0u;
-                texOffDelta = static_cast<uint64_t>(foldedTexX) * cpp64;
-                texRectX = rawTexX - foldedTexX;
-            }
-            if (texRectX >= 16384u) return NO;
-            if (segW > 16384u - texRectX) segW = 16384u - texRectX;
-        } else if (segW > 16384u - bufX) {
-            segW = 16384u - bufX;
-        }
-        if (segW == 0u) return NO;
-        a830_pm4_stream_t *s = nullptr;
-        if (!a830CmdBufEnsureDirectIb1(cb, 112u, &s)) return NO;
-        bbo.iova = alignedVa;
-        bs.width = bufX + segW;
-        a830_surface_desc_t tsSeg = ts;
-        if (texOffDelta != 0ULL) {
-            tsSeg.offset = ts.offset + texOffDelta;
-            tsSeg.width  = texRectX + segW;
-            tsSeg.height = txOrigY + txCopyH;
-        }
-        a830_rect_t br{bufX, 0u, segW, txCopyH};
-        a830_rect_t tr{texRectX, txOrigY, segW, txCopyH};
-        const a830_status_t st = toTex
-            ? a830_pm4_emit_blit_2d_surfaces(s, &bs, &br, &tsSeg, &tr, false)
-            : a830_pm4_emit_blit_2d_surfaces(s, &ts, &tr, &bs, &br, false);
-        if (st != A830_OK) return NO;
-        a830CmdBufCommitDirectIb1(cb);
-        xDone += segW;
-    }
-    a830CmdBufDirectMarkCcuColorDirty(cb);
-    return YES;
-}
-
-static BOOL a830BlitEmitTexCopyDirect(A830DirectMetalCommandBuffer *cb,
-                                      uint64_t srcVa, uint64_t dstVa,
-                                      uint32_t srcX, uint32_t srcY, uint32_t srcW, uint32_t srcH,
-                                      uint32_t dstX, uint32_t dstY, uint32_t dstW, uint32_t dstH,
-                                      uint32_t copyW, uint32_t copyH,
-                                      uint32_t srcStride, uint32_t dstStride,
-                                      uint16_t srcNmFmt, uint16_t dstNmFmt,
-                                      uint16_t srcLayout, uint16_t dstLayout) {
-    a830_pixel_format_t spf{}, dpf{};
-    if (!a830BlitMapNmFormat(srcNmFmt, &spf) || !a830BlitMapNmFormat(dstNmFmt, &dpf)) return NO;
-    spf = a830BlitAliasA2dFmt(spf);
-    dpf = a830BlitAliasA2dFmt(dpf);
-    if (!a830BlitFlushUcheBeforeA2d(cb)) return NO;
-    a830_pm4_stream_t *s = nullptr;
-    if (!a830CmdBufEnsureDirectIb1(cb, 112u, &s)) return NO;
-    a830_bo_t sbo{}, dbo{};
-    sbo.handle = 1ULL; sbo.iova = srcVa;
-    dbo.handle = 2ULL; dbo.iova = dstVa;
-    a830_surface_desc_t ss{}, ds{};
-    ss.bo = &sbo; ss.width = srcW; ss.height = srcH; ss.stride_bytes = srcStride; ss.format = spf; ss.sample_count = 1u;
-    ss.tiled = (srcLayout == A830_LAYOUT_TILED_6_3 || srcLayout == A830_LAYOUT_UBWC_4) ? 1u : 0u;
-    ds.bo = &dbo; ds.width = dstW; ds.height = dstH; ds.stride_bytes = dstStride; ds.format = dpf; ds.sample_count = 1u;
-    ds.tiled = (dstLayout == A830_LAYOUT_TILED_6_3 || dstLayout == A830_LAYOUT_UBWC_4) ? 1u : 0u;
-    if (!a830BlitPopulateUbwcFields(srcNmFmt, srcLayout, &ss) ||
-        !a830BlitPopulateUbwcFields(dstNmFmt, dstLayout, &ds)) {
-        return NO;
-    }
-    a830_rect_t sr{srcX, srcY, copyW, copyH};
-    a830_rect_t dr{dstX, dstY, copyW, dstH};
-    if (a830_pm4_emit_blit_2d_surfaces_rot(s, &ss, &sr, &ds, &dr, false, true, A830_A2D_ROTATE_0) != A830_OK) {
-        return NO;
-    }
-    a830CmdBufCommitDirectIb1(cb);
-    a830CmdBufDirectMarkCcuColorDirty(cb);
-    return YES;
-}
-
-static BOOL a830BlitEmitMipgenDirect(A830DirectMetalCommandBuffer *cb,
-                                     const A830MipmapGenPayload &mp) {
-    if (mp.layout != A830_LAYOUT_LINEAR || mp.mip_levels < 2u || mp.mip_levels > A830_MAX_MIP_LEVELS) {
-        return NO;
-    }
-    a830_pixel_format_t pf{};
-    if (!a830BlitMapNmFormat(mp.pixel_format, &pf)) return NO;
-    A830LinearMipLayout ml{};
-    if (a830_compute_linear_mip_layout_ex(
-            mp.width0, mp.height0, mp.pixel_format, mp.mip_levels,
-            mp.array_layers ? mp.array_layers : 1u, mp.pitch0, &ml) != A830_EMIT_OK) {
-        return NO;
-    }
-    if (!a830BlitFlushUcheBeforeA2d(cb)) return NO;
-    const uint32_t layers = mp.array_layers ? mp.array_layers : 1u;
-    const uint64_t layerStride = mp.layer_size_bytes ? mp.layer_size_bytes : ml.layer_size_bytes;
-    for (uint32_t layer = 0u; layer < layers; ++layer) {
-        uint32_t sw = mp.width0;
-        uint32_t sh = mp.height0;
-        for (uint32_t lvl = 0u; lvl + 1u < mp.mip_levels; ++lvl) {
-            const uint32_t dw = (sw > 1u) ? (sw >> 1u) : 1u;
-            const uint32_t dh = (sh > 1u) ? (sh >> 1u) : 1u;
-            a830_pm4_stream_t *s = nullptr;
-            if (!a830CmdBufEnsureDirectIb1(cb, 128u, &s)) return NO;
-            a830_bo_t sbo{}, dbo{};
-            sbo.handle = 1ULL; sbo.iova = mp.base_va + layer * layerStride + ml.level_offset[lvl];
-            dbo.handle = 2ULL; dbo.iova = mp.base_va + layer * layerStride + ml.level_offset[lvl + 1u];
-            a830_surface_desc_t ss{}, ds{};
-            ss.bo = &sbo; ss.width = sw; ss.height = sh; ss.stride_bytes = ml.level_pitch[lvl]; ss.format = pf; ss.sample_count = 1u;
-            ds.bo = &dbo; ds.width = dw; ds.height = dh; ds.stride_bytes = ml.level_pitch[lvl + 1u]; ds.format = pf; ds.sample_count = 1u;
-            a830_rect_t sr{0u, 0u, sw, sh};
-            a830_rect_t dr{0u, 0u, dw, dh};
-            if (a830_pm4_emit_blit_2d_surfaces(s, &ss, &sr, &ds, &dr, true) != A830_OK ||
-                a830_pm4_emit_gmem_sysmem_barrier(s, false, true, false, true) != A830_OK) {
-                return NO;
-            }
-            a830CmdBufCommitDirectIb1(cb);
-            sw = dw; sh = dh;
-        }
-    }
-    a830CmdBufDirectMarkCcuColorDirty(cb);
-    return YES;
-}
 
 static void a830DbgLogBlitOp(const char *op, A830DirectMetalTexture *st, A830DirectMetalTexture *dt,
                              uint32_t sx, uint32_t sy, uint32_t w, uint32_t h,
@@ -625,18 +49,14 @@ static void a830DbgLogBlitOp(const char *op, A830DirectMetalTexture *st, A830Dir
 
 - (id<MTLDevice>)device { return [_cmdBuf device]; }
 
-- (void)flushPendingBatch {
-    [_cmdBuf flushPendingBatch];
-}
-
 - (void)fillBuffer:(id<MTLBuffer>)buffer range:(NSRange)range value:(uint8_t)value {
     if (_ended || !buffer || range.length == 0) return;
     A830DirectMetalBuffer *b = reinterpret_cast<A830DirectMetalBuffer *>(buffer);
     [_cmdBuf retainResourceIfNeeded:b];
     const uint64_t va = [b a830Iova] + range.location;
     if ((va & 3ULL) == 0ULL && (range.length & 3u) == 0u) {
-        if (!a830CmdBufFlushBatchBeforeDirectIb1(_cmdBuf) ||
-            !a830BlitEmitMemFillDirect(_cmdBuf, va, range.length, value)) {
+        const A830DirectIb1Ops ops = a830CmdBufDirectIb1Ops(_cmdBuf);
+        if (a830_blit_emit_mem_fill(&ops, va, range.length, value) != A830_EMIT_OK) {
             [_cmdBuf markEncodingError:MTLCommandBufferErrorInternal
                                 detail:@"A830DirectMetal direct fillBuffer failed"];
             return;
@@ -659,8 +79,8 @@ static void a830DbgLogBlitOp(const char *op, A830DirectMetalTexture *st, A830Dir
     const uint64_t sva = [sb a830Iova] + srcOff;
     const uint64_t dva = [db a830Iova] + dstOff;
     if ((sva & 3ULL) == 0ULL && (dva & 3ULL) == 0ULL && (size & 3u) == 0u) {
-        if (!a830CmdBufFlushBatchBeforeDirectIb1(_cmdBuf) ||
-            !a830BlitEmitMemCopyDirect(_cmdBuf, sva, dva, size)) {
+        const A830DirectIb1Ops ops = a830CmdBufDirectIb1Ops(_cmdBuf);
+        if (a830_blit_emit_mem_copy(&ops, sva, dva, size) != A830_EMIT_OK) {
             [_cmdBuf markEncodingError:MTLCommandBufferErrorInternal
                                 detail:@"A830DirectMetal direct copyBuffer failed"];
             return;
@@ -783,8 +203,8 @@ static void a830DbgLogBlitOp(const char *op, A830DirectMetalTexture *st, A830Dir
     cp.pixel_format      = dt->_nmPixelFormat;
     cp.tex_layout        = [dt a830EffectiveLayout];
     A830_BLIT_TRACE("B2T", nil, dt, static_cast<uint32_t>(dstOrig.x), static_cast<uint32_t>(dstOrig.y), static_cast<uint32_t>(size.width), static_cast<uint32_t>(size.height), 0u, static_cast<uint32_t>(dstLevel), static_cast<uint32_t>(dstOrig.x), static_cast<uint32_t>(dstOrig.y));
-    if (!a830CmdBufFlushBatchBeforeDirectIb1(_cmdBuf) ||
-        !a830BlitEmitBufTexDirect(_cmdBuf, true, cp)) {
+    const A830DirectIb1Ops ops = a830CmdBufDirectIb1Ops(_cmdBuf);
+    if (a830_blit_emit_buf_tex(&ops, 1u, &cp) != A830_EMIT_OK) {
         [_cmdBuf markEncodingError:MTLCommandBufferErrorInternal
                             detail:@"A830DirectMetal direct B2T blit failed"];
         return;
@@ -828,25 +248,18 @@ static void a830DbgLogBlitOp(const char *op, A830DirectMetalTexture *st, A830Dir
     uint64_t texSz    = (stBaseSize > relOff) ? (stBaseSize - relOff) : 0ULL;
     uint32_t lvlW     = (a830TexWidth(st) >> srcLevel) ? static_cast<uint32_t>(a830TexWidth(st) >> srcLevel) : 1u;
     uint32_t lvlH     = (a830TexHeight(st) >> srcLevel) ? static_cast<uint32_t>(a830TexHeight(st) >> srcLevel) : 1u;
-    if (!a830CmdBufFlushBatchBeforeDirectIb1(_cmdBuf)) {
-        [_cmdBuf markEncodingError:MTLCommandBufferErrorInternal
-                            detail:@"A830DirectMetal flush before T2B failed"];
-        return;
-    }
-    if (([_cmdBuf isDirtyRtIova:a830BackingBo(sbk).iova] || [_cmdBuf isDirtyRtIova:texVa]) &&
-        !a830BlitEmitDirtyRtBarrier(_cmdBuf)) {
-        [_cmdBuf markEncodingError:MTLCommandBufferErrorInternal
-                            detail:@"A830DirectMetal T2B dirty-RT barrier failed"];
-        return;
+    const A830DirectIb1Ops ops = a830CmdBufDirectIb1Ops(_cmdBuf);
+    if ([_cmdBuf isDirtyRtIova:a830BackingBo(sbk).iova] || [_cmdBuf isDirtyRtIova:texVa]) {
+        if (a830_blit_emit_dirty_rt_barrier(&ops, a830CmdBufDirtyRtHasDepth(_cmdBuf) ? 1u : 0u, 1u) != A830_EMIT_OK) {
+            [_cmdBuf markEncodingError:MTLCommandBufferErrorInternal
+                                detail:@"A830DirectMetal T2B dirty-RT barrier failed"];
+            return;
+        }
+        [_cmdBuf clearDirtyRts];
     }
     if ([st a830IsGpuRotated]) {
         // Inverse-rotate physical _physBo -> logical _bo, then read logical coordinates from _bo.
         [sbk emitGpuRotateLoadOnCommandBuffer:_cmdBuf];
-        if (!a830CmdBufFlushBatchBeforeDirectIb1(_cmdBuf)) {
-            [_cmdBuf markEncodingError:MTLCommandBufferErrorInternal
-                                detail:@"A830DirectMetal flush after T2B rotateLoad failed"];
-            return;
-        }
         texVa = [st a830BaseIova] + [st a830OffsetForLevel:srcLevel slice:srcSlice outPitch:&texPitch];
     }
 
@@ -865,7 +278,7 @@ static void a830DbgLogBlitOp(const char *op, A830DirectMetalTexture *st, A830Dir
     cp.pixel_format      = st->_nmPixelFormat;
     cp.tex_layout        = [st a830EffectiveLayout];
     A830_BLIT_TRACE("T2B", st, nil, static_cast<uint32_t>(srcOrig.x), static_cast<uint32_t>(srcOrig.y), static_cast<uint32_t>(size.width), static_cast<uint32_t>(size.height), static_cast<uint32_t>(srcLevel), 0u, 0u, 0u);
-    if (!a830BlitEmitBufTexDirect(_cmdBuf, false, cp)) {
+    if (a830_blit_emit_buf_tex(&ops, 0u, &cp) != A830_EMIT_OK) {
         [_cmdBuf markEncodingError:MTLCommandBufferErrorInternal
                             detail:@"A830DirectMetal direct T2B blit failed"];
         return;
@@ -925,38 +338,36 @@ static void a830DbgLogBlitOp(const char *op, A830DirectMetalTexture *st, A830Dir
     const BOOL alignedForA2d = ((sBase & 63ULL) == 0ULL && (dBase & 63ULL) == 0ULL &&
                                 (sPitch & 63u) == 0u && (dPitch & 63u) == 0u);
     const BOOL cbCleanForCpuCopy = a830CmdBufIsCleanForCpuCopy(_cmdBuf);
-    if (alignedForA2d) {
-        if (!a830CmdBufFlushBatchBeforeDirectIb1(_cmdBuf)) {
-            [_cmdBuf markEncodingError:MTLCommandBufferErrorInternal
-                                detail:@"A830DirectMetal flush before T2T failed"];
-            return;
-        }
-        if (([_cmdBuf isDirtyRtIova:a830BackingBo(sbk).iova] || [_cmdBuf isDirtyRtIova:sBase]) &&
-            !a830BlitEmitDirtyRtBarrier(_cmdBuf)) {
+    const A830DirectIb1Ops ops = a830CmdBufDirectIb1Ops(_cmdBuf);
+    if (alignedForA2d &&
+        ([_cmdBuf isDirtyRtIova:a830BackingBo(sbk).iova] || [_cmdBuf isDirtyRtIova:sBase])) {
+        if (a830_blit_emit_dirty_rt_barrier(&ops, a830CmdBufDirtyRtHasDepth(_cmdBuf) ? 1u : 0u, 1u) != A830_EMIT_OK) {
             [_cmdBuf markEncodingError:MTLCommandBufferErrorInternal
                                 detail:@"A830DirectMetal T2T dirty-RT barrier failed"];
             return;
         }
+        [_cmdBuf clearDirtyRts];
     }
 
     A830_BLIT_TRACE("T2T", st, dt, static_cast<uint32_t>(srcOrig.x), static_cast<uint32_t>(srcOrig.y), static_cast<uint32_t>(size.width), static_cast<uint32_t>(size.height), static_cast<uint32_t>(srcLevel), static_cast<uint32_t>(dstLevel), static_cast<uint32_t>(dstOrig.x), static_cast<uint32_t>(dstOrig.y));
     if (alignedForA2d) {
         const bool isRect = (sLayout != A830_LAYOUT_LINEAR || dLayout != A830_LAYOUT_LINEAR ||
                              srcOrig.x != 0 || srcOrig.y != 0 || dstOrig.x != 0 || dstOrig.y != 0);
-        if (!a830BlitEmitTexCopyDirect(_cmdBuf, sBase, dBase,
-                                       isRect ? static_cast<uint32_t>(srcOrig.x) : 0u,
-                                       isRect ? static_cast<uint32_t>(srcOrig.y) : 0u,
-                                       isRect ? sLvlW : static_cast<uint32_t>(size.width),
-                                       isRect ? sLvlH : static_cast<uint32_t>(size.height),
-                                       isRect ? static_cast<uint32_t>(dstOrig.x) : 0u,
-                                       isRect ? static_cast<uint32_t>(dstOrig.y) : 0u,
-                                       isRect ? dLvlW : static_cast<uint32_t>(size.width),
-                                       isRect ? dLvlH : static_cast<uint32_t>(size.height),
-                                       static_cast<uint32_t>(size.width),
-                                       static_cast<uint32_t>(size.height),
-                                       sPitch, dPitch,
-                                       st->_nmPixelFormat, dt->_nmPixelFormat,
-                                       sLayout, dLayout)) {
+        if (a830_blit_emit_tex_copy_rot(&ops, sBase, dBase,
+                                        isRect ? static_cast<uint32_t>(srcOrig.x) : 0u,
+                                        isRect ? static_cast<uint32_t>(srcOrig.y) : 0u,
+                                        isRect ? sLvlW : static_cast<uint32_t>(size.width),
+                                        isRect ? sLvlH : static_cast<uint32_t>(size.height),
+                                        isRect ? static_cast<uint32_t>(dstOrig.x) : 0u,
+                                        isRect ? static_cast<uint32_t>(dstOrig.y) : 0u,
+                                        isRect ? dLvlW : static_cast<uint32_t>(size.width),
+                                        isRect ? dLvlH : static_cast<uint32_t>(size.height),
+                                        static_cast<uint32_t>(size.width),
+                                        static_cast<uint32_t>(size.height),
+                                        sPitch, dPitch,
+                                        st->_nmPixelFormat, dt->_nmPixelFormat,
+                                        sLayout, dLayout,
+                                        A830_A2D_ROTATE_0) != A830_EMIT_OK) {
             [_cmdBuf markEncodingError:MTLCommandBufferErrorInternal
                                 detail:@"A830DirectMetal direct T2T blit failed"];
             return;
@@ -1058,16 +469,14 @@ static void a830DbgLogBlitOp(const char *op, A830DirectMetalTexture *st, A830Dir
              mipFmt == A830_CB_FMT_ABGR4_UNORM || mipFmt == A830_CB_FMT_BGR5A1_UNORM ||
              mipFmt == A830_CB_FMT_RGB9E5_FLOAT) return;
     [_cmdBuf retainResourceIfNeeded:t];
-    if (!a830CmdBufFlushBatchBeforeDirectIb1(_cmdBuf)) {
-        [_cmdBuf markEncodingError:MTLCommandBufferErrorInternal
-                            detail:@"A830DirectMetal flush before mipgen failed"];
-        return;
-    }
-    if ([_cmdBuf isDirtyRtIova:a830BackingBo(tbk).iova] &&
-        !a830BlitEmitDirtyRtBarrier(_cmdBuf)) {
-        [_cmdBuf markEncodingError:MTLCommandBufferErrorInternal
-                            detail:@"A830DirectMetal mipgen dirty-RT barrier failed"];
-        return;
+    const A830DirectIb1Ops ops = a830CmdBufDirectIb1Ops(_cmdBuf);
+    if ([_cmdBuf isDirtyRtIova:a830BackingBo(tbk).iova]) {
+        if (a830_blit_emit_dirty_rt_barrier(&ops, a830CmdBufDirtyRtHasDepth(_cmdBuf) ? 1u : 0u, 1u) != A830_EMIT_OK) {
+            [_cmdBuf markEncodingError:MTLCommandBufferErrorInternal
+                                detail:@"A830DirectMetal mipgen dirty-RT barrier failed"];
+            return;
+        }
+        [_cmdBuf clearDirtyRts];
     }
     A830MipmapGenPayload mp{};
     mp.base_va          = baseIova;
@@ -1081,7 +490,7 @@ static void a830DbgLogBlitOp(const char *op, A830DirectMetalTexture *st, A830Dir
     mp.mip_levels       = static_cast<uint16_t>(t->_mipmapLevelCount);
     mp.array_layers     = static_cast<uint16_t>(t->_arrayLength ? t->_arrayLength : 1u);
     mp.pitchalign_shift = 6u;
-    if (!a830BlitEmitMipgenDirect(_cmdBuf, mp)) {
+    if (a830_blit_emit_mipgen(&ops, &mp) != A830_EMIT_OK) {
         [_cmdBuf markEncodingError:MTLCommandBufferErrorInternal
                             detail:@"A830DirectMetal direct mipgen failed"];
         return;
@@ -1091,7 +500,6 @@ static void a830DbgLogBlitOp(const char *op, A830DirectMetalTexture *st, A830Dir
 
 - (BOOL)a830CompressLinearTexture:(id<MTLTexture>)src toUbwc5Texture:(id<MTLTexture>)dst {
     if (_ended || !src || !dst) return NO;
-    [self flushPendingBatch];
     A830DirectMetalTexture *st = reinterpret_cast<A830DirectMetalTexture *>(src);
     A830DirectMetalTexture *dt = reinterpret_cast<A830DirectMetalTexture *>(dst);
     A830TextureBacking *dbk = dt->_backing;
@@ -1101,9 +509,14 @@ static void a830DbgLogBlitOp(const char *op, A830DirectMetalTexture *st, A830Dir
     if (!dbkUbwc.ubwc || !dbkUbwc.valid || sIova == 0ULL || dIova == 0ULL) {
         return NO;
     }
-    auto slice = [a830CmdBufQueue(_cmdBuf) allocIbSlice:128u forCmdBuf:_cmdBuf];
-    if (!slice.valid()) return NO;
-    a830::pm4::Pm4Writer w(slice.cpuPtr, slice.capacityDwords);
+    const A830DirectIb1Ops ops = a830CmdBufDirectIb1Ops(_cmdBuf);
+    if (a830_direct_settle_sysmem_end(&ops) != A830_EMIT_OK ||
+        a830_blit_flush_uche_before_a2d(&ops) != A830_EMIT_OK) {
+        return NO;
+    }
+    a830_pm4_stream_t *s = ops.ensure(ops.ctx, 128u);
+    if (!s) return NO;
+    a830::pm4::Pm4Writer w(s->words + s->word_count, s->word_capacity - s->word_count);
     if (!a830::gen8::emitA830A2dLinearToUbwc5(
             w,
             sIova,
@@ -1114,10 +527,9 @@ static void a830DbgLogBlitOp(const char *op, A830DirectMetalTexture *st, A830Dir
             static_cast<uint32_t>(dt->_height))) {
         return NO;
     }
-    A830RecordedIb rec{};
-    rec.ib1Iova   = slice.iova;
-    rec.ib1Dwords = w.dwordsWritten();
-    [_cmdBuf appendIb:rec];
+    s->word_count += w.dwordsWritten();
+    *ops.ccu_color_dirty = 1u;
+    ops.commit(ops.ctx);
     [_cmdBuf retainResourceIfNeeded:st];
     [_cmdBuf retainResourceIfNeeded:dt];
     return YES;

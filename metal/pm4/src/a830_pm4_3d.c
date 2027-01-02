@@ -662,6 +662,9 @@ a830_status_t a830_pm4_emit_pso_immutable_a830(a830_pm4_stream_t *stream,
 }
 
 a830_status_t a830_pm4_emit_draw_with_cabi_state(a830_pm4_stream_t *stream, const a830_draw_desc_t *draw, const a830_pm4_cabi_draw_state_t *cabi) {
+    if (cabi && cabi->out_sc_cntl_patch_off) {
+        *cabi->out_sc_cntl_patch_off = UINT32_MAX;
+    }
     if (!draw || !draw->vs ||
         draw->vs_iova == 0u || (draw->vs_iova & (A830_SHADER_IOVA_ALIGN - 1u)) != 0u) {
         return A830_ERR_INVALID_ARG;
@@ -875,6 +878,9 @@ a830_status_t a830_pm4_emit_draw_with_cabi_state(a830_pm4_stream_t *stream, cons
             emit_reg_fast(&p, A830_REG_GRAS_SU_RENDER_CNTL, 0u);
             emit_reg_fast(&p, A830_REG_PC_DGEN_SU_CONSERVATIVE_RAS_CNTL, 0u);
             emit_reg_fast(&p, A830_REG_GRAS_SU_CONSERVATIVE_RAS_CNTL, 0u);
+            if (cabi && cabi->out_sc_cntl_patch_off && draw_fb_fetch && !draw_uav_store) {
+                *cabi->out_sc_cntl_patch_off = (uint32_t)(p - stream->words) + 1u;
+            }
             emit_reg_fast(&p, A830_REG_GRAS_SC_CNTL, a830_gen8_gras_sc_cntl(single_prim_mode, 0u));
         }
         if (emit_vp) {
@@ -1775,7 +1781,7 @@ a830_status_t a830_pm4_emit_draw_with_cabi_state(a830_pm4_stream_t *stream, cons
             max_indices = (avail_elems > 0xFFFFFFFFULL) ? 0xFFFFFFFFu : (uint32_t)avail_elems;
         }
         uint32_t dc0 = a830_gen8_drawcall_0(di_prim, A830_DI_SRC_SEL_DMA, A830_IGNORE_VISIBILITY, isz);
-        if (cabi && cabi->rp_use_gmem != 0u &&
+        if (cabi && (cabi->rp_use_gmem != 0u || cabi->use_dirty_mask != 0u) &&
             draw->primitive_type == A830_PRIM_TRIANGLE &&
             draw->vertex_count > 65535u) {
             st = a830_pm4_begin_block(stream, 8u, &blk);
@@ -1819,7 +1825,7 @@ a830_status_t a830_pm4_emit_draw_with_cabi_state(a830_pm4_stream_t *stream, cons
     } else {
         uint32_t dc0 = a830_gen8_drawcall_0(di_prim, A830_DI_SRC_SEL_AUTO_INDEX,
                                             A830_IGNORE_VISIBILITY, A830_INDEX4_SIZE_32_BIT);
-        if (cabi && cabi->rp_use_gmem != 0u &&
+        if (cabi && (cabi->rp_use_gmem != 0u || cabi->use_dirty_mask != 0u) &&
             draw->primitive_type == A830_PRIM_TRIANGLE &&
             draw->vertex_count > 65535u) {
             st = a830_pm4_begin_block(stream, 8u, &blk);

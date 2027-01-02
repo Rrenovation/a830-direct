@@ -11,11 +11,13 @@
  */
 
 #include "a830_pm4/pm4_a830_cabi.h"
+#include "a830_pm4/a830_blit_ops.h"
 #include "a830_pm4/a830_typed_batch.hpp"
 #include "a830_pm4/descriptors_a830.h"
 #include "a830_pm4/gmem_a830.h"
 #include "a830_pm4/layout_a830.h"
 #include "a830_pm4/pm4_a830_regs_ext.h"
+#include "a830_pm4/pso_sds_a830.h"
 
 #define A830_PM4_NO_ADRENO_ALIASES 1
 #include "a830_pm4/a830_contract.h"
@@ -143,163 +145,6 @@ static A830EmitStatus map_a830_status(a830_status_t st) {
         case A830_ERR_INVALID_ARG:
         default:                    return A830_EMIT_ERR_INVALID_ARGUMENT;
     }
-}
-
-static bool map_nm_to_a830_pixel_format(uint16_t a830_fmt, a830_pixel_format_t *out) {
-    if (!out) return false;
-    switch (a830_fmt) {
-        case A830_CB_FMT_A8_UNORM:               *out = A830_FMT_A8_UNORM; return true;
-        case A830_CB_FMT_R8_UNORM:               *out = A830_FMT_R8_UNORM; return true;
-        case A830_CB_FMT_R8_SNORM:               *out = A830_FMT_R8_SNORM; return true;
-        case A830_CB_FMT_R8_UINT:                *out = A830_FMT_R8_UINT; return true;
-        case A830_CB_FMT_R8_SINT:                *out = A830_FMT_R8_SINT; return true;
-        case A830_CB_FMT_R16_UNORM:              *out = A830_FMT_R16_UNORM; return true;
-        case A830_CB_FMT_R16_SNORM:              *out = A830_FMT_R16_SNORM; return true;
-        case A830_CB_FMT_R16_UINT:               *out = A830_FMT_R16_UINT; return true;
-        case A830_CB_FMT_R16_SINT:               *out = A830_FMT_R16_SINT; return true;
-        case A830_CB_FMT_R16_FLOAT:              *out = A830_FMT_R16_FLOAT; return true;
-        case A830_CB_FMT_RG8_UNORM:              *out = A830_FMT_RG8_UNORM; return true;
-        case A830_CB_FMT_RG8_SNORM:              *out = A830_FMT_RG8_SNORM; return true;
-        case A830_CB_FMT_RG8_UINT:               *out = A830_FMT_RG8_UINT; return true;
-        case A830_CB_FMT_RG8_SINT:               *out = A830_FMT_RG8_SINT; return true;
-        case A830_CB_FMT_B5G6R5_UNORM:           *out = A830_FMT_B5G6R5_UNORM; return true;
-        case A830_CB_FMT_A1BGR5_UNORM:           *out = A830_FMT_A1BGR5_UNORM; return true;
-        case A830_CB_FMT_ABGR4_UNORM:            *out = A830_FMT_ABGR4_UNORM; return true;
-        case A830_CB_FMT_BGR5A1_UNORM:           *out = A830_FMT_BGR5A1_UNORM; return true;
-        case A830_CB_FMT_R32_UINT:               *out = A830_FMT_R32_UINT; return true;
-        case A830_CB_FMT_R32_SINT:               *out = A830_FMT_R32_SINT; return true;
-        case A830_CB_FMT_R32_FLOAT:              *out = A830_FMT_R32_FLOAT; return true;
-        case A830_CB_FMT_RG16_UNORM:             *out = A830_FMT_RG16_UNORM; return true;
-        case A830_CB_FMT_RG16_SNORM:             *out = A830_FMT_RG16_SNORM; return true;
-        case A830_CB_FMT_RG16_UINT:              *out = A830_FMT_RG16_UINT; return true;
-        case A830_CB_FMT_RG16_SINT:              *out = A830_FMT_RG16_SINT; return true;
-        case A830_CB_FMT_RG16_FLOAT:             *out = A830_FMT_RG16_FLOAT; return true;
-        case A830_CB_FMT_RGBA8_UNORM:            *out = A830_FMT_RGBA8_UNORM; return true;
-        case A830_CB_FMT_RGBA8_UNORM_SRGB:       *out = A830_FMT_RGBA8_SRGB; return true;
-        case A830_CB_FMT_RGBA8_SNORM:            *out = A830_FMT_RGBA8_SNORM; return true;
-        case A830_CB_FMT_RGBA8_UINT:             *out = A830_FMT_RGBA8_UINT; return true;
-        case A830_CB_FMT_RGBA8_SINT:             *out = A830_FMT_RGBA8_SINT; return true;
-        case A830_CB_FMT_BGRA8_UNORM:            *out = A830_FMT_BGRA8_UNORM; return true;
-        case A830_CB_FMT_BGRA8_UNORM_SRGB:       *out = A830_FMT_BGRA8_SRGB; return true;
-        case A830_CB_FMT_RGB10A2_UNORM:          *out = A830_FMT_RGB10A2_UNORM; return true;
-        case A830_CB_FMT_RGB10A2_UINT:           *out = A830_FMT_RGB10A2_UINT; return true;
-        case A830_CB_FMT_RG11B10_FLOAT:          *out = A830_FMT_RG11B10_FLOAT; return true;
-        case A830_CB_FMT_BGR10A2_UNORM:          *out = A830_FMT_BGR10A2_UNORM; return true;
-        case A830_CB_FMT_RG32_UINT:              *out = A830_FMT_RG32_UINT; return true;
-        case A830_CB_FMT_RG32_SINT:              *out = A830_FMT_RG32_SINT; return true;
-        case A830_CB_FMT_RG32_FLOAT:             *out = A830_FMT_RG32_FLOAT; return true;
-        case A830_CB_FMT_RGBA16_UNORM:           *out = A830_FMT_RGBA16_UNORM; return true;
-        case A830_CB_FMT_RGBA16_SNORM:           *out = A830_FMT_RGBA16_SNORM; return true;
-        case A830_CB_FMT_RGBA16_UINT:            *out = A830_FMT_RGBA16_UINT; return true;
-        case A830_CB_FMT_RGBA16_SINT:            *out = A830_FMT_RGBA16_SINT; return true;
-        case A830_CB_FMT_RGBA16_FLOAT:           *out = A830_FMT_RGBA16_FLOAT; return true;
-        case A830_CB_FMT_RGBA32_UINT:            *out = A830_FMT_RGBA32_UINT; return true;
-        case A830_CB_FMT_RGBA32_SINT:            *out = A830_FMT_RGBA32_SINT; return true;
-        case A830_CB_FMT_RGBA32_FLOAT:           *out = A830_FMT_RGBA32_FLOAT; return true;
-        case A830_CB_FMT_DEPTH16_UNORM:          *out = A830_FMT_DEPTH16_UNORM; return true;
-        case A830_CB_FMT_DEPTH32_FLOAT:          *out = A830_FMT_DEPTH32_FLOAT; return true;
-        case A830_CB_FMT_STENCIL8:               *out = A830_FMT_STENCIL8; return true;
-        case A830_CB_FMT_DEPTH32_FLOAT_STENCIL8: *out = A830_FMT_DEPTH32_STENCIL8; return true;
-        default:                            return false;
-    }
-}
-
-/* fix12 Q1: B2T/T2B block-compressed raw-block aliasing + raw-bitwidth alias for
- * unsupported (renderable-restricted) non-compressed formats. Compressed formats are
- * copied as block-sized RG32_UINT (8B block) / RGBA32_UINT (16B block) pixel aliases. */
-static bool resolve_b2t_copy_format(uint16_t a830_fmt, a830_pixel_format_t *out_pf,
-                                    uint32_t *out_bw, uint32_t *out_bh, uint32_t *out_block_bytes) {
-    if (!out_pf || !out_bw || !out_bh || !out_block_bytes) return false;
-    uint32_t bw = 1u, bh = 1u, bb = 0u;
-    a830_pixel_format_t pf = A830_FMT_INVALID;
-    switch (a830_fmt) {
-    /* 8-byte blocks (4x4) -> RG32_UINT alias */
-    case A830_CB_FMT_BC1_RGBA:
-    case A830_CB_FMT_BC1_RGBA_SRGB:
-    case A830_CB_FMT_BC4_R_UNORM:
-    case A830_CB_FMT_BC4_R_SNORM:
-    case A830_CB_FMT_EAC_R11_UNORM:
-    case A830_CB_FMT_EAC_R11_SNORM:
-    case A830_CB_FMT_ETC2_RGB8:
-    case A830_CB_FMT_ETC2_RGB8_SRGB:
-    case A830_CB_FMT_ETC2_RGB8A1:
-    case A830_CB_FMT_ETC2_RGB8A1_SRGB:
-        bw = 4u; bh = 4u; bb = 8u; pf = A830_FMT_RG32_UINT; break;
-    /* 16-byte blocks (4x4) -> RGBA32_UINT alias */
-    case A830_CB_FMT_BC2_RGBA:
-    case A830_CB_FMT_BC2_RGBA_SRGB:
-    case A830_CB_FMT_BC3_RGBA:
-    case A830_CB_FMT_BC3_RGBA_SRGB:
-    case A830_CB_FMT_BC5_RG_UNORM:
-    case A830_CB_FMT_BC5_RG_SNORM:
-    case A830_CB_FMT_BC6H_RGB_FLOAT:
-    case A830_CB_FMT_BC6H_RGB_UFLOAT:
-    case A830_CB_FMT_BC7_RGBA_UNORM:
-    case A830_CB_FMT_BC7_RGBA_UNORM_SRGB:
-    case A830_CB_FMT_EAC_RG11_UNORM:
-    case A830_CB_FMT_EAC_RG11_SNORM:
-    case A830_CB_FMT_EAC_RGBA8:
-    case A830_CB_FMT_EAC_RGBA8_SRGB:
-        bw = 4u; bh = 4u; bb = 16u; pf = A830_FMT_RGBA32_UINT; break;
-    /* ASTC: all 16-byte blocks, per-footprint block width/height (sRGB/LDR/HDR) -> RGBA32_UINT alias */
-    case A830_CB_FMT_ASTC_4X4_SRGB:   case A830_CB_FMT_ASTC_4X4_LDR:   case A830_CB_FMT_ASTC_4X4_HDR:
-        bw = 4u; bh = 4u; bb = 16u; pf = A830_FMT_RGBA32_UINT; break;
-    case A830_CB_FMT_ASTC_5X4_SRGB:   case A830_CB_FMT_ASTC_5X4_LDR:   case A830_CB_FMT_ASTC_5X4_HDR:
-        bw = 5u; bh = 4u; bb = 16u; pf = A830_FMT_RGBA32_UINT; break;
-    case A830_CB_FMT_ASTC_5X5_SRGB:   case A830_CB_FMT_ASTC_5X5_LDR:   case A830_CB_FMT_ASTC_5X5_HDR:
-        bw = 5u; bh = 5u; bb = 16u; pf = A830_FMT_RGBA32_UINT; break;
-    case A830_CB_FMT_ASTC_6X5_SRGB:   case A830_CB_FMT_ASTC_6X5_LDR:   case A830_CB_FMT_ASTC_6X5_HDR:
-        bw = 6u; bh = 5u; bb = 16u; pf = A830_FMT_RGBA32_UINT; break;
-    case A830_CB_FMT_ASTC_6X6_SRGB:   case A830_CB_FMT_ASTC_6X6_LDR:   case A830_CB_FMT_ASTC_6X6_HDR:
-        bw = 6u; bh = 6u; bb = 16u; pf = A830_FMT_RGBA32_UINT; break;
-    case A830_CB_FMT_ASTC_8X5_SRGB:   case A830_CB_FMT_ASTC_8X5_LDR:   case A830_CB_FMT_ASTC_8X5_HDR:
-        bw = 8u; bh = 5u; bb = 16u; pf = A830_FMT_RGBA32_UINT; break;
-    case A830_CB_FMT_ASTC_8X6_SRGB:   case A830_CB_FMT_ASTC_8X6_LDR:   case A830_CB_FMT_ASTC_8X6_HDR:
-        bw = 8u; bh = 6u; bb = 16u; pf = A830_FMT_RGBA32_UINT; break;
-    case A830_CB_FMT_ASTC_8X8_SRGB:   case A830_CB_FMT_ASTC_8X8_LDR:   case A830_CB_FMT_ASTC_8X8_HDR:
-        bw = 8u; bh = 8u; bb = 16u; pf = A830_FMT_RGBA32_UINT; break;
-    case A830_CB_FMT_ASTC_10X5_SRGB:  case A830_CB_FMT_ASTC_10X5_LDR:  case A830_CB_FMT_ASTC_10X5_HDR:
-        bw = 10u; bh = 5u; bb = 16u; pf = A830_FMT_RGBA32_UINT; break;
-    case A830_CB_FMT_ASTC_10X6_SRGB:  case A830_CB_FMT_ASTC_10X6_LDR:  case A830_CB_FMT_ASTC_10X6_HDR:
-        bw = 10u; bh = 6u; bb = 16u; pf = A830_FMT_RGBA32_UINT; break;
-    case A830_CB_FMT_ASTC_10X8_SRGB:  case A830_CB_FMT_ASTC_10X8_LDR:  case A830_CB_FMT_ASTC_10X8_HDR:
-        bw = 10u; bh = 8u; bb = 16u; pf = A830_FMT_RGBA32_UINT; break;
-    case A830_CB_FMT_ASTC_10X10_SRGB: case A830_CB_FMT_ASTC_10X10_LDR: case A830_CB_FMT_ASTC_10X10_HDR:
-        bw = 10u; bh = 10u; bb = 16u; pf = A830_FMT_RGBA32_UINT; break;
-    case A830_CB_FMT_ASTC_12X10_SRGB: case A830_CB_FMT_ASTC_12X10_LDR: case A830_CB_FMT_ASTC_12X10_HDR:
-        bw = 12u; bh = 10u; bb = 16u; pf = A830_FMT_RGBA32_UINT; break;
-    case A830_CB_FMT_ASTC_12X12_SRGB: case A830_CB_FMT_ASTC_12X12_LDR: case A830_CB_FMT_ASTC_12X12_HDR:
-        bw = 12u; bh = 12u; bb = 16u; pf = A830_FMT_RGBA32_UINT; break;
-    /* 1-byte raw alias -> R8_UINT */
-    case A830_CB_FMT_R8_UNORM_SRGB:
-    case A830_CB_FMT_STENCIL8:
-        bw = 1u; bh = 1u; bb = 1u; pf = A830_FMT_R8_UINT; break;
-    /* 2-byte raw alias -> R16_UINT */
-    case A830_CB_FMT_RG8_UNORM_SRGB:
-    case A830_CB_FMT_B5G6R5_UNORM:
-    case A830_CB_FMT_A1BGR5_UNORM:
-    case A830_CB_FMT_ABGR4_UNORM:
-    case A830_CB_FMT_BGR5A1_UNORM:
-    case A830_CB_FMT_DEPTH16_UNORM:
-        bw = 1u; bh = 1u; bb = 2u; pf = A830_FMT_R16_UINT; break;
-    /* 4-byte raw alias -> R32_UINT */
-    case A830_CB_FMT_RGBA8_UNORM_SRGB:
-    case A830_CB_FMT_BGRA8_UNORM_SRGB:
-    case A830_CB_FMT_RGB10A2_UNORM:
-    case A830_CB_FMT_RGB10A2_UINT:
-    case A830_CB_FMT_BGR10A2_UNORM:
-    case A830_CB_FMT_RGB9E5_FLOAT:
-    case A830_CB_FMT_RG11B10_FLOAT:
-    case A830_CB_FMT_DEPTH32_FLOAT:
-        bw = 1u; bh = 1u; bb = 4u; pf = A830_FMT_R32_UINT; break;
-    default:
-        return false;
-    }
-    *out_pf = pf;
-    *out_bw = bw;
-    *out_bh = bh;
-    *out_block_bytes = bb;
-    return true;
 }
 
 static a830_primitive_type_t map_prim_type(uint32_t pt) {
@@ -529,145 +374,6 @@ static a830_status_t emit_mem_write_u32(a830_pm4_stream_t *stream,
     return A830_OK;
 }
 
-static bool populate_surface_ubwc_fields(uint16_t a830_fmt,
-                                         uint16_t layout,
-                                         a830_surface_desc_t *surf) {
-    if (!surf || layout != A830_LAYOUT_UBWC_4 || !surf->bo || surf->bo->iova == 0ULL) {
-        return true;
-    }
-    A830Ubwc4Layout ul{};
-    const A830EmitStatus ust = a830_validate_ubwc4_surface(
-        surf->bo->iova + surf->offset,
-        surf->bo->size,
-        (surf->bo->size != 0ULL) ? 1u : 0u,
-        surf->width,
-        surf->height,
-        surf->stride_bytes,
-        a830_fmt,
-        surf->sample_count ? surf->sample_count : 1u,
-        surf->mip_levels ? surf->mip_levels : 1u,
-        surf->array_layers ? surf->array_layers : 1u,
-        &ul);
-    if (ust != A830_EMIT_OK) {
-        return false;
-    }
-    surf->tiled                 = 1u;
-    surf->ubwc                  = 1u;
-    surf->stride_bytes          = ul.pixel_pitch;
-    surf->ubwc_flag_pitch       = ul.flag_pitch;
-    surf->ubwc_flag_array_pitch = ul.flag_layer_size;
-    surf->ubwc_pixel_offset     = ul.pixel_offset;
-    return true;
-}
-
-static void populate_surface_from_att(const A830RenderPassAttachmentDesc &att,
-                                      uint32_t sample_count,
-                                      const A830ResourceDescriptor *resources,
-                                      uint32_t res_count,
-                                      a830_bo_t *out_bo,
-                                      a830_surface_desc_t *out_surf) {
-    std::memset(out_bo, 0, sizeof(*out_bo));
-    std::memset(out_surf, 0, sizeof(*out_surf));
-    out_bo->handle = (att.va != 0ULL) ? 1ULL : 0ULL;
-    out_bo->iova = att.va;
-    out_bo->size = att.size_bytes;
-
-    a830_pixel_format_t pf =
-        (att.pixel_format == A830_CB_FMT_NONE) ? A830_FMT_INVALID : A830_FMT_RGBA8_UNORM;
-    (void)map_nm_to_a830_pixel_format(att.pixel_format, &pf);
-
-    /* Derive tiling & UBWC strictly from the attachment's real layout, never a scanout label. */
-    const bool is_ubwc = (att.layout == A830_LAYOUT_UBWC_4);
-    const uint32_t tiled = (att.layout == A830_LAYOUT_TILED_6_3 || is_ubwc) ? 1u : 0u;
-
-    out_surf->bo = (att.va != 0ULL) ? out_bo : nullptr;
-    out_surf->offset = 0ULL;
-    out_surf->width = att.width;
-    out_surf->height = att.height;
-    out_surf->depth = 1u;
-    out_surf->stride_bytes = att.stride_bytes;
-    out_surf->format = pf;
-    out_surf->sample_count = sample_count ? sample_count : 1u;
-    out_surf->mip_levels = 1u;
-    out_surf->array_layers = 1u;
-    out_surf->tiled = tiled;
-    if (is_ubwc && out_surf->bo != nullptr) {
-        (void)populate_surface_ubwc_fields(att.pixel_format, att.layout, out_surf);
-    }
-}
-
-static void fill_shader_from_render_payload(const A830RenderPipelinePayload &pl,
-                                            const A830RenderPipelineExt2Payload *ext2,
-                                            a830_ir3_shader_t *out_vs,
-                                            a830_ir3_shader_t *out_fs) {
-    std::memset(out_vs, 0, sizeof(*out_vs));
-    std::memset(out_fs, 0, sizeof(*out_fs));
-
-    out_vs->chip_id = PM4_A830_CHIP_ID;
-    out_vs->gen = 8u;
-    out_vs->stage = A830_STAGE_VERTEX;
-    out_vs->instrlen = pl.vs_instrlen ? pl.vs_instrlen : 1u;
-    out_vs->constlen_vec4 = pl.vs_constlen_vec4s;
-    out_vs->max_full_reg = static_cast<int32_t>(pl.vs_full_regs) - 1;
-    out_vs->max_half_reg = static_cast<int32_t>(pl.vs_half_regs) - 1;
-    out_vs->branchstack = pl.vs_branchstack;
-    out_vs->double_threadsize = false; /* A830: supports_double_threadsize = false */
-    out_vs->subgroup_size = 64u;
-    out_vs->merged_regs = true; /* fix6 B1: A7xx/A8xx mergedregs=true always (bit 0 of vs_flags is earlypreamble) */
-    out_vs->early_preamble = false;
-    out_vs->writes_pos = true;
-    out_vs->uses_bindless = true;
-    out_vs->output_count = std::min<uint32_t>(pl.vs_out_count + 1u, A830_MAX_IO);
-    out_vs->outputs[0].slot = A830_IR3_VARYING_SLOT_POS;
-    out_vs->outputs[0].regid = static_cast<uint32_t>(pl.vs_out_reg[0] & 0xFFu);
-    out_vs->outputs[0].inloc = static_cast<uint32_t>(pl.pos_loc & 0xFFu);
-    out_vs->outputs[0].compmask = 0xFu;
-    uint32_t vs_in = 0u;
-    if ((pl.vfd_vertex_regid & 0xFFu) != 0xFCu) {
-        out_vs->inputs[vs_in].slot = A830_IR3_SYSVAL_VERTEX_ID;
-        out_vs->inputs[vs_in].sysval = true;
-        out_vs->inputs[vs_in].regid = static_cast<uint32_t>(pl.vfd_vertex_regid & 0xFFu);
-        ++vs_in;
-    }
-    if ((pl.vfd_instance_regid & 0xFFu) != 0xFCu) {
-        out_vs->inputs[vs_in].slot = A830_IR3_SYSVAL_INSTANCE_ID;
-        out_vs->inputs[vs_in].sysval = true;
-        out_vs->inputs[vs_in].regid = static_cast<uint32_t>(pl.vfd_instance_regid & 0xFFu);
-        ++vs_in;
-    }
-    out_vs->input_count = vs_in;
-    if (ext2) {
-        out_vs->driver_params_vec4_offset = ext2->vs_driver_param_offset_vec4;
-        out_vs->driver_params_words = ext2->vs_driver_param_dwords;
-        out_vs->pvtmem_size = ext2->vs_pvtmem_size_per_item;
-    }
-
-    out_fs->chip_id = PM4_A830_CHIP_ID;
-    out_fs->gen = 8u;
-    out_fs->stage = A830_STAGE_FRAGMENT;
-    out_fs->instrlen = pl.fs_instrlen ? pl.fs_instrlen : 1u;
-    out_fs->constlen_vec4 = pl.fs_constlen_vec4s;
-    out_fs->max_full_reg = static_cast<int32_t>(pl.fs_full_regs) - 1;
-    out_fs->max_half_reg = static_cast<int32_t>(pl.fs_half_regs) - 1;
-    out_fs->branchstack = pl.fs_branchstack;
-    out_fs->double_threadsize = false; /* Force THREAD64 per A840/A830 trace */
-    out_fs->subgroup_size = 64u;
-    out_fs->merged_regs = true; /* fix6 B1: A7xx/A8xx mergedregs=true always */
-    out_fs->early_preamble = false;
-    out_fs->uses_bindless = true;
-    out_fs->fb_fetch_mask = static_cast<uint8_t>((pl.fs_flags >> 8u) & 0xFFu);
-    out_fs->uses_fb_fetch = (out_fs->fb_fetch_mask != 0u);
-    out_fs->per_sample_shading = false;
-    out_fs->total_in = pl.num_nonpos_var;
-    out_fs->output_count = 1u;
-    out_fs->outputs[0].slot = A830_IR3_FRAG_RESULT_DATA0;
-    out_fs->outputs[0].regid = static_cast<uint32_t>(pl.ps_output_regid & 0xFFu);
-    out_fs->outputs[0].half_precision = ((pl.fs_flags & (1u << 2u)) != 0u);
-    if (ext2) {
-        out_fs->pvtmem_size = ext2->fs_pvtmem_size_per_item;
-    }
-}
-
 struct StageConstShadow {
     uint32_t dwords[512u * 4u]{};
     uint64_t valid_bitmap[8]{};
@@ -709,67 +415,6 @@ struct PassFbFetchInfo {
 static bool is_dual_src_blend_factor_a830(uint32_t bf) {
     return bf == A830_CB_BLEND_SRC1_COLOR || bf == A830_CB_BLEND_ONE_MINUS_SRC1_COLOR ||
            bf == A830_CB_BLEND_SRC1_ALPHA || bf == A830_CB_BLEND_ONE_MINUS_SRC1_ALPHA;
-}
-
-static uint32_t map_vertex_format_a830(uint32_t vfmt, bool &is_float_out,
-                                       uint32_t &writemask_out, uint32_t &swap_out) {
-    is_float_out = true;
-    writemask_out = 0xFu;
-    swap_out = static_cast<uint32_t>(A830_SWAP_WZYX);
-    switch (vfmt) {
-        case A830_VTX_FMT_FLOAT:             writemask_out = 0x1u; return static_cast<uint32_t>(A830_FMT6_32_FLOAT);
-        case A830_VTX_FMT_FLOAT2:            writemask_out = 0x3u; return static_cast<uint32_t>(A830_FMT6_32_32_FLOAT);
-        case A830_VTX_FMT_FLOAT3:            writemask_out = 0x7u; return static_cast<uint32_t>(A830_FMT6_32_32_32_FLOAT);
-        case A830_VTX_FMT_FLOAT4:            writemask_out = 0xFu; return static_cast<uint32_t>(A830_FMT6_32_32_32_32_FLOAT);
-        case A830_VTX_FMT_UCHAR4_NORM:       writemask_out = 0xFu; return static_cast<uint32_t>(A830_FMT6_8_8_8_8_UNORM);
-        case A830_VTX_FMT_UCHAR4_NORM_BGRA:  writemask_out = 0xFu; swap_out = static_cast<uint32_t>(A830_SWAP_WXYZ); return static_cast<uint32_t>(A830_FMT6_8_8_8_8_UNORM);
-        case A830_VTX_FMT_HALF:              writemask_out = 0x1u; return static_cast<uint32_t>(A830_FMT6_16_FLOAT);
-        case A830_VTX_FMT_HALF2:             writemask_out = 0x3u; return static_cast<uint32_t>(A830_FMT6_16_16_FLOAT);
-        case A830_VTX_FMT_HALF3:             writemask_out = 0x7u; return 0x5Au; /* FMT6_16_16_16_FLOAT */
-        case A830_VTX_FMT_HALF4:             writemask_out = 0xFu; return static_cast<uint32_t>(A830_FMT6_16_16_16_16_FLOAT);
-        case A830_VTX_FMT_UCHAR:             is_float_out = false; writemask_out = 0x1u; return static_cast<uint32_t>(A830_FMT6_8_UINT);
-        case A830_VTX_FMT_UCHAR_NORM:        writemask_out = 0x1u; return static_cast<uint32_t>(A830_FMT6_8_UNORM);
-        case A830_VTX_FMT_UCHAR2:            is_float_out = false; writemask_out = 0x3u; return static_cast<uint32_t>(A830_FMT6_8_8_UINT);
-        case A830_VTX_FMT_UCHAR2_NORM:       writemask_out = 0x3u; return static_cast<uint32_t>(A830_FMT6_8_8_UNORM);
-        case A830_VTX_FMT_UCHAR3:            is_float_out = false; writemask_out = 0x7u; return 0x23u; /* FMT6_8_8_8_UINT */
-        case A830_VTX_FMT_UCHAR3_NORM:       writemask_out = 0x7u; return 0x21u; /* FMT6_8_8_8_UNORM */
-        case A830_VTX_FMT_UCHAR4:            is_float_out = false; writemask_out = 0xFu; return static_cast<uint32_t>(A830_FMT6_8_8_8_8_UINT);
-        case A830_VTX_FMT_CHAR:              is_float_out = false; writemask_out = 0x1u; return static_cast<uint32_t>(A830_FMT6_8_SINT);
-        case A830_VTX_FMT_CHAR_NORM:         writemask_out = 0x1u; return static_cast<uint32_t>(A830_FMT6_8_SNORM);
-        case A830_VTX_FMT_CHAR2:             is_float_out = false; writemask_out = 0x3u; return static_cast<uint32_t>(A830_FMT6_8_8_SINT);
-        case A830_VTX_FMT_CHAR2_NORM:        writemask_out = 0x3u; return static_cast<uint32_t>(A830_FMT6_8_8_SNORM);
-        case A830_VTX_FMT_CHAR3:             is_float_out = false; writemask_out = 0x7u; return 0x24u; /* FMT6_8_8_8_SINT */
-        case A830_VTX_FMT_CHAR3_NORM:        writemask_out = 0x7u; return 0x22u; /* FMT6_8_8_8_SNORM */
-        case A830_VTX_FMT_CHAR4:             is_float_out = false; writemask_out = 0xFu; return static_cast<uint32_t>(A830_FMT6_8_8_8_8_SINT);
-        case A830_VTX_FMT_CHAR4_NORM:        writemask_out = 0xFu; return static_cast<uint32_t>(A830_FMT6_8_8_8_8_SNORM);
-        case A830_VTX_FMT_USHORT:            is_float_out = false; writemask_out = 0x1u; return static_cast<uint32_t>(A830_FMT6_16_UINT);
-        case A830_VTX_FMT_USHORT_NORM:       writemask_out = 0x1u; return static_cast<uint32_t>(A830_FMT6_16_UNORM);
-        case A830_VTX_FMT_USHORT2:           is_float_out = false; writemask_out = 0x3u; return static_cast<uint32_t>(A830_FMT6_16_16_UINT);
-        case A830_VTX_FMT_USHORT2_NORM:      writemask_out = 0x3u; return static_cast<uint32_t>(A830_FMT6_16_16_UNORM);
-        case A830_VTX_FMT_USHORT3:           is_float_out = false; writemask_out = 0x7u; return 0x5Bu; /* FMT6_16_16_16_UINT */
-        case A830_VTX_FMT_USHORT3_NORM:      writemask_out = 0x7u; return 0x58u; /* FMT6_16_16_16_UNORM */
-        case A830_VTX_FMT_USHORT4:           is_float_out = false; writemask_out = 0xFu; return static_cast<uint32_t>(A830_FMT6_16_16_16_16_UINT);
-        case A830_VTX_FMT_USHORT4_NORM:      writemask_out = 0xFu; return static_cast<uint32_t>(A830_FMT6_16_16_16_16_UNORM);
-        case A830_VTX_FMT_SHORT:             is_float_out = false; writemask_out = 0x1u; return static_cast<uint32_t>(A830_FMT6_16_SINT);
-        case A830_VTX_FMT_SHORT_NORM:        writemask_out = 0x1u; return static_cast<uint32_t>(A830_FMT6_16_SNORM);
-        case A830_VTX_FMT_SHORT2:            is_float_out = false; writemask_out = 0x3u; return static_cast<uint32_t>(A830_FMT6_16_16_SINT);
-        case A830_VTX_FMT_SHORT2_NORM:       writemask_out = 0x3u; return static_cast<uint32_t>(A830_FMT6_16_16_SNORM);
-        case A830_VTX_FMT_SHORT3:            is_float_out = false; writemask_out = 0x7u; return 0x5Cu; /* FMT6_16_16_16_SINT */
-        case A830_VTX_FMT_SHORT3_NORM:       writemask_out = 0x7u; return 0x59u; /* FMT6_16_16_16_SNORM */
-        case A830_VTX_FMT_SHORT4:            is_float_out = false; writemask_out = 0xFu; return static_cast<uint32_t>(A830_FMT6_16_16_16_16_SINT);
-        case A830_VTX_FMT_SHORT4_NORM:       writemask_out = 0xFu; return static_cast<uint32_t>(A830_FMT6_16_16_16_16_SNORM);
-        case A830_VTX_FMT_INT:               is_float_out = false; writemask_out = 0x1u; return static_cast<uint32_t>(A830_FMT6_32_SINT);
-        case A830_VTX_FMT_INT2:              is_float_out = false; writemask_out = 0x3u; return static_cast<uint32_t>(A830_FMT6_32_32_SINT);
-        case A830_VTX_FMT_INT3:              is_float_out = false; writemask_out = 0x7u; return 0x73u; /* FMT6_32_32_32_SINT */
-        case A830_VTX_FMT_INT4:              is_float_out = false; writemask_out = 0xFu; return static_cast<uint32_t>(A830_FMT6_32_32_32_32_SINT);
-        case A830_VTX_FMT_UINT:              is_float_out = false; writemask_out = 0x1u; return static_cast<uint32_t>(A830_FMT6_32_UINT);
-        case A830_VTX_FMT_UINT2:             is_float_out = false; writemask_out = 0x3u; return static_cast<uint32_t>(A830_FMT6_32_32_UINT);
-        case A830_VTX_FMT_UINT3:             is_float_out = false; writemask_out = 0x7u; return 0x72u; /* FMT6_32_32_32_UINT */
-        case A830_VTX_FMT_UINT4:             is_float_out = false; writemask_out = 0xFu; return static_cast<uint32_t>(A830_FMT6_32_32_32_32_UINT);
-        case A830_VTX_FMT_UINT1010102_NORM:  writemask_out = 0xFu; return static_cast<uint32_t>(A830_FMT6_10_10_10_2_UNORM);
-        case A830_VTX_FMT_INT1010102_NORM:   writemask_out = 0xFu; return 0x39u; /* FMT6_10_10_10_2_SNORM */
-        default:                           writemask_out = 0u;   return static_cast<uint32_t>(A830_FMT6_NONE);
-    }
 }
 
 struct CabiPipelineState {
@@ -2938,7 +2583,9 @@ static A830EmitStatus replay_pass_commands_tpl(EmitContext &ctx,
                     return fail_at(A830_EMIT_ERR_INVALID_ARGUMENT, __FILE__, __LINE__, ci, opcode, "bad mrt_count");
                 }
 
-                fill_shader_from_render_payload(pl, ext2_ptr, &vs, &fs);
+                pipe_st.valid = true;
+                a830_pso_fill_shaders_and_draw_state(
+                    &pl, mrt_ext_ptr, link_ext_ptr, ext2_ptr, &vs, &fs, &pipe_st.tmpl);
                 fs.per_sample_shading = (a830_rp.sample_count > 1u) && fs.uses_fb_fetch;
                 /* 4 Carbon Amendment 1: reset active VFD attr count across pipeline switches (preserves vb_* slots) */
                 vfd_st.attr_count = 0u;
@@ -3021,81 +2668,13 @@ static A830EmitStatus replay_pass_commands_tpl(EmitContext &ctx,
                     }
                 }
 
-                /* Build exact CABI linkage / MRT / PVT_MEM template (sysmem_3d.cpp parity) */
-                auto sanitize_regid = [](uint32_t r) -> uint32_t { return (r <= 0xFFu) ? r : 0xFCu; };
+                /* Apply pass-specific overrides on top of the shared PSO template. */
                 auto sanitize_out_regid = [](uint32_t r) -> uint32_t {
                     return (r <= 0x1FFu && (r & 0xFFu) != 0xFCu) ? (r & 0xFFu) : 0xFCu;
                 };
-                auto valid_regid = [](uint32_t r) -> bool { return r != 0xFCu && r <= 0xFFu; };
-                auto sanitize_loc = [](uint32_t loc) -> uint32_t { return (loc <= 0xFFu) ? loc : 255u; };
-
-                pipe_st.valid = true;
-                pipe_st.tmpl = a830_pm4_cabi_draw_state_t{};
                 auto &t = pipe_st.tmpl;
                 t.has_cabi_linkage = 1u;
                 t.has_cabi_mrt = 1u;
-                t.has_cabi_pvtmem = (ext2_ptr != nullptr) ? 1u : 0u;
-
-                const uint32_t eff_vs_out = pl.vs_out_count ? pl.vs_out_count : 1u;
-                const uint32_t min_sp_out = (eff_vs_out + 1u) / 2u;
-                const uint32_t min_sp_dst = (eff_vs_out + 3u) / 4u;
-                t.vs_out_count = eff_vs_out;
-                if (link_ext_ptr) {
-                    t.sp_out_reg_count = (link_ext_ptr->sp_out_reg_count >= min_sp_out &&
-                                          link_ext_ptr->sp_out_reg_count <= 16u)
-                                             ? link_ext_ptr->sp_out_reg_count
-                                             : std::min<uint32_t>(min_sp_out, 16u);
-                    t.sp_vpc_dst_count = (link_ext_ptr->sp_vpc_dst_count >= min_sp_dst &&
-                                          link_ext_ptr->sp_vpc_dst_count <= 8u)
-                                             ? link_ext_ptr->sp_vpc_dst_count
-                                             : std::min<uint32_t>(min_sp_dst, 8u);
-                    std::memcpy(t.vs_out_reg, link_ext_ptr->vs_out_reg, sizeof(t.vs_out_reg));
-                    std::memcpy(t.vs_vpc_dst, link_ext_ptr->vs_vpc_dst, sizeof(t.vs_vpc_dst));
-                    std::memcpy(t.vpc_interp_mode, link_ext_ptr->vpc_interp_mode, sizeof(t.vpc_interp_mode));
-                    std::memcpy(t.vpc_ps_repl_mode, link_ext_ptr->vpc_ps_repl_mode, sizeof(t.vpc_ps_repl_mode));
-                    std::memcpy(t.varmask, link_ext_ptr->varmask, sizeof(t.varmask));
-                    t.has_varmask = ((link_ext_ptr->flags & A830_LINK_FLAG_HAS_VARMASK) != 0u) ? 1u : 0u;
-                } else {
-                    t.sp_out_reg_count = std::min<uint32_t>(min_sp_out, 4u);
-                    t.sp_vpc_dst_count = std::min<uint32_t>(min_sp_dst, 4u);
-                    for (uint32_t i = 0u; i < 4u; ++i) {
-                        t.vs_out_reg[i] = pl.vs_out_reg[i];
-                        t.vs_vpc_dst[i] = pl.vs_vpc_dst[i];
-                    }
-                    t.has_varmask = 0u;
-                }
-
-                t.vpc_stride = pl.vpc_stride ? pl.vpc_stride : 4u;
-                t.pos_loc = sanitize_loc(pl.pos_loc);
-                t.psize_loc = sanitize_loc(pl.psize_loc);
-                t.num_nonpos_var = pl.num_nonpos_var;
-                t.has_varyings = (pl.num_nonpos_var > 0u) ? 1u : 0u;
-                t.fill_mode = pl.fill_mode;
-                t.clip_mask = ext2_ptr ? (ext2_ptr->clip_mask & 0xFFu) : 0u;
-                t.clip_dist_03_loc = ext2_ptr ? sanitize_loc(ext2_ptr->clip_dist_03_loc) : 255u;
-                t.clip_dist_47_loc = ext2_ptr ? sanitize_loc(ext2_ptr->clip_dist_47_loc) : 255u;
-                t.has_psize = (ext2_ptr
-                                   ? (((ext2_ptr->ext2_flags & A830_EXT2_FLAG_HAS_PSIZE) != 0u) || t.psize_loc != 255u)
-                                   : (link_ext_ptr ? (t.psize_loc != 255u) : (t.psize_loc != 255u && t.psize_loc != 0u)))
-                                  ? 1u : 0u;
-                t.raster_discard = (ext2_ptr && ((ext2_ptr->ext2_flags & A830_EXT2_FLAG_RASTER_DISCARD) != 0u)) ? 1u : 0u;
-                t.depth_clip_neg1_to_1 = (ext2_ptr && ((ext2_ptr->ext2_flags & A830_EXT2_FLAG_DEPTH_CLIP_NEG1_TO_1) != 0u)) ? 1u : 0u;
-                t.alpha_to_coverage = (ext2_ptr && ((ext2_ptr->ext2_flags & A830_EXT2_FLAG_ALPHA_TO_COVERAGE) != 0u)) ? 1u : 0u;
-                t.alpha_to_one = (ext2_ptr && ((ext2_ptr->ext2_flags & A830_EXT2_FLAG_ALPHA_TO_ONE) != 0u)) ? 1u : 0u;
-
-                t.ij_regid[0] = sanitize_regid(pl.ps_ij_persp_pixel_regid);
-                for (uint32_t i = 1u; i < 7u; ++i) t.ij_regid[i] = 0xFCu;
-                t.face_regid = 0xFCu;
-                t.samp_id_regid = 0xFCu;
-                t.smask_in_regid = 0xFCu;
-                t.coord_xy_regid = 0xFCu;
-                t.coord_zw_regid = 0xFCu;
-                t.fs_stencilref_regid = 0xFCu;
-                t.layer_loc = 255u;
-                t.viewport_loc = 255u;
-                t.primid_loc = 255u;
-                t.viewid_loc = 255u;
-                t.ps_sysval_regs = pl.ps_sysval_regs;
 
                 const bool blend_uses_dual_src =
                     ((draw.color_blend_mask & 1u) != 0u) && (mrts[0].blend_enable != 0u) &&
@@ -3104,50 +2683,12 @@ static A830EmitStatus replay_pass_commands_tpl(EmitContext &ctx,
                      is_dual_src_blend_factor_a830(mrts[0].src_alpha_factor) ||
                      is_dual_src_blend_factor_a830(mrts[0].dst_alpha_factor));
                 t.blend_dual_src = blend_uses_dual_src ? 1u : 0u;
-                t.fs_dual_src_blend = t.blend_dual_src;
-
-                if (link_ext_ptr) {
-                    for (uint32_t i = 0u; i < 7u; ++i) {
-                        t.ij_regid[i] = sanitize_regid(link_ext_ptr->fs_ij_regid[i]);
-                    }
-                    t.face_regid = sanitize_regid(link_ext_ptr->fs_face_regid);
-                    t.samp_id_regid = sanitize_regid(link_ext_ptr->fs_sample_id_regid);
-                    t.smask_in_regid = sanitize_regid(link_ext_ptr->fs_sample_mask_in_regid);
-                    t.coord_xy_regid = sanitize_regid(link_ext_ptr->fs_coord_xy_regid);
-                    t.coord_zw_regid = sanitize_regid(link_ext_ptr->fs_coord_zw_regid);
-                    t.fs_stencilref_regid = sanitize_out_regid(link_ext_ptr->fs_stencilref_regid);
-                    t.fragcoord_compmask = link_ext_ptr->fs_fragcoord_compmask & 0xFu;
-                    t.frag_face = (((link_ext_ptr->flags & A830_LINK_FLAG_FRAG_FACE) != 0u) || valid_regid(t.face_regid)) ? 1u : 0u;
-                    t.sample_shading = ((link_ext_ptr->flags & A830_LINK_FLAG_SAMPLE_SHADING) != 0u) ? 1u : 0u;
-                    t.post_depth_cov = ((link_ext_ptr->flags & A830_LINK_FLAG_POST_DEPTH_COVERAGE) != 0u) ? 1u : 0u;
-                    t.need_pixlod = ((link_ext_ptr->flags & A830_LINK_FLAG_NEED_PIXLOD) != 0u) ? 1u : 0u;
-                    t.need_full_quad = ((link_ext_ptr->flags & A830_LINK_FLAG_NEED_FULL_QUAD) != 0u) ? 1u : 0u;
-                    t.fs_dual_src_blend = ((link_ext_ptr->flags & A830_LINK_FLAG_DUAL_SRC_BLEND) != 0u) ? 1u : 0u;
-                    t.prefetch_eoq = ((link_ext_ptr->flags & A830_LINK_FLAG_PREFETCH_END_OF_QUAD) != 0u) ? 1u : 0u;
-                    t.layer_loc = sanitize_loc(link_ext_ptr->layer_loc);
-                    t.viewport_loc = sanitize_loc(link_ext_ptr->viewport_loc);
-                    t.primid_loc = sanitize_loc(link_ext_ptr->primid_loc);
-                    t.viewid_loc = sanitize_loc(link_ext_ptr->viewid_loc);
-                    uint32_t sv = 0u;
-                    for (uint32_t i = 0u; i < 7u; ++i) {
-                        if (valid_regid(t.ij_regid[i])) sv += (i == 3u) ? 1u : 2u;
-                    }
-                    if (valid_regid(t.face_regid)) sv += 1u;
-                    if (valid_regid(t.samp_id_regid)) sv += 1u;
-                    if (valid_regid(t.smask_in_regid)) sv += 1u;
-                    if (valid_regid(t.coord_xy_regid)) sv += 2u;
-                    if (valid_regid(t.coord_zw_regid)) sv += 2u;
-                    t.ps_sysval_regs = sv;
+                if (!link_ext_ptr) {
+                    t.fs_dual_src_blend = t.blend_dual_src;
                 }
                 if (fs.per_sample_shading) {
                     t.sample_shading = 1u;
                 }
-                t.force_late_z = ((link_ext_ptr && (link_ext_ptr->flags & (A830_LINK_FLAG_FORCE_LATE_Z | A830_LINK_FLAG_FS_HAS_KILL)) != 0u) ||
-                                  valid_regid(fs_depth_regid) || valid_regid(fs_smask_regid) ||
-                                  valid_regid(t.fs_stencilref_regid) || t.alpha_to_coverage != 0u)
-                                     ? 1u : 0u;
-                t.vfd_vertex_regid = sanitize_regid(pl.vfd_vertex_regid);
-                t.vfd_instance_regid = sanitize_regid(pl.vfd_instance_regid);
 
                 t.mrt_count = std::min<uint32_t>(eff_mrt_count, rp_mrt_lim);
                 t.fs_depth_regid = fs_depth_regid;
@@ -3496,7 +3037,7 @@ static A830EmitStatus replay_pass_commands_tpl(EmitContext &ctx,
                     bool is_float = true;
                     uint32_t writemask = 0xFu;
                     uint32_t vswap = static_cast<uint32_t>(A830_SWAP_WZYX);
-                    const uint32_t hw_vfmt = map_vertex_format_a830(a.vertex_format, is_float, writemask, vswap);
+                    const uint32_t hw_vfmt = a830_map_vertex_format_vfd_ex(a.vertex_format, &is_float, &writemask, &vswap);
                     if (hw_vfmt == static_cast<uint32_t>(A830_FMT6_NONE)) {
                         return fail_at(A830_EMIT_ERR_UNSUPPORTED_FEATURE, __FILE__, __LINE__, ci, opcode, "bad vtx fmt");
                     }
@@ -5059,11 +4600,7 @@ static A830EmitStatus emit_batch_core_tpl(const CmdSource &src,
                 a830_bo_t dbo{};
                 a830_bo_t sbo{};
                 for (uint32_t i = 0u; i < rp.color_count; ++i) {
-                    if constexpr (!CmdSource::kTyped) {
-                        populate_surface_from_att(rp_pl.colors[i], rp.sample_count, src.resources, src.resource_count(), &cbo[i], &rp.color[i].surface);
-                    } else {
-                        populate_surface_from_att(rp_pl.colors[i], rp.sample_count, nullptr, 0u, &cbo[i], &rp.color[i].surface);
-                    }
+                    a830_populate_surface_from_att(&rp_pl.colors[i], rp.sample_count, &cbo[i], &rp.color[i].surface);
                     if (rp_pl.colors[i].layout == A830_LAYOUT_UBWC_4 &&
                         rp.color[i].surface.bo != nullptr && rp.color[i].surface.ubwc == 0u) {
                         return fail_at(A830_EMIT_ERR_UNSUPPORTED_FEATURE, __FILE__, __LINE__, ci, opcode, "invalid color UBWC");
@@ -5088,11 +4625,7 @@ static A830EmitStatus emit_batch_core_tpl(const CmdSource &src,
                             return fail_at(A830_EMIT_ERR_INVALID_ARGUMENT, __FILE__, __LINE__, ci, opcode, "short rp resolve");
                         }
                         if (rdesc.pixel_format != A830_CB_FMT_NONE && rdesc.va != 0ULL) {
-                            if constexpr (!CmdSource::kTyped) {
-                                populate_surface_from_att(rdesc, 1u, src.resources, src.resource_count(), &rbo[i], &rp.color_resolve[i]);
-                            } else {
-                                populate_surface_from_att(rdesc, 1u, nullptr, 0u, &rbo[i], &rp.color_resolve[i]);
-                            }
+                            a830_populate_surface_from_att(&rdesc, 1u, &rbo[i], &rp.color_resolve[i]);
                             if (rdesc.layout == A830_LAYOUT_UBWC_4 && rp.color_resolve[i].ubwc == 0u) {
                                 return fail_at(A830_EMIT_ERR_UNSUPPORTED_FEATURE, __FILE__, __LINE__, ci, opcode, "invalid resolve UBWC");
                             }
@@ -5116,11 +4649,7 @@ static A830EmitStatus emit_batch_core_tpl(const CmdSource &src,
                     if (rp_pl.depth_stencil.layout == A830_LAYOUT_UBWC_4) {
                         return fail_at(A830_EMIT_ERR_UNSUPPORTED_FEATURE, __FILE__, __LINE__, ci, opcode, "ds UBWC unsupported");
                     }
-                    if constexpr (!CmdSource::kTyped) {
-                        populate_surface_from_att(rp_pl.depth_stencil, rp.sample_count, src.resources, src.resource_count(), &dbo, &rp.depth_surface);
-                    } else {
-                        populate_surface_from_att(rp_pl.depth_stencil, rp.sample_count, nullptr, 0u, &dbo, &rp.depth_surface);
-                    }
+                    a830_populate_surface_from_att(&rp_pl.depth_stencil, rp.sample_count, &dbo, &rp.depth_surface);
                     rp.depth_load_action = static_cast<a830_load_action_t>(rp_pl.depth_stencil.load_action);
                     rp.depth_store_action = static_cast<a830_store_action_t>(rp_pl.depth_stencil.store_action);
                     uint32_t dc = rp_pl.depth_stencil.clear_value[0];
@@ -5157,13 +4686,8 @@ static A830EmitStatus emit_batch_core_tpl(const CmdSource &src,
                         if (sep_stencil_desc.layout == A830_LAYOUT_UBWC_4) {
                             return fail_at(A830_EMIT_ERR_UNSUPPORTED_FEATURE, __FILE__, __LINE__, ci, opcode, "sep stencil UBWC unsupported");
                         }
-                        if constexpr (!CmdSource::kTyped) {
-                            populate_surface_from_att(sep_stencil_desc, rp.sample_count, src.resources, src.resource_count(),
-                                                      &sbo, &rp.stencil_surface);
-                        } else {
-                            populate_surface_from_att(sep_stencil_desc, rp.sample_count, nullptr, 0u,
-                                                      &sbo, &rp.stencil_surface);
-                        }
+                        a830_populate_surface_from_att(&sep_stencil_desc, rp.sample_count,
+                                                       &sbo, &rp.stencil_surface);
                         rp.stencil_load_action = static_cast<a830_load_action_t>(sep_stencil_desc.load_action);
                         rp.stencil_store_action = static_cast<a830_store_action_t>(sep_stencil_desc.store_action);
                         rp.clear_stencil = rp_pl.stencil_clear_value;
@@ -6153,7 +5677,7 @@ static A830EmitStatus emit_batch_core_tpl(const CmdSource &src,
                 float cf[4]{};
                 src.get_clear_tex(ci, dst_va, w, h, stride, a830_fmt, layout, cf);
                 a830_pixel_format_t pf = A830_FMT_RGBA8_UNORM;
-                if (!map_nm_to_a830_pixel_format(a830_fmt, &pf)) {
+                if (!a830_map_nm_to_pixel_format(a830_fmt, &pf)) {
                     return fail_at(A830_EMIT_ERR_UNSUPPORTED_FEATURE, __FILE__, __LINE__, ci, opcode, "clear fmt");
                 }
                 {
@@ -6174,7 +5698,7 @@ static A830EmitStatus emit_batch_core_tpl(const CmdSource &src,
                 surf.format = pf;
                 surf.sample_count = 1u;
                 surf.tiled = (layout == A830_LAYOUT_TILED_6_3 || layout == A830_LAYOUT_UBWC_4) ? 1u : 0u;
-                if (layout == A830_LAYOUT_UBWC_4 && !populate_surface_ubwc_fields(a830_fmt, layout, &surf)) {
+                if (layout == A830_LAYOUT_UBWC_4 && !a830_populate_surface_ubwc(a830_fmt, layout, &surf)) {
                     return fail_at(A830_EMIT_ERR_UNSUPPORTED_FEATURE, __FILE__, __LINE__, ci, opcode, "clear tex UBWC invalid");
                 }
                 a830_rect_t rect{0u, 0u, surf.width, surf.height};
@@ -6200,25 +5724,13 @@ static A830EmitStatus emit_batch_core_tpl(const CmdSource &src,
                 const uint16_t dst_nm_fmt = tc.dstFmt;
                 const uint16_t src_layout = tc.srcLayout;
                 const uint16_t dst_layout = tc.dstLayout;
-                auto alias_a2d_depth_fmt = [](a830_pixel_format_t fmt) -> a830_pixel_format_t {
-                    if (fmt == A830_FMT_DEPTH16_UNORM) return A830_FMT_R16_UINT;
-                    if (fmt == A830_FMT_DEPTH32_FLOAT) return A830_FMT_R32_UINT;
-                    if (fmt == A830_FMT_STENCIL8) return A830_FMT_R8_UINT;
-                    if (fmt == A830_FMT_R8_SNORM) return A830_FMT_R8_UNORM;
-                    if (fmt == A830_FMT_RG8_SNORM) return A830_FMT_RG8_UNORM;
-                    if (fmt == A830_FMT_RGBA8_SNORM) return A830_FMT_RGBA8_UNORM;
-                    if (fmt == A830_FMT_R16_SNORM) return A830_FMT_R16_UNORM;
-                    if (fmt == A830_FMT_RG16_SNORM) return A830_FMT_RG16_UNORM;
-                    if (fmt == A830_FMT_RGBA16_SNORM) return A830_FMT_RGBA16_UNORM;
-                    return fmt;
-                };
                 a830_pixel_format_t spf{}, dpf{};
-                if (!map_nm_to_a830_pixel_format(src_nm_fmt, &spf) ||
-                    !map_nm_to_a830_pixel_format(dst_nm_fmt, &dpf)) {
+                if (!a830_map_nm_to_pixel_format(src_nm_fmt, &spf) ||
+                    !a830_map_nm_to_pixel_format(dst_nm_fmt, &dpf)) {
                     return fail_at(A830_EMIT_ERR_UNSUPPORTED_FEATURE, __FILE__, __LINE__, ci, opcode, "copy tex fmt");
                 }
-                spf = alias_a2d_depth_fmt(spf);
-                dpf = alias_a2d_depth_fmt(dpf);
+                spf = a830_alias_a2d_format(spf);
+                dpf = a830_alias_a2d_format(dpf);
                 {
                     const A830EmitStatus ust = flush_uche_before_a2d(ctx);
                     if (ust != A830_EMIT_OK) return fail_at(ust, __FILE__, __LINE__, ci, opcode, "copy tex uche sync");
@@ -6249,10 +5761,10 @@ static A830EmitStatus emit_batch_core_tpl(const CmdSource &src,
                         rot = static_cast<a830_a6xx_rotation_t>(tc.a2dRotate);
                     }
                 }
-                if (src_layout == A830_LAYOUT_UBWC_4 && !populate_surface_ubwc_fields(src_nm_fmt, src_layout, &ss)) {
+                if (src_layout == A830_LAYOUT_UBWC_4 && !a830_populate_surface_ubwc(src_nm_fmt, src_layout, &ss)) {
                     return fail_at(A830_EMIT_ERR_UNSUPPORTED_FEATURE, __FILE__, __LINE__, ci, opcode, "copy tex src UBWC invalid");
                 }
-                if (dst_layout == A830_LAYOUT_UBWC_4 && !populate_surface_ubwc_fields(dst_nm_fmt, dst_layout, &ds)) {
+                if (dst_layout == A830_LAYOUT_UBWC_4 && !a830_populate_surface_ubwc(dst_nm_fmt, dst_layout, &ds)) {
                     return fail_at(A830_EMIT_ERR_UNSUPPORTED_FEATURE, __FILE__, __LINE__, ci, opcode, "copy tex dst UBWC invalid");
                 }
                 const a830_status_t st = a830_pm4_emit_blit_2d_surfaces_rot(&ctx.stream, &ss, &sr, &ds, &dr, false, true, rot);
@@ -6282,20 +5794,12 @@ static A830EmitStatus emit_batch_core_tpl(const CmdSource &src,
                 const A830BufferTextureCopyPayload &cp = *cp_ptr;
                 a830_pixel_format_t pf{};
                 uint32_t b2t_bw = 1u, b2t_bh = 1u, b2t_block_bytes = 0u;
-                if (!map_nm_to_a830_pixel_format(cp.pixel_format, &pf)) {
-                    if (!resolve_b2t_copy_format(cp.pixel_format, &pf, &b2t_bw, &b2t_bh, &b2t_block_bytes)) {
+                if (!a830_map_nm_to_pixel_format(cp.pixel_format, &pf)) {
+                    if (!a830_resolve_b2t_format(cp.pixel_format, &pf, &b2t_bw, &b2t_bh, &b2t_block_bytes)) {
                         return fail_at(A830_EMIT_ERR_UNSUPPORTED_FEATURE, __FILE__, __LINE__, ci, opcode, "b2t fmt");
                     }
                 }
-                if (pf == A830_FMT_DEPTH16_UNORM) pf = A830_FMT_R16_UINT;
-                else if (pf == A830_FMT_DEPTH32_FLOAT) pf = A830_FMT_R32_UINT;
-                else if (pf == A830_FMT_STENCIL8) pf = A830_FMT_R8_UINT;
-                else if (pf == A830_FMT_R8_SNORM) pf = A830_FMT_R8_UNORM;
-                else if (pf == A830_FMT_RG8_SNORM) pf = A830_FMT_RG8_UNORM;
-                else if (pf == A830_FMT_RGBA8_SNORM) pf = A830_FMT_RGBA8_UNORM;
-                else if (pf == A830_FMT_R16_SNORM) pf = A830_FMT_R16_UNORM;
-                else if (pf == A830_FMT_RG16_SNORM) pf = A830_FMT_RG16_UNORM;
-                else if (pf == A830_FMT_RGBA16_SNORM) pf = A830_FMT_RGBA16_UNORM;
+                pf = a830_alias_a2d_format(pf);
                 if ((cp.origin_x % b2t_bw) != 0u || (cp.origin_y % b2t_bh) != 0u) {
                     return fail_at(A830_EMIT_ERR_INVALID_ALIGNMENT, __FILE__, __LINE__, ci, opcode, "b2t block origin");
                 }
@@ -6365,7 +5869,7 @@ static A830EmitStatus emit_batch_core_tpl(const CmdSource &src,
                             a830_surface_desc_t rbs{}, rts{};
                             rbs.bo = &rbbo; rbs.width = x + seg_w; rbs.height = 1u; rbs.stride_bytes = buf_pitch; rbs.format = pf; rbs.sample_count = 1u;
                             rts.bo = &rtbo; rts.width = tx_tex_w; rts.height = tx_tex_h; rts.stride_bytes = cp.tex_bytes_per_row; rts.format = pf; rts.sample_count = 1u; rts.tiled = is_tiled;
-                            if (cp.tex_layout == A830_LAYOUT_UBWC_4 && !populate_surface_ubwc_fields(cp.pixel_format, cp.tex_layout, &rts)) {
+                            if (cp.tex_layout == A830_LAYOUT_UBWC_4 && !a830_populate_surface_ubwc(cp.pixel_format, cp.tex_layout, &rts)) {
                                 return fail_at(A830_EMIT_ERR_UNSUPPORTED_FEATURE, __FILE__, __LINE__, ci, opcode, "b2t row UBWC invalid");
                             }
                             a830_rect_t rbr{x, 0u, seg_w, 1u};
@@ -6417,7 +5921,7 @@ static A830EmitStatus emit_batch_core_tpl(const CmdSource &src,
                 a830_surface_desc_t bs{}, ts{};
                 bs.bo = &bbo; bs.width = tx_copy_w; bs.height = tx_copy_h; bs.stride_bytes = cp.buf_bytes_per_row; bs.format = pf; bs.sample_count = 1u;
                 ts.bo = &tbo; ts.width = tx_tex_w; ts.height = tx_tex_h; ts.stride_bytes = cp.tex_bytes_per_row; ts.format = pf; ts.sample_count = 1u; ts.tiled = (cp.tex_layout == A830_LAYOUT_TILED_6_3 || cp.tex_layout == A830_LAYOUT_UBWC_4) ? 1u : 0u;
-                if (cp.tex_layout == A830_LAYOUT_UBWC_4 && !populate_surface_ubwc_fields(cp.pixel_format, cp.tex_layout, &ts)) {
+                if (cp.tex_layout == A830_LAYOUT_UBWC_4 && !a830_populate_surface_ubwc(cp.pixel_format, cp.tex_layout, &ts)) {
                     return fail_at(A830_EMIT_ERR_UNSUPPORTED_FEATURE, __FILE__, __LINE__, ci, opcode, "b2t UBWC invalid");
                 }
                 const bool to_tex_aligned = (opcode == A830_CMD_BLIT_COPY_BUFFER_TO_TEXTURE);
@@ -6498,7 +6002,7 @@ static A830EmitStatus emit_batch_core_tpl(const CmdSource &src,
                     return fail_at(A830_EMIT_ERR_UNSUPPORTED_FEATURE, __FILE__, __LINE__, ci, opcode, "mipgen layout");
                 }
                 a830_pixel_format_t pf{};
-                if (!map_nm_to_a830_pixel_format(mp.pixel_format, &pf)) {
+                if (!a830_map_nm_to_pixel_format(mp.pixel_format, &pf)) {
                     return fail_at(A830_EMIT_ERR_UNSUPPORTED_FEATURE, __FILE__, __LINE__, ci, opcode, "mipgen fmt");
                 }
                 A830LinearMipLayout ml{};
@@ -6991,174 +6495,6 @@ int a830_pm4_take_last_failure(char *site, uint32_t cap, uint32_t *out_ci, uint3
     if (out_op) *out_op = t_fail.opcode;
     t_fail = FailSiteState{};
     return 1;
-}
-
-A830EmitStatus a830_pm4_compile_pso_draw_state(
-    const A830RenderPipelinePayload *pl,
-    const A830RenderPipelineMrtExtPayload *mrt_ext,
-    const A830RenderPipelineLinkageExtPayload *link_ext,
-    const A830RenderPipelineExt2Payload *ext2,
-    uint32_t *out_words, uint32_t out_capacity_words, uint32_t *out_word_count) {
-    if (!pl || !out_words || !out_word_count) return A830_EMIT_ERR_INVALID_ARGUMENT;
-    /* Gen8 invariant: NEVER put SP_UPDATE_CNTL, SP_*_CONST_CONFIG, or SP_*_CONFIG inside
-     * CP_SET_DRAW_STATE group 0 — CP executes group 0 lazily at CP_DRAW_* time AFTER per-draw
-     * CP_LOAD_STATE6 constants/UBOs, so SP_UPDATE_CNTL inside SDS would wipe uploaded constants!
-     * Bake the FULL immutable PSO register block (SP VS/FS shaders + PVT_MEM + VPC/SP/PC/GRAS/RB
-     * linkage + MRT output mapping) via the exact shared a830_pm4_emit_pso_immutable_a830 helper. */
-    a830_ir3_shader_t vs{}, fs{};
-    fill_shader_from_render_payload(*pl, ext2, &vs, &fs);
-
-    auto sanitize_regid = [](uint32_t r) -> uint32_t { return (r <= 0xFFu) ? r : 0xFCu; };
-    auto sanitize_out_regid = [](uint32_t r) -> uint32_t {
-        return (r <= 0x1FFu && (r & 0xFFu) != 0xFCu) ? (r & 0xFFu) : 0xFCu;
-    };
-    auto valid_regid = [](uint32_t r) -> bool { return r != 0xFCu && r <= 0xFFu; };
-    auto sanitize_loc = [](uint32_t loc) -> uint32_t { return (loc <= 0xFFu) ? loc : 255u; };
-
-    a830_pm4_cabi_draw_state_t t{};
-    t.has_cabi_linkage = (link_ext != nullptr) ? 1u : 0u;
-    t.has_cabi_mrt     = (mrt_ext != nullptr) ? 1u : 0u;
-    t.has_cabi_pvtmem  = (ext2 != nullptr) ? 1u : 0u;
-
-    const uint32_t eff_vs_out = pl->vs_out_count ? pl->vs_out_count : 1u;
-    const uint32_t min_sp_out = (eff_vs_out + 1u) / 2u;
-    const uint32_t min_sp_dst = (eff_vs_out + 3u) / 4u;
-    t.vs_out_count = eff_vs_out;
-    if (link_ext) {
-        t.sp_out_reg_count = (link_ext->sp_out_reg_count >= min_sp_out &&
-                              link_ext->sp_out_reg_count <= 16u)
-                                 ? link_ext->sp_out_reg_count
-                                 : std::min<uint32_t>(min_sp_out, 16u);
-        t.sp_vpc_dst_count = (link_ext->sp_vpc_dst_count >= min_sp_dst &&
-                              link_ext->sp_vpc_dst_count <= 8u)
-                                 ? link_ext->sp_vpc_dst_count
-                                 : std::min<uint32_t>(min_sp_dst, 8u);
-        std::memcpy(t.vs_out_reg, link_ext->vs_out_reg, sizeof(t.vs_out_reg));
-        std::memcpy(t.vs_vpc_dst, link_ext->vs_vpc_dst, sizeof(t.vs_vpc_dst));
-        std::memcpy(t.vpc_interp_mode, link_ext->vpc_interp_mode, sizeof(t.vpc_interp_mode));
-        std::memcpy(t.vpc_ps_repl_mode, link_ext->vpc_ps_repl_mode, sizeof(t.vpc_ps_repl_mode));
-        std::memcpy(t.varmask, link_ext->varmask, sizeof(t.varmask));
-        t.has_varmask = ((link_ext->flags & A830_LINK_FLAG_HAS_VARMASK) != 0u) ? 1u : 0u;
-    } else {
-        t.sp_out_reg_count = std::min<uint32_t>(min_sp_out, 4u);
-        t.sp_vpc_dst_count = std::min<uint32_t>(min_sp_dst, 4u);
-        for (uint32_t i = 0u; i < 4u; ++i) {
-            t.vs_out_reg[i] = pl->vs_out_reg[i];
-            t.vs_vpc_dst[i] = pl->vs_vpc_dst[i];
-        }
-    }
-
-    t.vpc_stride       = pl->vpc_stride ? pl->vpc_stride : 4u;
-    t.pos_loc          = sanitize_loc(pl->pos_loc);
-    t.psize_loc        = sanitize_loc(pl->psize_loc);
-    t.num_nonpos_var   = pl->num_nonpos_var;
-    t.has_varyings     = (pl->num_nonpos_var > 0u) ? 1u : 0u;
-    t.fill_mode        = pl->fill_mode;
-    t.clip_mask        = ext2 ? (ext2->clip_mask & 0xFFu) : 0u;
-    t.clip_dist_03_loc = ext2 ? sanitize_loc(ext2->clip_dist_03_loc) : 255u;
-    t.clip_dist_47_loc = ext2 ? sanitize_loc(ext2->clip_dist_47_loc) : 255u;
-    t.has_psize        = (ext2
-                              ? (((ext2->ext2_flags & A830_EXT2_FLAG_HAS_PSIZE) != 0u) || t.psize_loc != 255u)
-                              : (link_ext ? (t.psize_loc != 255u) : (t.psize_loc != 255u && t.psize_loc != 0u)))
-                             ? 1u : 0u;
-
-    t.ij_regid[0] = sanitize_regid(pl->ps_ij_persp_pixel_regid);
-    for (uint32_t i = 1u; i < 7u; ++i) t.ij_regid[i] = 0xFCu;
-    t.face_regid = 0xFCu;
-    t.samp_id_regid = 0xFCu;
-    t.smask_in_regid = 0xFCu;
-    t.coord_xy_regid = 0xFCu;
-    t.coord_zw_regid = 0xFCu;
-    t.fs_stencilref_regid = 0xFCu;
-    t.layer_loc = 255u;
-    t.viewport_loc = 255u;
-    t.primid_loc = 255u;
-    t.viewid_loc = 255u;
-    t.ps_sysval_regs = pl->ps_sysval_regs;
-
-    if (link_ext) {
-        for (uint32_t i = 0u; i < 7u; ++i) {
-            t.ij_regid[i] = sanitize_regid(link_ext->fs_ij_regid[i]);
-        }
-        t.face_regid          = sanitize_regid(link_ext->fs_face_regid);
-        t.samp_id_regid       = sanitize_regid(link_ext->fs_sample_id_regid);
-        t.smask_in_regid      = sanitize_regid(link_ext->fs_sample_mask_in_regid);
-        t.coord_xy_regid      = sanitize_regid(link_ext->fs_coord_xy_regid);
-        t.coord_zw_regid      = sanitize_regid(link_ext->fs_coord_zw_regid);
-        t.fs_stencilref_regid = sanitize_out_regid(link_ext->fs_stencilref_regid);
-        t.fragcoord_compmask  = link_ext->fs_fragcoord_compmask & 0xFu;
-        t.frag_face           = (((link_ext->flags & A830_LINK_FLAG_FRAG_FACE) != 0u) || valid_regid(t.face_regid)) ? 1u : 0u;
-        t.sample_shading      = ((link_ext->flags & A830_LINK_FLAG_SAMPLE_SHADING) != 0u) ? 1u : 0u;
-        t.post_depth_cov      = ((link_ext->flags & A830_LINK_FLAG_POST_DEPTH_COVERAGE) != 0u) ? 1u : 0u;
-        t.need_pixlod         = ((link_ext->flags & A830_LINK_FLAG_NEED_PIXLOD) != 0u) ? 1u : 0u;
-        t.need_full_quad      = ((link_ext->flags & A830_LINK_FLAG_NEED_FULL_QUAD) != 0u) ? 1u : 0u;
-        t.fs_dual_src_blend   = ((link_ext->flags & A830_LINK_FLAG_DUAL_SRC_BLEND) != 0u) ? 1u : 0u;
-        t.layer_loc           = sanitize_loc(link_ext->layer_loc);
-        t.viewport_loc        = sanitize_loc(link_ext->viewport_loc);
-        t.primid_loc          = sanitize_loc(link_ext->primid_loc);
-        t.viewid_loc          = sanitize_loc(link_ext->viewid_loc);
-        uint32_t sv = 0u;
-        for (uint32_t i = 0u; i < 7u; ++i) {
-            if (valid_regid(t.ij_regid[i])) sv += (i == 3u) ? 1u : 2u;
-        }
-        if (valid_regid(t.face_regid)) sv += 1u;
-        if (valid_regid(t.samp_id_regid)) sv += 1u;
-        if (valid_regid(t.smask_in_regid)) sv += 1u;
-        if (valid_regid(t.coord_xy_regid)) sv += 2u;
-        if (valid_regid(t.coord_zw_regid)) sv += 2u;
-        t.ps_sysval_regs = sv;
-    }
-
-    if (mrt_ext) {
-        const uint32_t eff_mrt_count = std::min<uint32_t>(mrt_ext->mrt_count, 8u);
-        t.mrt_count      = eff_mrt_count;
-        t.fs_depth_regid = sanitize_out_regid(mrt_ext->fs_depth_regid);
-        t.fs_smask_regid = sanitize_out_regid(mrt_ext->fs_smask_regid);
-        const uint32_t raw_const_mask = ext2 ? ext2->reserved0 : 0u;
-        uint32_t out_mask = 0u;
-        uint32_t out_const_mask = 0u;
-        for (uint32_t i = 0u; i < 8u; ++i) {
-            const uint32_t r_cm = (raw_const_mask >> (i * 4u)) & 0xFu;
-            const bool slot_en = (i < eff_mrt_count) && (mrt_ext->mrts[i].pixel_format != A830_CB_FMT_NONE);
-            const bool dual_src1 = (t.fs_dual_src_blend != 0u) && (i == 1u) && (eff_mrt_count >= 1u) &&
-                                   (mrt_ext->mrts[0].pixel_format != A830_CB_FMT_NONE) &&
-                                   (mrt_ext->mrts[1].ps_output_regid != 0xFCu || r_cm != 0u);
-            const bool active = slot_en || dual_src1;
-            const uint32_t out_r = active ? sanitize_out_regid(mrt_ext->mrts[i].ps_output_regid) : 0xFCu;
-            t.frag_out_reg[i] = out_r | ((out_r != 0xFCu && mrt_ext->mrts[i].ps_output_half != 0u) ? (1u << 8u) : 0u);
-            if (active && (out_r != 0xFCu || r_cm != 0u)) {
-                out_mask |= (0xFu << (i * 4u));
-            }
-            if (active) {
-                out_const_mask |= (r_cm << (i * 4u));
-            }
-        }
-        t.out_mask       = out_mask;
-        t.out_const_mask = out_const_mask;
-    }
-
-    if (ext2) {
-        t.vs_pvtmem_va            = ext2->vs_pvtmem_va;
-        t.vs_pvtmem_size_per_item = ext2->vs_pvtmem_size_per_item;
-        t.vs_pvtmem_per_wave      = ((ext2->ext2_flags & A830_EXT2_FLAG_VS_PVT_PER_WAVE) != 0u) ? 1u : 0u;
-        t.vs_pvtmem_total_size    = ext2->vs_pvtmem_total_size;
-        t.fs_pvtmem_va            = ext2->fs_pvtmem_va;
-        t.fs_pvtmem_size_per_item = ext2->fs_pvtmem_size_per_item;
-        t.fs_pvtmem_per_wave      = ((ext2->ext2_flags & A830_EXT2_FLAG_FS_PVT_PER_WAVE) != 0u) ? 1u : 0u;
-        t.fs_pvtmem_total_size    = ext2->fs_pvtmem_total_size;
-    }
-
-    uint32_t tmp[256]{};
-    a830_bo_t bo{1ULL, UINT64_C(0x20000000), 1024u, nullptr, 0u, 0u, 0ULL};
-    a830_pm4_stream_t st_s{};
-    a830_pm4_init(&st_s, tmp, 256u, &bo, bo.iova);
-    const a830_status_t est = a830_pm4_emit_pso_immutable_a830(
-        &st_s, &vs, (pl->fs_va != 0ULL) ? &fs : nullptr, pl->vs_va, pl->fs_va, &t);
-    if (est != A830_OK) return map_a830_status(est);
-    *out_word_count = st_s.word_count;
-    if (st_s.word_count > out_capacity_words) return A830_EMIT_ERR_OUT_OF_CAPACITY;
-    std::memcpy(out_words, tmp, static_cast<size_t>(st_s.word_count) * sizeof(uint32_t));
-    return A830_EMIT_OK;
 }
 
 void a830_pm4_get_flex_stats(A830Pm4FlexStats *out_stats) {

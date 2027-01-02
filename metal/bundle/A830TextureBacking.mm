@@ -297,42 +297,54 @@
     // QuartzCore rotation N maps logical -> physical by N*90 deg CW (1=90CW, 2=180, 3=270CW).
     // Load (physical -> logical) applies the inverse rotation: 1<->3, 2<->2.
     const uint32_t invRot = (_rotation == 1u) ? 3u : (_rotation == 3u) ? 1u : static_cast<uint32_t>(_rotation);
-    a830CmdBufBatch(cb).blitCopyTextureRotated(
-        _physBo.iova, _bo.iova,
-        0u, 0u, static_cast<uint32_t>(_physWidth), static_cast<uint32_t>(_physHeight),
-        static_cast<uint32_t>(_physWidth), static_cast<uint32_t>(_physHeight),
-        0u, 0u, static_cast<uint32_t>(_width), static_cast<uint32_t>(_height),
-        static_cast<uint32_t>(_width), static_cast<uint32_t>(_height),
-        static_cast<uint32_t>(_physBytesPerRow), static_cast<uint32_t>(_bytesPerRow),
-        _nmPixelFormat, _nmPixelFormat,
-        A830_LAYOUT_LINEAR, A830_LAYOUT_LINEAR,
-        invRot);
-    a830CmdBufBatch(cb).barrierRbToTpl1(false);
+    const A830DirectIb1Ops ops = a830CmdBufDirectIb1Ops(cb);
+    if (a830_blit_emit_tex_copy_rot(
+            &ops, _physBo.iova, _bo.iova,
+            0u, 0u, static_cast<uint32_t>(_physWidth), static_cast<uint32_t>(_physHeight),
+            0u, 0u, static_cast<uint32_t>(_width), static_cast<uint32_t>(_height),
+            static_cast<uint32_t>(_physWidth), static_cast<uint32_t>(_physHeight),
+            static_cast<uint32_t>(_physBytesPerRow), static_cast<uint32_t>(_bytesPerRow),
+            _nmPixelFormat, _nmPixelFormat,
+            A830_LAYOUT_LINEAR, A830_LAYOUT_LINEAR,
+            invRot) != A830_EMIT_OK) {
+        [cb markEncodingError:MTLCommandBufferErrorInternal
+                       detail:@"A830DirectMetal GPU rotateLoad blit failed"];
+        return;
+    }
+    if (a830_blit_emit_dirty_rt_barrier(&ops, 0u, 1u) != A830_EMIT_OK) {
+        [cb markEncodingError:MTLCommandBufferErrorInternal
+                       detail:@"A830DirectMetal GPU rotateLoad barrier failed"];
+        return;
+    }
     [cb retainResourceIfNeeded:self];
 }
 
 - (void)emitGpuRotateStoreOnCommandBuffer:(A830DirectMetalCommandBuffer *)cb {
     if (![self isGpuRotated] || !cb) return;
-    a830CmdBufBatch(cb).barrierRbToTpl1(false);
-    a830CmdBufBatch(cb).blitCopyTextureRotated(
-        _bo.iova, _physBo.iova,
-        0u, 0u, static_cast<uint32_t>(_width), static_cast<uint32_t>(_height),
-        static_cast<uint32_t>(_width), static_cast<uint32_t>(_height),
-        0u, 0u, static_cast<uint32_t>(_physWidth), static_cast<uint32_t>(_physHeight),
-        static_cast<uint32_t>(_physWidth), static_cast<uint32_t>(_physHeight),
-        static_cast<uint32_t>(_bytesPerRow), static_cast<uint32_t>(_physBytesPerRow),
-        _nmPixelFormat, _nmPixelFormat,
-        A830_LAYOUT_LINEAR, A830_LAYOUT_LINEAR,
-        static_cast<uint32_t>(_rotation));
+    const A830DirectIb1Ops ops = a830CmdBufDirectIb1Ops(cb);
+    if (a830_blit_emit_dirty_rt_barrier(&ops, 0u, 1u) != A830_EMIT_OK) {
+        [cb markEncodingError:MTLCommandBufferErrorInternal
+                       detail:@"A830DirectMetal GPU rotateStore barrier failed"];
+        return;
+    }
+    if (a830_blit_emit_tex_copy_rot(
+            &ops, _bo.iova, _physBo.iova,
+            0u, 0u, static_cast<uint32_t>(_width), static_cast<uint32_t>(_height),
+            0u, 0u, static_cast<uint32_t>(_physWidth), static_cast<uint32_t>(_physHeight),
+            static_cast<uint32_t>(_width), static_cast<uint32_t>(_height),
+            static_cast<uint32_t>(_bytesPerRow), static_cast<uint32_t>(_physBytesPerRow),
+            _nmPixelFormat, _nmPixelFormat,
+            A830_LAYOUT_LINEAR, A830_LAYOUT_LINEAR,
+            static_cast<uint32_t>(_rotation)) != A830_EMIT_OK) {
+        [cb markEncodingError:MTLCommandBufferErrorInternal
+                       detail:@"A830DirectMetal GPU rotateStore blit failed"];
+        return;
+    }
     [cb markDirtyRtIova:_physBo.iova isDepth:NO];
     [cb retainResourceIfNeeded:self];
 }
 
 - (void)emitGpuYuvToRgbOnCommandBuffer:(A830DirectMetalCommandBuffer *)cb {
-    [self emitGpuYuvToRgbOnCommandBuffer:cb flushBatch:YES];
-}
-
-- (void)emitGpuYuvToRgbOnCommandBuffer:(A830DirectMetalCommandBuffer *)cb flushBatch:(BOOL)flushBatch {
     if (![self isGpuYuvToRgb] || !cb || !a830CmdBufQueue(cb) || !_iosurface) return;
     std::lock_guard<std::mutex> g(_syncLock);
     const uint32_t seed = IOSurfaceGetSeed(_iosurface);
@@ -381,9 +393,11 @@
     std::memcpy(&pushConsts[12], c3, sizeof(c3));
     std::memcpy(&pushConsts[16], c4, sizeof(c4));
 
-    const auto slice = [a830CmdBufQueue(cb) allocIbSlice:128u forCmdBuf:cb];
-    if (!slice.valid()) return;
-    a830::pm4::Pm4Writer wr(slice.cpuPtr, slice.capacityDwords);
+    const A830DirectIb1Ops ops = a830CmdBufDirectIb1Ops(cb);
+    if (a830_direct_settle_sysmem_end(&ops) != A830_EMIT_OK) return;
+    a830_pm4_stream_t *s = ops.ensure(ops.ctx, 128u);
+    if (!s) return;
+    a830::pm4::Pm4Writer wr(s->words + s->word_count, s->word_capacity - s->word_count);
     a830::gen8::emitA830ComputeContextInit(wr);
     if (!a830::gen8::emitA830ComputePipeline(wr, pdesc)) return;
     if (!a830::gen8::emitA830ComputePushConstants(wr, 0u, pushConsts, 20u)) return;
@@ -393,13 +407,10 @@
     a830::gen8::emitA830ComputeFlush(wr);
     if (wr.overflowed()) return;
 
-    // Flush prior coalesced render/blit records into _ibs before appending the YUV compute IB1
-    // so compute never overtakes earlier unflushed _batch passes (skipped only when mid-pass).
-    if (flushBatch) [cb flushPendingBatch];
-    A830RecordedIb rec{};
-    rec.ib1Iova   = slice.iova;
-    rec.ib1Dwords = wr.dwordsWritten();
-    [cb appendIb:rec];
+    s->word_count += wr.dwordsWritten();
+    *ops.in_compute_mode = 1u;
+    *ops.uche_dirty = 1u;
+    ops.commit(ops.ctx);
     [cb retainResourceIfNeeded:self];
     _lastSeed = seed;
 }
@@ -473,8 +484,9 @@
     if (!fullOverwrite && cb && _bo.iova != 0ULL && _layout.valid) {
         static const float kZeroRgba[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
         const uint16_t nmFmt = (_nmPixelFormat != A830_CB_FMT_NONE) ? _nmPixelFormat : A830_CB_FMT_BGRA8_UNORM;
-        a830CmdBufBatch(cb).blitClearTexture(_bo.iova, _layout.width, _layout.height,
-                                    _layout.pitch, nmFmt, A830_LAYOUT_UBWC_4, kZeroRgba);
+        const A830DirectIb1Ops ops = a830CmdBufDirectIb1Ops(cb);
+        (void)a830_blit_emit_clear_2d(&ops, _bo.iova, _layout.width, _layout.height,
+                                      _layout.pitch, nmFmt, A830_LAYOUT_UBWC_4, kZeroRgba);
     }
 }
 

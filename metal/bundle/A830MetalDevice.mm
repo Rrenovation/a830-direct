@@ -3,6 +3,7 @@
 #include "A830MetalCompileInternal.h"
 #include "A830MetalResources.h"
 #include "A830MetalQueue.h"
+#include "a830_pm4/a830_mtl_bridge.hpp"
 #include <malloc/malloc.h>
 #include "a830_ir3_mesa_bridge.h"
 

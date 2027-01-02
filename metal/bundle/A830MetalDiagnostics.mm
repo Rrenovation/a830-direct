@@ -1,11 +1,10 @@
 // SPDX-License-Identifier: MIT
 // Unified sandbox-penetrating os_log diagnostics, lock-free FNV-1a dedup,
-// runtime control flags, and A830CB02 / A830TX01 offline replay dumpers.
+// runtime control flags, and A830IB01 / A830TX01 offline replay dumpers.
 #include "A830MetalTypes.h"
 #include <os/log.h>
 #include <sys/sysctl.h>
 #include "a830_func_constants.hpp"
-#include "a830_pm4/a830_emit_dump.h"
 #include <cstdarg>
 #include <errno.h>
 #include <fcntl.h>
@@ -283,36 +282,40 @@ static void a830WriteDumpFile(const char *dir, const char *prefix, const char *e
     close(fd);
 }
 
-A830_INTERNAL void a830DebugDumpEmitFail(int status,
-                                         const A830Pm4EmitConfig *cfg,
-                                         uint32_t batchFlags,
-                                         uint64_t batchId,
-                                         const void *cmds,
-                                         uint32_t cmdCount,
-                                         const void *payload,
-                                         uint32_t payloadBytes,
-                                         const A830StatPage *st) {
+A830_INTERNAL void a830DebugDumpIbFail(int status,
+                                       uint32_t flags,
+                                       uint32_t segCount,
+                                       uint32_t passCount,
+                                       uint32_t drawCount,
+                                       uint32_t maxDwordsPerIb,
+                                       uint64_t batchId,
+                                       uint64_t firstIb1Iova,
+                                       const uint32_t *ib1Words,
+                                       uint32_t ib1Dwords,
+                                       const uint32_t *ib2Words,
+                                       uint32_t ib2Dwords,
+                                       const A830StatPage *st) {
     const char *dir = a830ResolveDumpDir(st);
     if (!dir) return;
-    A830EmitDumpCb02Header hdr{};
-    std::memcpy(hdr.magic, A830_EMIT_DUMP_MAGIC_CB02, 8u);
-    hdr.emitStatus   = static_cast<int32_t>(status);
-    hdr.maxDw        = cfg->max_dwords_per_ib;
-    hdr.maxBo        = cfg->max_bo_refs_per_ib;
-    hdr.maxReloc     = cfg->max_relocs_per_ib;
-    hdr.maxSeg       = cfg->max_segments;
-    hdr.batchFlags   = batchFlags;
-    hdr.recordCount  = cmdCount;
-    hdr.payloadBytes = payloadBytes;
-    hdr.recordsBytes = static_cast<uint32_t>(static_cast<size_t>(cmdCount) * sizeof(A830CommandRecord));
-    hdr.reserved     = 0u;
-    hdr.batchId      = batchId;
+    A830EmitDumpIb01Header hdr{};
+    std::memcpy(hdr.magic, A830_EMIT_DUMP_MAGIC_IB01, 8u);
+    hdr.emitStatus     = static_cast<int32_t>(status);
+    hdr.flags          = flags;
+    hdr.ib1Dwords      = ib1Words ? ib1Dwords : 0u;
+    hdr.ib2Dwords      = ib2Words ? ib2Dwords : 0u;
+    hdr.segCount       = segCount;
+    hdr.passCount      = passCount;
+    hdr.drawCount      = drawCount;
+    hdr.maxDwordsPerIb = maxDwordsPerIb;
+    hdr.batchId        = batchId;
+    hdr.firstIb1Iova   = firstIb1Iova;
+    hdr.reserved       = 0ULL;
     const A830DumpWriteSeg segs[3] = {
         { &hdr, sizeof(hdr) },
-        { cmds, static_cast<size_t>(hdr.recordsBytes) },
-        { payload, static_cast<size_t>(payloadBytes) },
+        { ib1Words, static_cast<size_t>(hdr.ib1Dwords) * sizeof(uint32_t) },
+        { ib2Words, static_cast<size_t>(hdr.ib2Dwords) * sizeof(uint32_t) },
     };
-    a830WriteDumpFile(dir, "emit-fail", "nmcb", segs, 3u);
+    a830WriteDumpFile(dir, "emit-fail", "nmib", segs, 3u);
 }
 
 A830_INTERNAL void a830DebugDumpPackTexFail(const A830TextureDescParams *params,

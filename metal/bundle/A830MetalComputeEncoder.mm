@@ -19,9 +19,6 @@
     self = [super initWithCommandBuffer:reinterpret_cast<id<MTLCommandBuffer>>(cmdBuf)];
     if (!self) return nil;
     _cmdBuf = cmdBuf;
-    [_cmdBuf flushPendingBatch];
-    _ibSlice = [a830CmdBufQueue(cmdBuf) allocIbSlice:8192u forCmdBuf:cmdBuf];
-    _writer.reset(_ibSlice.cpuPtr, _ibSlice.capacityDwords);
     std::memset(_bufferBaseIovas, 0, sizeof(_bufferBaseIovas));
     std::memset(_bufferBaseSizes, 0, sizeof(_bufferBaseSizes));
     std::memset(_bufferBaseCpu, 0, sizeof(_bufferBaseCpu));
@@ -140,7 +137,15 @@
 - (void)memoryBarrierWithScope:(MTLBarrierScope)scope {
     (void)scope;
     if (_ended) return;
-    a830::gen8::emitA830ComputeFlush(_writer);
+    const A830DirectIb1Ops ops = a830CmdBufDirectIb1Ops(_cmdBuf);
+    a830_pm4_stream_t *s = ops.ensure(ops.ctx, 32u);
+    if (!s) return;
+    a830::pm4::Pm4Writer wr(s->words + s->word_count, s->word_capacity - s->word_count);
+    a830::gen8::emitA830ComputeFlush(wr);
+    if (!wr.overflowed()) {
+        s->word_count += wr.dwordsWritten();
+        ops.commit(ops.ctx);
+    }
 }
 
 - (void)a830DispatchGroupsX:(uint32_t)gx Y:(uint32_t)gy Z:(uint32_t)gz
@@ -150,7 +155,7 @@
                      gridX:(uint32_t)gridX
                      gridY:(uint32_t)gridY
                      gridZ:(uint32_t)gridZ {
-    if (_ended || !_pipeline || !_ibSlice.valid()) return;
+    if (_ended || !_pipeline) return;
     // Validate threadgroup size against occupancy-derived limit before emitting any PM4.
     const uint64_t tgThreads = static_cast<uint64_t>(lx) * static_cast<uint64_t>(ly) * static_cast<uint64_t>(lz);
     if (tgThreads > static_cast<uint64_t>(_pipeline->_maxTotalThreadsPerThreadgroup)) {
@@ -165,13 +170,46 @@
     }
     a830CmdBufMarkGpuWrite(_cmdBuf);
 
+    const A830DirectIb1Ops ops = a830CmdBufDirectIb1Ops(_cmdBuf);
     if (!_ctxInited) {
-        a830::gen8::emitA830ComputeContextInit(_writer);
+        if (a830_direct_settle_sysmem_end(&ops) != A830_EMIT_OK) {
+            [_cmdBuf markEncodingError:MTLCommandBufferErrorInternal
+                                 detail:@"A830DirectMetal compute sysmem settle failed"];
+            return;
+        }
+        if (a830CmdBufDirtyRtAny(_cmdBuf) || *ops.ccu_color_dirty != 0u || *ops.ccu_depth_dirty != 0u) {
+            const uint8_t hasDepth = (a830CmdBufDirtyRtHasDepth(_cmdBuf) || *ops.ccu_depth_dirty != 0u) ? 1u : 0u;
+            if (a830_blit_emit_dirty_rt_barrier(&ops, hasDepth, 1u) != A830_EMIT_OK) {
+                [_cmdBuf markEncodingError:MTLCommandBufferErrorInternal
+                                     detail:@"A830DirectMetal compute dirty-RT barrier failed"];
+                return;
+            }
+            [_cmdBuf clearDirtyRts];
+        }
+    }
+
+    // Reserve worst-case dwords for this dispatch on the CB's single direct IB1 stream.
+    const uint32_t needDw = 256u + static_cast<uint32_t>(_pipeline->_immWords.size()) * 2u + 64u;
+    const uint64_t prevSegIova = _cmdBuf->_directIb1SegIova;
+    a830_pm4_stream_t *s = ops.ensure(ops.ctx, needDw);
+    if (!s) {
+        [_cmdBuf markEncodingError:MTLCommandBufferErrorInternal
+                             detail:@"A830DirectMetal compute IB1 allocation failed"];
+        return;
+    }
+    if (_cmdBuf->_directIb1SegIova != prevSegIova) {
+        _ctxInited = NO;
+        _pipeEmitted = NO;
+    }
+    a830::pm4::Pm4Writer wr(s->words + s->word_count, s->word_capacity - s->word_count);
+
+    if (!_ctxInited) {
+        a830::gen8::emitA830ComputeContextInit(wr);
         _ctxInited = YES;
     } else if (_dispatchCount > 0u) {
         // Metal serial compute encoders guarantee implicit UCHE/cache ordering between dispatches
         // (critical for separable H->V blur kernels like D8F18H -> D8F18V).
-        a830::gen8::emitA830ComputeFlush(_writer);
+        a830::gen8::emitA830ComputeFlush(wr);
     }
 
     // Compute total SLM = static shared + precomputed dynamic [[threadgroup(N)]] slots + imageblock.
@@ -203,22 +241,22 @@
     if (!_pipeEmitted || effSharedBytes != _emittedSharedBytes) {
         if (_pipeline->_pm4Bo.iova != 0ULL && _pipeline->_pm4Dwords > 0u &&
             effSharedBytes == _pipeline->_hwDesc.sharedBytes) {
-            _writer.emitIndirectBuffer(_pipeline->_pm4Bo.iova, _pipeline->_pm4Dwords);
+            wr.emitIndirectBuffer(_pipeline->_pm4Bo.iova, _pipeline->_pm4Dwords);
         } else {
             a830::gen8::ComputePipelineHwDesc hw = _pipeline->_hwDesc;
             hw.sharedBytes = effSharedBytes;
-            a830::gen8::emitA830ComputePipeline(_writer, hw);
+            a830::gen8::emitA830ComputePipeline(wr, hw);
         }
         if (_pipeline->_constsUboIdx >= 0 && _pipeline->_constantDataSize > 0u) {
             a830::gen8::emitA830ComputeUboDesc(
-                _writer,
+                wr,
                 static_cast<uint32_t>(_pipeline->_constsUboIdx),
                 _pipeline->_shaderBo.iova + _pipeline->_constantDataOffset,
                 _pipeline->_constantDataSize);
         }
         if (!_pipeline->_immWords.empty()) {
             a830::gen8::emitA830ComputePushConstants(
-                _writer,
+                wr,
                 _pipeline->_immConstOffsetVec4,
                 _pipeline->_immWords.data(),
                 static_cast<uint32_t>(_pipeline->_immWords.size()));
@@ -251,31 +289,31 @@
             __atomic_thread_fence(__ATOMIC_SEQ_CST);
 
             // Ensure prior GPU writes to indirectIova and CPU tail writes are visible to CP ME (Mesa tu_cmd_buffer.cc:9768).
-            if (!_writer.reserve(3u)) return;
-            _writer.emitRaw(a830::pm4::pkt7Header(a830::pm4::kCpEventWrite7, 1u));
-            _writer.emitRaw(a830::gen8::kA8EvCacheClean);
-            _writer.emitWaitForIdle();
+            if (!wr.reserve(3u)) return;
+            wr.emitRaw(a830::pm4::pkt7Header(a830::pm4::kCpEventWrite7, 1u));
+            wr.emitRaw(a830::gen8::kA8EvCacheClean);
+            wr.emitWaitForIdle();
 
             // Copy 3 dwords (threadgroupsPerGrid[0..2]) from indirectIova to slab[0..2] via CP_MEM_TO_MEM (0x73).
-            if (!_writer.reserve(18u)) return;
+            if (!wr.reserve(18u)) return;
             for (uint32_t wIdx = 0u; wIdx < 3u; ++wIdx) {
                 const uint64_t dstAddr = slabIova + static_cast<uint64_t>(wIdx) * 4ULL;
                 const uint64_t srcAddr = indirectIova + static_cast<uint64_t>(wIdx) * 4ULL;
-                _writer.emitRaw(a830::pm4::pkt7Header(0x73u, 5u));
-                _writer.emitRaw(0u);
-                _writer.emitRaw(static_cast<uint32_t>(dstAddr & 0xFFFFFFFFULL));
-                _writer.emitRaw(static_cast<uint32_t>(dstAddr >> 32));
-                _writer.emitRaw(static_cast<uint32_t>(srcAddr & 0xFFFFFFFFULL));
-                _writer.emitRaw(static_cast<uint32_t>(srcAddr >> 32));
+                wr.emitRaw(a830::pm4::pkt7Header(0x73u, 5u));
+                wr.emitRaw(0u);
+                wr.emitRaw(static_cast<uint32_t>(dstAddr & 0xFFFFFFFFULL));
+                wr.emitRaw(static_cast<uint32_t>(dstAddr >> 32));
+                wr.emitRaw(static_cast<uint32_t>(srcAddr & 0xFFFFFFFFULL));
+                wr.emitRaw(static_cast<uint32_t>(srcAddr >> 32));
             }
 
             // Mesa 3-step sync after indirect CP_MEM_TO_MEM (tu_cmd_buffer.cc:9780-9782):
             // CP_WAIT_MEM_WRITES -> CACHE_INVALIDATE7 -> WFI (CP_MEM_TO_MEM implicitly performs CP_WAIT_FOR_ME).
-            if (!_writer.reserve(6u)) return;
-            _writer.emitRaw(a830::pm4::pkt7Header(0x12u, 0u)); // CP_WAIT_MEM_WRITES (0x12)
-            _writer.emitRaw(a830::pm4::pkt7Header(a830::pm4::kCpEventWrite7, 1u));
-            _writer.emitRaw(a830::gen8::kA8EvCacheInvalidate7);
-            _writer.emitWaitForIdle();
+            if (!wr.reserve(6u)) return;
+            wr.emitRaw(a830::pm4::pkt7Header(0x12u, 0u)); // CP_WAIT_MEM_WRITES (0x12)
+            wr.emitRaw(a830::pm4::pkt7Header(a830::pm4::kCpEventWrite7, 1u));
+            wr.emitRaw(a830::gen8::kA8EvCacheInvalidate7);
+            wr.emitWaitForIdle();
 
             // Load 3 vec4 (12 dwords) from 16B-aligned slabIova into CS constant registers at dstVec4Off.
             const uint32_t loadDw0 = (dstVec4Off & 0x3FFFu) |
@@ -283,10 +321,10 @@
                                      (static_cast<uint32_t>(a830::gen8::kSsIndirect)  << 16) |
                                      (static_cast<uint32_t>(a830::gen8::kSbCsShader)  << 18) |
                                      (3u                                              << 22); // NUM_UNIT = 3 vec4s
-            _writer.emitRaw(a830::pm4::pkt7Header(a830::pm4::kCpLoadState6Frag, 3u));
-            _writer.emitRaw(loadDw0);
-            _writer.emitRaw(static_cast<uint32_t>(slabIova & 0xFFFFFFFFULL));
-            _writer.emitRaw(static_cast<uint32_t>(slabIova >> 32));
+            wr.emitRaw(a830::pm4::pkt7Header(a830::pm4::kCpLoadState6Frag, 3u));
+            wr.emitRaw(loadDw0);
+            wr.emitRaw(static_cast<uint32_t>(slabIova & 0xFFFFFFFFULL));
+            wr.emitRaw(static_cast<uint32_t>(slabIova >> 32));
             indirectPreFlushed = true;
         } else {
             const uint32_t dp[12] = {
@@ -295,7 +333,7 @@
                 lx, ly, lz, 6u,
             };
             a830::gen8::emitA830ComputePushConstants(
-                _writer, dstVec4Off, dp, 12u);
+                wr, dstVec4Off, dp, 12u);
         }
     }
 
@@ -420,7 +458,7 @@
                 std::memcpy(slots + ps.descSlot * 16u, ps.hwDesc, sizeof(ps.hwDesc));
             }
             __atomic_thread_fence(__ATOMIC_RELEASE);
-            a830::gen8::emitA830ComputeBindlessBase(_writer, 0u, slabIova);
+            a830::gen8::emitA830ComputeBindlessBase(wr, 0u, slabIova);
         }
     }
 
@@ -457,10 +495,19 @@
         }
     }
     if (indirectIova != 0ULL) {
-        a830::gen8::emitA830ComputeDispatchIndirect(_writer, indirectIova, lx, ly, lz, indirectPreFlushed);
+        a830::gen8::emitA830ComputeDispatchIndirect(wr, indirectIova, lx, ly, lz, indirectPreFlushed);
     } else {
-        a830::gen8::emitA830ComputeDispatchNonUniform(_writer, gx, gy, gz, lx, ly, lz, llx, lly, llz);
+        a830::gen8::emitA830ComputeDispatchNonUniform(wr, gx, gy, gz, lx, ly, lz, llx, lly, llz);
     }
+    if (wr.overflowed()) {
+        [_cmdBuf markEncodingError:MTLCommandBufferErrorInternal
+                             detail:@"A830DirectMetal compute IB1 overflow"];
+        return;
+    }
+    s->word_count += wr.dwordsWritten();
+    *ops.in_compute_mode = 1u;
+    *ops.uche_dirty = 1u;
+    ops.commit(ops.ctx);
     _dispatchCount++;
 }
 
@@ -509,12 +556,18 @@
 - (void)endEncoding {
     if (_ended) return;
     _ended = YES;
-    if (_dispatchCount > 0u && !_writer.overflowed()) {
-        a830::gen8::emitA830ComputeFlush(_writer);
-        A830RecordedIb rec{};
-        rec.ib1Iova   = _ibSlice.iova;
-        rec.ib1Dwords = _writer.dwordsWritten();
-        [_cmdBuf appendIb:rec];
+    if (_dispatchCount > 0u) {
+        const A830DirectIb1Ops ops = a830CmdBufDirectIb1Ops(_cmdBuf);
+        if (a830_pm4_stream_t *s = ops.ensure(ops.ctx, 32u)) {
+            a830::pm4::Pm4Writer wr(s->words + s->word_count, s->word_capacity - s->word_count);
+            a830::gen8::emitA830ComputeFlush(wr);
+            if (!wr.overflowed()) {
+                s->word_count += wr.dwordsWritten();
+                *ops.in_compute_mode = 1u;
+                *ops.uche_dirty = 0u;
+                ops.commit(ops.ctx);
+            }
+        }
     }
     [super endEncoding];
 }

@@ -203,6 +203,7 @@ typedef struct a830_pm4_cabi_draw_state {
     uint64_t fb_fetch_indirect_iova; /* R1: non-zero emits final 64b VA directly (zero WC patch) */
     uint32_t *out_fb_base_patch_off;
     uint32_t *out_fb_load_patch_off;
+    uint32_t *out_sc_cntl_patch_off; /* Optional: word offset of GRAS_SC_CNTL value dword for 1-pass fb_fetch */
     uint32_t ib1_draw_breadcrumb;
     /* fix6 (AGX-VERDICT-fix6-spec-review): full A830 3D linkage / MRT / VFD / PVT_MEM */
     uint8_t  has_cabi_linkage;

@@ -7,7 +7,7 @@
 
 #include "a830_ring_abi.h"
 #include "a830_pm4/descriptors_a830.h"
-#include "a830_pm4/pm4_a830_cabi.h"
+#include "a830_pm4/a830_emit_dump.h"
 
 #ifndef A830_INTERNAL
 #define A830_INTERNAL __attribute__((visibility("hidden")))
@@ -40,16 +40,20 @@ A830_INTERNAL void a830LogDiag(const char *fmt, ...) __attribute__((format(print
 A830_INTERNAL void a830LogDiagOnce(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 A830_INTERNAL void a830NoteErrorOnce(const char *domain, NSInteger code, const char *fmt, ...) __attribute__((format(printf, 3, 4)));
 
-// Upgraded self-describing offline replay dumps (A830CB02 & A830TX01).
-A830_INTERNAL void a830DebugDumpEmitFail(int status,
-                                         const A830Pm4EmitConfig *cfg,
-                                         uint32_t batchFlags,
-                                         uint64_t batchId,
-                                         const void *cmds,
-                                         uint32_t cmdCount,
-                                         const void *payload,
-                                         uint32_t payloadBytes,
-                                         const A830StatPage *st);
+// Upgraded self-describing offline replay dumps (A830IB01 & A830TX01).
+A830_INTERNAL void a830DebugDumpIbFail(int status,
+                                       uint32_t flags,
+                                       uint32_t segCount,
+                                       uint32_t passCount,
+                                       uint32_t drawCount,
+                                       uint32_t maxDwordsPerIb,
+                                       uint64_t batchId,
+                                       uint64_t firstIb1Iova,
+                                       const uint32_t *ib1Words,
+                                       uint32_t ib1Dwords,
+                                       const uint32_t *ib2Words,
+                                       uint32_t ib2Dwords,
+                                       const A830StatPage *st);
 
 A830_INTERNAL void a830DebugDumpPackTexFail(const A830TextureDescParams *params,
                                             uint32_t mtlFmt,

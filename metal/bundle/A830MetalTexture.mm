@@ -3,6 +3,7 @@
 #include "A830MetalDeviceClass.h"
 #include "A830MetalResources.h"
 #include "A830MetalQueue.h"
+#include "a830_pm4/a830_mtl_bridge.hpp"
 
 static inline uint32_t a830ComputeLrzBytes(uint32_t width, uint32_t height, uint32_t sampleCount) {
     if (width < 32u || height < 32u || sampleCount > 1u) return 0u;

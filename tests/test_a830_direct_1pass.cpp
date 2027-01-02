@@ -1,0 +1,827 @@
+// SPDX-License-Identifier: BSD-2-Clause-Patent
+// Stage 3a standalone host suite (strictly NO pm4_a830_cabi.cpp linkage).
+// Proves the 1-Pass Direct-to-IB modules are completely self-contained:
+//   1. SYSMEM Turbo 3 consecutive draw_cs passes stitched (single preamble, 0 extra CCU_CNTL)
+//   2. GMEM 4-tile + fb_fetch self-patch (slab VA + GRAS_SC_CNTL GMEM=3 / SYSMEM=1)
+//   3. 0-draw / clear-only / DONT_CARE pass (0 CP_INDIRECT_BUFFER, LOAD_CLEAR emitted)
+//   4. Mid-pass fb_fetch 16-dw barrier slot in-place patch (GMEM vs SYSMEM)
+//   5. Sparse memoryless MRT pruning (in-place, indices preserved, sole RT kept)
+//   6. Blit ops: optc_boundary_sentinel 61x57 copyRect={50,46,11,11}, non-64B B2T, clear_2d,
+//      and a830_pm4_emit_fence_to_stream byte-exact vs legacy fence packets
+//   7. a830_pso_fill_shaders_and_draw_state / a830_pm4_compile_pso_draw_state SDS validation
+
+#include "a830_pm4/a830_blit_ops.h"
+#include "a830_pm4/a830_hw_regs.h"
+#include "a830_pm4/a830_mtl_bridge.hpp"
+#include "a830_pm4/a830_pm4_encoder.h"
+#include "a830_pm4/pm4_a830_regs_ext.h"
+#include "a830_pm4/pso_sds_a830.h"
+#include "a830_pm4/render_pass_a830.h"
+
+#include <cstdint>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <vector>
+
+#define CHECK(cond)                                                                      \
+    do {                                                                                 \
+        if (!(cond)) {                                                                   \
+            std::fprintf(stderr, "[FAIL] %s:%d: %s\n", __FILE__, __LINE__, #cond);       \
+            std::abort();                                                                \
+        }                                                                                \
+    } while (0)
+
+namespace {
+
+struct SegBuf {
+    std::vector<uint32_t> words;
+    uint32_t used = 0u;
+    uint64_t iova = 0ULL;
+    a830_bo_t bo{};
+    a830_pm4_stream_t stream{};
+};
+
+struct MockDirectIb1 {
+    uint32_t segCap = 16384u;
+    uint64_t nextIova = UINT64_C(0x80000000);
+    std::vector<SegBuf> segs;
+    uint8_t ccuColorDirty = 0u;
+    uint8_t ccuDepthDirty = 0u;
+    uint8_t ucheDirty = 0u;
+    uint8_t inComputeMode = 0u;
+    uint8_t sysmemEndDeferred = 0u;
+    uint32_t lastEnsureMinDw = 0u;
+
+    void reset(uint32_t cap = 16384u) {
+        segCap = cap;
+        nextIova = UINT64_C(0x80000000);
+        segs.clear();
+        ccuColorDirty = 0u;
+        ccuDepthDirty = 0u;
+        ucheDirty = 0u;
+        inComputeMode = 0u;
+        sysmemEndDeferred = 0u;
+        lastEnsureMinDw = 0u;
+    }
+
+    a830_pm4_stream_t *ensure(uint32_t minDw) {
+        lastEnsureMinDw = minDw;
+        if (segs.empty() || segs.back().stream.word_capacity - segs.back().stream.word_count < minDw) {
+            const uint32_t cap = (minDw > segCap) ? minDw : segCap;
+            SegBuf sb;
+            sb.words.resize(cap, 0u);
+            sb.iova = nextIova;
+            nextIova += (static_cast<uint64_t>(cap) * 4ULL + 4095ULL) & ~4095ULL;
+            sb.bo.handle = segs.size() + 1u;
+            sb.bo.iova = sb.iova;
+            sb.bo.size = static_cast<uint64_t>(cap) * 4ULL;
+            segs.push_back(std::move(sb));
+            SegBuf &cur = segs.back();
+            a830_pm4_init(&cur.stream, cur.words.data(), cap, &cur.bo, cur.iova);
+            if (!segs.empty() && segs.size() > 1u) {
+                cur.stream.flags = 0u;
+            }
+        }
+        return &segs.back().stream;
+    }
+
+    void commit() {
+        if (!segs.empty()) {
+            segs.back().used = segs.back().stream.word_count;
+        }
+    }
+
+    A830DirectIb1Ops ops() {
+        A830DirectIb1Ops o{};
+        o.ctx = this;
+        o.ensure = [](void *c, uint32_t minDw) -> a830_pm4_stream_t * {
+            return static_cast<MockDirectIb1 *>(c)->ensure(minDw);
+        };
+        o.commit = [](void *c) {
+            static_cast<MockDirectIb1 *>(c)->commit();
+        };
+        o.ccu_color_dirty = &ccuColorDirty;
+        o.ccu_depth_dirty = &ccuDepthDirty;
+        o.uche_dirty = &ucheDirty;
+        o.in_compute_mode = &inComputeMode;
+        o.sysmem_end_deferred = &sysmemEndDeferred;
+        return o;
+    }
+
+    void validateAll() const {
+        for (const auto &seg : segs) {
+            uint32_t pkts = 0u;
+            CHECK(a830_pm4_validate(seg.words.data(), seg.used, &pkts) == A830_OK);
+        }
+    }
+};
+
+struct RegWrite {
+    uint32_t reg;
+    uint32_t val;
+};
+
+struct PktView {
+    bool isType7;
+    uint32_t op;
+    uint32_t payloadOff;
+    uint32_t payloadWords;
+};
+
+void walkPackets(const uint32_t *words, uint32_t count,
+                 std::vector<RegWrite> *outRegs,
+                 std::vector<PktView> *outPkts) {
+    uint32_t off = 0u;
+    while (off < count) {
+        a830_pm4_packet_info_t info{};
+        CHECK(a830_pm4_plan(words + off, count - off, &info));
+        if (!info.is_type7) {
+            if (outRegs) {
+                for (uint32_t k = 0u; k < info.payload_words; ++k) {
+                    outRegs->push_back({info.reg_or_opcode + k, words[off + 1u + k]});
+                }
+            }
+        } else if (outPkts) {
+            outPkts->push_back({true, info.reg_or_opcode, off + 1u, info.payload_words});
+        }
+        off += info.total_words;
+    }
+    CHECK(off == count);
+}
+
+uint32_t countRegWrites(const std::vector<RegWrite> &regs, uint32_t reg) {
+    uint32_t n = 0u;
+    for (const auto &rw : regs) {
+        if (rw.reg == reg) ++n;
+    }
+    return n;
+}
+
+uint32_t countType7(const std::vector<PktView> &pkts, uint32_t op) {
+    uint32_t n = 0u;
+    for (const auto &p : pkts) {
+        if (p.isType7 && p.op == op) ++n;
+    }
+    return n;
+}
+
+uint32_t countEvent7(const uint32_t *words, const std::vector<PktView> &pkts, uint32_t ev) {
+    uint32_t n = 0u;
+    for (const auto &p : pkts) {
+        if (p.isType7 && p.op == A830_CP_EVENT_WRITE7 && p.payloadWords == 1u) {
+            if ((words[p.payloadOff] & 0xFFu) == ev) ++n;
+        }
+    }
+    return n;
+}
+
+A830RenderPassAttachmentDesc makeLinearColorAtt(uint64_t va, uint32_t w, uint32_t h,
+                                                 uint16_t fmt, uint8_t load, uint8_t store) {
+    A830RenderPassAttachmentDesc a{};
+    a.va = va;
+    a.stride_bytes = (w * 4u + 63u) & ~63u;
+    a.size_bytes = static_cast<uint64_t>(a.stride_bytes) * ((h + 3u) & ~3u);
+    a.width = w;
+    a.height = h;
+    a.pixel_format = fmt;
+    a.layout = A830_LAYOUT_LINEAR;
+    a.load_action = load;
+    a.store_action = store;
+    return a;
+}
+
+void makeDummyPsoQuartet(A830RenderPipelinePayload &pl,
+                         A830RenderPipelineMrtExtPayload &mrt,
+                         A830RenderPipelineLinkageExtPayload &link,
+                         A830RenderPipelineExt2Payload &ext2) {
+    std::memset(&pl, 0, sizeof(pl));
+    std::memset(&mrt, 0, sizeof(mrt));
+    std::memset(&link, 0, sizeof(link));
+    std::memset(&ext2, 0, sizeof(ext2));
+
+    pl.vs_va = UINT64_C(0x40001000);
+    pl.fs_va = UINT64_C(0x40002000);
+    pl.vs_instrlen = 4u;
+    pl.fs_instrlen = 6u;
+    pl.vs_full_regs = 4u;
+    pl.vs_half_regs = 2u;
+    pl.fs_full_regs = 4u;
+    pl.fs_half_regs = 2u;
+    pl.vs_out_count = 1u;
+    pl.vs_out_reg[0] = 0u;
+    pl.vs_vpc_dst[0] = 0u;
+    pl.vpc_stride = 4u;
+    pl.pos_loc = 0u;
+    pl.psize_loc = 255u;
+    pl.num_nonpos_var = 0u;
+    pl.ps_ij_persp_pixel_regid = 0xFCu;
+    pl.ps_output_regid = 0u;
+    pl.vfd_vertex_regid = 0xFCu;
+    pl.vfd_instance_regid = 0xFCu;
+    pl.front_facing_cw = 1u;
+    pl.mrt0_format = A830_CB_FMT_BGRA8_UNORM;
+    pl.color_write_mask = 0xFu;
+    pl.fs_flags = (1u << 8u); /* fb_fetch RT0 */
+
+    mrt.mrt_count = 1u;
+    mrt.fs_depth_regid = 0xFCu;
+    mrt.fs_smask_regid = 0xFCu;
+    mrt.mrts[0].pixel_format = A830_CB_FMT_BGRA8_UNORM;
+    mrt.mrts[0].color_write_mask = 0xFu;
+    mrt.mrts[0].ps_output_regid = 0u;
+
+    link.sp_out_reg_count = 1u;
+    link.sp_vpc_dst_count = 1u;
+    for (uint32_t i = 0u; i < 7u; ++i) link.fs_ij_regid[i] = 0xFCu;
+    link.fs_face_regid = 0xFCu;
+    link.fs_sample_id_regid = 0xFCu;
+    link.fs_sample_mask_in_regid = 0xFCu;
+    link.fs_coord_xy_regid = 0xFCu;
+    link.fs_coord_zw_regid = 0xFCu;
+    link.fs_stencilref_regid = 0xFCu;
+    link.layer_loc = 255u;
+    link.viewport_loc = 255u;
+    link.primid_loc = 255u;
+    link.viewid_loc = 255u;
+    link.flags = A830_LINK_FLAG_PREFETCH_END_OF_QUAD;
+
+    ext2.clip_dist_03_loc = 255u;
+    ext2.clip_dist_47_loc = 255u;
+    ext2.vs_pvtmem_va = UINT64_C(0x40010000);
+    ext2.vs_pvtmem_size_per_item = 64u;
+    ext2.vs_pvtmem_total_size = 65536u;
+}
+
+void test1_sysmem_turbo_3_passes() {
+    MockDirectIb1 ib1;
+    ib1.reset();
+    A830DirectIb1Ops ops = ib1.ops();
+
+    a830_pm4_stream_t *s0 = ops.ensure(ops.ctx, 256u);
+    CHECK(a830_pm4_emit_preamble_a830(s0, 0ULL, 0ULL) == A830_OK);
+    const uint32_t preambleEnd = s0->word_count;
+    ops.commit(ops.ctx);
+
+    for (uint32_t i = 0u; i < 3u; ++i) {
+        A830RenderPassBeginPayload rp{};
+        rp.render_width = 1206u;
+        rp.render_height = 2622u;
+        rp.sample_count = 1u;
+        rp.render_mode = A830_RENDER_MODE_SYSMEM;
+        rp.color_count = 1u;
+        rp.colors[0] = makeLinearColorAtt(UINT64_C(0x50000000), 1206u, 2622u,
+                                          A830_CB_FMT_BGRA8_UNORM, A830_LOAD_LOAD, A830_STORE_STORE);
+        A830RpPassMeta meta{};
+        meta.pass_draws = 1u;
+        A830RpPlanResult plan{};
+        CHECK(a830_rp_build_and_plan(&rp, nullptr, 0u, nullptr, &meta, 16384u, &plan) == A830_EMIT_OK);
+        CHECK(plan.use_gmem == 0u);
+        CHECK(plan.defer_sysmem_end == 1u);
+        CHECK(a830_rp_stitch_ib1_with_draw_cs(&ops, &plan, &meta,
+                                              UINT64_C(0x90000000) + i * 0x1000u, 8u, 16384u) == A830_EMIT_OK);
+    }
+
+    CHECK(ib1.segs.size() == 1u);
+    CHECK(ib1.sysmemEndDeferred == 1u);
+    CHECK(ib1.ccuColorDirty == 1u);
+    CHECK(ib1.inComputeMode == 0u);
+    ib1.validateAll();
+
+    std::vector<RegWrite> preRegs, passRegs;
+    std::vector<PktView> passPkts;
+    walkPackets(ib1.segs[0].words.data(), preambleEnd, &preRegs, nullptr);
+    walkPackets(ib1.segs[0].words.data() + preambleEnd, ib1.segs[0].used - preambleEnd,
+                &passRegs, &passPkts);
+    CHECK(countRegWrites(preRegs, A830_REG_RB_CCU_CACHE_CNTL) == 1u);
+    CHECK(countRegWrites(passRegs, A830_REG_RB_CCU_CACHE_CNTL) == 0u);
+    CHECK(countType7(passPkts, A830_CP_INDIRECT_BUFFER) == 3u);
+    std::printf("  [PASS] test1_sysmem_turbo_3_passes (ib1=%u dw, ccu_after_preamble=0, ib2=3)\n",
+                ib1.segs[0].used);
+}
+
+void test2_gmem_4tile_and_fbfetch_self_patch() {
+    A830RenderPassBeginPayload rp{};
+    rp.render_width = 1024u;
+    rp.render_height = 1024u;
+    rp.sample_count = 1u;
+    rp.render_mode = A830_RENDER_MODE_GMEM;
+    rp.color_count = 2u;
+    for (uint32_t i = 0u; i < 2u; ++i) {
+        A830RenderPassAttachmentDesc a{};
+        a.va = UINT64_C(0x52000000) + i * UINT64_C(0x02000000);
+        a.stride_bytes = 1024u * 16u; /* RGBA32F -> 16 MiB per RT, 32 MiB total > 12 MiB GMEM */
+        a.size_bytes = static_cast<uint64_t>(a.stride_bytes) * 1024u;
+        a.width = 1024u;
+        a.height = 1024u;
+        a.pixel_format = A830_CB_FMT_RGBA32_FLOAT;
+        a.layout = A830_LAYOUT_LINEAR;
+        a.load_action = A830_LOAD_CLEAR;
+        a.store_action = A830_STORE_STORE;
+        rp.colors[i] = a;
+    }
+    A830RpPassMeta meta{};
+    meta.pass_draws = 4u;
+    meta.uses_fb_fetch = 1u;
+    meta.fb_fetch_mask = 0x3u;
+    meta.drawn_color_mask = 0x3u;
+    A830RpPlanResult plan{};
+    CHECK(a830_rp_build_and_plan(&rp, nullptr, 0u, nullptr, &meta, 16384u, &plan) == A830_EMIT_OK);
+    CHECK(plan.use_gmem == 1u);
+    CHECK(plan.num_tiles >= 4u);
+
+    uint32_t slab[8 * 16]{};
+    uint32_t validMask = 0u;
+    CHECK(a830_rp_build_fbfetch_slab(&plan, slab, &validMask) == A830_EMIT_OK);
+    CHECK(validMask == 0x3u);
+    CHECK(std::memcmp(&slab[0], &slab[2 * 16], 16u * sizeof(uint32_t)) == 0);
+
+    A830RenderPipelinePayload pl{};
+    A830RenderPipelineMrtExtPayload mrt{};
+    A830RenderPipelineLinkageExtPayload link{};
+    A830RenderPipelineExt2Payload ext2{};
+    makeDummyPsoQuartet(pl, mrt, link, ext2);
+    a830_ir3_shader_t vs{}, fs{};
+    a830_pm4_cabi_draw_state_t cabi{};
+    a830_pso_fill_shaders_and_draw_state(&pl, &mrt, &link, &ext2, &vs, &fs, &cabi);
+
+    uint32_t baseOff = UINT32_MAX, loadOff = UINT32_MAX, scOff = UINT32_MAX;
+    cabi.fb_fetch_ntex = 1u;
+    cabi.fb_fetch_use_indirect = 1u;
+    cabi.out_fb_base_patch_off = &baseOff;
+    cabi.out_fb_load_patch_off = &loadOff;
+    cabi.out_sc_cntl_patch_off = &scOff;
+    cabi.use_dirty_mask = 1u;
+    cabi.dirty_mask = A830_DRAW_DIRTY_ALL;
+
+    a830_draw_desc_t draw{};
+    draw.vs = &vs;
+    draw.vs_iova = pl.vs_va;
+    draw.fs = &fs;
+    draw.fs_iova = pl.fs_va;
+    draw.primitive_type = A830_PRIM_TRIANGLE;
+    draw.vertex_count = 3u;
+    draw.instance_count = 1u;
+    draw.viewport = {0.0, 0.0, 1024.0, 1024.0, 0.0, 1.0};
+    draw.scissor = {0u, 0u, 1024u, 1024u};
+    draw.color_blend_mask = 0x3u;
+
+    std::vector<uint32_t> drawBuf(2048u, 0u);
+    a830_bo_t drawBo{1ULL, UINT64_C(0x90000000), drawBuf.size() * 4ULL, nullptr, 0u, 0u, 0ULL};
+    a830_pm4_stream_t ds{};
+    a830_pm4_init(&ds, drawBuf.data(), static_cast<uint32_t>(drawBuf.size()), &drawBo, drawBo.iova);
+    CHECK(a830_pm4_emit_draw_with_cabi_state(&ds, &draw, &cabi) == A830_OK);
+    CHECK(baseOff != UINT32_MAX && loadOff != UINT32_MAX && scOff != UINT32_MAX);
+
+    A830FbFetchPatch patch{baseOff, loadOff, scOff};
+    std::vector<uint32_t> gmemWords(drawBuf.begin(), drawBuf.begin() + ds.word_count);
+    std::vector<uint32_t> sysWords(drawBuf.begin(), drawBuf.begin() + ds.word_count);
+
+    const uint64_t gmemSlabVa = UINT64_C(0x91000040);
+    const uint64_t sysSlabVa  = UINT64_C(0x91001040);
+    a830_rp_patch_draw_cs(gmemWords.data(), static_cast<uint32_t>(gmemWords.size()),
+                          1u, gmemSlabVa, &patch, 1u, nullptr, 0u);
+    a830_rp_patch_draw_cs(sysWords.data(), static_cast<uint32_t>(sysWords.size()),
+                          0u, sysSlabVa, &patch, 1u, nullptr, 0u);
+
+    CHECK(gmemWords[baseOff] == static_cast<uint32_t>(gmemSlabVa));
+    CHECK(gmemWords[loadOff] == static_cast<uint32_t>(gmemSlabVa));
+    CHECK(((gmemWords[scOff] >> 3u) & 0x3u) == 3u);
+    CHECK(sysWords[baseOff] == static_cast<uint32_t>(sysSlabVa));
+    CHECK(sysWords[loadOff] == static_cast<uint32_t>(sysSlabVa));
+    CHECK(((sysWords[scOff] >> 3u) & 0x3u) == 1u);
+
+    uint32_t pkts = 0u;
+    CHECK(a830_pm4_validate(gmemWords.data(), static_cast<uint32_t>(gmemWords.size()), &pkts) == A830_OK);
+    CHECK(a830_pm4_validate(sysWords.data(), static_cast<uint32_t>(sysWords.size()), &pkts) == A830_OK);
+
+    MockDirectIb1 ib1;
+    ib1.reset();
+    A830DirectIb1Ops ops = ib1.ops();
+    CHECK(a830_rp_stitch_ib1_with_draw_cs(&ops, &plan, &meta,
+                                          UINT64_C(0x90000000), ds.word_count, 16384u) == A830_EMIT_OK);
+    ib1.validateAll();
+    uint32_t totalIb2 = 0u;
+    for (const auto &seg : ib1.segs) {
+        std::vector<PktView> p;
+        walkPackets(seg.words.data(), seg.used, nullptr, &p);
+        totalIb2 += countType7(p, A830_CP_INDIRECT_BUFFER);
+    }
+    CHECK(totalIb2 == plan.num_tiles);
+    std::printf("  [PASS] test2_gmem_4tile_and_fbfetch_self_patch (tiles=%u, sc_gmem=3, sc_sys=1)\n",
+                plan.num_tiles);
+}
+
+void test3_zero_draw_clear_and_dont_care() {
+    MockDirectIb1 ib1Clear, ib1Dc;
+    ib1Clear.reset();
+    ib1Dc.reset();
+    A830DirectIb1Ops opsC = ib1Clear.ops();
+    A830DirectIb1Ops opsD = ib1Dc.ops();
+
+    A830RenderPassBeginPayload rpC{};
+    rpC.render_width = 256u;
+    rpC.render_height = 256u;
+    rpC.sample_count = 1u;
+    rpC.render_mode = A830_RENDER_MODE_GMEM;
+    rpC.color_count = 1u;
+    rpC.colors[0] = makeLinearColorAtt(UINT64_C(0x55000000), 256u, 256u,
+                                       A830_CB_FMT_RGBA8_UNORM, A830_LOAD_CLEAR, A830_STORE_STORE);
+    rpC.colors[0].clear_value[0] = 0x3F800000u; /* r=1.0 */
+    A830RpPassMeta meta{};
+    A830RpPlanResult planC{}, planD{};
+    CHECK(a830_rp_build_and_plan(&rpC, nullptr, 0u, nullptr, &meta, 16384u, &planC) == A830_EMIT_OK);
+    CHECK(planC.use_gmem == 0u);
+    CHECK(a830_rp_stitch_ib1_with_draw_cs(&opsC, &planC, &meta, 0ULL, 0u, 16384u) == A830_EMIT_OK);
+
+    A830RenderPassBeginPayload rpD = rpC;
+    rpD.colors[0].load_action = A830_LOAD_DONT_CARE;
+    rpD.colors[0].store_action = A830_STORE_DONT_CARE;
+    CHECK(a830_rp_build_and_plan(&rpD, nullptr, 0u, nullptr, &meta, 16384u, &planD) == A830_EMIT_OK);
+    CHECK(planD.use_gmem == 0u);
+    CHECK(a830_rp_stitch_ib1_with_draw_cs(&opsD, &planD, &meta, 0ULL, 0u, 16384u) == A830_EMIT_OK);
+
+    ib1Clear.validateAll();
+    ib1Dc.validateAll();
+    std::vector<PktView> pc, pd;
+    walkPackets(ib1Clear.segs[0].words.data(), ib1Clear.segs[0].used, nullptr, &pc);
+    walkPackets(ib1Dc.segs[0].words.data(), ib1Dc.segs[0].used, nullptr, &pd);
+    CHECK(countType7(pc, A830_CP_INDIRECT_BUFFER) == 0u);
+    CHECK(countType7(pd, A830_CP_INDIRECT_BUFFER) == 0u);
+    CHECK(ib1Clear.segs[0].used > ib1Dc.segs[0].used);
+    std::printf("  [PASS] test3_zero_draw_clear_and_dont_care (clear=%u dw, dc=%u dw)\n",
+                ib1Clear.segs[0].used, ib1Dc.segs[0].used);
+}
+
+void test4_midpass_fbfetch_barrier_slot_patch() {
+    uint32_t buf[32]{};
+    a830_bo_t bo{1ULL, UINT64_C(0x92000000), sizeof(buf), nullptr, 0u, 0u, 0ULL};
+    a830_pm4_stream_t s{};
+    a830_pm4_init(&s, buf, 32u, &bo, bo.iova);
+    uint32_t barOff = UINT32_MAX;
+    CHECK(a830_rp_emit_patchable_fb_barrier_slot(&s, &barOff) == A830_OK);
+    CHECK(barOff == 0u && s.word_count == 16u);
+    uint32_t pkts = 0u;
+    CHECK(a830_pm4_validate(buf, 16u, &pkts) == A830_OK);
+    CHECK(pkts == 1u);
+
+    uint32_t gmemBuf[16]{}, sysBuf[16]{};
+    std::memcpy(gmemBuf, buf, sizeof(gmemBuf));
+    std::memcpy(sysBuf, buf, sizeof(sysBuf));
+    A830MidPassBarrierPatch bp{barOff};
+
+    a830_rp_patch_draw_cs(gmemBuf, 16u, 1u, 0ULL, nullptr, 0u, &bp, 1u);
+    a830_rp_patch_draw_cs(sysBuf, 16u, 0u, 0ULL, nullptr, 0u, &bp, 1u);
+
+    CHECK(a830_pm4_validate(gmemBuf, 16u, &pkts) == A830_OK);
+    CHECK(a830_pm4_validate(sysBuf, 16u, &pkts) == A830_OK);
+
+    std::vector<PktView> gp, sp;
+    walkPackets(gmemBuf, 16u, nullptr, &gp);
+    walkPackets(sysBuf, 16u, nullptr, &sp);
+    CHECK(countEvent7(gmemBuf, gp, A830_EV_SUBPASS_SLICE_FENCE) == 1u);
+    CHECK(countType7(gp, A830_CP_WAIT_FOR_IDLE) == 0u);
+    CHECK(countEvent7(gmemBuf, gp, A830_EV_CACHE_INVALIDATE7) == 0u);
+    CHECK(countType7(gp, A830_CP_NOP) == 1u);
+
+    CHECK(countEvent7(sysBuf, sp, A830_EV_CCU_FLUSH_COLOR) == 1u);
+    CHECK(countEvent7(sysBuf, sp, A830_EV_CACHE_CLEAN) == 1u);
+    CHECK(countEvent7(sysBuf, sp, A830_EV_CACHE_INVALIDATE7) == 1u);
+    CHECK(countType7(sp, A830_CP_WAIT_FOR_IDLE) == 1u);
+    CHECK(countType7(sp, A830_CP_NOP) == 1u);
+    std::printf("  [PASS] test4_midpass_fbfetch_barrier_slot_patch\n");
+}
+
+void test5_sparse_memoryless_pruning() {
+    A830RenderPassBeginPayload rp{};
+    rp.render_width = 512u;
+    rp.render_height = 512u;
+    rp.sample_count = 1u;
+    rp.render_mode = A830_RENDER_MODE_GMEM;
+    rp.color_count = 3u;
+
+    /* Slot 0: unused memoryless DONT_CARE -> MUST be pruned in-place */
+    rp.colors[0].width = 512u;
+    rp.colors[0].height = 512u;
+    rp.colors[0].pixel_format = A830_CB_FMT_RGBA8_UNORM;
+    rp.colors[0].load_action = A830_LOAD_CLEAR;
+    rp.colors[0].store_action = A830_STORE_DONT_CARE;
+    rp.colors[0].flags = A830_ATT_FLAG_MEMORYLESS;
+
+    /* Slot 1: drawn memoryless DONT_CARE -> MUST stay at index 1 */
+    rp.colors[1] = rp.colors[0];
+
+    /* Slot 2: backed STORE_STORE -> MUST stay at index 2 */
+    rp.colors[2] = makeLinearColorAtt(UINT64_C(0x56000000), 512u, 512u,
+                                      A830_CB_FMT_BGRA8_UNORM, A830_LOAD_CLEAR, A830_STORE_STORE);
+
+    A830RpPassMeta meta{};
+    meta.pass_draws = 2u;
+    meta.drawn_color_mask = (1u << 1u);
+    A830RpPlanResult plan{};
+    CHECK(a830_rp_build_and_plan(&rp, nullptr, 0u, nullptr, &meta, 16384u, &plan) == A830_EMIT_OK);
+    CHECK(plan.rp_pl.colors[0].pixel_format == A830_CB_FMT_NONE);
+    CHECK(plan.rp.color[0].surface.bo == nullptr);
+    CHECK(plan.rp.color_surface_flags[0] == 0u);
+    CHECK(plan.rp_pl.colors[1].pixel_format == A830_CB_FMT_RGBA8_UNORM);
+    CHECK((plan.rp.color_surface_flags[1] & A830_SURFACE_FLAG_MEMORYLESS) != 0u);
+    CHECK(plan.rp_pl.colors[2].pixel_format == A830_CB_FMT_BGRA8_UNORM);
+    CHECK(plan.rp.color[2].surface.bo != nullptr);
+
+    /* Sole memoryless attachment without DS MUST NOT be pruned. */
+    A830RenderPassBeginPayload rpSole{};
+    rpSole.render_width = 256u;
+    rpSole.render_height = 256u;
+    rpSole.sample_count = 1u;
+    rpSole.render_mode = A830_RENDER_MODE_GMEM;
+    rpSole.color_count = 1u;
+    rpSole.colors[0].width = 256u;
+    rpSole.colors[0].height = 256u;
+    rpSole.colors[0].pixel_format = A830_CB_FMT_RGBA8_UNORM;
+    rpSole.colors[0].load_action = A830_LOAD_CLEAR;
+    rpSole.colors[0].store_action = A830_STORE_DONT_CARE;
+    rpSole.colors[0].flags = A830_ATT_FLAG_MEMORYLESS;
+    A830RpPassMeta metaSole{};
+    A830RpPlanResult planSole{};
+    CHECK(a830_rp_build_and_plan(&rpSole, nullptr, 0u, nullptr, &metaSole, 16384u, &planSole) == A830_EMIT_OK);
+    CHECK(planSole.rp_pl.colors[0].pixel_format == A830_CB_FMT_RGBA8_UNORM);
+    std::printf("  [PASS] test5_sparse_memoryless_pruning\n");
+}
+
+void test6_blit_ops_and_fence_byte_exact() {
+    MockDirectIb1 ib1;
+    ib1.reset();
+    A830DirectIb1Ops ops = ib1.ops();
+
+    /* Regression: optc_boundary_sentinel 61x57 target copyRect={50,46,11,11}. */
+    CHECK(a830_blit_emit_tex_copy_rot(
+              &ops,
+              UINT64_C(0x60000000), UINT64_C(0x61000000),
+              0u, 0u, 64u, 64u,
+              50u, 46u, 61u, 57u,
+              11u, 11u,
+              256u, 256u,
+              A830_CB_FMT_BGRA8_UNORM, A830_CB_FMT_BGRA8_UNORM,
+              A830_LAYOUT_LINEAR, A830_LAYOUT_LINEAR,
+              A830_A2D_ROTATE_0) == A830_EMIT_OK);
+    ib1.validateAll();
+    std::vector<RegWrite> regs;
+    walkPackets(ib1.segs[0].words.data(), ib1.segs[0].used, &regs, nullptr);
+    uint32_t destTl = 0u, destBr = 0u;
+    bool gotTl = false, gotBr = false;
+    for (const auto &rw : regs) {
+        if (rw.reg == A830_REG_GRAS_A2D_DEST_TL) { destTl = rw.val; gotTl = true; }
+        if (rw.reg == A830_REG_GRAS_A2D_DEST_BR) { destBr = rw.val; gotBr = true; }
+    }
+    CHECK(gotTl && gotBr);
+    CHECK(destTl == (50u | (46u << 16u)));
+    CHECK(destBr == (60u | (56u << 16u))); /* 50+11-1=60, 46+11-1=56 (NOT 46+57-1=102!) */
+
+    /* 90/270-degree rotation swaps dst copy rect (1206x2622 <-> 2622x1206). */
+    const uint32_t pStride = (1206u * 4u + 63u) & ~63u;
+    const uint32_t lStride = (2622u * 4u + 63u) & ~63u;
+    for (uint32_t rot : {static_cast<uint32_t>(A830_A2D_ROTATE_90),
+                         static_cast<uint32_t>(A830_A2D_ROTATE_270)}) {
+        ib1.reset();
+        ops = ib1.ops();
+        CHECK(a830_blit_emit_tex_copy_rot(
+                  &ops,
+                  UINT64_C(0x60000000), UINT64_C(0x62000000),
+                  0u, 0u, 1206u, 2622u,
+                  0u, 0u, 2622u, 1206u,
+                  1206u, 2622u,
+                  pStride, lStride,
+                  A830_CB_FMT_BGRA8_UNORM, A830_CB_FMT_BGRA8_UNORM,
+                  A830_LAYOUT_LINEAR, A830_LAYOUT_LINEAR,
+                  rot) == A830_EMIT_OK);
+        ib1.validateAll();
+        std::vector<RegWrite> rregs;
+        walkPackets(ib1.segs[0].words.data(), ib1.segs[0].used, &rregs, nullptr);
+        uint32_t rBr = 0u;
+        bool gotRbr = false;
+        for (const auto &rw : rregs) {
+            if (rw.reg == A830_REG_GRAS_A2D_DEST_BR) { rBr = rw.val; gotRbr = true; }
+        }
+        CHECK(gotRbr && rBr == (2621u | (1205u << 16u)));
+
+        ib1.reset();
+        ops = ib1.ops();
+        CHECK(a830_blit_emit_tex_copy_rot(
+                  &ops,
+                  UINT64_C(0x62000000), UINT64_C(0x60000000),
+                  0u, 0u, 2622u, 1206u,
+                  0u, 0u, 1206u, 2622u,
+                  2622u, 1206u,
+                  lStride, pStride,
+                  A830_CB_FMT_BGRA8_UNORM, A830_CB_FMT_BGRA8_UNORM,
+                  A830_LAYOUT_LINEAR, A830_LAYOUT_LINEAR,
+                  rot) == A830_EMIT_OK);
+        ib1.validateAll();
+        rregs.clear();
+        walkPackets(ib1.segs[0].words.data(), ib1.segs[0].used, &rregs, nullptr);
+        gotRbr = false;
+        for (const auto &rw : rregs) {
+            if (rw.reg == A830_REG_GRAS_A2D_DEST_BR) { rBr = rw.val; gotRbr = true; }
+        }
+        CHECK(gotRbr && rBr == (1205u | (2621u << 16u)));
+    }
+
+    /* Non-64B aligned B2T linear upload. */
+    ib1.reset();
+    ops = ib1.ops();
+    A830BufferTextureCopyPayload cp{};
+    cp.buf_va = UINT64_C(0x62000004);
+    cp.buf_bytes_per_row = 36u;
+    cp.tex_va = UINT64_C(0x63000000);
+    cp.tex_bytes_per_row = 64u;
+    cp.tex_size_bytes = 64u * 4u;
+    cp.tex_width = 9u;
+    cp.tex_height = 4u;
+    cp.copy_width = 9u;
+    cp.copy_height = 4u;
+    cp.pixel_format = A830_CB_FMT_RGBA8_UNORM;
+    cp.tex_layout = A830_LAYOUT_LINEAR;
+    CHECK(a830_blit_emit_buf_tex(&ops, 1u, &cp) == A830_EMIT_OK);
+    ib1.validateAll();
+
+    /* clear_2d */
+    ib1.reset();
+    ops = ib1.ops();
+    const float rgba[4] = {0.25f, 0.5f, 0.75f, 1.0f};
+    CHECK(a830_blit_emit_clear_2d(&ops, UINT64_C(0x64000000), 64u, 64u, 256u,
+                                  A830_CB_FMT_RGBA8_UNORM, A830_LAYOUT_LINEAR, rgba) == A830_EMIT_OK);
+    ib1.validateAll();
+
+    /* Byte-exact fence comparison (wait & signal) vs exact legacy fence sequence. */
+    const uint64_t fenceVa = UINT64_C(0x70001000);
+    const uint64_t fenceVal = UINT64_C(0x1234);
+    for (uint8_t isSig = 0u; isSig < 2u; ++isSig) {
+        ib1.reset();
+        ops = ib1.ops();
+        CHECK(a830_pm4_emit_fence_to_stream(&ops, isSig, fenceVa, fenceVal, 1u) == A830_EMIT_OK);
+
+        uint32_t refBuf[64]{};
+        a830_bo_t refBo{1ULL, UINT64_C(0x80000000), sizeof(refBuf), nullptr, 0u, 0u, 0ULL};
+        a830_pm4_stream_t rs{};
+        a830_pm4_init(&rs, refBuf, 64u, &refBo, refBo.iova);
+        if (!isSig) {
+            const uint32_t wrm[6] = {
+                5u | (1u << 4u),
+                static_cast<uint32_t>(fenceVa & 0xFFFFFFFFULL),
+                static_cast<uint32_t>(fenceVa >> 32u),
+                static_cast<uint32_t>(fenceVal & 0xFFFFFFFFULL),
+                0xFFFFFFFFu,
+                20u,
+            };
+            CHECK(a830_pm4_emit_pkt7(&rs, A830_CP_WAIT_REG_MEM, wrm, 6u) == A830_OK);
+        }
+        CHECK(a830_pm4_emit_gmem_sysmem_barrier(&rs, false, true, true, true) == A830_OK);
+        if (isSig) {
+            const uint32_t mw[4] = {
+                static_cast<uint32_t>(fenceVa & 0xFFFFFFFFULL),
+                static_cast<uint32_t>(fenceVa >> 32u),
+                static_cast<uint32_t>(fenceVal & 0xFFFFFFFFULL),
+                0u,
+            };
+            CHECK(a830_pm4_emit_pkt7(&rs, A830_CP_MEM_WRITE, mw, 4u) == A830_OK);
+            CHECK(a830_pm4_emit_pkt7(&rs, A830_CP_WAIT_MEM_WRITES, nullptr, 0u) == A830_OK);
+        }
+        CHECK(ib1.segs[0].used == rs.word_count);
+        CHECK(std::memcmp(ib1.segs[0].words.data(), refBuf, rs.word_count * sizeof(uint32_t)) == 0);
+    }
+    CHECK(a830_pm4_emit_fence_to_stream(&ops, 0u, fenceVa, UINT64_C(0x100000000), 0u) ==
+          A830_EMIT_ERR_UNSUPPORTED_FEATURE);
+    std::printf("  [PASS] test6_blit_ops_and_fence_byte_exact (dest_br=60x56, b2t, clear2d, fence)\n");
+}
+
+void test7_pso_fill_and_sds_compile() {
+    A830RenderPipelinePayload pl{};
+    A830RenderPipelineMrtExtPayload mrt{};
+    A830RenderPipelineLinkageExtPayload link{};
+    A830RenderPipelineExt2Payload ext2{};
+    makeDummyPsoQuartet(pl, mrt, link, ext2);
+    mrt.fs_depth_regid = 4u;
+
+    a830_ir3_shader_t vs{}, fs{};
+    a830_pm4_cabi_draw_state_t st{};
+    a830_pso_fill_shaders_and_draw_state(&pl, &mrt, &link, &ext2, &vs, &fs, &st);
+    CHECK(vs.merged_regs && fs.merged_regs);
+    CHECK(st.out_mask == 0xFu);
+    CHECK(st.force_late_z == 1u);
+    CHECK(st.vs_pvtmem_va == UINT64_C(0x40010000));
+    CHECK(st.prefetch_eoq == 1u);
+
+    uint32_t sds[256]{};
+    uint32_t sdsWords = 0u;
+    CHECK(a830_pm4_compile_pso_draw_state(&pl, &mrt, &link, &ext2, sds, 256u, &sdsWords) == A830_EMIT_OK);
+    CHECK(sdsWords > 0u);
+    uint32_t pkts = 0u;
+    CHECK(a830_pm4_validate(sds, sdsWords, &pkts) == A830_OK);
+    std::vector<RegWrite> regs;
+    walkPackets(sds, sdsWords, &regs, nullptr);
+    CHECK(countRegWrites(regs, PM4_A830_REG_SP_UPDATE_CNTL) == 0u);
+
+    bool isFloat = false;
+    CHECK(a830_map_vertex_format_vfd(A830_VTX_FMT_FLOAT4, &isFloat) == static_cast<uint32_t>(A830_FMT6_32_32_32_32_FLOAT));
+    CHECK(isFloat);
+    CHECK(a830_map_vertex_format_vfd(A830_VTX_FMT_UINT2, &isFloat) == static_cast<uint32_t>(A830_FMT6_32_32_UINT));
+    CHECK(!isFloat);
+    std::printf("  [PASS] test7_pso_fill_and_sds_compile (sds=%u dw, sp_update_cntl=0)\n", sdsWords);
+}
+
+void test8_sysmem_multi_mrt_msaa_resolve_end_budget() {
+    MockDirectIb1 ib1;
+    ib1.reset();
+    A830DirectIb1Ops ops = ib1.ops();
+
+    A830RenderPassBeginPayload rp{};
+    rp.render_width = 256u;
+    rp.render_height = 256u;
+    rp.sample_count = 4u;
+    rp.render_mode = A830_RENDER_MODE_SYSMEM;
+    rp.color_count = 4u;
+    A830RenderPassAttachmentDesc resolves[4]{};
+    for (uint32_t i = 0u; i < 4u; ++i) {
+        A830RenderPassAttachmentDesc c{};
+        c.va = UINT64_C(0x57000000) + i * UINT64_C(0x00200000);
+        c.stride_bytes = 256u * 4u * 4u;
+        c.size_bytes = static_cast<uint64_t>(c.stride_bytes) * 256u;
+        c.width = 256u;
+        c.height = 256u;
+        c.pixel_format = A830_CB_FMT_BGRA8_UNORM;
+        c.layout = A830_LAYOUT_LINEAR;
+        c.load_action = A830_LOAD_DONT_CARE;
+        c.store_action = A830_STORE_MULTISAMPLE_RESOLVE;
+        c.flags = A830_ATT_FLAG_HAS_RESOLVE_TARGET;
+        rp.colors[i] = c;
+        resolves[i] = makeLinearColorAtt(UINT64_C(0x57800000) + i * UINT64_C(0x00100000),
+                                         256u, 256u, A830_CB_FMT_BGRA8_UNORM,
+                                         A830_LOAD_DONT_CARE, A830_STORE_STORE);
+    }
+
+    A830RpPassMeta meta{};
+    meta.pass_draws = 1u;
+    A830RpPlanResult plan{};
+    CHECK(a830_rp_build_and_plan(&rp, resolves, 4u, nullptr, &meta, 16384u, &plan) == A830_EMIT_OK);
+    CHECK(plan.use_gmem == 0u);
+    CHECK(a830_rp_stitch_ib1_with_draw_cs(&ops, &plan, &meta,
+                                          UINT64_C(0x90000000), 8u, 16384u) == A830_EMIT_OK);
+    CHECK(ib1.lastEnsureMinDw >= 72u + 4u * 64u);
+    ib1.validateAll();
+    std::printf("  [PASS] test8_sysmem_multi_mrt_msaa_resolve_end_budget (ib1=%u dw)\n",
+                ib1.segs[0].used);
+}
+
+void test9_prepass_color_only_preserves_depth_pre_clear_sync() {
+    MockDirectIb1 ib1;
+    ib1.reset();
+    ib1.ccuColorDirty = 1u;
+    ib1.ccuDepthDirty = 1u;
+    ib1.sysmemEndDeferred = 1u;
+    A830DirectIb1Ops ops = ib1.ops();
+
+    A830RenderPassBeginPayload rp{};
+    rp.render_width = 256u;
+    rp.render_height = 256u;
+    rp.sample_count = 1u;
+    rp.render_mode = A830_RENDER_MODE_SYSMEM;
+    rp.color_count = 1u;
+    rp.colors[0] = makeLinearColorAtt(UINT64_C(0x58000000), 256u, 256u,
+                                      A830_CB_FMT_BGRA8_UNORM, A830_LOAD_LOAD, A830_STORE_STORE);
+    rp.has_depth_stencil = 1u;
+    rp.depth_stencil = makeLinearColorAtt(UINT64_C(0x58100000), 256u, 256u,
+                                          A830_CB_FMT_DEPTH32_FLOAT, A830_LOAD_CLEAR, A830_STORE_STORE);
+
+    A830RpPassMeta meta{};
+    meta.pass_draws = 1u;
+    meta.has_prepass_rb_to_tpl1 = 1u;
+    meta.prepass_rb_to_tpl1_depth = 0u;
+    A830RpPlanResult plan{};
+    CHECK(a830_rp_build_and_plan(&rp, nullptr, 0u, nullptr, &meta, 16384u, &plan) == A830_EMIT_OK);
+    CHECK(plan.use_gmem == 0u);
+    CHECK(a830_rp_stitch_ib1_with_draw_cs(&ops, &plan, &meta,
+                                          UINT64_C(0x90000000), 8u, 16384u) == A830_EMIT_OK);
+    ib1.validateAll();
+
+    std::vector<PktView> pkts;
+    walkPackets(ib1.segs[0].words.data(), ib1.segs[0].used, nullptr, &pkts);
+    CHECK(countEvent7(ib1.segs[0].words.data(), pkts, A830_EV_CCU_CLEAN_DEPTH) >= 1u);
+    CHECK(countEvent7(ib1.segs[0].words.data(), pkts, A830_EV_CCU_INVALIDATE_DEPTH) >= 1u);
+    std::printf("  [PASS] test9_prepass_color_only_preserves_depth_pre_clear_sync\n");
+}
+
+} // namespace
+
+int main() {
+    test1_sysmem_turbo_3_passes();
+    test2_gmem_4tile_and_fbfetch_self_patch();
+    test3_zero_draw_clear_and_dont_care();
+    test4_midpass_fbfetch_barrier_slot_patch();
+    test5_sparse_memoryless_pruning();
+    test6_blit_ops_and_fence_byte_exact();
+    test7_pso_fill_and_sds_compile();
+    test8_sysmem_multi_mrt_msaa_resolve_end_budget();
+    test9_prepass_color_only_preserves_depth_pre_clear_sync();
+    std::printf("[ALL PASS] test_a830_direct_1pass (9/9, NO pm4_a830_cabi.cpp)\n");
+    return 0;
+}

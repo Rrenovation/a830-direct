@@ -3,16 +3,13 @@
 #pragma once
 
 #include "A830MetalTypes.h"
-#include "ib_arena.hpp"
 #include "pm4_a830.hpp"
-#include "a830_pm4/command_batch.h"
+#include "a830_pm4/render_pass_a830.h"
 
 @interface A830DirectMetalComputeEncoder : _MTLCommandEncoder {
 @public
     A830DirectMetalCommandBuffer   *_cmdBuf;
     A830DirectMetalComputePipeline *_pipeline;
-    a830::runtime::IbSlice          _ibSlice;
-    a830::pm4::Pm4Writer            _writer;
     uint64_t                        _bufferBaseIovas[32];
     uint64_t                        _bufferBaseSizes[32];
     const uint8_t                  *_bufferBaseCpu[32];
@@ -63,7 +60,6 @@
 - (instancetype)initWithA830CommandBuffer:(A830DirectMetalCommandBuffer *)cmdBuf;
 - (BOOL)a830CompressLinearTexture:(id<MTLTexture>)src toUbwc5Texture:(id<MTLTexture>)dst;
 - (id<MTLDevice>)device;
-- (void)flushPendingBatch;
 - (void)fillBuffer:(id<MTLBuffer>)buffer range:(NSRange)range value:(uint8_t)value;
 - (void)copyFromBuffer:(id<MTLBuffer>)src sourceOffset:(NSUInteger)srcOff toBuffer:(id<MTLBuffer>)dst destinationOffset:(NSUInteger)dstOff size:(NSUInteger)size;
 - (void)copyFromBuffer:(id<MTLBuffer>)src sourceOffset:(NSUInteger)srcOff sourceBytesPerRow:(NSUInteger)srcBpr sourceBytesPerImage:(NSUInteger)srcBpi sourceSize:(MTLSize)size toTexture:(id<MTLTexture>)dst destinationSlice:(NSUInteger)dstSlice destinationLevel:(NSUInteger)dstLevel destinationOrigin:(MTLOrigin)dstOrig options:(MTLBlitOption)options;
@@ -155,14 +151,59 @@
         uint64_t stagedVa;
     }                                  _stagedUbos[16];
     uint32_t                           _stagedUboCount;
-    uint32_t                           _passIdx;
+    // 1-Pass Direct-to-IB render state (zero _batch dependency)
+    a830_draw_desc_t                   _drawDesc;
+    uint32_t                           _dirtyMask;
+    uint64_t                           _desiredSdsVa;
+    uint32_t                           _desiredSdsDwords;
+    uint64_t                           _activeSdsVa;
+    uint32_t                           _activeSdsDwords;
+    uint8_t                            _usedSds;
+    uint8_t                            _emittedSinglePrimCat;
+    uint8_t                            _emittedFlipWinding;
+    uint8_t                            _emittedPrValid;
+    uint8_t                            _emittedPrEn;
+    uint32_t                           _emittedPrIdx;
+    uint32_t                           _emittedSpPsNtex;
+    uint32_t                           _emittedFsNsamp;
+    uint32_t                           _emittedVsMaxVec4;
+    uint32_t                           _emittedFsMaxVec4;
+    A830DirectMetalRenderPipeline     *_emittedPso;
+    uint64_t                           _gfxBlVa[8];
+    uint8_t                            _gfxBlDirtyMask;
+    uint8_t                            _gfxBlUcheWriteMask;
+    uint32_t                           _pendingBarrierMask;
+    BOOL                               _needPrePassBarrier;
+    BOOL                               _prePassBarrierHasDepth;
+    uint32_t                           _passDrawCount;
+    uint32_t                           _drawnColorMask;
+    uint32_t                           _fbFetchMask;
+    BOOL                               _passUsesFbFetch;
+    BOOL                               _passUsesBlend;
+    uint32_t                           _vfdBindingCount;
+    uint32_t                           _vfdAttrCount;
+    uint64_t                           _vfdVbVa[16];
+    uint32_t                           _vfdVbSize[16];
+    uint32_t                           _vfdVbStride[16];
+    uint32_t                           _vfdFetchInstr[16];
+    uint32_t                           _vfdFetchStepRate[16];
+    uint32_t                           _vfdDestCntl[16];
+    uint32_t                          *_drawCsCpu;
+    uint64_t                           _drawCsIova;
+    uint32_t                           _drawCsCapDw;
+    uint32_t                           _drawCsWords;
+    BOOL                               _drawCsFromBump;
+    a830_pm4_stream_t                  _drawCsStream;
+    A830FbFetchPatch                   _fbPatchInline[64];
+    uint32_t                           _fbPatchCount;
+    std::vector<A830FbFetchPatch>      _fbPatchOverflow;
+    A830MidPassBarrierPatch            _barrierPatchInline[16];
+    uint32_t                           _barrierPatchCount;
+    std::vector<A830MidPassBarrierPatch> _barrierPatchOverflow;
     A830RenderPassAttachmentDesc         _rpResolveDescs[8];
     uint32_t                           _rpResolveCount;
-    A830RenderPassBeginPayload           _savedSplitRp;
-    A830RenderPassAttachmentDesc         _savedSplitSepStencil;
     uint32_t                           _dbgRt0Sid; // Cached color0 IOSurface ID for opt-in A830_DEBUG hook
     uint32_t                           _dbgDsSid;  // Cached depth/stencil IOSurface ID (zero objc boxing)
-    BOOL                               _prePassBarrierInserted;
     uint64_t                           _ownRtIovas[8];
     BOOL                               _ownRtStore[8];
     uint32_t                           _ownRtCount;
@@ -183,7 +224,6 @@
 - (void)setViewports:(const MTLViewport *)viewports count:(NSUInteger)count;
 - (void)setScissorRect:(MTLScissorRect)sc;
 - (void)setScissorRects:(const MTLScissorRect *)rects count:(NSUInteger)count;
-- (void)emitCullBiasClipState:(BOOL)applyBiasClip;
 - (void)setCullMode:(MTLCullMode)cullMode;
 - (void)setFrontFacingWinding:(MTLWinding)winding;
 - (void)setDepthBias:(float)depthBias slopeScale:(float)slopeScale clamp:(float)clamp;
@@ -308,8 +348,7 @@
 - (void)setFragmentBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)idx;
 - (void)checkDirtyRtTextureRead:(A830DirectMetalTexture *)t;
 - (void)prepareTextureForShaderRead:(A830DirectMetalTexture *)t isVertexStage:(BOOL)isVs;
-- (BOOL)beginSplitPassForExternalComputeIb;
-- (void)finishSplitPassForExternalComputeIb;
+- (BOOL)closePassForSplitForcingStore:(BOOL)forceStore;
 - (void)setVertexTexture:(id<MTLTexture>)tex atIndex:(NSUInteger)idx;
 - (void)setFragmentTexture:(id<MTLTexture>)tex atIndex:(NSUInteger)idx;
 - (void)setFragmentTextures:(const id<MTLTexture> *)textures withRange:(NSRange)range;

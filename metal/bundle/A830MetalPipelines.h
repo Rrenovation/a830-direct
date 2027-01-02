@@ -5,7 +5,8 @@
 #include "A830MetalTypes.h"
 #include "a830_gen8_regs.hpp"
 #include "pm4_a830.hpp"
-#include "a830_pm4_batch_builder.hpp"
+#include "a830_pm4/a830_mtl_bridge.hpp"
+#include "a830_pm4/pso_sds_a830.h"
 #include "air_to_nir/air_to_nir_cabi.h"
 
 @interface A830DirectMetalComputePipeline : _MTLComputePipelineState {
@@ -65,6 +66,10 @@
     uint32_t                      _sdsDwords;
     a830::pm4::PrebakedPsoHeader  _psoHeader;
     a830::pm4::A830RenderPipelineBundle _pipeBundle;
+    a830_ir3_shader_t             _vsIr3;
+    a830_ir3_shader_t             _fsIr3;
+    a830_pm4_cabi_draw_state_t    _psoDrawState;
+    uint32_t                      _psoMrtMask;
     A830AirVsFsLinkage              _linkage;
     std::vector<A830AirBinding>     _vsBindings;
     std::vector<A830AirBinding>     _fsBindings;

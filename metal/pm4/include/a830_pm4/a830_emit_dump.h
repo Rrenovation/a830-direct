@@ -19,6 +19,7 @@ extern "C" {
 #define A830_EMIT_DUMP_MAGIC_CB01 "A830CB01"
 #define A830_EMIT_DUMP_MAGIC_CB02 "A830CB02"
 #define A830_EMIT_DUMP_MAGIC_TX01 "A830TX01"
+#define A830_EMIT_DUMP_MAGIC_IB01 "A830IB01"
 
 /* Legacy CB dump header (matches existing A830MetalSupport.mm writer):
  * followed by A830Pm4EmitConfig + cmdCount * A830CommandRecord + payloadBytes. */
@@ -58,6 +59,23 @@ typedef struct A830EmitDumpTx01 {
     uint32_t                flags;
 } A830EmitDumpTx01;
 A830_DUMP_STATIC_ASSERT(sizeof(A830EmitDumpTx01) == 88, "TX01 dump must be 88 bytes");
+
+/* Fixed-size 64B direct IB1/IB2 emit dump header (followed by ib1Bytes + ib2Bytes). */
+typedef struct A830EmitDumpIb01Header {
+    char     magic[8];
+    int32_t  emitStatus;
+    uint32_t flags;
+    uint32_t ib1Dwords;
+    uint32_t ib2Dwords;
+    uint32_t segCount;
+    uint32_t passCount;
+    uint32_t drawCount;
+    uint32_t maxDwordsPerIb;
+    uint64_t batchId;
+    uint64_t firstIb1Iova;
+    uint64_t reserved;
+} A830EmitDumpIb01Header;
+A830_DUMP_STATIC_ASSERT(sizeof(A830EmitDumpIb01Header) == 64, "IB01 header must be 64 bytes");
 
 #undef A830_DUMP_STATIC_ASSERT
 

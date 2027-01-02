@@ -39,97 +39,6 @@ static inline bool a830SyncCommitSurface() {
     return sSync;
 }
 
-struct A830EmitSinkCtx {
-    A830DirectMetalCommandBuffer *cb;
-    uint64_t ib1Dwords;
-    uint64_t ib2Dwords;
-    uint32_t segCount;
-};
-
-static uint32_t *a830SinkAllocIb1(void *userCtx, uint32_t minDwords,
-                                  uint32_t *outCapDwords, uint64_t *outIova) {
-    auto *sc = static_cast<A830EmitSinkCtx *>(userCtx);
-    A830DirectMetalCommandBuffer *cb = sc->cb;
-    A830CmdBufBumpAllocs &bump = a830CmdBufBump(cb);
-    if (bump.ib1RemDw < minDwords) {
-        const uint32_t chunkDw = (minDwords > 16384u) ? minDwords : 16384u;
-        auto slice = [a830CmdBufQueue(cb) allocIbSlice:chunkDw forCmdBuf:cb];
-        if (!slice.valid()) {
-            if (outCapDwords) *outCapDwords = 0u;
-            if (outIova) *outIova = 0ULL;
-            return nullptr;
-        }
-        bump.ib1Cpu   = slice.cpuPtr;
-        bump.ib1Iova  = slice.iova;
-        bump.ib1RemDw = slice.capacityDwords;
-    }
-    if (outCapDwords) *outCapDwords = bump.ib1RemDw;
-    if (outIova) *outIova = bump.ib1Iova;
-    return bump.ib1Cpu;
-}
-
-static int a830SinkCommitIb1(void *userCtx, uint32_t *ptr, uint64_t iova,
-                             uint32_t usedDwords, uint32_t segFlags) {
-    (void)segFlags; // A830_IB_SEG_* bits collide with A830_SUBMIT_* ring flags in A830RecordedIb::flags.
-    if (usedDwords == 0u) return 0;
-    auto *sc = static_cast<A830EmitSinkCtx *>(userCtx);
-    A830DirectMetalCommandBuffer *cb = sc->cb;
-    A830CmdBufBumpAllocs &bump = a830CmdBufBump(cb);
-    if (ptr != bump.ib1Cpu || iova != bump.ib1Iova || usedDwords > bump.ib1RemDw) {
-        return -1;
-    }
-    const uint32_t alignedDw = std::min(bump.ib1RemDw, (usedDwords + 15u) & ~15u);
-    bump.ib1Cpu   += alignedDw;
-    bump.ib1Iova  += static_cast<uint64_t>(alignedDw) * 4ULL;
-    bump.ib1RemDw -= alignedDw;
-    A830RecordedIb rec{};
-    rec.ib1Iova   = iova;
-    rec.ib1Dwords = usedDwords;
-    cb->_ibs.push_back(rec);
-    sc->ib1Dwords += usedDwords;
-    sc->segCount++;
-    return 0;
-}
-
-static uint32_t *a830SinkAllocIb2(void *userCtx, uint32_t minDwords,
-                                  uint32_t *outCapDwords, uint64_t *outIova) {
-    auto *sc = static_cast<A830EmitSinkCtx *>(userCtx);
-    A830DirectMetalCommandBuffer *cb = sc->cb;
-    A830CmdBufBumpAllocs &bump = a830CmdBufBump(cb);
-    if (bump.ib2RemDw < minDwords) {
-        const uint32_t chunkDw = (minDwords > 4096u) ? minDwords : 4096u;
-        auto slice = [a830CmdBufQueue(cb) allocIbSlice:chunkDw forCmdBuf:cb];
-        if (!slice.valid()) {
-            if (outCapDwords) *outCapDwords = 0u;
-            if (outIova) *outIova = 0ULL;
-            return nullptr;
-        }
-        bump.ib2Cpu   = slice.cpuPtr;
-        bump.ib2Iova  = slice.iova;
-        bump.ib2RemDw = slice.capacityDwords;
-    }
-    if (outCapDwords) *outCapDwords = bump.ib2RemDw;
-    if (outIova) *outIova = bump.ib2Iova;
-    return bump.ib2Cpu;
-}
-
-static int a830SinkCommitIb2(void *userCtx, uint32_t *ptr, uint64_t iova,
-                             uint32_t usedDwords) {
-    if (usedDwords == 0u) return 0;
-    auto *sc = static_cast<A830EmitSinkCtx *>(userCtx);
-    A830DirectMetalCommandBuffer *cb = sc->cb;
-    A830CmdBufBumpAllocs &bump = a830CmdBufBump(cb);
-    if (ptr != bump.ib2Cpu || iova != bump.ib2Iova || usedDwords > bump.ib2RemDw) {
-        return -1;
-    }
-    const uint32_t alignedDw = std::min(bump.ib2RemDw, (usedDwords + 15u) & ~15u);
-    bump.ib2Cpu   += alignedDw;
-    bump.ib2Iova  += static_cast<uint64_t>(alignedDw) * 4ULL;
-    bump.ib2RemDw -= alignedDw;
-    sc->ib2Dwords += usedDwords;
-    return 0;
-}
-
 static inline void a830ResetCmdBufBumpCursors(A830DirectMetalCommandBuffer *cb) {
     a830CmdBufBump(cb) = A830CmdBufBumpAllocs{};
     cb->_directIb1Stream          = a830_pm4_stream_t{};
@@ -141,6 +50,72 @@ static inline void a830ResetCmdBufBumpCursors(A830DirectMetalCommandBuffer *cb) 
     cb->_directCcuColorDirty      = 0u;
     cb->_directCcuDepthDirty      = 0u;
     cb->_directUcheDirty          = 0u;
+    cb->_directInComputeMode      = 0u;
+    cb->_directSysmemEndDeferred  = 0u;
+}
+
+static a830_pm4_stream_t *a830OpsEnsureCb(void *ctx, uint32_t minDw) {
+    a830_pm4_stream_t *s = nullptr;
+    return a830CmdBufEnsureDirectIb1((__bridge A830DirectMetalCommandBuffer *)ctx, minDw, &s)
+        ? s : nullptr;
+}
+
+static a830_pm4_stream_t *a830OpsEnsureSealCb(void *ctx, uint32_t minDw) {
+    A830DirectMetalCommandBuffer *cb = (__bridge A830DirectMetalCommandBuffer *)ctx;
+    return (cb->_directIb1SegIova != 0ULL &&
+            cb->_directIb1Stream.word_count + minDw <= cb->_directIb1SegWordCap)
+        ? &cb->_directIb1Stream : nullptr;
+}
+
+static void a830OpsCommitCb(void *ctx) {
+    a830CmdBufCommitDirectIb1((__bridge A830DirectMetalCommandBuffer *)ctx);
+}
+
+A830_INTERNAL A830DirectIb1Ops a830CmdBufDirectIb1Ops(A830DirectMetalCommandBuffer *cb) {
+    A830DirectIb1Ops ops{};
+    ops.ctx                 = (__bridge void *)cb;
+    ops.ensure              = a830OpsEnsureCb;
+    ops.commit              = a830OpsCommitCb;
+    ops.ccu_color_dirty     = &cb->_directCcuColorDirty;
+    ops.ccu_depth_dirty     = &cb->_directCcuDepthDirty;
+    ops.uche_dirty          = &cb->_directUcheDirty;
+    ops.in_compute_mode     = &cb->_directInComputeMode;
+    ops.sysmem_end_deferred = &cb->_directSysmemEndDeferred;
+    return ops;
+}
+
+A830_INTERNAL BOOL a830CmdBufAllocIb2(A830DirectMetalCommandBuffer *cb,
+                                      uint32_t minDwords,
+                                      uint32_t **outCpu,
+                                      uint64_t *outIova,
+                                      uint32_t *outCapDwords) {
+    A830CmdBufBumpAllocs &bump = a830CmdBufBump(cb);
+    if (bump.ib2RemDw < minDwords) {
+        const uint32_t chunkDw = (minDwords > 4096u) ? minDwords : 4096u;
+        auto slice = [a830CmdBufQueue(cb) allocIbSlice:chunkDw forCmdBuf:cb];
+        if (!slice.valid()) {
+            *outCpu = nullptr;
+            *outIova = 0ULL;
+            *outCapDwords = 0u;
+            return NO;
+        }
+        bump.ib2Cpu   = slice.cpuPtr;
+        bump.ib2Iova  = slice.iova;
+        bump.ib2RemDw = slice.capacityDwords;
+    }
+    *outCpu = bump.ib2Cpu;
+    *outIova = bump.ib2Iova;
+    *outCapDwords = bump.ib2RemDw;
+    return YES;
+}
+
+A830_INTERNAL void a830CmdBufCommitIb2(A830DirectMetalCommandBuffer *cb, uint32_t wordsWritten) {
+    if (wordsWritten == 0u) return;
+    A830CmdBufBumpAllocs &bump = a830CmdBufBump(cb);
+    const uint32_t alignedDw = std::min(bump.ib2RemDw, (wordsWritten + 15u) & ~15u);
+    bump.ib2Cpu   += alignedDw;
+    bump.ib2Iova  += static_cast<uint64_t>(alignedDw) * 4ULL;
+    bump.ib2RemDw -= alignedDw;
 }
 
 static a830_status_t a830EmitDirectIb1SiliconInvariants(a830_pm4_stream_t *s) {
@@ -164,13 +139,6 @@ static a830_status_t a830EmitDirectIb1SiliconInvariants(a830_pm4_stream_t *s) {
     return a830_pm4_emit_reg(s, PM4_A830_REG_SP_UPDATE_CNTL, PM4_A830_SP_UPDATE_ALL);
 }
 
-A830_INTERNAL BOOL a830CmdBufFlushBatchBeforeDirectIb1(A830DirectMetalCommandBuffer *cb) {
-    if (cb->_batchFlushedCmdCount < cb->_batch.commandCount()) {
-        return [cb flushPendingBatch];
-    }
-    return YES;
-}
-
 A830_INTERNAL void a830CmdBufCommitDirectIb1(A830DirectMetalCommandBuffer *cb) {
     if (cb->_directIb1SegIova == 0ULL) return;
     const uint32_t newWords = cb->_directIb1Stream.word_count;
@@ -190,6 +158,11 @@ A830_INTERNAL void a830CmdBufCommitDirectIb1(A830DirectMetalCommandBuffer *cb) {
 
 A830_INTERNAL void a830CmdBufSealDirectIb1(A830DirectMetalCommandBuffer *cb) {
     if (cb->_directIb1SegIova == 0ULL) return;
+    if (cb->_directSysmemEndDeferred != 0u) {
+        A830DirectIb1Ops sealOps = a830CmdBufDirectIb1Ops(cb);
+        sealOps.ensure = a830OpsEnsureSealCb;
+        (void)a830_direct_settle_sysmem_end(&sealOps);
+    }
     const bool cleanC = (cb->_directCcuColorDirty != 0u);
     const bool cleanD = (cb->_directCcuDepthDirty != 0u);
     const bool cleanU = (cb->_directUcheDirty != 0u);
@@ -215,12 +188,15 @@ A830_INTERNAL void a830CmdBufSealDirectIb1(A830DirectMetalCommandBuffer *cb) {
     cb->_directCcuColorDirty      = 0u;
     cb->_directCcuDepthDirty      = 0u;
     cb->_directUcheDirty          = 0u;
+    cb->_directInComputeMode      = 0u;
+    cb->_directSysmemEndDeferred  = 0u;
 }
 
 A830_INTERNAL BOOL a830CmdBufEnsureDirectIb1(A830DirectMetalCommandBuffer *cb,
                                              uint32_t minDwords,
                                              a830_pm4_stream_t **outStream) {
-    constexpr uint32_t kTailReserveDw = 24u;
+    // Reserve 24u for deferred sysmem end settle + 24u for segment_end_clean so sealing never recurses.
+    constexpr uint32_t kTailReserveDw = 48u;
     constexpr uint32_t kPreambleReserveDw = 200u; // 176u preamble + 18u invariants + slack
     if (cb->_directIb1SegIova != 0ULL &&
         cb->_directIb1Stream.word_count + minDwords + kTailReserveDw <= cb->_directIb1SegWordCap) {
@@ -258,101 +234,6 @@ A830_INTERNAL BOOL a830CmdBufEnsureDirectIb1(A830DirectMetalCommandBuffer *cb,
     return YES;
 }
 
-static bool a830EmitTypedBatchRangeToCommandBuffer(const a830::pm4::A830TypedBatch &batch,
-                                                   uint32_t beginCmd, uint32_t endCmd,
-                                                   A830DirectMetalCommandBuffer *cmdBuf) {
-    if (beginCmd >= endCmd) return true;
-    const bool prof = a830ProfEnabled();
-    const uint64_t t0 = prof ? nowNs() : 0ULL;
-
-    A830Pm4EmitConfig cfg{};
-    cfg.max_dwords_per_ib  = 262144u;
-    cfg.max_bo_refs_per_ib = 512u;
-    cfg.max_relocs_per_ib  = 512u;
-    cfg.max_segments       = 64u;
-    cfg.chip_id            = A830_ADRENO830_CHIP_ID;
-    cfg.flags              = A830_PM4_EMIT_FLAG_GMEM_IB2 | A830_PM4_EMIT_FLAG_NO_RELOC_TABLES;
-
-    const size_t prevIbCount = cmdBuf->_ibs.size();
-    A830EmitSinkCtx sinkCtx{ cmdBuf, 0ULL, 0ULL, 0u };
-    const A830Pm4OutputSink sink{
-        &sinkCtx,
-        a830SinkAllocIb1,
-        a830SinkCommitIb1,
-        a830SinkAllocIb2,
-        a830SinkCommitIb2,
-    };
-    uint32_t segCount = 0u;
-    const A830EmitStatus st = a830_pm4_emit_typed_batch_to_sink(
-        batch, beginCmd, endCmd, 1ULL, &cfg, &sink, &segCount);
-    const uint64_t t2 = prof ? nowNs() : 0ULL;
-    if (st == A830_EMIT_OK) {
-        if (prof) {
-            gA830Prof.passes.fetch_add(1ULL, std::memory_order_relaxed);
-            gA830Prof.pm4EmitNs.fetch_add(t2 - t0, std::memory_order_relaxed);
-            gA830Prof.ib1Dwords.fetch_add(sinkCtx.ib1Dwords, std::memory_order_relaxed);
-            gA830Prof.ib2Dwords.fetch_add(sinkCtx.ib2Dwords, std::memory_order_relaxed);
-            gA830Prof.segs.fetch_add(segCount ? segCount : sinkCtx.segCount, std::memory_order_relaxed);
-        }
-        return true;
-    }
-
-    cmdBuf->_ibs.resize(prevIbCount);
-    char failSite[192]{};
-    uint32_t failCi = 0u, failOp = 0u;
-    const int hasSite = a830_pm4_take_last_failure(failSite, sizeof(failSite), &failCi, &failOp);
-    const char *detail = a830_pm4_last_error_detail() ? a830_pm4_last_error_detail() : "(null)";
-    a830NoteErrorOnce("pm4-emit", static_cast<NSInteger>(st),
-                      "st=%d detail=%s site=%s ci=%u op=%u cmds=%u",
-                      static_cast<int>(st), detail, hasSite ? failSite : "?",
-                      failCi, failOp, endCmd - beginCmd);
-    const A830StatPage *stPage = a830QueueStat(a830CmdBufQueue(cmdBuf));
-    if ((a830RuntimeCtrlFlags(stPage) & A830_CTRL_EMIT_DUMP) != 0u) {
-        a830::pm4::A830Pm4BatchBuilder dumpBuilder;
-        a830::pm4::a830SerializeTypedBatchToBatchBuilder(batch, beginCmd, endCmd, dumpBuilder);
-        a830DebugDumpEmitFail(static_cast<int>(st), &cfg, batch.batchFlags(), 1ULL,
-                              dumpBuilder.commandsData(),
-                              static_cast<uint32_t>(dumpBuilder.commandCount()),
-                              dumpBuilder.payloadData(),
-                              static_cast<uint32_t>(dumpBuilder.payloadBytes()), stPage);
-    }
-    return false;
-}
-
-static bool a830EmitFenceDirectToCommandBuffer(A830DirectMetalCommandBuffer *cmdBuf,
-                                               bool isWait,
-                                               uint64_t eventIova,
-                                               uint64_t value) {
-    const size_t prevIbCount = cmdBuf->_ibs.size();
-    A830EmitSinkCtx sinkCtx{ cmdBuf, 0ULL, 0ULL, 0u };
-    const A830Pm4OutputSink sink{
-        &sinkCtx,
-        a830SinkAllocIb1,
-        a830SinkCommitIb1,
-        nullptr,
-        nullptr,
-    };
-    const A830EmitStatus st = a830_pm4_emit_fence_direct_to_sink(
-        isWait ? 1 : 0, eventIova, value, &sink);
-    if (st == A830_EMIT_OK) {
-        if (a830ProfEnabled()) {
-            gA830Prof.ib1Dwords.fetch_add(sinkCtx.ib1Dwords, std::memory_order_relaxed);
-            gA830Prof.segs.fetch_add(sinkCtx.segCount, std::memory_order_relaxed);
-        }
-        return true;
-    }
-    cmdBuf->_ibs.resize(prevIbCount);
-    char failSite[192]{};
-    uint32_t failCi = 0u, failOp = 0u;
-    const int hasSite = a830_pm4_take_last_failure(failSite, sizeof(failSite), &failCi, &failOp);
-    const char *detail = a830_pm4_last_error_detail() ? a830_pm4_last_error_detail() : "(null)";
-    a830NoteErrorOnce("pm4-fence", static_cast<NSInteger>(st),
-                      "isWait=%d st=%d detail=%s site=%s ci=%u op=%u",
-                      isWait ? 1 : 0, static_cast<int>(st), detail,
-                      hasSite ? failSite : "?", failCi, failOp);
-    return false;
-}
-
 @implementation A830DirectMetalCommandBuffer
 
 + (void)initialize {
@@ -369,8 +250,7 @@ static bool a830EmitFenceDirectToCommandBuffer(A830DirectMetalCommandBuffer *cmd
            synchronousDebugMode:NO];
     if (!self) return nil;
     _queue              = queue;
-    [queue borrowBatch:_batch retVec:_retainedPtrs];
-    _batch.reset(1ULL, 1ULL, true);
+    [queue borrowRetVec:_retainedPtrs];
     _retainedPtrs.clear();
     _cbLock                 = OS_UNFAIR_LOCK_INIT;
     _status                 = MTLCommandBufferStatusNotEnqueued;
@@ -385,7 +265,6 @@ static bool a830EmitFenceDirectToCommandBuffer(A830DirectMetalCommandBuffer *cmd
     _gpuTsGpuVa             = 0ULL;
     _gpuTsSlotId            = UINT32_MAX;
     _writeIOSurfaceCount    = 0u;
-    _batchFlushedCmdCount   = 0u;
     _readIOSurfaceCount     = 0u;
     _readIOSurfaceOverflow  = NO;
     _writeUbwc5             = NO;
@@ -402,6 +281,8 @@ static bool a830EmitFenceDirectToCommandBuffer(A830DirectMetalCommandBuffer *cmd
     _directCcuColorDirty      = 0u;
     _directCcuDepthDirty      = 0u;
     _directUcheDirty          = 0u;
+    _directInComputeMode      = 0u;
+    _directSysmemEndDeferred  = 0u;
     _cpuWritebackBackings = nil;
     _retainedReferences = retained;
     _owesSlot.store(true, std::memory_order_release);
@@ -443,7 +324,7 @@ static bool a830EmitFenceDirectToCommandBuffer(A830DirectMetalCommandBuffer *cmd
         _retainedPtrs.clear();
     }
     if (_queue) {
-        [_queue returnBatch:_batch retVec:_retainedPtrs];
+        [_queue returnRetVec:_retainedPtrs];
     }
     a830ResetCmdBufBumpCursors(self);
     if (_scratchSliceMask || _ibSliceMask) {
@@ -525,38 +406,6 @@ static bool a830EmitFenceDirectToCommandBuffer(A830DirectMetalCommandBuffer *cmd
     _dirtyRtCount = 0u;
     _dirtyRtOverflow = false;
     _dirtyRtHasDepth = false;
-}
-
-- (BOOL)flushPendingBatch {
-    a830CmdBufSealDirectIb1(self);
-    const size_t n = _batch.commandCount();
-    if (_batchFlushedCmdCount < n) {
-        if (![self flushBatchRange:NSMakeRange(_batchFlushedCmdCount, n - _batchFlushedCmdCount)]) {
-            return NO;
-        }
-    }
-    [self clearDirtyRts];
-    return YES;
-}
-
-// Emit unflushed records [range.location, NSMaxRange(range)) from _batch without resetting
-// the builder. Advances _batchFlushedCmdCount only when emission succeeds (or range is empty).
-- (NSUInteger)batchFlushedCmdCount { return static_cast<NSUInteger>(_batchFlushedCmdCount); }
-
-- (BOOL)flushBatchRange:(NSRange)range {
-    const size_t n = _batch.commandCount();
-    const size_t endIdx = std::min(n, NSMaxRange(range));
-    const size_t beginIdx = std::min(endIdx, static_cast<size_t>(range.location));
-    if (beginIdx >= endIdx) return YES;
-    a830CmdBufSealDirectIb1(self);
-    const bool ok = a830EmitTypedBatchRangeToCommandBuffer(
-        _batch, static_cast<uint32_t>(beginIdx), static_cast<uint32_t>(endIdx), self);
-    if (ok) _batchFlushedCmdCount = endIdx;
-    return ok;
-}
-
-- (void)appendIb:(const A830RecordedIb &)ib {
-    _ibs.push_back(ib);
 }
 
 - (void)noteWriteIOSurface:(IOSurfaceRef)surf {
@@ -702,27 +551,29 @@ static bool a830EmitFenceDirectToCommandBuffer(A830DirectMetalCommandBuffer *cmd
         A830DirectMetalSharedEvent *ev = reinterpret_cast<A830DirectMetalSharedEvent *>(event);
         [self a830RetainEventUnconditionally:ev];
 
-        // B-3: never emit an older CP_MEM_WRITE if the value is already satisfied/surpassed.
-        if (![self flushPendingBatch]) {
-            [self markEncodingError:MTLCommandBufferErrorInternal
-                             detail:@"A830DirectMetal failed to flush batch before encodeSignalEvent"];
-            return;
-        }
+        const A830DirectIb1Ops ops = a830CmdBufDirectIb1Ops(self);
+        // Never emit an older CP_MEM_WRITE if the value is already satisfied/surpassed.
         if ([ev signaledValue] >= value) {
-            if (!a830EmitFenceDirectToCommandBuffer(self, true, 0ULL, 0ULL)) {
+            const A830EmitStatus st = a830_pm4_emit_fence_to_stream(&ops, 0u, 0ULL, 0ULL, 0u);
+            if (st != A830_EMIT_OK) {
+                a830NoteErrorOnce("pm4-fence", static_cast<NSInteger>(st), "signal barrier st=%d", static_cast<int>(st));
                 [self markEncodingError:MTLCommandBufferErrorInternal
                                  detail:@"A830DirectMetal failed to emit fence barrier"];
+            } else {
+                [self clearDirtyRts];
             }
             return;
         }
 
-        // Emit barrier + CP_MEM_WRITE directly into IB1 at this exact encoding position,
-        // strictly after earlier render/blit records and before later compute IBs.
-        if (!a830EmitFenceDirectToCommandBuffer(self, false, ev->_eventIova, value)) {
+        // Emit barrier + CP_MEM_WRITE directly into the CB's single IB1 stream.
+        const A830EmitStatus st = a830_pm4_emit_fence_to_stream(&ops, 1u, ev->_eventIova, value, 0u);
+        if (st != A830_EMIT_OK) {
+            a830NoteErrorOnce("pm4-fence", static_cast<NSInteger>(st), "signal st=%d", static_cast<int>(st));
             [self markEncodingError:MTLCommandBufferErrorInternal
                              detail:@"A830DirectMetal failed to emit signal event"];
             return;
         }
+        [self clearDirtyRts];
         _pendingSignals.push_back(A830PendingEventSignal{ (__bridge A830DirectMetalSharedEvent *)CFRetain((__bridge CFTypeRef)ev), value });
     }
 }
@@ -734,11 +585,16 @@ static bool a830EmitFenceDirectToCommandBuffer(A830DirectMetalCommandBuffer *cmd
         [self a830RetainEventUnconditionally:ev];
         if (value == 0ULL) return;
 
+        const A830DirectIb1Ops ops = a830CmdBufDirectIb1Ops(self);
         // 1. Already satisfied on CPU/GPU: pure cache barrier only, NEVER CP_WAIT_REG_MEM.
         if ([ev signaledValue] >= value) {
-            if (![self flushPendingBatch] || !a830EmitFenceDirectToCommandBuffer(self, true, 0ULL, 0ULL)) {
+            const A830EmitStatus st = a830_pm4_emit_fence_to_stream(&ops, 0u, 0ULL, 0ULL, 0u);
+            if (st != A830_EMIT_OK) {
+                a830NoteErrorOnce("pm4-fence", static_cast<NSInteger>(st), "wait barrier st=%d", static_cast<int>(st));
                 [self markEncodingError:MTLCommandBufferErrorInternal
                                  detail:@"A830DirectMetal failed to emit wait barrier"];
+            } else {
+                [self clearDirtyRts];
             }
             return;
         }
@@ -753,19 +609,27 @@ static bool a830EmitFenceDirectToCommandBuffer(A830DirectMetalCommandBuffer *cmd
         if (maxEarlierSig >= value) {
             const uint64_t waitIova = (value <= UINT32_MAX) ? ev->_eventIova : 0ULL;
             const uint64_t waitVal  = (value <= UINT32_MAX) ? value : 0ULL;
-            if (![self flushPendingBatch] || !a830EmitFenceDirectToCommandBuffer(self, true, waitIova, waitVal)) {
+            const A830EmitStatus st = a830_pm4_emit_fence_to_stream(&ops, 0u, waitIova, waitVal, 0u);
+            if (st != A830_EMIT_OK) {
+                a830NoteErrorOnce("pm4-fence", static_cast<NSInteger>(st), "in-cb wait st=%d", static_cast<int>(st));
                 [self markEncodingError:MTLCommandBufferErrorInternal
                                  detail:@"A830DirectMetal failed to emit in-CB wait event"];
+            } else {
+                [self clearDirtyRts];
             }
             return;
         }
 
         // 3. Producer CP_MEM_WRITE already submitted to the same primary SPSC ring (and <= UINT32_MAX):
-        // pure hardware CP_WAIT_REG_MEM with zero CPU wait. Flush immediately before any later encoder IB.
+        // pure hardware CP_WAIT_REG_MEM with zero CPU wait.
         if (value <= UINT32_MAX && [ev a830CanGpuWaitOnPrimaryQueue:pqKey value:value]) {
-            if (![self flushPendingBatch] || !a830EmitFenceDirectToCommandBuffer(self, true, ev->_eventIova, value)) {
+            const A830EmitStatus st = a830_pm4_emit_fence_to_stream(&ops, 0u, ev->_eventIova, value, 0u);
+            if (st != A830_EMIT_OK) {
+                a830NoteErrorOnce("pm4-fence", static_cast<NSInteger>(st), "wait st=%d", static_cast<int>(st));
                 [self markEncodingError:MTLCommandBufferErrorInternal
                                  detail:@"A830DirectMetal failed to emit wait event"];
+            } else {
+                [self clearDirtyRts];
             }
             return;
         }
@@ -830,7 +694,7 @@ static bool a830EmitFenceDirectToCommandBuffer(A830DirectMetalCommandBuffer *cmd
             static_cast<uint32_t>(evVa >> 32u),
             static_cast<uint32_t>(evVal & 0xFFFFFFFFULL),
             0xFFFFFFFFu,     /* MASK */
-            20u,             /* DELAY_LOOP_CYCLES (tu_event.cc:175 / pm4_a830_cabi.cpp:5910) */
+            20u,             /* DELAY_LOOP_CYCLES (tu_event.cc:175 / a830_blit_ops.cpp) */
         };
         if (a830_pm4_emit_pkt7(&s, A830_CP_WAIT_REG_MEM, wrm, 6u) != A830_OK) return NO;
     }
@@ -884,10 +748,10 @@ static bool a830EmitFenceDirectToCommandBuffer(A830DirectMetalCommandBuffer *cmd
     }
     _submitCond.notify_all();
 
-    // Return borrowed batch/slices and release the caller's semaphore debt so submission threads never block.
+    // Return retained vector and slices and release the caller's semaphore debt so submission threads never block.
     a830ResetCmdBufBumpCursors(self);
     if (_queue) {
-        [_queue returnBatch:_batch retVec:_retainedPtrs];
+        [_queue returnRetVec:_retainedPtrs];
         [_queue finishCommandBufferSlices:self fence:0ULL];
     }
     [self a830ReturnQueueSlot];
@@ -920,8 +784,9 @@ static bool a830EmitFenceDirectToCommandBuffer(A830DirectMetalCommandBuffer *cmd
     const uint64_t reap0 = a830ProfEnabled() ? nowNs() : 0ULL;
     [_queue reapRetiredResources];
     if (reap0) gA830Prof.reapNs.fetch_add(nowNs() - reap0, std::memory_order_relaxed);
-    // Emit all coalesced render & blit passes in this command buffer.
-    [self flushPendingBatch];
+    // Seal the CB's single direct IB1 stream (settles deferred SYSMEM flush + segment end clean).
+    a830CmdBufSealDirectIb1(self);
+    [self clearDirtyRts];
     _commitNs = nowNs();
 
     __atomic_thread_fence(__ATOMIC_RELEASE);
