@@ -53,6 +53,7 @@ PATCHES=(
   "$PACK/patches/07-a830-iosurface-align64.patch"
   "$PACK/patches/08-a830-iosurface-ubwc5-coherency.patch"
   "$PACK/patches/09-a830-memory-pool-and-slot-fallback.patch"
+  "$PACK/patches/10-a830-hwts-shared-vmobj.patch"
 )
 
 # Class A: Active XNU kernel headers synced to iokit/Kernel/a830/ and consumed
@@ -81,8 +82,18 @@ MODEL_KERNEL_HEADERS=(
 
 KERNEL_HEADERS=("${ACTIVE_KERNEL_HEADERS[@]}" "${MODEL_KERNEL_HEADERS[@]}")
 
+# Single-TU C++17 overlay modules included by A830DirectService.cpp.
+OVERLAY_INC_FILES=(
+  "$PACK/overlay/iokit/Kernel/a830/A830DirectSurfTracker.inc"
+  "$PACK/overlay/iokit/Kernel/a830/A830DirectFeeder.inc"
+  "$PACK/overlay/iokit/Kernel/a830/A830DirectDpuUbwc5.inc"
+  "$PACK/overlay/iokit/Kernel/a830/A830DirectDecompress.inc"
+  "$PACK/overlay/iokit/Kernel/a830/A830DirectBoTable.inc"
+  "$PACK/overlay/iokit/Kernel/a830/A830DirectUserClient.inc"
+)
+
 if [[ "$MODE" == "check-sync" ]]; then
-  echo "==> Checking SHA-256 sync of ${#KERNEL_HEADERS[@]} kernel headers + A830DirectService.cpp against $TARGET"
+  echo "==> Checking SHA-256 sync of ${#KERNEL_HEADERS[@]} kernel headers + ${#OVERLAY_INC_FILES[@]} overlay .inc + A830DirectService.cpp against $TARGET"
   drift=0
   total=0
   check_pair() {
@@ -106,6 +117,10 @@ if [[ "$MODE" == "check-sync" ]]; then
   for h in "${KERNEL_HEADERS[@]}"; do
     base="$(basename "$h")"
     check_pair "$h" "$TARGET/xnu/files/iokit/Kernel/a830/$base" "a830/$base"
+  done
+  for inc in "${OVERLAY_INC_FILES[@]}"; do
+    base="$(basename "$inc")"
+    check_pair "$inc" "$TARGET/xnu/files/iokit/Kernel/a830/$base" "a830/$base"
   done
   check_pair "$PACK/overlay/iokit/Kernel/A830DirectService.cpp" \
              "$TARGET/xnu/files/iokit/Kernel/A830DirectService.cpp" \
@@ -162,6 +177,9 @@ fi
 mkdir -p "$TARGET/xnu/files/iokit/Kernel/a830"
 for h in "${KERNEL_HEADERS[@]}"; do
   cp -p "$h" "$TARGET/xnu/files/iokit/Kernel/a830/"
+done
+for inc in "${OVERLAY_INC_FILES[@]}"; do
+  cp -p "$inc" "$TARGET/xnu/files/iokit/Kernel/a830/"
 done
 cp -p "$PACK/overlay/iokit/Kernel/A830DirectService.cpp" \
       "$TARGET/xnu/files/iokit/Kernel/A830DirectService.cpp"

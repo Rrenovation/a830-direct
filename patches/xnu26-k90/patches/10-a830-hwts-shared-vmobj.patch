@@ -1,0 +1,115 @@
+diff --git a/xnu/files/bsd/dev/adreno8/adreno8_context.c b/xnu/files/bsd/dev/adreno8/adreno8_context.c
+index f716291..d237dab 100644
+--- a/xnu/files/bsd/dev/adreno8/adreno8_context.c
++++ b/xnu/files/bsd/dev/adreno8/adreno8_context.c
+@@ -332,7 +332,7 @@ context_prepare_slot(uint32_t slot)
+ 	bool isolate = adreno8_gpu8_preempt && slot >= 2u;
+ 	s->queue = adreno8_gmu_alloc(q_name,
+ 	    CONTEXT_BYTES, CONTEXT_BYTES, ADRENO8_MEM_READ | ADRENO8_MEM_WRITE | ADRENO8_MEM_PRIV);
+-	s->timestamps = adreno8_gpu_alloc(ts_name,
++	s->timestamps = adreno8_gpu_alloc_shared(ts_name,
+ 	    CONTEXT_BYTES, CONTEXT_BYTES, ADRENO8_MEM_READ | ADRENO8_MEM_WRITE | ADRENO8_MEM_PRIV);
+ 	if (!s->queue || !s->timestamps)
+ 		return isolate ? context_slot_fail(slot, "allocation or GPU page table")
+@@ -1204,10 +1204,11 @@ a830_k90_fill_slot_hw(uint32_t slot, struct a830_k90_slot_hw *out)
+ 	out->doorbell_bit = s->doorbell_bit;
+ 	out->queue_gmu_addr = s->queue->gmu_address;
+ 	out->timestamps_phys = kvtophys(s->timestamps->memory);
++	out->timestamps_kva = (uint64_t)s->timestamps->memory;
+ 	out->timestamp_view = (uint64_t)s->timestamp_view;
+ 	out->queue_view = (uint64_t)s->queue_view;
+ 	out->last_hw_ts = s->last;
+-	return out->timestamps_phys != 0;
++	return out->timestamps_phys != 0 && out->timestamps_kva != 0;
+ }
+ 
+ bool
+diff --git a/xnu/files/bsd/dev/adreno8/adreno8_context_private.h b/xnu/files/bsd/dev/adreno8/adreno8_context_private.h
+index 69f7866..a688ab1 100644
+--- a/xnu/files/bsd/dev/adreno8/adreno8_context_private.h
++++ b/xnu/files/bsd/dev/adreno8/adreno8_context_private.h
+@@ -73,6 +73,7 @@ struct a830_k90_slot_hw {
+ 	uint32_t doorbell_bit;
+ 	uint32_t queue_gmu_addr;
+ 	uint64_t timestamps_phys;
++	uint64_t timestamps_kva;
+ 	uint64_t timestamp_view;
+ 	uint64_t queue_view;
+ 	uint32_t last_hw_ts;
+diff --git a/xnu/files/bsd/dev/adreno8/adreno8_memory.c b/xnu/files/bsd/dev/adreno8/adreno8_memory.c
+index 787a0d8..a159158 100644
+--- a/xnu/files/bsd/dev/adreno8/adreno8_memory.c
++++ b/xnu/files/bsd/dev/adreno8/adreno8_memory.c
+@@ -42,7 +42,7 @@ adreno8_memory_retained(void)
+ 
+ static struct adreno8_memory *
+ adreno8_memory_alloc(const char *name, uint32_t size, uint32_t alignment,
+-    uint32_t gpu_prot, uint32_t gmu_prot, bool gmu_cacheable)
++    uint32_t gpu_prot, uint32_t gmu_prot, bool gmu_cacheable, bool user_mappable)
+ {
+ 	struct adreno8_memory_entry *entry;
+ 	struct adreno8_memory *buffer;
+@@ -78,7 +78,9 @@ adreno8_memory_alloc(const char *name, uint32_t size, uint32_t alignment,
+ 	entry = &adreno8_memory_entries[adreno8_memory_count];
+ 	buffer = &entry->buffer;
+ 	if (kmem_alloc(kernel_map, &buffer->memory, (vm_size_t)allocated,
+-	    KMA_KOBJECT | KMA_ZERO | KMA_DATA, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++	    user_mappable ? (KMA_DATA_SHARED | KMA_ZERO)
++	                  : (KMA_KOBJECT | KMA_ZERO | KMA_DATA),
++	    VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
+ 		buffer->memory = 0;
+ 		return NULL;
+ 	}
+@@ -257,7 +259,20 @@ adreno8_gpu_alloc(const char *name, uint32_t size, uint32_t alignment, uint32_t
+ 	if (size == 0 || rounded > MEMORY_BLOCK_LIMIT || prot == 0) {
+ 		return NULL;
+ 	}
+-	return adreno8_memory_alloc(name, (uint32_t)rounded, alignment, prot, 0, false);
++	return adreno8_memory_alloc(name, (uint32_t)rounded, alignment, prot, 0, false, false);
++}
++
++/* Allocate GPU-visible memory backed by a private wired shareable vm_object
++ * (no KMA_KOBJECT), avoiding kernel_object device_pager backtrace storms on user map. */
++struct adreno8_memory *
++adreno8_gpu_alloc_shared(const char *name, uint32_t size, uint32_t alignment, uint32_t prot)
++{
++	uint64_t rounded = ((uint64_t)size + MEMORY_GRANULE - 1) & ~(uint64_t)(MEMORY_GRANULE - 1);
++
++	if (size == 0 || rounded > MEMORY_BLOCK_LIMIT || prot == 0) {
++		return NULL;
++	}
++	return adreno8_memory_alloc(name, (uint32_t)rounded, alignment, prot, 0, false, true);
+ }
+ 
+ struct adreno8_memory *
+@@ -268,7 +283,7 @@ adreno8_gmu_alloc(const char *name, uint32_t size, uint32_t alignment, uint32_t
+ 	if (size == 0 || rounded > MEMORY_BLOCK_LIMIT || prot == 0) {
+ 		return NULL;
+ 	}
+-	return adreno8_memory_alloc(name, (uint32_t)rounded, alignment, 0, prot, false);
++	return adreno8_memory_alloc(name, (uint32_t)rounded, alignment, 0, prot, false, false);
+ }
+ 
+ bool
+@@ -442,7 +457,7 @@ adreno8_hwsched_alloc(const struct adreno8_hfi_mem_request *request, struct adre
+ 		    1u << va_shift, gpu_prot);
+ 	} else {
+ 		buffer = adreno8_memory_alloc("hwsched", (uint32_t)rounded, 1u << va_shift,
+-		    gpu_prot, gmu_prot, (request->flags & ADRENO8_HFI_MEM_CACHEABLE) != 0);
++		    gpu_prot, gmu_prot, (request->flags & ADRENO8_HFI_MEM_CACHEABLE) != 0, false);
+ 	}
+ 	if (buffer == NULL) return false;
+ 	entry = &adreno8_memory_entries[adreno8_memory_count - 1];
+diff --git a/xnu/files/bsd/dev/adreno8/adreno8_memory_private.h b/xnu/files/bsd/dev/adreno8/adreno8_memory_private.h
+index 422f298..5dd96b8 100644
+--- a/xnu/files/bsd/dev/adreno8/adreno8_memory_private.h
++++ b/xnu/files/bsd/dev/adreno8/adreno8_memory_private.h
+@@ -40,6 +40,8 @@ bool adreno8_space_map_region(struct adreno8_gpu_space *, uint32_t address,
+ bool adreno8_space_check(struct adreno8_gpu_space *, uint32_t stream, uint32_t match);
+ struct adreno8_memory *adreno8_gpu_alloc(const char *name, uint32_t size,
+     uint32_t alignment, uint32_t prot);
++struct adreno8_memory *adreno8_gpu_alloc_shared(const char *name, uint32_t size,
++    uint32_t alignment, uint32_t prot);
+ struct adreno8_memory *adreno8_gmu_alloc(const char *name, uint32_t size,
+     uint32_t alignment, uint32_t prot);
+ bool adreno8_gpu_memory_enable(void);
