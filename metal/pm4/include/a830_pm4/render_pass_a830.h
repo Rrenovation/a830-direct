@@ -17,14 +17,8 @@
 extern "C" {
 #endif
 
-typedef struct A830FbFetchPatch {
-    uint32_t base_lo_off; /* Word offset of SP_PS_TEXMEMOBJ_BASE low dword (or UINT32_MAX). */
-    uint32_t load_lo_off; /* Word offset of CP_LOAD_STATE6_FRAG indirect low dword (or UINT32_MAX). */
-    uint32_t sc_cntl_off; /* Word offset of GRAS_SC_CNTL value dword (or UINT32_MAX). */
-} A830FbFetchPatch;
-
 typedef struct A830MidPassBarrierPatch {
-    uint32_t word_off; /* Start word offset of the 16-dw fixed CP_NOP barrier slot. */
+    uint32_t word_off; /* Start word offset of the 8-dw fixed CP_NOP barrier slot. */
 } A830MidPassBarrierPatch;
 
 typedef struct A830RpPassMeta {
@@ -63,7 +57,8 @@ typedef struct A830RpPlanResult {
 } A830RpPlanResult;
 
 /* Attachment mapping, 6-condition sparse memoryless pruning, 16x4 alignment check,
- * SYSMEM<->GMEM heuristics, and a830_pm4_plan_gmem_pass. */
+ * SYSMEM<->GMEM heuristics, and single-pass a830_pm4_plan_gmem_pass.
+ * Caller may pass an uninitialized out_plan; all active fields are written here. */
 A830EmitStatus a830_rp_build_and_plan(
     const A830RenderPassBeginPayload *in_rp_pl,
     const A830RenderPassAttachmentDesc *resolves,
@@ -80,21 +75,21 @@ A830EmitStatus a830_rp_build_fbfetch_slab(
     uint32_t out_slab_dw[8 * 16],
     uint32_t *out_valid_mask);
 
-/* Reserves a fixed 16-dword CP_NOP slot inside draw_cs for deferred GMEM/SYSMEM
- * mid-pass fb_fetch barrier patching. */
+/* Reserves a fixed 8-dword CP_NOP slot inside draw_cs for deferred GMEM/SYSMEM
+ * mid-pass fb_fetch barrier patching (GMEM: 6 dw + 2-dw NOP, SYSMEM: 7 dw + 1-dw NOP). */
 a830_status_t a830_rp_emit_patchable_fb_barrier_slot(
     a830_pm4_stream_t *draw_cs,
     uint32_t *out_word_off);
 
-/* Patches fb_fetch descriptor VAs, GRAS_SC_CNTL.SINGLE_PRIM_MODE (GMEM=3, SYSMEM=1),
- * and all 16-dw mid-pass fb_fetch barrier slots in-place once use_gmem is resolved. */
+/* Patches GRAS_SC_CNTL.SINGLE_PRIM_MODE (GMEM=3, SYSMEM=1) and all 8-dw mid-pass
+ * fb_fetch barrier slots in-place once use_gmem is resolved (fb_fetch slab VA is
+ * written directly during draw recording — zero base_lo_off/load_lo_off backpatches). */
 void a830_rp_patch_draw_cs(
     uint32_t *draw_cs_words,
     uint32_t draw_cs_word_count,
     uint8_t use_gmem,
-    uint64_t fb_slab_iova,
-    const A830FbFetchPatch *fb_patches,
-    uint32_t fb_patch_count,
+    const uint32_t *sc_cntl_patch_offs,
+    uint32_t sc_cntl_patch_count,
     const A830MidPassBarrierPatch *bar_patches,
     uint32_t bar_patch_count);
 

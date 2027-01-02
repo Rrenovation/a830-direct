@@ -334,6 +334,33 @@ static a830_status_t emit_stage_ubo_descs(a830_pm4_stream_t *stream,
     return a830_pm4_emit_pkt7(stream, opcode, pkt, 3u + num_ubos * 2u);
 }
 
+A830_PM4_INTERNAL a830_status_t a830_pm4i_emit_vs_driver_params(a830_pm4_stream_t *stream,
+                                                                const a830_ir3_shader_t *shader,
+                                                                uint32_t vtx_offset,
+                                                                uint32_t base_instance,
+                                                                uint8_t indexed,
+                                                                const a830_viewport_t *viewport) {
+    uint32_t dp_vec4s = (shader->driver_params_words + 3u) / 4u;
+    if (dp_vec4s > 4u) {
+        return A830_ERR_CAPACITY;
+    }
+    uint32_t dp[16];
+    memset(dp, 0, (size_t)dp_vec4s * 4u * sizeof(uint32_t));
+    dp[0] = vtx_offset;
+    dp[1] = base_instance;
+    dp[2] = 0u; /* draw_id */
+    dp[3] = indexed ? 0xFFFFFFFFu : 0u;
+    if (dp_vec4s >= 2u) {
+        dp[4] = f32_bits((float)(viewport->width * 0.5));
+        dp[5] = f32_bits((float)(viewport->height * 0.5));
+        dp[6] = f32_bits((float)viewport->origin_x);
+        dp[7] = f32_bits((float)viewport->origin_y);
+    }
+    return emit_const_load_direct(stream, shader->stage,
+                                  shader->driver_params_vec4_offset,
+                                  dp_vec4s, dp);
+}
+
 A830_PM4_INTERNAL a830_status_t a830_pm4i_emit_shader_const_ranges(a830_pm4_stream_t *stream,
                                               const a830_ir3_shader_t *shader,
                                               const a830_bound_buffer_t *buffers,
@@ -437,25 +464,11 @@ A830_PM4_INTERNAL a830_status_t a830_pm4i_emit_shader_const_ranges(a830_pm4_stre
 
     if (shader->driver_params_words > 0u && draw) {
         if (!emitted_dp_from_ubo) {
-            uint32_t dp_vec4s = (shader->driver_params_words + 3u) / 4u;
-            if (dp_vec4s > 4u) {
-                return A830_ERR_CAPACITY;
-            }
-            uint32_t dp[16];
-            memset(dp, 0, sizeof(dp));
-            dp[0] = draw->indexed ? (uint32_t)draw->base_vertex : draw->vertex_start;
-            dp[1] = draw->base_instance;
-            dp[2] = 0u; /* draw_id */
-            dp[3] = draw->indexed ? 0xFFFFFFFFu : 0u;
-            if (dp_vec4s >= 2u) {
-                dp[4] = f32_bits((float)(draw->viewport.width * 0.5));
-                dp[5] = f32_bits((float)(draw->viewport.height * 0.5));
-                dp[6] = f32_bits((float)draw->viewport.origin_x);
-                dp[7] = f32_bits((float)draw->viewport.origin_y);
-            }
-            a830_status_t st = emit_const_load_direct(stream, shader->stage,
-                                                      shader->driver_params_vec4_offset,
-                                                      dp_vec4s, dp);
+            uint32_t vtx_off = draw->indexed ? (uint32_t)draw->base_vertex : draw->vertex_start;
+            a830_status_t st = a830_pm4i_emit_vs_driver_params(stream, shader, vtx_off,
+                                                              draw->base_instance,
+                                                              draw->indexed,
+                                                              &draw->viewport);
             if (st != A830_OK) return st;
         }
     } else if (disp) {

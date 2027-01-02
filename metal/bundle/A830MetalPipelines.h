@@ -68,7 +68,7 @@
     a830::pm4::A830RenderPipelineBundle _pipeBundle;
     a830_ir3_shader_t             _vsIr3;
     a830_ir3_shader_t             _fsIr3;
-    a830_pm4_cabi_draw_state_t    _psoDrawState;
+    a830_pso_draw_template_t      _psoDrawTemplate;
     a830_pm4_cabi_const_span_t    _vsImmSpan;
     a830_pm4_cabi_const_span_t    _fsImmSpan;
     uint8_t                       _fbNtex;

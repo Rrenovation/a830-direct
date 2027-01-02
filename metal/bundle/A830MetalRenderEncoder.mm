@@ -49,9 +49,12 @@ static inline void a830ResetRenderEncoderDrawState(A830DirectMetalRenderEncoder 
     enc->_drawCsWords        = 0u;
     enc->_drawCsFromBump     = NO;
     enc->_drawCsStream       = a830_pm4_stream_t{};
-    enc->_fbPatchCount       = 0u;
+    enc->_fbSlabCpu          = nullptr;
+    enc->_fbSlabIova         = 0ULL;
+    enc->_emittedFbNtex      = 0u;
+    enc->_scCntlPatchCount   = 0u;
     enc->_barrierPatchCount  = 0u;
-    enc->_fbPatchOverflow.clear();
+    enc->_scCntlPatchOverflow.clear();
     enc->_barrierPatchOverflow.clear();
     enc->_dirtyMask          = A830_DRAW_DIRTY_ALL;
     enc->_activeSdsVa        = 0ULL;
@@ -103,15 +106,15 @@ static inline BOOL a830EnsureDrawCs(A830DirectMetalRenderEncoder *enc, uint32_t 
     return YES;
 }
 
-static inline void a830RecordFbPatch(A830DirectMetalRenderEncoder *enc, const A830FbFetchPatch &p) {
-    if (enc->_fbPatchCount < 64u && enc->_fbPatchOverflow.empty()) {
-        enc->_fbPatchInline[enc->_fbPatchCount++] = p;
+static inline void a830RecordScCntlPatch(A830DirectMetalRenderEncoder *enc, uint32_t wordOff) {
+    if (enc->_scCntlPatchCount < 8u && enc->_scCntlPatchOverflow.empty()) {
+        enc->_scCntlPatchInline[enc->_scCntlPatchCount++] = wordOff;
     } else {
-        if (enc->_fbPatchOverflow.empty()) {
-            enc->_fbPatchOverflow.assign(enc->_fbPatchInline, enc->_fbPatchInline + enc->_fbPatchCount);
+        if (enc->_scCntlPatchOverflow.empty()) {
+            enc->_scCntlPatchOverflow.assign(enc->_scCntlPatchInline, enc->_scCntlPatchInline + enc->_scCntlPatchCount);
         }
-        enc->_fbPatchOverflow.push_back(p);
-        enc->_fbPatchCount++;
+        enc->_scCntlPatchOverflow.push_back(wordOff);
+        enc->_scCntlPatchCount++;
     }
 }
 
@@ -154,53 +157,12 @@ static inline uint32_t a830RenderModeEnvOverride() {
                                descriptor:(MTLRenderPassDescriptor *)desc {
     self = [super initWithCommandBuffer:reinterpret_cast<id<MTLCommandBuffer>>(cmdBuf)];
     if (!self) return nil;
+    // ObjC alloc zero-initializes all ivars via calloc; write only non-zero defaults.
+    static_assert(A830_WINDING_CW == 0 && A830_CULL_NONE == 0, "calloc default must match Metal CW winding and CullNone");
     _cmdBuf = cmdBuf;
-    _cullMode = A830_CB_CULL_NONE;
     _frontCw = YES; // Metal spec default frontFacingWinding is MTLWindingClockwise.
-    _depthBias = 0.0f;
-    _depthSlopeScale = 0.0f;
-    _depthBiasClamp = 0.0f;
-    _depthClamp = NO;
-    _vpXformDisable = NO;
-    _primitiveRestartMode = 0u;
-    _primitiveRestartHasCustomIndex = NO;
-    _primitiveRestartCustomIndex = 0u;
-    _dsPayload = A830DepthStencilPayload{};
-    _hasDsState = NO;
-    _stencilRefFront = 0u;
-    _stencilRefBack = 0u;
-    std::memset(_vsBufBaseIovas, 0, sizeof(_vsBufBaseIovas));
-    std::memset(_vsBufBaseSizes, 0, sizeof(_vsBufBaseSizes));
-    std::memset(_vsBufBaseCpu, 0, sizeof(_vsBufBaseCpu));
-    std::memset(_vsBufIovas, 0, sizeof(_vsBufIovas));
-    std::memset(_vsBufSizes, 0, sizeof(_vsBufSizes));
-    std::memset(_vsBufCpu, 0, sizeof(_vsBufCpu));
-    std::memset(_fsBufBaseIovas, 0, sizeof(_fsBufBaseIovas));
-    std::memset(_fsBufBaseSizes, 0, sizeof(_fsBufBaseSizes));
-    std::memset(_fsBufBaseCpu, 0, sizeof(_fsBufBaseCpu));
-    std::memset(_fsBufIovas, 0, sizeof(_fsBufIovas));
-    std::memset(_fsBufSizes, 0, sizeof(_fsBufSizes));
-    std::memset(_fsBufCpu, 0, sizeof(_fsBufCpu));
-    for (int i = 0; i < 32; ++i) { _vsTextures[i] = nil; _fsTextures[i] = nil; }
-    for (int i = 0; i < 16; ++i) { _vsSamplers[i] = nil; _fsSamplers[i] = nil; }
-    _stagedUboCount   = 0u;
-    _vfdDirty         = NO;
-    _vfdBindingCount  = 0u;
-    _vfdAttrCount     = 0u;
-    _ownRtCount       = 0u;
-    _resolveRtCount   = 0u;
-    _stibWriteCount   = 0u;
-    _dbgDsSid         = 0u;
-    _rotStoreCount    = 0u;
-    _depthRtRootIova  = 0ULL;
-    std::memset(_gfxBlVa, 0, sizeof(_gfxBlVa));
-    _gfxBlDirtyMask   = 0u;
-    _drawDesc         = a830_draw_desc_t{};
-    _drawDesc.cull_mode = A830_CULL_NONE;
-    _drawDesc.winding   = A830_WINDING_CW;
-    a830ResetRenderEncoderDrawState(self);
-    std::memset(_ownRtStore, 0, sizeof(_ownRtStore));
-    for (uint32_t ri = 0u; ri < 16u; ++ri) _rotStoreBackings[ri] = nil;
+    _drawFast.instance_count = 1u;
+    _dirtyMask = A830_DRAW_DIRTY_ALL;
 
     auto recordRotatedStore = [&](A830DirectMetalTexture *tex) {
         if (!tex || ![tex a830IsGpuRotated]) return;
@@ -510,8 +472,8 @@ static inline uint32_t a830RenderModeEnvOverride() {
     _vpScissor.scissor_w      = _rtWidth;
     _vpScissor.scissor_h      = _rtHeight;
     _vpScissor.viewport_count = 1u;
-    _drawDesc.viewport        = { 0.0, 0.0, static_cast<double>(_rtWidth), static_cast<double>(_rtHeight), 0.0, 1.0 };
-    _drawDesc.scissor         = { 0u, 0u, _rtWidth, _rtHeight };
+    _drawFast.viewport        = { 0.0, 0.0, static_cast<double>(_rtWidth), static_cast<double>(_rtHeight), 0.0, 1.0 };
+    _drawFast.scissor         = { 0u, 0u, _rtWidth, _rtHeight };
     _vpDirty = NO;
 
     std::memcpy(_rpResolveDescs, resolveDescs, sizeof(resolveDescs));
@@ -546,20 +508,20 @@ static inline uint32_t a830RenderModeEnvOverride() {
         zn == _vpScissor.znear    && zf == _vpScissor.zfar) {
         return;
     }
-    const bool prevFlip = ((_drawDesc.viewport.width < 0.0) != (_drawDesc.viewport.height < 0.0));
+    const bool prevFlip = ((_drawFast.viewport.width < 0.0) != (_drawFast.viewport.height < 0.0));
     _vpScissor.origin_x = ox;
     _vpScissor.origin_y = oy;
     _vpScissor.width    = w;
     _vpScissor.height   = h;
     _vpScissor.znear    = zn;
     _vpScissor.zfar     = zf;
-    _drawDesc.viewport.origin_x = ox;
-    _drawDesc.viewport.origin_y = oy;
-    _drawDesc.viewport.width    = w;
-    _drawDesc.viewport.height   = h;
-    _drawDesc.viewport.znear    = zn;
-    _drawDesc.viewport.zfar     = zf;
-    const bool newFlip = ((_drawDesc.viewport.width < 0.0) != (_drawDesc.viewport.height < 0.0));
+    _drawFast.viewport.origin_x = ox;
+    _drawFast.viewport.origin_y = oy;
+    _drawFast.viewport.width    = w;
+    _drawFast.viewport.height   = h;
+    _drawFast.viewport.znear    = zn;
+    _drawFast.viewport.zfar     = zf;
+    const bool newFlip = ((_drawFast.viewport.width < 0.0) != (_drawFast.viewport.height < 0.0));
     _dirtyMask |= A830_DRAW_DIRTY_VIEWPORT | ((newFlip != prevFlip) ? A830_DRAW_DIRTY_RAST : 0u);
     _vpDirty = YES;
     _hasSubpassScissor = YES;
@@ -583,10 +545,10 @@ static inline uint32_t a830RenderModeEnvOverride() {
     _vpScissor.scissor_y = sy;
     _vpScissor.scissor_w = sw;
     _vpScissor.scissor_h = sh;
-    _drawDesc.scissor.x      = sx;
-    _drawDesc.scissor.y      = sy;
-    _drawDesc.scissor.width  = sw;
-    _drawDesc.scissor.height = sh;
+    _drawFast.scissor.x      = sx;
+    _drawFast.scissor.y      = sy;
+    _drawFast.scissor.width  = sw;
+    _drawFast.scissor.height = sh;
     _dirtyMask |= A830_DRAW_DIRTY_SCISSOR;
     _vpDirty = YES;
     _hasSubpassScissor = YES;
@@ -602,7 +564,7 @@ static inline uint32_t a830RenderModeEnvOverride() {
                        (cullMode == MTLCullModeBack)  ? A830_CB_CULL_BACK : A830_CB_CULL_NONE;
     if (m == _cullMode) return;
     _cullMode = m;
-    _drawDesc.cull_mode = static_cast<a830_cull_mode_t>(m);
+    _drawFast.cull_mode = static_cast<uint8_t>(m);
     _dirtyMask |= A830_DRAW_DIRTY_RAST;
 }
 
@@ -611,7 +573,7 @@ static inline uint32_t a830RenderModeEnvOverride() {
     const BOOL cw = (winding == MTLWindingClockwise) ? YES : NO;
     if (cw == _frontCw) return;
     _frontCw = cw;
-    _drawDesc.winding = cw ? A830_WINDING_CW : A830_WINDING_CCW;
+    _drawFast.winding = cw ? A830_WINDING_CW : A830_WINDING_CCW;
     _dirtyMask |= A830_DRAW_DIRTY_RAST;
 }
 
@@ -621,9 +583,9 @@ static inline uint32_t a830RenderModeEnvOverride() {
     _depthBias = depthBias;
     _depthSlopeScale = slopeScale;
     _depthBiasClamp = clamp;
-    _drawDesc.depth_bias             = depthBias;
-    _drawDesc.depth_bias_slope_scale = slopeScale;
-    _drawDesc.depth_bias_clamp       = clamp;
+    _drawFast.depth_bias             = depthBias;
+    _drawFast.depth_bias_slope_scale = slopeScale;
+    _drawFast.depth_bias_clamp       = clamp;
     _dirtyMask |= A830_DRAW_DIRTY_RAST;
 }
 
@@ -878,32 +840,32 @@ static inline void a830MapRenderBarrier(MTLBarrierScope scope,
                       _rp.depth_stencil.pixel_format != A830_CB_FMT_STENCIL8;
     const bool hasS = _hasSepStencil ||
                       (_rp.has_depth_stencil && _rp.depth_stencil.pixel_format == A830_CB_FMT_STENCIL8);
-    a830_depth_stencil_desc_t dsd{};
-    dsd.depth_test_enable  = hasD ? next.depth_test_enable : 0u;
-    dsd.depth_write_enable = hasD ? next.depth_write_enable : 0u;
-    dsd.depth_compare_func = a830MapCmpFunc(next.depth_compare_func);
-    dsd.stencil_test_enable = hasS ? next.stencil_enable : 0u;
+    a830_depth_stencil_compact_t dsd{};
+    dsd.depth_test_enable  = hasD ? static_cast<uint8_t>(next.depth_test_enable) : 0u;
+    dsd.depth_write_enable = hasD ? static_cast<uint8_t>(next.depth_write_enable) : 0u;
+    dsd.depth_compare_func = static_cast<uint8_t>(a830MapCmpFunc(next.depth_compare_func));
+    dsd.stencil_test_enable = hasS ? static_cast<uint8_t>(next.stencil_enable) : 0u;
     const bool fv = (next.stencil_front_word & (1u << 16u)) != 0u;
     const bool bv = (next.stencil_back_word & (1u << 16u)) != 0u;
-    dsd.front.compare_func          = fv ? a830MapCmpFunc(next.stencil_front_word & 0x7u) : A830_COMPARE_ALWAYS;
-    dsd.front.stencil_fail_op       = fv ? a830MapStencilOp((next.stencil_front_word >> 4u) & 0x7u) : A830_STENCIL_KEEP;
-    dsd.front.depth_stencil_pass_op = fv ? a830MapStencilOp((next.stencil_front_word >> 8u) & 0x7u) : A830_STENCIL_KEEP;
-    dsd.front.depth_fail_op         = fv ? a830MapStencilOp((next.stencil_front_word >> 12u) & 0x7u) : A830_STENCIL_KEEP;
-    dsd.front.read_mask             = next.stencil_read_write_mask & 0xFFu;
-    dsd.front.write_mask            = (next.stencil_read_write_mask >> 16u) & 0xFFu;
-    dsd.back.compare_func           = bv ? a830MapCmpFunc(next.stencil_back_word & 0x7u) : A830_COMPARE_ALWAYS;
-    dsd.back.stencil_fail_op        = bv ? a830MapStencilOp((next.stencil_back_word >> 4u) & 0x7u) : A830_STENCIL_KEEP;
-    dsd.back.depth_stencil_pass_op  = bv ? a830MapStencilOp((next.stencil_back_word >> 8u) & 0x7u) : A830_STENCIL_KEEP;
-    dsd.back.depth_fail_op          = bv ? a830MapStencilOp((next.stencil_back_word >> 12u) & 0x7u) : A830_STENCIL_KEEP;
-    dsd.back.read_mask              = (next.stencil_read_write_mask >> 8u) & 0xFFu;
-    dsd.back.write_mask             = (next.stencil_read_write_mask >> 24u) & 0xFFu;
-    if (std::memcmp(&_drawDesc.depth_stencil, &dsd, sizeof(dsd)) != 0) {
-        _drawDesc.depth_stencil = dsd;
+    dsd.front.compare_func          = static_cast<uint8_t>(fv ? a830MapCmpFunc(next.stencil_front_word & 0x7u) : A830_COMPARE_ALWAYS);
+    dsd.front.stencil_fail_op       = static_cast<uint8_t>(fv ? a830MapStencilOp((next.stencil_front_word >> 4u) & 0x7u) : A830_STENCIL_KEEP);
+    dsd.front.depth_stencil_pass_op = static_cast<uint8_t>(fv ? a830MapStencilOp((next.stencil_front_word >> 8u) & 0x7u) : A830_STENCIL_KEEP);
+    dsd.front.depth_fail_op         = static_cast<uint8_t>(fv ? a830MapStencilOp((next.stencil_front_word >> 12u) & 0x7u) : A830_STENCIL_KEEP);
+    dsd.front.read_mask             = static_cast<uint8_t>(next.stencil_read_write_mask & 0xFFu);
+    dsd.front.write_mask            = static_cast<uint8_t>((next.stencil_read_write_mask >> 16u) & 0xFFu);
+    dsd.back.compare_func           = static_cast<uint8_t>(bv ? a830MapCmpFunc(next.stencil_back_word & 0x7u) : A830_COMPARE_ALWAYS);
+    dsd.back.stencil_fail_op        = static_cast<uint8_t>(bv ? a830MapStencilOp((next.stencil_back_word >> 4u) & 0x7u) : A830_STENCIL_KEEP);
+    dsd.back.depth_stencil_pass_op  = static_cast<uint8_t>(bv ? a830MapStencilOp((next.stencil_back_word >> 8u) & 0x7u) : A830_STENCIL_KEEP);
+    dsd.back.depth_fail_op          = static_cast<uint8_t>(bv ? a830MapStencilOp((next.stencil_back_word >> 12u) & 0x7u) : A830_STENCIL_KEEP);
+    dsd.back.read_mask              = static_cast<uint8_t>((next.stencil_read_write_mask >> 8u) & 0xFFu);
+    dsd.back.write_mask             = static_cast<uint8_t>((next.stencil_read_write_mask >> 24u) & 0xFFu);
+    if (std::memcmp(&_drawFast.depth_stencil, &dsd, sizeof(dsd)) != 0) {
+        _drawFast.depth_stencil = dsd;
         _dirtyMask |= A830_DRAW_DIRTY_DEPTH_STENCIL | A830_DRAW_DIRTY_LRZ_VRS;
     }
-    if (_drawDesc.stencil_ref_front != _stencilRefFront || _drawDesc.stencil_ref_back != _stencilRefBack) {
-        _drawDesc.stencil_ref_front = _stencilRefFront;
-        _drawDesc.stencil_ref_back  = _stencilRefBack;
+    if (_drawFast.stencil_ref_front != _stencilRefFront || _drawFast.stencil_ref_back != _stencilRefBack) {
+        _drawFast.stencil_ref_front = _stencilRefFront;
+        _drawFast.stencil_ref_back  = _stencilRefBack;
         _dirtyMask |= A830_DRAW_DIRTY_STENCIL_REF;
     }
     [_cmdBuf retainResourceIfNeeded:ds];
@@ -921,8 +883,8 @@ static inline void a830MapRenderBarrier(MTLBarrierScope scope,
     if (f == _stencilRefFront && b == _stencilRefBack) return;
     _stencilRefFront = f;
     _stencilRefBack  = b;
-    _drawDesc.stencil_ref_front = f;
-    _drawDesc.stencil_ref_back  = b;
+    _drawFast.stencil_ref_front = f;
+    _drawFast.stencil_ref_back  = b;
     if (_hasDsState) {
         _dsPayload.stencil_ref = f | (b << 8u);
         _dirtyMask |= A830_DRAW_DIRTY_STENCIL_REF;
@@ -934,10 +896,10 @@ static inline void a830MapRenderBarrier(MTLBarrierScope scope,
     if (_hasBlendColor && r == _blendR && g == _blendG && b == _blendB && a == _blendA) return;
     _blendR = r; _blendG = g; _blendB = b; _blendA = a;
     _hasBlendColor = YES;
-    _drawDesc.blend_color[0] = r;
-    _drawDesc.blend_color[1] = g;
-    _drawDesc.blend_color[2] = b;
-    _drawDesc.blend_color[3] = a;
+    _drawFast.blend_color[0] = r;
+    _drawFast.blend_color[1] = g;
+    _drawFast.blend_color[2] = b;
+    _drawFast.blend_color[3] = a;
     _dirtyMask |= A830_DRAW_DIRTY_BLEND_CONST;
 }
 
@@ -1120,7 +1082,7 @@ static inline void a830MapRenderBarrier(MTLBarrierScope scope,
     const bool prof = a830ProfEnabled();
     const uint64_t t0 = prof ? nowNs() : 0ULL;
 
-    A830RpPlanResult plan{};
+    A830RpPlanResult plan;
     A830EmitStatus st = a830_rp_build_and_plan(
         &rpToEmit, _rpResolveDescs, _rpResolveCount,
         _hasSepStencil ? &sepSt : nullptr, &meta, kMaxDwordsPerIb, &plan);
@@ -1141,35 +1103,24 @@ static inline void a830MapRenderBarrier(MTLBarrierScope scope,
     }
 
     if (_drawCsWords > 0u) {
-        uint64_t fbSlabIova = 0ULL;
-        if (meta.uses_fb_fetch) {
-            uint32_t slabDw[8 * 16]{};
+        if (_fbSlabCpu != nullptr) {
             uint32_t validMask = 0u;
-            st = a830_rp_build_fbfetch_slab(&plan, slabDw, &validMask);
+            st = a830_rp_build_fbfetch_slab(&plan, _fbSlabCpu, &validMask);
             if (st != A830_EMIT_OK) {
                 a830NoteErrorOnce("rp-fbfetch", static_cast<NSInteger>(st), "st=%d", static_cast<int>(st));
                 [_cmdBuf markEncodingError:MTLCommandBufferErrorInternal
                                     detail:@"A830DirectMetal fb_fetch slab pack failed"];
                 return NO;
             }
-            void *slabCpu = nullptr;
-            fbSlabIova = a830AllocCmdBufScratch(_cmdBuf, 512u, &slabCpu);
-            if (!fbSlabIova || !slabCpu) {
-                [_cmdBuf markEncodingError:MTLCommandBufferErrorInternal
-                                    detail:@"A830DirectMetal fb_fetch slab alloc failed"];
-                return NO;
-            }
-            std::memcpy(slabCpu, slabDw, sizeof(slabDw));
         }
-        if (_fbPatchCount > 0u || _barrierPatchCount > 0u) {
-            const A830FbFetchPatch *fbPtr = _fbPatchOverflow.empty()
-                ? _fbPatchInline : _fbPatchOverflow.data();
+        if (_scCntlPatchCount > 0u || _barrierPatchCount > 0u) {
+            const uint32_t *scPtr = _scCntlPatchOverflow.empty()
+                ? _scCntlPatchInline : _scCntlPatchOverflow.data();
             const A830MidPassBarrierPatch *barPtr = _barrierPatchOverflow.empty()
                 ? _barrierPatchInline : _barrierPatchOverflow.data();
-            a830_rp_patch_draw_cs(_drawCsCpu, _drawCsWords, plan.use_gmem, fbSlabIova,
-                                  fbPtr, _fbPatchCount, barPtr, _barrierPatchCount);
+            a830_rp_patch_draw_cs(_drawCsCpu, _drawCsWords, plan.use_gmem,
+                                  scPtr, _scCntlPatchCount, barPtr, _barrierPatchCount);
         }
-        __atomic_thread_fence(__ATOMIC_RELEASE);
         if (_drawCsFromBump) {
             a830CmdBufCommitIb2(_cmdBuf, _drawCsWords);
         }
@@ -1326,24 +1277,24 @@ static inline void a830MapRenderBarrier(MTLBarrierScope scope,
         }
         const auto &mrt = _pipeline->_pipeBundle.mrt;
         const uint32_t effMrtCount = mrt.mrt_count;
-        _drawDesc.vs      = &_pipeline->_vsIr3;
-        _drawDesc.vs_iova = _pipeline->_vsBo.iova;
-        _drawDesc.fs      = (_pipeline->_fsBo.iova != 0ULL) ? &_pipeline->_fsIr3 : nullptr;
-        _drawDesc.fs_iova = _pipeline->_fsBo.iova;
-        _drawDesc.color_blend_mask = 0u;
+        _drawFast.vs      = &_pipeline->_vsIr3;
+        _drawFast.vs_iova = _pipeline->_vsBo.iova;
+        _drawFast.fs      = (_pipeline->_fsBo.iova != 0ULL) ? &_pipeline->_fsIr3 : nullptr;
+        _drawFast.fs_iova = _pipeline->_fsBo.iova;
+        _drawFast.color_blend_mask = 0u;
         for (uint32_t i = 0u; i < 8u; ++i) {
-            _drawDesc.color_blend[i] = a830_color_blend_desc_t{};
+            _drawFast.color_blend[i] = a830_color_blend_compact_t{};
             const bool slotBacked = (passColorMask & (1u << i)) != 0u;
             if (slotBacked && i < effMrtCount && mrt.mrts[i].pixel_format != A830_CB_FMT_NONE) {
-                _drawDesc.color_blend[i].blend_enable     = mrt.mrts[i].blend_enable ? 1u : 0u;
-                _drawDesc.color_blend[i].rgb_op           = a830MapBlendOp(mrt.mrts[i].rgb_blend_op);
-                _drawDesc.color_blend[i].alpha_op         = a830MapBlendOp(mrt.mrts[i].alpha_blend_op);
-                _drawDesc.color_blend[i].src_rgb    = a830MapBlendFactor(mrt.mrts[i].src_rgb_factor);
-                _drawDesc.color_blend[i].dst_rgb    = a830MapBlendFactor(mrt.mrts[i].dst_rgb_factor);
-                _drawDesc.color_blend[i].src_alpha  = a830MapBlendFactor(mrt.mrts[i].src_alpha_factor);
-                _drawDesc.color_blend[i].dst_alpha  = a830MapBlendFactor(mrt.mrts[i].dst_alpha_factor);
-                _drawDesc.color_blend[i].write_mask       = mrt.mrts[i].color_write_mask & 0xFu;
-                _drawDesc.color_blend_mask |= (1u << i);
+                _drawFast.color_blend[i].blend_enable = mrt.mrts[i].blend_enable ? 1u : 0u;
+                _drawFast.color_blend[i].rgb_op       = static_cast<uint8_t>(a830MapBlendOp(mrt.mrts[i].rgb_blend_op));
+                _drawFast.color_blend[i].alpha_op     = static_cast<uint8_t>(a830MapBlendOp(mrt.mrts[i].alpha_blend_op));
+                _drawFast.color_blend[i].src_rgb      = static_cast<uint8_t>(a830MapBlendFactor(mrt.mrts[i].src_rgb_factor));
+                _drawFast.color_blend[i].dst_rgb      = static_cast<uint8_t>(a830MapBlendFactor(mrt.mrts[i].dst_rgb_factor));
+                _drawFast.color_blend[i].src_alpha    = static_cast<uint8_t>(a830MapBlendFactor(mrt.mrts[i].src_alpha_factor));
+                _drawFast.color_blend[i].dst_alpha    = static_cast<uint8_t>(a830MapBlendFactor(mrt.mrts[i].dst_alpha_factor));
+                _drawFast.color_blend[i].write_mask   = static_cast<uint8_t>(mrt.mrts[i].color_write_mask & 0xFu);
+                _drawFast.color_blend_mask |= (1u << i);
             }
         }
         const bool canUseSds =
@@ -1351,12 +1302,12 @@ static inline void a830MapRenderBarrier(MTLBarrierScope scope,
             _pipeline->_sdsDwords > 0u &&
             (_pipeline->_psoMrtMask == passColorMask) &&
             (effMrtCount <= rpMrtLim) &&
-            (_drawDesc.color_blend_mask == passColorMask) &&
+            (_drawFast.color_blend_mask == passColorMask) &&
             !_pipeline->_fsIr3.per_sample_shading;
         _desiredSdsVa     = canUseSds ? _pipeline->_sdsIova : 0ULL;
         _desiredSdsDwords = canUseSds ? _pipeline->_sdsDwords : 0u;
         _emittedPso       = nil;
-        _vfdAttrCount     = 0u;
+        _vfd.attr_count   = 0u;
         _dirtyMask |= A830_DRAW_DIRTY_PSO_SDS | A830_DRAW_DIRTY_SP_CONFIG |
                       A830_DRAW_DIRTY_RAST | A830_DRAW_DIRTY_VIEWPORT |
                       A830_DRAW_DIRTY_BLEND | A830_DRAW_DIRTY_DEPTH_STENCIL |
@@ -1527,7 +1478,6 @@ static inline void a830MapRenderBarrier(MTLBarrierScope scope,
             if (ps.descSlot >= numSlots) continue;
             std::memcpy(slots + ps.descSlot * 16u, ps.hwDesc, sizeof(uint32_t) * 16u);
         }
-        __atomic_thread_fence(__ATOMIC_RELEASE);
         _gfxBlVa[descSet] = slabIova;
         _gfxBlDirtyMask |= static_cast<uint8_t>(1u << descSet);
         const uint8_t blBit = static_cast<uint8_t>(1u << descSet);
@@ -1598,22 +1548,22 @@ static inline void a830MapRenderBarrier(MTLBarrierScope scope,
                 nextStep[i] = (instanced && stepRate > 0u) ? stepRate : 1u;
                 nextDest[i] = (effWm & 0xFu) | ((dstReg & 0xFFu) << 4u);
             }
-            if (_vfdBindingCount != bc || _vfdAttrCount != ac ||
-                std::memcmp(_vfdVbVa, nextVbVa, bc * sizeof(uint64_t)) != 0 ||
-                std::memcmp(_vfdVbSize, nextVbSize, bc * sizeof(uint32_t)) != 0 ||
-                std::memcmp(_vfdVbStride, nextVbStride, bc * sizeof(uint32_t)) != 0 ||
-                std::memcmp(_vfdFetchInstr, nextFetch, ac * sizeof(uint32_t)) != 0 ||
-                std::memcmp(_vfdFetchStepRate, nextStep, ac * sizeof(uint32_t)) != 0 ||
-                std::memcmp(_vfdDestCntl, nextDest, ac * sizeof(uint32_t)) != 0) {
+            if (_vfd.binding_count != bc || _vfd.attr_count != ac ||
+                std::memcmp(_vfd.vb_va, nextVbVa, bc * sizeof(uint64_t)) != 0 ||
+                std::memcmp(_vfd.vb_size, nextVbSize, bc * sizeof(uint32_t)) != 0 ||
+                std::memcmp(_vfd.vb_stride, nextVbStride, bc * sizeof(uint32_t)) != 0 ||
+                std::memcmp(_vfd.fetch_instr, nextFetch, ac * sizeof(uint32_t)) != 0 ||
+                std::memcmp(_vfd.fetch_step_rate, nextStep, ac * sizeof(uint32_t)) != 0 ||
+                std::memcmp(_vfd.dest_cntl, nextDest, ac * sizeof(uint32_t)) != 0) {
                 _dirtyMask |= A830_DRAW_DIRTY_VFD;
-                _vfdBindingCount = bc;
-                _vfdAttrCount    = ac;
-                std::memcpy(_vfdVbVa, nextVbVa, bc * sizeof(uint64_t));
-                std::memcpy(_vfdVbSize, nextVbSize, bc * sizeof(uint32_t));
-                std::memcpy(_vfdVbStride, nextVbStride, bc * sizeof(uint32_t));
-                std::memcpy(_vfdFetchInstr, nextFetch, ac * sizeof(uint32_t));
-                std::memcpy(_vfdFetchStepRate, nextStep, ac * sizeof(uint32_t));
-                std::memcpy(_vfdDestCntl, nextDest, ac * sizeof(uint32_t));
+                _vfd.binding_count = bc;
+                _vfd.attr_count    = ac;
+                std::memcpy(_vfd.vb_va, nextVbVa, bc * sizeof(uint64_t));
+                std::memcpy(_vfd.vb_size, nextVbSize, bc * sizeof(uint32_t));
+                std::memcpy(_vfd.vb_stride, nextVbStride, bc * sizeof(uint32_t));
+                std::memcpy(_vfd.fetch_instr, nextFetch, ac * sizeof(uint32_t));
+                std::memcpy(_vfd.fetch_step_rate, nextStep, ac * sizeof(uint32_t));
+                std::memcpy(_vfd.dest_cntl, nextDest, ac * sizeof(uint32_t));
             }
             _vfdDirty = NO;
         }
@@ -1664,10 +1614,8 @@ static inline void a830MapRenderBarrier(MTLBarrierScope scope,
     }
 
     const uint8_t fbNtex = _pipeline->_fbNtex;
-    _drawDesc.fs_texture_mask = 0u;
-    _drawDesc.fs_sampler_mask = 0u;
 
-    // 0. Reserve a patchable 16-dw fb_fetch barrier slot strictly BEFORE bindless/SDS/draw.
+    // 0. Reserve a patchable 8-dw fb_fetch barrier slot strictly BEFORE bindless/SDS/draw.
     const bool needFbBarrier =
         ((_pendingBarrierMask & A830_BARRIER_FB_FETCH) != 0u) ||
         (fbNtex > 0u && _passDrawCount > 0u);
@@ -1680,7 +1628,7 @@ static inline void a830MapRenderBarrier(MTLBarrierScope scope,
         }
         a830RecordBarrierPatch(self, barOff);
     }
-    _drawDesc.memory_barrier_mask = _pendingBarrierMask & ~A830_BARRIER_FB_FETCH;
+    _drawFast.memory_barrier_mask = _pendingBarrierMask & ~A830_BARRIER_FB_FETCH;
     _pendingBarrierMask = 0u;
 
     // 1. Emit dirty GFX bindless bases + invalidate.
@@ -1736,12 +1684,10 @@ static inline void a830MapRenderBarrier(MTLBarrierScope scope,
         _activeSdsDwords = 0u;
     }
 
-    // 3. Single truth: reload pre-baked PSO draw state template ONLY when PSO changes.
+    // 3. Single truth: pass read-only pre-baked PSO template directly (0 copy).
     const bool samePso = (_emittedPso == _pipeline);
     uint32_t drawDirty = (_passDrawCount == 0u) ? A830_DRAW_DIRTY_ALL : _dirtyMask;
     if (!samePso) {
-        _cabiState = _pipeline->_psoDrawState;
-        _cabiState.rp_sample_count = static_cast<uint8_t>(_rp.sample_count ? _rp.sample_count : 1u);
         drawDirty |= A830_DRAW_DIRTY_SP_CONFIG;
         if (_passDrawCount > 0u && _pipeline->_singlePrimCat != _emittedSinglePrimCat) {
             drawDirty |= A830_DRAW_DIRTY_RAST;
@@ -1750,84 +1696,79 @@ static inline void a830MapRenderBarrier(MTLBarrierScope scope,
 
     uint8_t prEn = 0u;
     uint32_t prIdx = 0u;
-    if (_drawDesc.indexed != 0u) {
-        if (_drawDesc.prim_restart_explicit != 0u) {
-            prEn = _drawDesc.prim_restart_enable ? 1u : 0u;
+    if (_drawFast.indexed != 0u) {
+        if (_drawFast.prim_restart_explicit != 0u) {
+            prEn = _drawFast.prim_restart_enable ? 1u : 0u;
         } else {
-            prEn = (_drawDesc.primitive_type == A830_PRIM_TRIANGLE_STRIP ||
-                    _drawDesc.primitive_type == A830_PRIM_LINE_STRIP) ? 1u : 0u;
+            prEn = (_drawFast.primitive_type == A830_PRIM_TRIANGLE_STRIP ||
+                    _drawFast.primitive_type == A830_PRIM_LINE_STRIP) ? 1u : 0u;
         }
         if (prEn) {
-            prIdx = (_drawDesc.prim_restart_explicit != 0u && _drawDesc.prim_restart_has_custom != 0u)
-                ? ((_drawDesc.index_type == 0u) ? (_drawDesc.prim_restart_custom_index & 0xFFFFu)
-                                                : _drawDesc.prim_restart_custom_index)
-                : ((_drawDesc.index_type == 0u) ? 0xFFFFu : 0xFFFFFFFFu);
+            prIdx = (_drawFast.prim_restart_explicit != 0u && _drawFast.prim_restart_has_custom != 0u)
+                ? ((_drawFast.index_type == 0u) ? (_drawFast.prim_restart_custom_index & 0xFFFFu)
+                                                : _drawFast.prim_restart_custom_index)
+                : ((_drawFast.index_type == 0u) ? 0xFFFFu : 0xFFFFFFFFu);
         }
     }
     if (_passDrawCount > 0u && (prEn != _emittedPrEn || (prEn && prIdx != _emittedPrIdx))) {
         drawDirty |= A830_DRAW_DIRTY_PRIM_RESTART;
     }
 
-    if ((drawDirty & A830_DRAW_DIRTY_VFD) != 0u) {
-        if (_vfdAttrCount > 0u) {
-            _cabiState.has_cabi_vfd      = 1u;
-            _cabiState.vfd_binding_count = _vfdBindingCount;
-            _cabiState.vfd_attr_count    = _vfdAttrCount;
-            std::memcpy(_cabiState.vfd_vb_va, _vfdVbVa, _vfdBindingCount * sizeof(uint64_t));
-            std::memcpy(_cabiState.vfd_vb_size, _vfdVbSize, _vfdBindingCount * sizeof(uint32_t));
-            std::memcpy(_cabiState.vfd_vb_stride, _vfdVbStride, _vfdBindingCount * sizeof(uint32_t));
-            std::memcpy(_cabiState.vfd_fetch_instr, _vfdFetchInstr, _vfdAttrCount * sizeof(uint32_t));
-            std::memcpy(_cabiState.vfd_fetch_step_rate, _vfdFetchStepRate, _vfdAttrCount * sizeof(uint32_t));
-            std::memcpy(_cabiState.vfd_dest_cntl, _vfdDestCntl, _vfdAttrCount * sizeof(uint32_t));
-        } else {
-            _cabiState.has_cabi_vfd      = 0u;
-            _cabiState.vfd_binding_count = 0u;
-            _cabiState.vfd_attr_count    = 0u;
+    if (fbNtex != 0u && _fbSlabIova == 0ULL) {
+        void *raw = nullptr;
+        _fbSlabIova = a830AllocCmdBufScratch(_cmdBuf, 512u, &raw);
+        if (!_fbSlabIova || !raw) {
+            [_cmdBuf markEncodingError:MTLCommandBufferErrorInternal
+                                detail:@"A830DirectMetal fb_fetch slab alloc failed"];
+            return NO;
         }
+        _fbSlabCpu = reinterpret_cast<uint32_t *>(raw);
     }
 
-    uint32_t baseOff = UINT32_MAX, loadOff = UINT32_MAX, scOff = UINT32_MAX;
-    if (fbNtex != 0u) {
-        _cabiState.out_fb_base_patch_off = &baseOff;
-        _cabiState.out_fb_load_patch_off = &loadOff;
-        _cabiState.out_sc_cntl_patch_off = &scOff;
-    }
-
+    uint32_t scOff = UINT32_MAX;
     uint8_t lrzChanged = 0u;
-    _cabiState.vp_xform_disable   = _vpXformDisable ? 1u : 0u;
-    _cabiState.znear_clip_disable = _depthClamp ? 1u : 0u;
-    _cabiState.zfar_clip_disable  = _depthClamp ? 1u : 0u;
-    _cabiState.skip_pso_immutable = (_desiredSdsVa != 0ULL) ? 1u : 0u;
-    _cabiState.dirty_mask         = drawDirty;
-    _cabiState.out_lrz_changed    = &lrzChanged;
+    const uint8_t emitFbIndirect = (fbNtex > _emittedFbNtex) ? 1u : 0u;
+    a830_draw_dyn_state_t dyn{};
+    dyn.fb_fetch_indirect_iova = (fbNtex != 0u) ? _fbSlabIova : 0ULL;
+    dyn.vfd                    = (_vfd.attr_count > 0u) ? &_vfd : nullptr;
+    dyn.out_lrz_changed        = &lrzChanged;
+    dyn.out_sc_cntl_patch_off  = (fbNtex != 0u) ? &scOff : nullptr;
+    dyn.dirty_mask             = drawDirty;
+    dyn.use_dirty_mask         = 1u;
+    dyn.rp_sample_count        = static_cast<uint8_t>(_rp.sample_count ? _rp.sample_count : 1u);
+    dyn.vp_xform_disable       = _vpXformDisable ? 1u : 0u;
+    dyn.znear_clip_disable     = _depthClamp ? 1u : 0u;
+    dyn.zfar_clip_disable      = _depthClamp ? 1u : 0u;
+    dyn.skip_pso_immutable     = (_desiredSdsVa != 0ULL) ? 1u : 0u;
+    dyn.emit_fb_fetch_indirect = emitFbIndirect;
 
-    const a830_status_t st = a830_pm4_emit_draw_with_cabi_state(&_drawCsStream, &_drawDesc, &_cabiState);
+    const a830_status_t st = a830_pm4_emit_draw_direct(&_drawCsStream, &_drawFast,
+                                                       &_pipeline->_psoDrawTemplate, &dyn);
     if (st != A830_OK) {
         a830NoteErrorOnce("rp-draw", static_cast<NSInteger>(st),
                           "st=%d draw=%u prim=%u indexed=%u", static_cast<int>(st),
-                          _passDrawCount, static_cast<unsigned>(_drawDesc.primitive_type),
-                          static_cast<unsigned>(_drawDesc.indexed));
+                          _passDrawCount, static_cast<unsigned>(_drawFast.primitive_type),
+                          static_cast<unsigned>(_drawFast.indexed));
         [_cmdBuf markEncodingError:MTLCommandBufferErrorInternal
                             detail:@"A830DirectMetal draw emission failed"];
         return NO;
     }
 
-    if (baseOff != UINT32_MAX || loadOff != UINT32_MAX || scOff != UINT32_MAX) {
-        a830RecordFbPatch(self, A830FbFetchPatch{ baseOff, loadOff, scOff });
-    }
+    if (emitFbIndirect) _emittedFbNtex = fbNtex;
+    if (scOff != UINT32_MAX) a830RecordScCntlPatch(self, scOff);
     if (_gfxBlUcheWriteMask != 0u) {
         a830CmdBufDirectMarkUcheDirty(_cmdBuf);
     }
     _drawCsWords = _drawCsStream.word_count;
     _passDrawCount++;
     _hasDraws = YES;
-    _drawnColorMask |= _drawDesc.color_blend_mask;
+    _drawnColorMask |= _drawFast.color_blend_mask;
     if (fbNtex > 0u || _pipeline->_fsIr3.uses_fb_fetch) {
         _passUsesFbFetch = YES;
         _fbFetchMask |= _pipeline->_fsIr3.fb_fetch_mask;
     }
     for (uint32_t i = 0u; i < 8u; ++i) {
-        if ((_drawDesc.color_blend_mask & (1u << i)) != 0u && _drawDesc.color_blend[i].blend_enable != 0u) {
+        if ((_drawFast.color_blend_mask & (1u << i)) != 0u && _drawFast.color_blend[i].blend_enable != 0u) {
             _passUsesBlend = YES;
             break;
         }
@@ -1851,16 +1792,16 @@ static inline void a830MapRenderBarrier(MTLBarrierScope scope,
 - (void)drawPrimitives:(MTLPrimitiveType)type vertexStart:(NSUInteger)start vertexCount:(NSUInteger)count instanceCount:(NSUInteger)instCount baseInstance:(NSUInteger)baseInst {
     if (_ended || !_pipeline || !_pipeline->_hasRealShaders || count == 0 || instCount == 0) return;
     if (![self prepareDrawState]) return;
-    _drawDesc.primitive_type  = static_cast<a830_primitive_type_t>(a830::pm4::mtlPrimTypeToNm(static_cast<uint32_t>(type)));
-    _drawDesc.indexed         = 0u;
-    _drawDesc.is_indirect     = 0u;
-    _drawDesc.index_bo        = nullptr;
-    _drawDesc.vertex_start    = static_cast<uint32_t>(start);
-    _drawDesc.vertex_count    = static_cast<uint32_t>(count);
-    _drawDesc.instance_count  = static_cast<uint32_t>(instCount);
-    _drawDesc.base_vertex     = 0;
-    _drawDesc.base_instance   = static_cast<uint32_t>(baseInst);
-    _drawDesc.prim_restart_explicit = 0u;
+    _drawFast.primitive_type  = static_cast<uint8_t>(a830::pm4::mtlPrimTypeToNm(static_cast<uint32_t>(type)));
+    _drawFast.indexed         = 0u;
+    _drawFast.is_indirect     = 0u;
+    _drawFast.index_bo        = nullptr;
+    _drawFast.vertex_start    = static_cast<uint32_t>(start);
+    _drawFast.vertex_count    = static_cast<uint32_t>(count);
+    _drawFast.instance_count  = static_cast<uint32_t>(instCount);
+    _drawFast.base_vertex     = 0;
+    _drawFast.base_instance   = static_cast<uint32_t>(baseInst);
+    _drawFast.prim_restart_explicit = 0u;
     [self a830EmitPreparedDraw];
 }
 
@@ -1894,15 +1835,15 @@ static inline void a830MapRenderBarrier(MTLBarrierScope scope,
     if (indVa == 0ULL || (indVa & 3ULL) != 0ULL) return;
     [_cmdBuf retainResourceIfNeeded:indb];
     if (![self prepareDrawState]) return;
-    _drawDesc.primitive_type       = static_cast<a830_primitive_type_t>(a830::pm4::mtlPrimTypeToNm(static_cast<uint32_t>(type)));
-    _drawDesc.indexed              = 0u;
-    _drawDesc.is_indirect          = 1u;
-    _drawDesc.index_bo             = nullptr;
-    _drawDesc.indirect_iova        = indVa;
-    _drawDesc.indirect_offset      = 0u;
-    _drawDesc.indirect_draw_count  = 1u;
-    _drawDesc.indirect_stride      = 16u;
-    _drawDesc.prim_restart_explicit = 0u;
+    _drawFast.primitive_type       = static_cast<uint8_t>(a830::pm4::mtlPrimTypeToNm(static_cast<uint32_t>(type)));
+    _drawFast.indexed              = 0u;
+    _drawFast.is_indirect          = 1u;
+    _drawFast.index_bo             = nullptr;
+    _drawFast.indirect_iova        = indVa;
+    _drawFast.indirect_offset      = 0u;
+    _drawFast.indirect_draw_count  = 1u;
+    _drawFast.indirect_stride      = 16u;
+    _drawFast.prim_restart_explicit = 0u;
     [self a830EmitPreparedDraw];
 }
 
@@ -1946,22 +1887,22 @@ static inline void a830MapRenderBarrier(MTLBarrierScope scope,
     idxBo.handle = 1ULL;
     idxBo.iova   = idxVa;
     idxBo.size   = idxSz;
-    _drawDesc.primitive_type           = static_cast<a830_primitive_type_t>(a830::pm4::mtlPrimTypeToNm(static_cast<uint32_t>(type)));
-    _drawDesc.indexed                  = 1u;
-    _drawDesc.is_indirect              = 1u;
-    _drawDesc.index_bo                 = &idxBo;
-    _drawDesc.index_offset             = 0u;
-    _drawDesc.index_type               = nmIdxType;
-    _drawDesc.indirect_iova            = indVa;
-    _drawDesc.indirect_offset          = 0u;
-    _drawDesc.indirect_draw_count      = 1u;
-    _drawDesc.indirect_stride          = 20u;
-    _drawDesc.prim_restart_explicit    = (prFlags != 0u) ? 1u : 0u;
-    _drawDesc.prim_restart_enable      = ((prFlags & A830_CB_PRIM_RESTART_FLAG_DISABLE) == 0u && prFlags != 0u) ? 1u : 0u;
-    _drawDesc.prim_restart_has_custom  = ((prFlags & A830_CB_PRIM_RESTART_FLAG_CUSTOM_INDEX) != 0u) ? 1u : 0u;
-    _drawDesc.prim_restart_custom_index = prIdx;
+    _drawFast.primitive_type           = static_cast<uint8_t>(a830::pm4::mtlPrimTypeToNm(static_cast<uint32_t>(type)));
+    _drawFast.indexed                  = 1u;
+    _drawFast.is_indirect              = 1u;
+    _drawFast.index_bo                 = &idxBo;
+    _drawFast.index_offset             = 0u;
+    _drawFast.index_type               = static_cast<uint8_t>(nmIdxType);
+    _drawFast.indirect_iova            = indVa;
+    _drawFast.indirect_offset          = 0u;
+    _drawFast.indirect_draw_count      = 1u;
+    _drawFast.indirect_stride          = 20u;
+    _drawFast.prim_restart_explicit    = (prFlags != 0u) ? 1u : 0u;
+    _drawFast.prim_restart_enable      = ((prFlags & A830_CB_PRIM_RESTART_FLAG_DISABLE) == 0u && prFlags != 0u) ? 1u : 0u;
+    _drawFast.prim_restart_has_custom  = ((prFlags & A830_CB_PRIM_RESTART_FLAG_CUSTOM_INDEX) != 0u) ? 1u : 0u;
+    _drawFast.prim_restart_custom_index = prIdx;
     [self a830EmitPreparedDraw];
-    _drawDesc.index_bo = nullptr;
+    _drawFast.index_bo = nullptr;
 }
 
 - (void)drawIndexedPrimitives:(MTLPrimitiveType)type
@@ -1985,23 +1926,23 @@ static inline void a830MapRenderBarrier(MTLBarrierScope scope,
     idxBo.handle = 1ULL;
     idxBo.iova   = va;
     idxBo.size   = sz;
-    _drawDesc.primitive_type            = static_cast<a830_primitive_type_t>(a830::pm4::mtlPrimTypeToNm(static_cast<uint32_t>(type)));
-    _drawDesc.indexed                   = 1u;
-    _drawDesc.is_indirect               = 0u;
-    _drawDesc.index_bo                  = &idxBo;
-    _drawDesc.index_offset              = 0u;
-    _drawDesc.index_type                = nmIdxType;
-    _drawDesc.vertex_start              = 0u;
-    _drawDesc.vertex_count              = static_cast<uint32_t>(indexCount);
-    _drawDesc.instance_count            = static_cast<uint32_t>(instCount);
-    _drawDesc.base_vertex               = static_cast<int32_t>(baseVertex);
-    _drawDesc.base_instance             = static_cast<uint32_t>(baseInstance);
-    _drawDesc.prim_restart_explicit     = (prFlags != 0u) ? 1u : 0u;
-    _drawDesc.prim_restart_enable       = ((prFlags & A830_CB_PRIM_RESTART_FLAG_DISABLE) == 0u && prFlags != 0u) ? 1u : 0u;
-    _drawDesc.prim_restart_has_custom   = ((prFlags & A830_CB_PRIM_RESTART_FLAG_CUSTOM_INDEX) != 0u) ? 1u : 0u;
-    _drawDesc.prim_restart_custom_index = prIdx;
+    _drawFast.primitive_type            = static_cast<uint8_t>(a830::pm4::mtlPrimTypeToNm(static_cast<uint32_t>(type)));
+    _drawFast.indexed                   = 1u;
+    _drawFast.is_indirect               = 0u;
+    _drawFast.index_bo                  = &idxBo;
+    _drawFast.index_offset              = 0u;
+    _drawFast.index_type                = static_cast<uint8_t>(nmIdxType);
+    _drawFast.vertex_start              = 0u;
+    _drawFast.vertex_count              = static_cast<uint32_t>(indexCount);
+    _drawFast.instance_count            = static_cast<uint32_t>(instCount);
+    _drawFast.base_vertex               = static_cast<int32_t>(baseVertex);
+    _drawFast.base_instance             = static_cast<uint32_t>(baseInstance);
+    _drawFast.prim_restart_explicit     = (prFlags != 0u) ? 1u : 0u;
+    _drawFast.prim_restart_enable       = ((prFlags & A830_CB_PRIM_RESTART_FLAG_DISABLE) == 0u && prFlags != 0u) ? 1u : 0u;
+    _drawFast.prim_restart_has_custom   = ((prFlags & A830_CB_PRIM_RESTART_FLAG_CUSTOM_INDEX) != 0u) ? 1u : 0u;
+    _drawFast.prim_restart_custom_index = prIdx;
     [self a830EmitPreparedDraw];
-    _drawDesc.index_bo = nullptr;
+    _drawFast.index_bo = nullptr;
 }
 
 - (void)endEncoding {

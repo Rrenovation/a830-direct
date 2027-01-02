@@ -17,7 +17,17 @@ extern "C" {
 #endif
 
 /* Unpacks the A830RenderPipelinePayload quartet into ir3 shader headers and the
- * shared a830_pm4_cabi_draw_state_t template (pass-independent fields only). */
+ * compact read-only a830_pso_draw_template_t (single source of truth). */
+void a830_pso_fill_draw_template(
+    const A830RenderPipelinePayload *pl,
+    const A830RenderPipelineMrtExtPayload *mrt_ext,
+    const A830RenderPipelineLinkageExtPayload *link_ext,
+    const A830RenderPipelineExt2Payload *ext2,
+    a830_ir3_shader_t *out_vs,
+    a830_ir3_shader_t *out_fs,
+    a830_pso_draw_template_t *out_pso);
+
+/* Thin wrapper populating legacy a830_pm4_cabi_draw_state_t via a830_pso_fill_draw_template. */
 void a830_pso_fill_shaders_and_draw_state(
     const A830RenderPipelinePayload *pl,
     const A830RenderPipelineMrtExtPayload *mrt_ext,

@@ -14,6 +14,7 @@
 #include "a830_pm4/pm4_a830_regs_ext.h"
 
 #include <algorithm>
+#include <cassert>
 #include <cstring>
 
 namespace {
@@ -24,7 +25,7 @@ static constexpr uint32_t kGmemPassEndReserveWords = 96u;
 static constexpr uint32_t kIbPreambleAndTailGuard  = 256u;
 static constexpr uint32_t kFlexMaxBins             = 32u;
 static constexpr uint32_t kFlexMaxReplayDraws      = 2400u;
-static constexpr uint32_t kFbBarrierSlotWords      = 16u;
+static constexpr uint32_t kFbBarrierSlotWords      = 8u;
 
 static inline A830EmitStatus map_status(a830_status_t st) {
     switch (st) {
@@ -92,19 +93,14 @@ A830EmitStatus a830_rp_build_and_plan(
     const A830RpPassMeta *meta,
     uint32_t max_dwords_per_ib,
     A830RpPlanResult *out_plan) {
-    if (in_rp_pl->color_count > 8u) {
-        return A830_EMIT_ERR_UNSUPPORTED_FEATURE;
+    if (in_rp_pl->render_width == 0u || in_rp_pl->render_height == 0u ||
+        in_rp_pl->color_count > 8u) {
+        return A830_EMIT_ERR_INVALID_ARGUMENT;
     }
 
-    std::memset(out_plan, 0, sizeof(*out_plan));
     out_plan->rp_pl = *in_rp_pl;
     A830RenderPassBeginPayload &rp_pl = out_plan->rp_pl;
-
-    A830GmemTilePlan plan_check{};
-    const A830EmitStatus plan_chk_st = a830_plan_gmem_tiles(&rp_pl, &plan_check);
-    if (plan_chk_st == A830_EMIT_ERR_UNSUPPORTED_FEATURE) {
-        return plan_chk_st;
-    }
+    std::memset(&out_plan->rp, 0, sizeof(out_plan->rp));
 
     a830_render_pass_desc_t &rp = out_plan->rp;
     rp.render_width  = rp_pl.render_width;
@@ -114,6 +110,11 @@ A830EmitStatus a830_rp_build_and_plan(
     rp.color_count   = std::min<uint32_t>(rp_pl.color_count, A830_MAX_COLOR_RTS);
 
     for (uint32_t i = 0u; i < rp.color_count; ++i) {
+        a830_pixel_format_t chk_pf = A830_FMT_INVALID;
+        if (rp_pl.colors[i].pixel_format != A830_CB_FMT_NONE &&
+            !a830_map_nm_to_pixel_format(rp_pl.colors[i].pixel_format, &chk_pf)) {
+            return A830_EMIT_ERR_UNSUPPORTED_FEATURE;
+        }
         a830_populate_surface_from_att(&rp_pl.colors[i], rp.sample_count,
                                        &out_plan->cbo[i], &rp.color[i].surface);
         if (rp_pl.colors[i].layout == A830_LAYOUT_UBWC_4 &&
@@ -158,6 +159,10 @@ A830EmitStatus a830_rp_build_and_plan(
 
     if (rp_pl.has_depth_stencil && rp_pl.depth_stencil.pixel_format != A830_CB_FMT_NONE) {
         if (rp_pl.depth_stencil.layout == A830_LAYOUT_UBWC_4) {
+            return A830_EMIT_ERR_UNSUPPORTED_FEATURE;
+        }
+        a830_pixel_format_t ds_chk_pf = A830_FMT_INVALID;
+        if (!a830_map_nm_to_pixel_format(rp_pl.depth_stencil.pixel_format, &ds_chk_pf)) {
             return A830_EMIT_ERR_UNSUPPORTED_FEATURE;
         }
         a830_populate_surface_from_att(&rp_pl.depth_stencil, rp.sample_count,
@@ -413,6 +418,8 @@ A830EmitStatus a830_rp_build_and_plan(
     out_plan->msaa_sysmem_clear = (defer_sysmem && rp.sample_count > 1u && any_clear) ? 1u : 0u;
     out_plan->has_memoryless    = pass_has_memoryless ? 1u : 0u;
     out_plan->has_resolve       = has_msaa_resolve ? 1u : 0u;
+    out_plan->reserved[0]       = 0u;
+    out_plan->reserved[1]       = 0u;
     out_plan->num_tiles         = num_tiles;
     out_plan->est_ib1_dwords    = out_plan->use_gmem
         ? (512u + num_tiles * 256u)
@@ -492,28 +499,15 @@ void a830_rp_patch_draw_cs(
     uint32_t *draw_cs_words,
     uint32_t draw_cs_word_count,
     uint8_t use_gmem,
-    uint64_t fb_slab_iova,
-    const A830FbFetchPatch *fb_patches,
-    uint32_t fb_patch_count,
+    const uint32_t *sc_cntl_patch_offs,
+    uint32_t sc_cntl_patch_count,
     const A830MidPassBarrierPatch *bar_patches,
     uint32_t bar_patch_count) {
-    const uint32_t lo = static_cast<uint32_t>(fb_slab_iova & 0xFFFFFFFFULL);
-    const uint32_t hi = static_cast<uint32_t>(fb_slab_iova >> 32u);
     const uint32_t patched_sc_cntl = a830_gen8_gras_sc_cntl(use_gmem ? 3u : 1u, 0u);
-    for (uint32_t i = 0u; i < fb_patch_count; ++i) {
-        const A830FbFetchPatch &p = fb_patches[i];
-        if (fb_slab_iova != 0ULL) {
-            if (p.base_lo_off != UINT32_MAX && p.base_lo_off + 1u < draw_cs_word_count) {
-                draw_cs_words[p.base_lo_off]      = lo;
-                draw_cs_words[p.base_lo_off + 1u] = hi;
-            }
-            if (p.load_lo_off != UINT32_MAX && p.load_lo_off + 1u < draw_cs_word_count) {
-                draw_cs_words[p.load_lo_off]      = lo;
-                draw_cs_words[p.load_lo_off + 1u] = hi;
-            }
-        }
-        if (p.sc_cntl_off != UINT32_MAX && p.sc_cntl_off < draw_cs_word_count) {
-            draw_cs_words[p.sc_cntl_off] = patched_sc_cntl;
+    for (uint32_t i = 0u; i < sc_cntl_patch_count; ++i) {
+        const uint32_t sc_off = sc_cntl_patch_offs[i];
+        if (sc_off != UINT32_MAX && sc_off < draw_cs_word_count) {
+            draw_cs_words[sc_off] = patched_sc_cntl;
         }
     }
 
@@ -524,7 +518,11 @@ void a830_rp_patch_draw_cs(
         a830_bo_t dummy_bo{};
         a830_pm4_stream_t tmp{};
         a830_pm4_init(&tmp, draw_cs_words + off, kFbBarrierSlotWords, &dummy_bo, 0ULL);
-        (void)a830_pm4_emit_fb_fetch_barrier(&tmp, gmem);
+        const a830_status_t bst = a830_pm4_emit_fb_fetch_barrier(&tmp, gmem);
+        (void)bst;
+#ifdef A830_PM4_HOST_TEST
+        assert(bst == A830_OK && tmp.word_count <= (kFbBarrierSlotWords - 1u));
+#endif
         const uint32_t rem = kFbBarrierSlotWords - tmp.word_count;
         if (rem >= 1u) {
             uint32_t nop_hdr = 0u;
@@ -537,15 +535,14 @@ void a830_rp_patch_draw_cs(
     }
 }
 
-A830EmitStatus a830_rp_stitch_ib1_with_draw_cs(
+static constexpr uint32_t kPrepassBarrierMaxWords = 88u; /* Steps 1..4: 24 + 24 + 16 + 24 */
+
+static A830EmitStatus emit_prepass_barriers_into_stream(
+    a830_pm4_stream_t *s,
     const A830DirectIb1Ops *ops,
     const A830RpPlanResult *plan,
-    const A830RpPassMeta *meta,
-    uint64_t draw_cs_iova,
-    uint32_t draw_cs_words,
-    uint32_t max_dwords_per_ib) {
+    const A830RpPassMeta *meta) {
     const a830_render_pass_desc_t &rp = plan->rp;
-    const a830_gmem_plan_t &gplan = plan->gplan;
 
     /* 1. Pre-pass RB->TPL1 barrier if requested by caller. */
     if (meta->has_prepass_rb_to_tpl1 != 0u) {
@@ -553,8 +550,6 @@ A830EmitStatus a830_rp_stitch_ib1_with_draw_cs(
         const bool clean_d = (meta->prepass_rb_to_tpl1_depth != 0u) && (*ops->ccu_depth_dirty != 0u);
         const bool clean_u = (*ops->uche_dirty != 0u);
         if (clean_c || clean_d || clean_u || (*ops->sysmem_end_deferred != 0u)) {
-            a830_pm4_stream_t *s = ops->ensure(ops->ctx, 24u);
-            if (!s) return A830_EMIT_ERR_OUT_OF_CAPACITY;
             const a830_status_t bst = a830_pm4_emit_rb_to_tpl1_barrier(
                 s, clean_c, clean_d, clean_u, true);
             if (bst != A830_OK) return map_status(bst);
@@ -567,15 +562,23 @@ A830EmitStatus a830_rp_stitch_ib1_with_draw_cs(
             if (*ops->ccu_color_dirty == 0u && *ops->ccu_depth_dirty == 0u) {
                 *ops->sysmem_end_deferred = 0u;
             }
-            ops->commit(ops->ctx);
         }
     }
 
     /* 2. Settle deferred SYSMEM end flush only when entering GMEM, fb_fetch, or compute mode. */
     if ((plan->use_gmem != 0u || plan->uses_fb_fetch != 0u || *ops->in_compute_mode != 0u) &&
         *ops->sysmem_end_deferred != 0u) {
-        const A830EmitStatus dfst = a830_direct_settle_sysmem_end(ops);
-        if (dfst != A830_EMIT_OK) return dfst;
+        const bool clean_c = (*ops->ccu_color_dirty != 0u);
+        const bool clean_d = (*ops->ccu_depth_dirty != 0u);
+        const bool clean_u = (*ops->uche_dirty != 0u);
+        const a830_status_t bst = a830_pm4_emit_rb_to_tpl1_barrier(
+            s, clean_c, clean_d, clean_u, false);
+        if (bst != A830_OK) return map_status(bst);
+        *ops->ccu_color_dirty = 0u;
+        *ops->ccu_depth_dirty = 0u;
+        *ops->uche_dirty = 0u;
+        *ops->sysmem_end_deferred = 0u;
+        s->flags &= ~A830_STREAM_INTERNAL_DEFER_DEPTH;
     }
 
     /* 3. SYSMEM A2D D/S pre-clear sync whenever outstanding depth writes exist. */
@@ -588,13 +591,10 @@ A830EmitStatus a830_rp_stitch_ib1_with_draw_cs(
         const bool a2d_s_clear = (rp.stencil_surface.bo != nullptr) &&
                                  (rp.stencil_load_action == A830_LOAD_CLEAR) && next_ds_smp <= 1u;
         if (a2d_d_clear || a2d_s_clear) {
-            a830_pm4_stream_t *s = ops->ensure(ops->ctx, 16u);
-            if (!s) return A830_EMIT_ERR_OUT_OF_CAPACITY;
             const a830_status_t dst_sync = a830_pm4_emit_ccu_depth_pre_clear_sync(s);
             if (dst_sync != A830_OK) return map_status(dst_sync);
             *ops->ccu_depth_dirty = 0u;
             s->flags &= ~A830_STREAM_INTERNAL_DEFER_DEPTH;
-            ops->commit(ops->ctx);
         }
     }
 
@@ -602,8 +602,6 @@ A830EmitStatus a830_rp_stitch_ib1_with_draw_cs(
     const bool need_prepass_sync =
         (*ops->uche_dirty != 0u) || (plan->use_gmem == 0u && plan->uses_fb_fetch != 0u);
     if (need_prepass_sync) {
-        a830_pm4_stream_t *s = ops->ensure(ops->ctx, 24u);
-        if (!s) return A830_EMIT_ERR_OUT_OF_CAPACITY;
         const bool clean_c = (*ops->ccu_color_dirty != 0u) ||
                              (plan->use_gmem == 0u && plan->uses_fb_fetch != 0u);
         const bool clean_d = (*ops->ccu_depth_dirty != 0u);
@@ -616,87 +614,31 @@ A830EmitStatus a830_rp_stitch_ib1_with_draw_cs(
         *ops->uche_dirty = 0u;
         *ops->sysmem_end_deferred = 0u;
         s->flags &= ~A830_STREAM_INTERNAL_DEFER_DEPTH;
-        ops->commit(ops->ctx);
     }
 
-    /* 5. Emit GMEM multi-tile loop or SYSMEM pass with CP_INDIRECT_BUFFER(draw_cs). */
-    const bool has_draw_ib2 = (draw_cs_words > 0u && draw_cs_iova != 0ULL);
-    if (plan->use_gmem != 0u) {
-        if (gplan.active_bin_x1 <= gplan.active_bin_x0 ||
-            gplan.active_bin_y1 <= gplan.active_bin_y0) {
-            a830_pm4_stream_t *s = ops->ensure(ops->ctx, 512u);
-            if (!s) return A830_EMIT_ERR_OUT_OF_CAPACITY;
-            a830_status_t pst = a830_pm4_emit_render_pass_begin_planned(s, &rp, &gplan);
-            if (pst != A830_OK) return map_status(pst);
-            pst = a830_pm4_emit_render_pass_end_planned(s, &rp, &gplan);
-            if (pst != A830_OK) return map_status(pst);
-            ops->commit(ops->ctx);
-        } else {
-            const uint32_t split_need =
-                kGmemPassBeginWords + kGmemTileBookendWords + 16u + kGmemPassEndReserveWords + 24u;
-            a830_pm4_stream_t *s = ops->ensure(ops->ctx, split_need);
-            if (!s) return A830_EMIT_ERR_OUT_OF_CAPACITY;
-            bool gmem_pass_open = false;
-            for (uint32_t ty = gplan.active_bin_y0; ty < gplan.active_bin_y1; ++ty) {
-                for (uint32_t tx = gplan.active_bin_x0; tx < gplan.active_bin_x1; ++tx) {
-                    const uint32_t need =
-                        (gmem_pass_open ? 0u : kGmemPassBeginWords) +
-                        kGmemTileBookendWords + 16u + kGmemPassEndReserveWords + 24u;
-                    const uint32_t avail = (s->word_capacity > s->word_count)
-                        ? (s->word_capacity - s->word_count)
-                        : 0u;
-                    if (avail < need) {
-                        if (gmem_pass_open) {
-                            const a830_status_t est = a830_pm4_emit_gmem_pass_end(s, &rp, &gplan);
-                            if (est != A830_OK) return map_status(est);
-                            if (meta->used_sds != 0u) emit_sds_disable_all(s);
-                            ops->commit(ops->ctx);
-                            gmem_pass_open = false;
-                        }
-                        s = ops->ensure(ops->ctx, split_need);
-                        if (!s) return A830_EMIT_ERR_OUT_OF_CAPACITY;
-                    }
-                    if (!gmem_pass_open) {
-                        const a830_status_t bst = a830_pm4_emit_gmem_pass_begin(s, &rp, &gplan);
-                        if (bst != A830_OK) return map_status(bst);
-                        gmem_pass_open = true;
-                    }
-                    a830_status_t tst = a830_pm4_emit_gmem_tile_begin_fast(s, &rp, &gplan, tx, ty);
-                    if (tst != A830_OK) return map_status(tst);
-                    if (has_draw_ib2) {
-                        tst = emit_cp_indirect_buffer(s, draw_cs_iova, draw_cs_words);
-                        if (tst != A830_OK) return map_status(tst);
-                    }
-                    tst = a830_pm4_emit_gmem_tile_end_fast(s, &rp, &gplan, tx, ty);
-                    if (tst != A830_OK) return map_status(tst);
-                }
-            }
-            if (gmem_pass_open) {
-                const a830_status_t est = a830_pm4_emit_gmem_pass_end(s, &rp, &gplan);
-                if (est != A830_OK) return map_status(est);
-                if (meta->used_sds != 0u) emit_sds_disable_all(s);
-            }
-            ops->commit(ops->ctx);
-        }
-    } else {
-        const uint32_t rp_beg_need = plan->msaa_sysmem_clear
-            ? std::min<uint32_t>(max_dwords_per_ib, 32768u)
-            : 512u;
-        a830_pm4_stream_t *s = ops->ensure(ops->ctx, rp_beg_need + 16u);
-        if (!s) return A830_EMIT_ERR_OUT_OF_CAPACITY;
-        a830_status_t pst = a830_pm4_emit_render_pass_begin_planned(s, &rp, &gplan);
-        if (pst != A830_OK) return map_status(pst);
-        pst = a830_pm4_emit_reg(s, PM4_A830_REG_PC_POS_BUF_GMEM_SIZE, PM4_A830_SYSMEM_VPC_POS_BUF_SIZE);
-        if (pst != A830_OK) return map_status(pst);
-        if (has_draw_ib2) {
-            pst = emit_cp_indirect_buffer(s, draw_cs_iova, draw_cs_words);
-            if (pst != A830_OK) return map_status(pst);
-        }
-        ops->commit(ops->ctx);
+    return A830_EMIT_OK;
+}
 
-        const uint32_t eff_s = rp.sample_count ? rp.sample_count : 1u;
+A830EmitStatus a830_rp_stitch_ib1_with_draw_cs(
+    const A830DirectIb1Ops *ops,
+    const A830RpPlanResult *plan,
+    const A830RpPassMeta *meta,
+    uint64_t draw_cs_iova,
+    uint32_t draw_cs_words,
+    uint32_t max_dwords_per_ib) {
+    const a830_render_pass_desc_t &rp = plan->rp;
+    const a830_gmem_plan_t &gplan = plan->gplan;
+    const bool has_draw_ib2 = (draw_cs_words > 0u && draw_cs_iova != 0ULL);
+
+    /* Single SYSMEM path (with or without MSAA resolves): 1 ensure + 1 commit. */
+    if (plan->use_gmem == 0u) {
+        uint32_t clear_count = 0u;
         uint32_t msaa_res_count = 0u;
+        const uint32_t eff_s = rp.sample_count ? rp.sample_count : 1u;
         for (uint32_t i = 0u; i < rp.color_count && i < A830_MAX_COLOR_RTS; ++i) {
+            if (rp.color[i].surface.bo != nullptr && rp.color[i].load_action == A830_LOAD_CLEAR) {
+                ++clear_count;
+            }
             const a830_store_action_t sa = rp.color[i].store_action;
             if ((sa == A830_STORE_MULTISAMPLE_RESOLVE || sa == A830_STORE_STORE_AND_RESOLVE) &&
                 rp.color[i].surface.bo != nullptr && rp.color_resolve[i].bo != nullptr) {
@@ -707,16 +649,102 @@ A830EmitStatus a830_rp_stitch_ib1_with_draw_cs(
                 }
             }
         }
+        if (rp.depth_surface.bo != nullptr && rp.depth_load_action == A830_LOAD_CLEAR) {
+            ++clear_count;
+        }
+        if (rp.stencil_surface.bo != nullptr && rp.stencil_load_action == A830_LOAD_CLEAR) {
+            ++clear_count;
+        }
+
+        const uint32_t rp_beg_need = plan->msaa_sysmem_clear
+            ? std::min<uint32_t>(max_dwords_per_ib, 32768u)
+            : (304u + clear_count * 48u);
+        const uint32_t ib2_need = has_draw_ib2 ? 16u : 0u;
         const uint32_t end_need_dw = std::max<uint32_t>(136u, 72u + msaa_res_count * 64u);
-        s = ops->ensure(ops->ctx, end_need_dw);
+        const uint32_t sds_disable_need = (meta->used_sds != 0u) ? 24u : 0u;
+        const uint32_t need_total =
+            kPrepassBarrierMaxWords + rp_beg_need + ib2_need + end_need_dw + sds_disable_need;
+
+        a830_pm4_stream_t *s = ops->ensure(ops->ctx, need_total);
         if (!s) return A830_EMIT_ERR_OUT_OF_CAPACITY;
+
+        const A830EmitStatus pre_st = emit_prepass_barriers_into_stream(s, ops, plan, meta);
+        if (pre_st != A830_EMIT_OK) return pre_st;
+
+        a830_status_t pst = a830_pm4_emit_render_pass_begin_planned(s, &rp, &gplan);
+        if (pst != A830_OK) return map_status(pst);
+        pst = a830_pm4_emit_reg(s, PM4_A830_REG_PC_POS_BUF_GMEM_SIZE, PM4_A830_SYSMEM_VPC_POS_BUF_SIZE);
+        if (pst != A830_OK) return map_status(pst);
+        if (has_draw_ib2) {
+            pst = emit_cp_indirect_buffer(s, draw_cs_iova, draw_cs_words);
+            if (pst != A830_OK) return map_status(pst);
+        }
         pst = a830_pm4_emit_render_pass_end_planned(s, &rp, &gplan);
         if (pst != A830_OK) return map_status(pst);
         if (meta->used_sds != 0u) emit_sds_disable_all(s);
         ops->commit(ops->ctx);
+    } else if (gplan.active_bin_x1 <= gplan.active_bin_x0 ||
+               gplan.active_bin_y1 <= gplan.active_bin_y0) {
+        a830_pm4_stream_t *s = ops->ensure(ops->ctx, kPrepassBarrierMaxWords + 512u);
+        if (!s) return A830_EMIT_ERR_OUT_OF_CAPACITY;
+        const A830EmitStatus pre_st = emit_prepass_barriers_into_stream(s, ops, plan, meta);
+        if (pre_st != A830_EMIT_OK) return pre_st;
+        a830_status_t pst = a830_pm4_emit_render_pass_begin_planned(s, &rp, &gplan);
+        if (pst != A830_OK) return map_status(pst);
+        pst = a830_pm4_emit_render_pass_end_planned(s, &rp, &gplan);
+        if (pst != A830_OK) return map_status(pst);
+        ops->commit(ops->ctx);
+    } else {
+        const uint32_t split_need =
+            kGmemPassBeginWords + kGmemTileBookendWords + 16u + kGmemPassEndReserveWords + 24u;
+        a830_pm4_stream_t *s = ops->ensure(ops->ctx, kPrepassBarrierMaxWords + split_need);
+        if (!s) return A830_EMIT_ERR_OUT_OF_CAPACITY;
+        const A830EmitStatus pre_st = emit_prepass_barriers_into_stream(s, ops, plan, meta);
+        if (pre_st != A830_EMIT_OK) return pre_st;
+        bool gmem_pass_open = false;
+        for (uint32_t ty = gplan.active_bin_y0; ty < gplan.active_bin_y1; ++ty) {
+            for (uint32_t tx = gplan.active_bin_x0; tx < gplan.active_bin_x1; ++tx) {
+                const uint32_t need =
+                    (gmem_pass_open ? 0u : kGmemPassBeginWords) +
+                    kGmemTileBookendWords + 16u + kGmemPassEndReserveWords + 24u;
+                const uint32_t avail = (s->word_capacity > s->word_count)
+                    ? (s->word_capacity - s->word_count)
+                    : 0u;
+                if (avail < need) {
+                    if (gmem_pass_open) {
+                        const a830_status_t est = a830_pm4_emit_gmem_pass_end(s, &rp, &gplan);
+                        if (est != A830_OK) return map_status(est);
+                        if (meta->used_sds != 0u) emit_sds_disable_all(s);
+                        ops->commit(ops->ctx);
+                        gmem_pass_open = false;
+                    }
+                    s = ops->ensure(ops->ctx, split_need);
+                    if (!s) return A830_EMIT_ERR_OUT_OF_CAPACITY;
+                }
+                if (!gmem_pass_open) {
+                    const a830_status_t bst = a830_pm4_emit_gmem_pass_begin(s, &rp, &gplan);
+                    if (bst != A830_OK) return map_status(bst);
+                    gmem_pass_open = true;
+                }
+                a830_status_t tst = a830_pm4_emit_gmem_tile_begin_fast(s, &rp, &gplan, tx, ty);
+                if (tst != A830_OK) return map_status(tst);
+                if (has_draw_ib2) {
+                    tst = emit_cp_indirect_buffer(s, draw_cs_iova, draw_cs_words);
+                    if (tst != A830_OK) return map_status(tst);
+                }
+                tst = a830_pm4_emit_gmem_tile_end_fast(s, &rp, &gplan, tx, ty);
+                if (tst != A830_OK) return map_status(tst);
+            }
+        }
+        if (gmem_pass_open) {
+            const a830_status_t est = a830_pm4_emit_gmem_pass_end(s, &rp, &gplan);
+            if (est != A830_OK) return map_status(est);
+            if (meta->used_sds != 0u) emit_sds_disable_all(s);
+        }
+        ops->commit(ops->ctx);
     }
 
-    /* 6. Update coherence state for subsequent passes/blits/dispatches. */
+    /* Update coherence state for subsequent passes/blits/dispatches. */
     *ops->in_compute_mode = 0u;
     if (plan->defer_sysmem_end != 0u) {
         if (rp.color_count > 0u) *ops->ccu_color_dirty = 1u;

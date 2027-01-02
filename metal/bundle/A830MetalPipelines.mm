@@ -1533,47 +1533,47 @@ static NSArray *a830BuildReflectionBindings(const A830AirReflection &r) {
                     pso->_pipeBundle.ext2.ext2_flags |= A830_EXT2_FLAG_FS_PVT_PER_WAVE;
                 }
             }
-            a830_pso_fill_shaders_and_draw_state(&pso->_pipeBundle.pl,
-                                                 &pso->_pipeBundle.mrt,
-                                                 &pso->_pipeBundle.link,
-                                                 &pso->_pipeBundle.ext2,
-                                                 &pso->_vsIr3,
-                                                 &pso->_fsIr3,
-                                                 &pso->_psoDrawState);
-            // Pre-bake all immutable PSO draw-state fields once at creation time (zero per-draw work).
+            a830_pso_fill_draw_template(&pso->_pipeBundle.pl,
+                                        &pso->_pipeBundle.mrt,
+                                        &pso->_pipeBundle.link,
+                                        &pso->_pipeBundle.ext2,
+                                        &pso->_vsIr3,
+                                        &pso->_fsIr3,
+                                        &pso->_psoDrawTemplate);
+            // Pre-bake all immutable PSO draw-template fields once at creation time (zero per-draw work).
             if (pso->_vsImmWords.size() >= 4u) {
                 const uint32_t cnt = static_cast<uint32_t>(pso->_vsImmWords.size() / 4u);
                 pso->_vsImmSpan.dst_vec4   = pso->_vsImmOffsetVec4;
                 pso->_vsImmSpan.count_vec4 = cnt;
                 pso->_vsImmSpan.dwords     = pso->_vsImmWords.data();
-                pso->_psoDrawState.vs_const_spans      = &pso->_vsImmSpan;
-                pso->_psoDrawState.vs_const_span_count = 1u;
-                pso->_psoDrawState.vs_const_max_vec4   = pso->_vsImmOffsetVec4 + cnt;
+                pso->_psoDrawTemplate.vs_const_spans      = &pso->_vsImmSpan;
+                pso->_psoDrawTemplate.vs_const_span_count = 1u;
+                pso->_psoDrawTemplate.vs_const_max_vec4   = pso->_vsImmOffsetVec4 + cnt;
             }
             if (pso->_fsImmWords.size() >= 4u) {
                 const uint32_t cnt = static_cast<uint32_t>(pso->_fsImmWords.size() / 4u);
                 pso->_fsImmSpan.dst_vec4   = pso->_fsImmOffsetVec4;
                 pso->_fsImmSpan.count_vec4 = cnt;
                 pso->_fsImmSpan.dwords     = pso->_fsImmWords.data();
-                pso->_psoDrawState.fs_const_spans      = &pso->_fsImmSpan;
-                pso->_psoDrawState.fs_const_span_count = 1u;
-                pso->_psoDrawState.fs_const_max_vec4   = pso->_fsImmOffsetVec4 + cnt;
+                pso->_psoDrawTemplate.fs_const_spans      = &pso->_fsImmSpan;
+                pso->_psoDrawTemplate.fs_const_span_count = 1u;
+                pso->_psoDrawTemplate.fs_const_max_vec4   = pso->_fsImmOffsetVec4 + cnt;
             }
             if (pso->_vsConstsUboIdx >= 0 && pso->_vsConstsUboIdx < 16 && pso->_vsConstDataSize > 0u) {
                 const uint32_t u = static_cast<uint32_t>(pso->_vsConstsUboIdx);
                 const uint64_t uva = pso->_vsBo.iova + pso->_vsConstDataOffset;
                 const uint32_t vec4s = static_cast<uint32_t>(std::min<uint64_t>((pso->_vsConstDataSize + 15ULL) / 16ULL, 0x7FFFULL));
-                pso->_psoDrawState.vs_ubo_mask |= static_cast<uint16_t>(1u << u);
-                pso->_psoDrawState.vs_ubo_desc[u][0] = pm4_a830_pack_ubo_dw0(uva);
-                pso->_psoDrawState.vs_ubo_desc[u][1] = pm4_a830_pack_ubo_dw1(uva, vec4s);
+                pso->_psoDrawTemplate.vs_ubo_mask |= static_cast<uint16_t>(1u << u);
+                pso->_psoDrawTemplate.vs_ubo_desc[u][0] = pm4_a830_pack_ubo_dw0(uva);
+                pso->_psoDrawTemplate.vs_ubo_desc[u][1] = pm4_a830_pack_ubo_dw1(uva, vec4s);
             }
             if (pso->_fsConstsUboIdx >= 0 && pso->_fsConstsUboIdx < 16 && pso->_fsConstDataSize > 0u) {
                 const uint32_t u = static_cast<uint32_t>(pso->_fsConstsUboIdx);
                 const uint64_t uva = pso->_fsBo.iova + pso->_fsConstDataOffset;
                 const uint32_t vec4s = static_cast<uint32_t>(std::min<uint64_t>((pso->_fsConstDataSize + 15ULL) / 16ULL, 0x7FFFULL));
-                pso->_psoDrawState.fs_ubo_mask |= static_cast<uint16_t>(1u << u);
-                pso->_psoDrawState.fs_ubo_desc[u][0] = pm4_a830_pack_ubo_dw0(uva);
-                pso->_psoDrawState.fs_ubo_desc[u][1] = pm4_a830_pack_ubo_dw1(uva, vec4s);
+                pso->_psoDrawTemplate.fs_ubo_mask |= static_cast<uint16_t>(1u << u);
+                pso->_psoDrawTemplate.fs_ubo_desc[u][0] = pm4_a830_pack_ubo_dw0(uva);
+                pso->_psoDrawTemplate.fs_ubo_desc[u][1] = pm4_a830_pack_ubo_dw1(uva, vec4s);
             }
             uint8_t fbNtex = 0u;
             if (pso->_fsIr3.uses_fb_fetch) {
@@ -1582,10 +1582,9 @@ static NSArray *a830BuildReflectionBindings(const A830AirReflection &r) {
                 }
             }
             pso->_fbNtex = fbNtex;
-            pso->_psoDrawState.fb_fetch_ntex         = fbNtex;
-            pso->_psoDrawState.fb_fetch_use_indirect = (fbNtex != 0u) ? 1u : 0u;
-            pso->_singlePrimCat = (pso->_psoDrawState.fs_uses_uav_store != 0u) ? 1u : ((fbNtex != 0u) ? 2u : 0u);
-            pso->_psoDrawState.use_dirty_mask        = 1u;
+            pso->_psoDrawTemplate.fb_fetch_ntex         = fbNtex;
+            pso->_psoDrawTemplate.fb_fetch_use_indirect = (fbNtex != 0u) ? 1u : 0u;
+            pso->_singlePrimCat = (pso->_psoDrawTemplate.fs_uses_uav_store != 0u) ? 1u : ((fbNtex != 0u) ? 2u : 0u);
             uint32_t psoMrtMask = 0u;
             const uint32_t effMrtCnt = std::min<uint32_t>(pso->_pipeBundle.mrt.mrt_count, 8u);
             for (uint32_t mi = 0u; mi < effMrtCnt; ++mi) {

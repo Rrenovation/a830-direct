@@ -39,6 +39,12 @@ A830_PM4_INTERNAL a830_status_t a830_pm4i_emit_const_load_direct_bytes(a830_pm4_
                                                                        uint32_t size_vec4,
                                                                        const void *src_bytes,
                                                                        uint32_t copy_bytes);
+A830_PM4_INTERNAL a830_status_t a830_pm4i_emit_vs_driver_params(a830_pm4_stream_t *stream,
+                                                                const a830_ir3_shader_t *shader,
+                                                                uint32_t vtx_offset,
+                                                                uint32_t base_instance,
+                                                                uint8_t indexed,
+                                                                const a830_viewport_t *viewport);
 A830_PM4_INTERNAL a830_status_t a830_pm4i_emit_shader_const_ranges(a830_pm4_stream_t *stream,
                                                                    const a830_ir3_shader_t *shader,
                                                                    const a830_bound_buffer_t *buffers,
@@ -377,7 +383,7 @@ static inline void emit_bin_size_a830_fast(uint32_t **pp,
     emit_reg_fast(pp, A830_REG_RB_RESOLVE_CNTL_3, bin_sz);
 }
 
-static inline void emit_prim_restart_fast(uint32_t **pp, const a830_draw_desc_t *draw) {
+static inline void emit_prim_restart_fast(uint32_t **pp, const a830_draw_fast_t *draw) {
     bool use_prim_restart = false;
     if (draw->indexed != 0u) {
         if (draw->prim_restart_explicit != 0u) {

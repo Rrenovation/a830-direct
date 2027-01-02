@@ -317,6 +317,218 @@ typedef struct a830_pm4_cabi_draw_state {
 #define A830_DRAW_DIRTY_VFD            (1u << 12)
 #define A830_DRAW_DIRTY_ALL            0xFFFFFFFFu
 
+/* Orthogonal zero-bloat direct draw PODs (Stage 3.5a). */
+#define A830_MAX_VFD_BINDINGS 16u
+
+typedef struct a830_vfd_state {
+    uint32_t binding_count;
+    uint32_t attr_count;
+    uint64_t vb_va[A830_MAX_VFD_BINDINGS];
+    uint32_t vb_size[A830_MAX_VFD_BINDINGS];
+    uint32_t vb_stride[A830_MAX_VFD_BINDINGS];
+    uint32_t fetch_instr[A830_MAX_VFD_BINDINGS];
+    uint32_t fetch_step_rate[A830_MAX_VFD_BINDINGS];
+    uint32_t dest_cntl[A830_MAX_VFD_BINDINGS];
+} a830_vfd_state_t;
+
+typedef struct a830_stencil_face_compact {
+    uint8_t compare_func;
+    uint8_t stencil_fail_op;
+    uint8_t depth_fail_op;
+    uint8_t depth_stencil_pass_op;
+    uint8_t read_mask;
+    uint8_t write_mask;
+} a830_stencil_face_compact_t;
+
+typedef struct a830_depth_stencil_compact {
+    uint8_t depth_test_enable;
+    uint8_t depth_write_enable;
+    uint8_t depth_compare_func;
+    uint8_t stencil_test_enable;
+    a830_stencil_face_compact_t front;
+    a830_stencil_face_compact_t back;
+} a830_depth_stencil_compact_t;
+
+typedef struct a830_color_blend_compact {
+    uint8_t blend_enable;
+    uint8_t rgb_op;
+    uint8_t alpha_op;
+    uint8_t src_rgb;
+    uint8_t dst_rgb;
+    uint8_t src_alpha;
+    uint8_t dst_alpha;
+    uint8_t write_mask;
+} a830_color_blend_compact_t;
+
+/* Read-only immutable PSO draw template (no dead 512B fb_fetch_tex_desc or 448B vfd_*). */
+typedef struct a830_pso_draw_template {
+    const a830_pm4_cabi_const_span_t *vs_const_spans;
+    uint32_t vs_const_span_count;
+    uint32_t vs_const_max_vec4;
+    const a830_pm4_cabi_const_span_t *fs_const_spans;
+    uint32_t fs_const_span_count;
+    uint32_t fs_const_max_vec4;
+    uint32_t vs_ubo_desc[16][2];
+    uint32_t fs_ubo_desc[16][2];
+    uint16_t vs_ubo_mask;
+    uint16_t fs_ubo_mask;
+    uint32_t fb_fetch_ntex;
+    uint8_t  fb_fetch_use_indirect;
+    uint8_t  has_cabi_linkage;
+    uint8_t  has_cabi_mrt;
+    uint8_t  has_cabi_pvtmem;
+    uint32_t vs_out_count;
+    uint32_t sp_out_reg_count;
+    uint32_t sp_vpc_dst_count;
+    uint32_t vs_out_reg[16];
+    uint32_t vs_vpc_dst[8];
+    uint32_t vpc_stride;
+    uint32_t pos_loc;
+    uint32_t psize_loc;
+    uint32_t num_nonpos_var;
+    uint32_t clip_mask;
+    uint32_t clip_dist_03_loc;
+    uint32_t clip_dist_47_loc;
+    uint32_t layer_loc;
+    uint32_t viewport_loc;
+    uint32_t primid_loc;
+    uint32_t viewid_loc;
+    uint32_t fill_mode;
+    uint32_t vpc_interp_mode[8];
+    uint32_t vpc_ps_repl_mode[8];
+    uint32_t varmask[4];
+    uint32_t ij_regid[7];
+    uint32_t face_regid;
+    uint32_t samp_id_regid;
+    uint32_t smask_in_regid;
+    uint32_t coord_xy_regid;
+    uint32_t coord_zw_regid;
+    uint32_t fragcoord_compmask;
+    uint32_t ps_sysval_regs;
+    uint32_t vfd_vertex_regid;
+    uint32_t vfd_instance_regid;
+    uint32_t mrt_count;
+    uint32_t frag_out_reg[8];
+    uint32_t out_mask;
+    uint32_t out_const_mask;
+    uint32_t fs_depth_regid;
+    uint32_t fs_smask_regid;
+    uint32_t fs_stencilref_regid;
+    uint64_t vs_pvtmem_va;
+    uint64_t fs_pvtmem_va;
+    uint32_t vs_pvtmem_size_per_item;
+    uint32_t vs_pvtmem_total_size;
+    uint32_t fs_pvtmem_size_per_item;
+    uint32_t fs_pvtmem_total_size;
+    uint8_t  has_varmask;
+    uint8_t  has_psize;
+    uint8_t  raster_discard;
+    uint8_t  depth_clip_neg1_to_1;
+    uint8_t  has_varyings;
+    uint8_t  frag_face;
+    uint8_t  sample_shading;
+    uint8_t  post_depth_cov;
+    uint8_t  need_pixlod;
+    uint8_t  need_full_quad;
+    uint8_t  force_late_z;
+    uint8_t  prefetch_eoq;
+    uint8_t  alpha_to_coverage;
+    uint8_t  alpha_to_one;
+    uint8_t  blend_dual_src;
+    uint8_t  fs_dual_src_blend;
+    uint8_t  vs_pvtmem_per_wave;
+    uint8_t  fs_pvtmem_per_wave;
+    uint8_t  fs_uses_uav_store;
+    uint8_t  reserved_flags[5];
+} a830_pso_draw_template_t;
+
+/* Compact bindless-only 3D draw descriptor (<= 512 B, drops 4224 B dead arrays). */
+typedef struct a830_draw_fast {
+    a830_viewport_t viewport;
+    uint64_t index_offset;
+    const a830_bo_t *index_bo;
+    const a830_ir3_shader_t *vs;
+    const a830_ir3_shader_t *fs;
+    uint64_t vs_iova;
+    uint64_t fs_iova;
+    uint64_t indirect_iova;
+    uint64_t indirect_offset;
+    uint64_t visibility_iova;
+    uint64_t visibility_offset;
+    a830_rect_t scissor;
+    a830_color_blend_compact_t color_blend[A830_MAX_COLOR_RTS];
+    a830_depth_stencil_compact_t depth_stencil;
+    float blend_color[4];
+    uint32_t vertex_start;
+    uint32_t vertex_count;
+    uint32_t instance_count;
+    uint32_t base_instance;
+    int32_t  base_vertex;
+    uint32_t stencil_ref_front;
+    uint32_t stencil_ref_back;
+    uint32_t color_blend_mask;
+    uint32_t draw_flags;
+    float depth_bias;
+    float depth_bias_slope_scale;
+    float depth_bias_clamp;
+    uint32_t memory_barrier_mask;
+    uint32_t visibility_mode;
+    uint32_t guardband_horz;
+    uint32_t guardband_vert;
+    uint32_t prim_restart_custom_index;
+    uint32_t indirect_draw_count;
+    uint32_t indirect_stride;
+    uint8_t  primitive_type;
+    uint8_t  indexed;
+    uint8_t  index_type;
+    uint8_t  cull_mode;
+    uint8_t  winding;
+    uint8_t  is_indirect;
+    uint8_t  has_explicit_guardband;
+    uint8_t  prim_restart_explicit;
+    uint8_t  prim_restart_enable;
+    uint8_t  prim_restart_has_custom;
+    uint8_t  reserved[2];
+} a830_draw_fast_t;
+
+/* Per-draw dynamic scalars and borrowed VFD/patch pointers (<= 128 B). */
+typedef struct a830_draw_dyn_state {
+    uint64_t fb_fetch_indirect_iova;   /* Non-zero emits final 64b VA directly (0 WC patch) */
+    const a830_vfd_state_t *vfd;       /* Borrowed live VFD state (0 memcpy) */
+    uint8_t  *out_lrz_changed;         /* Optional: set to 1 if draw mutated LRZ state */
+    uint32_t *out_sc_cntl_patch_off;   /* Optional: word offset of GRAS_SC_CNTL value dword */
+    uint32_t *out_fb_base_patch_off;   /* Optional: legacy placeholder patch offset */
+    uint32_t *out_fb_load_patch_off;   /* Optional: legacy placeholder patch offset */
+    const uint32_t *fb_fetch_tex_desc_direct; /* Optional: legacy non-indirect descriptor array */
+    uint32_t dirty_mask;
+    uint32_t ib1_draw_breadcrumb;
+    uint8_t  use_dirty_mask;
+    uint8_t  rp_sample_count;
+    uint8_t  rp_use_gmem;
+    uint8_t  vp_xform_disable;
+    uint8_t  znear_clip_disable;
+    uint8_t  zfar_clip_disable;
+    uint8_t  skip_pso_immutable;
+    uint8_t  skip_sp_config;
+    uint8_t  emit_fb_fetch_indirect;   /* 0 = skip repeated 12-dw indirect, 1 = emit */
+    uint8_t  reserved[7];
+} a830_draw_dyn_state_t;
+
+#ifdef __cplusplus
+static_assert(sizeof(a830_draw_fast_t) <= 512, "a830_draw_fast_t must be <= 512 bytes");
+static_assert(sizeof(a830_draw_dyn_state_t) <= 128, "a830_draw_dyn_state_t must be <= 128 bytes");
+static_assert(sizeof(a830_pso_draw_template_t) <= 1024, "a830_pso_draw_template_t must be <= 1024 bytes");
+#else
+_Static_assert(sizeof(a830_draw_fast_t) <= 512, "a830_draw_fast_t must be <= 512 bytes");
+_Static_assert(sizeof(a830_draw_dyn_state_t) <= 128, "a830_draw_dyn_state_t must be <= 128 bytes");
+_Static_assert(sizeof(a830_pso_draw_template_t) <= 1024, "a830_pso_draw_template_t must be <= 1024 bytes");
+#endif
+
+a830_status_t a830_pm4_emit_draw_direct(a830_pm4_stream_t *stream,
+                                        const a830_draw_fast_t *draw,
+                                        const a830_pso_draw_template_t *pso,
+                                        const a830_draw_dyn_state_t *dyn);
+
 a830_status_t a830_pm4_emit_draw_with_cabi_state(a830_pm4_stream_t *stream,
                                                  const a830_draw_desc_t *draw,
                                                  const a830_pm4_cabi_draw_state_t *cabi);
@@ -324,6 +536,12 @@ a830_status_t a830_pm4_emit_draw_with_cabi_state(a830_pm4_stream_t *stream,
 /* Phase 9.2: Emit the exact immutable PSO register block (SP VS/FS shaders + PVT_MEM +
  * VPC/SP/PC/GRAS/RB linkage & MRT output mapping, strictly excluding SP_UPDATE_CNTL and
  * SP_*_CONST_CONFIG) for pre-baking into CP_SET_DRAW_STATE group 0. */
+a830_status_t a830_pm4_emit_pso_immutable_direct(a830_pm4_stream_t *stream,
+                                                 const a830_ir3_shader_t *vs,
+                                                 const a830_ir3_shader_t *fs,
+                                                 uint64_t vs_iova,
+                                                 uint64_t fs_iova,
+                                                 const a830_pso_draw_template_t *pso);
 a830_status_t a830_pm4_emit_pso_immutable_a830(a830_pm4_stream_t *stream,
                                                const a830_ir3_shader_t *vs,
                                                const a830_ir3_shader_t *fs,

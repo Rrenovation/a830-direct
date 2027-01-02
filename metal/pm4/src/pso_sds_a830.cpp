@@ -43,17 +43,17 @@ static inline uint32_t sanitize_loc(uint32_t loc) {
 
 extern "C" {
 
-void a830_pso_fill_shaders_and_draw_state(
+void a830_pso_fill_draw_template(
     const A830RenderPipelinePayload *pl,
     const A830RenderPipelineMrtExtPayload *mrt_ext,
     const A830RenderPipelineLinkageExtPayload *link_ext,
     const A830RenderPipelineExt2Payload *ext2,
     a830_ir3_shader_t *out_vs,
     a830_ir3_shader_t *out_fs,
-    a830_pm4_cabi_draw_state_t *out_state) {
+    a830_pso_draw_template_t *out_pso) {
     std::memset(out_vs, 0, sizeof(*out_vs));
     std::memset(out_fs, 0, sizeof(*out_fs));
-    std::memset(out_state, 0, sizeof(*out_state));
+    std::memset(out_pso, 0, sizeof(*out_pso));
 
     out_vs->chip_id = PM4_A830_CHIP_ID;
     out_vs->gen = 8u;
@@ -119,7 +119,7 @@ void a830_pso_fill_shaders_and_draw_state(
         out_fs->pvtmem_size = ext2->fs_pvtmem_size_per_item;
     }
 
-    a830_pm4_cabi_draw_state_t &t = *out_state;
+    a830_pso_draw_template_t &t = *out_pso;
     t.has_cabi_linkage = (link_ext != nullptr) ? 1u : 0u;
     t.has_cabi_mrt     = (mrt_ext != nullptr) ? 1u : 0u;
     t.has_cabi_pvtmem  = (ext2 != nullptr) ? 1u : 0u;
@@ -267,6 +267,84 @@ void a830_pso_fill_shaders_and_draw_state(
     }
 }
 
+void a830_pso_fill_shaders_and_draw_state(
+    const A830RenderPipelinePayload *pl,
+    const A830RenderPipelineMrtExtPayload *mrt_ext,
+    const A830RenderPipelineLinkageExtPayload *link_ext,
+    const A830RenderPipelineExt2Payload *ext2,
+    a830_ir3_shader_t *out_vs,
+    a830_ir3_shader_t *out_fs,
+    a830_pm4_cabi_draw_state_t *out_state) {
+    a830_pso_draw_template_t tpl{};
+    a830_pso_fill_draw_template(pl, mrt_ext, link_ext, ext2, out_vs, out_fs, &tpl);
+    std::memset(out_state, 0, sizeof(*out_state));
+    out_state->has_cabi_linkage = tpl.has_cabi_linkage;
+    out_state->has_cabi_mrt     = tpl.has_cabi_mrt;
+    out_state->has_cabi_pvtmem  = tpl.has_cabi_pvtmem;
+    out_state->vs_out_count     = tpl.vs_out_count;
+    out_state->sp_out_reg_count = tpl.sp_out_reg_count;
+    out_state->sp_vpc_dst_count = tpl.sp_vpc_dst_count;
+    std::memcpy(out_state->vs_out_reg, tpl.vs_out_reg, sizeof(out_state->vs_out_reg));
+    std::memcpy(out_state->vs_vpc_dst, tpl.vs_vpc_dst, sizeof(out_state->vs_vpc_dst));
+    out_state->vpc_stride       = tpl.vpc_stride;
+    out_state->pos_loc          = tpl.pos_loc;
+    out_state->psize_loc        = tpl.psize_loc;
+    out_state->num_nonpos_var   = tpl.num_nonpos_var;
+    out_state->clip_mask        = tpl.clip_mask;
+    out_state->clip_dist_03_loc = tpl.clip_dist_03_loc;
+    out_state->clip_dist_47_loc = tpl.clip_dist_47_loc;
+    out_state->layer_loc        = tpl.layer_loc;
+    out_state->viewport_loc     = tpl.viewport_loc;
+    out_state->primid_loc       = tpl.primid_loc;
+    out_state->viewid_loc       = tpl.viewid_loc;
+    out_state->fill_mode        = tpl.fill_mode;
+    std::memcpy(out_state->vpc_interp_mode, tpl.vpc_interp_mode, sizeof(out_state->vpc_interp_mode));
+    std::memcpy(out_state->vpc_ps_repl_mode, tpl.vpc_ps_repl_mode, sizeof(out_state->vpc_ps_repl_mode));
+    std::memcpy(out_state->varmask, tpl.varmask, sizeof(out_state->varmask));
+    std::memcpy(out_state->ij_regid, tpl.ij_regid, sizeof(out_state->ij_regid));
+    out_state->face_regid           = tpl.face_regid;
+    out_state->samp_id_regid        = tpl.samp_id_regid;
+    out_state->smask_in_regid       = tpl.smask_in_regid;
+    out_state->coord_xy_regid       = tpl.coord_xy_regid;
+    out_state->coord_zw_regid       = tpl.coord_zw_regid;
+    out_state->fragcoord_compmask   = tpl.fragcoord_compmask;
+    out_state->ps_sysval_regs       = tpl.ps_sysval_regs;
+    out_state->vfd_vertex_regid     = tpl.vfd_vertex_regid;
+    out_state->vfd_instance_regid   = tpl.vfd_instance_regid;
+    out_state->has_varmask          = tpl.has_varmask;
+    out_state->has_psize            = tpl.has_psize;
+    out_state->raster_discard       = tpl.raster_discard;
+    out_state->depth_clip_neg1_to_1 = tpl.depth_clip_neg1_to_1;
+    out_state->has_varyings         = tpl.has_varyings;
+    out_state->frag_face            = tpl.frag_face;
+    out_state->sample_shading       = tpl.sample_shading;
+    out_state->post_depth_cov       = tpl.post_depth_cov;
+    out_state->need_pixlod          = tpl.need_pixlod;
+    out_state->need_full_quad       = tpl.need_full_quad;
+    out_state->force_late_z         = tpl.force_late_z;
+    out_state->prefetch_eoq         = tpl.prefetch_eoq;
+    out_state->alpha_to_coverage    = tpl.alpha_to_coverage;
+    out_state->alpha_to_one         = tpl.alpha_to_one;
+    out_state->blend_dual_src       = tpl.blend_dual_src;
+    out_state->fs_dual_src_blend    = tpl.fs_dual_src_blend;
+    out_state->mrt_count            = tpl.mrt_count;
+    std::memcpy(out_state->frag_out_reg, tpl.frag_out_reg, sizeof(out_state->frag_out_reg));
+    out_state->out_mask                = tpl.out_mask;
+    out_state->out_const_mask          = tpl.out_const_mask;
+    out_state->fs_depth_regid          = tpl.fs_depth_regid;
+    out_state->fs_smask_regid          = tpl.fs_smask_regid;
+    out_state->fs_stencilref_regid     = tpl.fs_stencilref_regid;
+    out_state->vs_pvtmem_va            = tpl.vs_pvtmem_va;
+    out_state->vs_pvtmem_size_per_item = tpl.vs_pvtmem_size_per_item;
+    out_state->vs_pvtmem_per_wave      = tpl.vs_pvtmem_per_wave;
+    out_state->vs_pvtmem_total_size    = tpl.vs_pvtmem_total_size;
+    out_state->fs_pvtmem_va            = tpl.fs_pvtmem_va;
+    out_state->fs_pvtmem_size_per_item = tpl.fs_pvtmem_size_per_item;
+    out_state->fs_pvtmem_per_wave      = tpl.fs_pvtmem_per_wave;
+    out_state->fs_pvtmem_total_size    = tpl.fs_pvtmem_total_size;
+    out_state->fs_uses_uav_store       = tpl.fs_uses_uav_store;
+}
+
 A830EmitStatus a830_pm4_compile_pso_draw_state(
     const A830RenderPipelinePayload *pl,
     const A830RenderPipelineMrtExtPayload *mrt_ext,
@@ -279,17 +357,17 @@ A830EmitStatus a830_pm4_compile_pso_draw_state(
     /* Gen8 invariant: NEVER put SP_UPDATE_CNTL, SP_*_CONST_CONFIG, or SP_*_CONFIG inside
      * CP_SET_DRAW_STATE group 0 — CP executes group 0 lazily at CP_DRAW_* time AFTER per-draw
      * CP_LOAD_STATE6 constants/UBOs, so SP_UPDATE_CNTL inside SDS would wipe uploaded constants!
-     * Bake the FULL immutable PSO register block via a830_pm4_emit_pso_immutable_a830. */
+     * Bake the FULL immutable PSO register block via a830_pm4_emit_pso_immutable_direct. */
     a830_ir3_shader_t vs{}, fs{};
-    a830_pm4_cabi_draw_state_t t{};
-    a830_pso_fill_shaders_and_draw_state(pl, mrt_ext, link_ext, ext2, &vs, &fs, &t);
+    a830_pso_draw_template_t tpl{};
+    a830_pso_fill_draw_template(pl, mrt_ext, link_ext, ext2, &vs, &fs, &tpl);
 
     uint32_t tmp[256]{};
     a830_bo_t bo{1ULL, UINT64_C(0x20000000), 1024u, nullptr, 0u, 0u, 0ULL};
     a830_pm4_stream_t st_s{};
     a830_pm4_init(&st_s, tmp, 256u, &bo, bo.iova);
-    const a830_status_t est = a830_pm4_emit_pso_immutable_a830(
-        &st_s, &vs, (pl->fs_va != 0ULL) ? &fs : nullptr, pl->vs_va, pl->fs_va, &t);
+    const a830_status_t est = a830_pm4_emit_pso_immutable_direct(
+        &st_s, &vs, (pl->fs_va != 0ULL) ? &fs : nullptr, pl->vs_va, pl->fs_va, &tpl);
     if (est != A830_OK) return map_status(est);
     *out_word_count = st_s.word_count;
     if (st_s.word_count > out_capacity_words) return A830_EMIT_ERR_OUT_OF_CAPACITY;
