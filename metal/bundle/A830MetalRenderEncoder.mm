@@ -2,26 +2,6 @@
 // A830DirectMetalRenderEncoder 3D/GMEM/SYSMEM pass recording and draw hot path.
 #include "A830MetalInternal.h"
 
-static char sA830DbgDsSidKey;
-
-static inline const uint32_t *a830DefaultSamplerDesc() {
-    struct A830DefaultSamplerBox {
-        uint32_t words[16];
-    };
-    static const A830DefaultSamplerBox box = []() {
-        A830DefaultSamplerBox b{};
-        NmA830SamplerDescParams defS{};
-        defS.min_filter = 1u; defS.mag_filter = 1u; defS.max_anisotropy = 1u;
-        defS.addr_s = NM_A740_ADDR_CLAMP_TO_EDGE;
-        defS.addr_t = NM_A740_ADDR_CLAMP_TO_EDGE;
-        defS.addr_r = NM_A740_ADDR_CLAMP_TO_EDGE;
-        defS.lod_max_clamp = 16.0f;
-        (void)nm_a830_pack_sampler_descriptor(&defS, b.words);
-        return b;
-    }();
-    return box.words;
-}
-
 static inline uint32_t a830RenderModeEnvOverride() {
     static const uint32_t sMode = []() -> uint32_t {
         const char *e = std::getenv("A830_RENDER_MODE");
@@ -83,6 +63,7 @@ static inline uint32_t a830RenderModeEnvOverride() {
     _ownRtCount       = 0u;
     _resolveRtCount   = 0u;
     _stibWriteCount   = 0u;
+    _dbgDsSid         = 0u;
     _rotStoreCount    = 0u;
     _depthRtRootIova  = 0ULL;
     std::memset(_ownRtStore, 0, sizeof(_ownRtStore));
@@ -227,8 +208,7 @@ static inline uint32_t a830RenderModeEnvOverride() {
         A830DirectMetalTexture *dt = reinterpret_cast<A830DirectMetalTexture *>(desc.depthAttachment.texture);
         A830TextureBacking *dbk = dt->_backing;
         if (__builtin_expect(gA830TraceFilter.active, 0)) {
-            const uint32_t dsid = dbk->_iosurface ? IOSurfaceGetID(dbk->_iosurface) : 0u;
-            objc_setAssociatedObject(self, &sA830DbgDsSidKey, @(dsid), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            _dbgDsSid = dbk->_iosurface ? IOSurfaceGetID(dbk->_iosurface) : 0u;
         }
         const BOOL dMemless = (dbk->_bo.iova == 0ULL);
         const NSUInteger lvl = desc.depthAttachment.level;
@@ -328,8 +308,7 @@ static inline uint32_t a830RenderModeEnvOverride() {
         A830DirectMetalTexture *st = reinterpret_cast<A830DirectMetalTexture *>(desc.stencilAttachment.texture);
         A830TextureBacking *sbk = st->_backing;
         if (__builtin_expect(gA830TraceFilter.active, 0)) {
-            const uint32_t ssid = sbk->_iosurface ? IOSurfaceGetID(sbk->_iosurface) : 0u;
-            objc_setAssociatedObject(self, &sA830DbgDsSidKey, @(ssid), OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            _dbgDsSid = sbk->_iosurface ? IOSurfaceGetID(sbk->_iosurface) : 0u;
         }
         const BOOL sMemless = (sbk->_bo.iova == 0ULL);
         const NSUInteger lvl = desc.stencilAttachment.level;
@@ -1537,8 +1516,7 @@ static inline void a830MapRenderBarrier(MTLBarrierScope scope,
         _cmdBuf->_batch.updateRenderPassBegin(_rp);
         if (_hasSepStencil) _cmdBuf->_batch.updateRenderPassSepStencil(_sepStencil);
         if (__builtin_expect(gA830TraceFilter.active || (gA830DbgMask & A830_DBG_PASS) != 0u, 0)) {
-            NSNumber *dsSidObj = objc_getAssociatedObject(self, &sA830DbgDsSidKey);
-            const uint32_t dsSid = dsSidObj ? dsSidObj.unsignedIntValue : 0u;
+            const uint32_t dsSid = _dbgDsSid;
             const BOOL hasColor0 = (_rp.color_count > 0u && _rp.colors[0].pixel_format != NM_FMT_NONE);
             const NmRenderPassAttachmentDesc &att = hasColor0 ? _rp.colors[0] : _rp.depth_stencil;
             const uint32_t attSid = hasColor0 ? _dbgRt0Sid : dsSid;

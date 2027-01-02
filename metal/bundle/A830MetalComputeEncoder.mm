@@ -76,7 +76,9 @@
 
 - (void)setBytes:(const void *)bytes length:(NSUInteger)length atIndex:(NSUInteger)index {
     if (_ended || index >= 32 || !bytes || length == 0) return;
-    const uint64_t iova = [_cmdBuf->_queue stageInlineBytes:bytes length:length forCmdBuf:_cmdBuf];
+    void *dst = nullptr;
+    const uint64_t iova = a830AllocCmdBufScratch(_cmdBuf, static_cast<uint32_t>(length), &dst);
+    if (iova && dst) std::memcpy(dst, bytes, length);
     _bufferBaseIovas[index] = iova;
     _bufferBaseSizes[index] = length;
     _bufferBaseCpu[index]   = nullptr;
@@ -169,28 +171,14 @@
         a830::gen8::emitA830ComputeFlush(_writer);
     }
 
-    // Compute total SLM = static shared + dynamic setThreadgroupMemoryLength:atIndex: + imageblock.
-    // Dynamic [[threadgroup(N)]] slot order follows compiler's argument scan order
-    // (NM_AIR_BIND_BUFFER_THREADGROUP appearance order in _pipeline->_bindings), NOT index-sorted mask.
-    uint32_t dynShared = 0u;
-    uint32_t dynCount  = 0u;
-    uint32_t dynOffsets[32]{};
-    uint32_t dynIndices[32]{};
+    // Compute total SLM = static shared + precomputed dynamic [[threadgroup(N)]] slots + imageblock.
     const uint32_t staticAligned = (_pipeline->_sharedBytes + 15u) & ~15u;
-    auto pushDynTgSlot = [&](uint32_t idx) {
-        if (idx >= 32u || dynCount >= 32u) return;
-        for (uint32_t k = 0u; k < dynCount; ++k) {
-            if (dynIndices[k] == idx) return;
-        }
-        dynIndices[dynCount] = idx;
-        dynOffsets[dynCount] = staticAligned + dynShared;
-        ++dynCount;
-        dynShared += _tgMemLengths[idx];
-    };
-    for (const auto &b : _pipeline->_bindings) {
-        if (b.kind == NM_AIR_BIND_BUFFER_THREADGROUP) {
-            pushDynTgSlot(b.metal_index);
-        }
+    uint32_t dynShared = 0u;
+    const uint32_t dynCount = static_cast<uint32_t>(_pipeline->_dynTgIndices.size());
+    uint32_t dynOffsets[32];
+    for (uint32_t k = 0u; k < dynCount; ++k) {
+        dynOffsets[k] = staticAligned + dynShared;
+        dynShared += _tgMemLengths[_pipeline->_dynTgIndices[k]];
     }
     const uint64_t ibBase64 = (static_cast<uint64_t>(staticAligned) + dynShared + 15ULL) & ~15ULL;
     const uint32_t ibW = _imageblockSize[0] ? _imageblockSize[0] : (lx ? lx : 16u);
@@ -315,10 +303,7 @@
                                       ? minSlots
                                       : (((_pipeline->_maxDescSlot + 1u) + 3u) & ~3u);
         void *slabCpu = nullptr;
-        const uint64_t slabIova = [_cmdBuf->_queue allocScratchSlab:(numSlots * 64u)
-                                                          outCpuPtr:&slabCpu
-                                                           zeroInit:YES
-                                                          forCmdBuf:_cmdBuf];
+        const uint64_t slabIova = a830AllocCmdBufScratch(_cmdBuf, numSlots * 64u, &slabCpu);
         if (slabIova && slabCpu) {
             auto *slots = reinterpret_cast<uint32_t *>(slabCpu);
             for (const auto &b : _pipeline->_bindings) {
@@ -334,10 +319,13 @@
                                 ? std::min<uint64_t>(sz, static_cast<uint64_t>(b.buffer_size))
                                 : std::min<uint64_t>(sz, 65536ULL);
                             const uint64_t copyLen = wantSz ? wantSz : 16ULL;
-                            const uint64_t staged = [_cmdBuf->_queue stageInlineBytes:_bufferCpu[b.metal_index]
-                                                                               length:static_cast<NSUInteger>(copyLen)
-                                                                            forCmdBuf:_cmdBuf];
-                            if (staged) { va = staged; sz = copyLen; }
+                            void *stagedCpu = nullptr;
+                            const uint64_t staged = a830AllocCmdBufScratch(_cmdBuf, static_cast<uint32_t>(copyLen), &stagedCpu);
+                            if (staged && stagedCpu) {
+                                std::memcpy(stagedCpu, _bufferCpu[b.metal_index], static_cast<size_t>(copyLen));
+                                va = staged;
+                                sz = copyLen;
+                            }
                         }
                         if (!a830::gen8::packA830UboDescriptor(va, sz, dstDw)) {
                             a830LogDiagOnce("[A830DirectMetal] CS FAIL-FAST: UBO pack failed fn=%s slot=%u va=0x%llx sz=%llu",
@@ -345,6 +333,8 @@
                                         b.metal_index, (unsigned long long)va, (unsigned long long)sz);
                             return;
                         }
+                    } else {
+                        std::memset(dstDw, 0, sizeof(uint32_t) * 16u);
                     }
                 } else if (b.kind == NM_AIR_BIND_BUFFER_DEVICE && b.metal_index < 32u) {
                     const uint64_t va = _bufferIovas[b.metal_index];
@@ -357,11 +347,15 @@
                                         b.metal_index, (unsigned long long)va, (unsigned long long)sz);
                             return;
                         }
+                    } else {
+                        std::memset(dstDw, 0, sizeof(uint32_t) * 16u);
                     }
                 } else if (b.kind == NM_AIR_BIND_TEXTURE && b.metal_index < 32u) {
                     A830DirectMetalTexture *t = _csTextures[b.metal_index];
                     if (!t) {
-                        (void)nm_a830_pack_null_texture_descriptor(dstDw);
+                        std::memcpy(dstDw, a830NullTextureDesc(), sizeof(uint32_t) * 16u);
+                    } else if (![t a830NeedsCpuSync] && t->_hwTexDescValid && t->_hwTexDescLayoutGen == t->_backing->_layoutGen) {
+                        std::memcpy(dstDw, t->_hwTexDesc, sizeof(uint32_t) * 16u);
                     } else if (![t a830PackTextureDescriptor:dstDw]) {
                         a830LogDiagOnce("[A830DirectMetal] CS FAIL-FAST: texture desc pack failed fn=%s slot=%u %lux%lu fmt=%lu",
                                     _pipeline->_kernelName ? [_pipeline->_kernelName UTF8String] : "?",
@@ -371,17 +365,7 @@
                     }
                 } else if (b.kind == NM_AIR_BIND_SAMPLER && b.metal_index < 16u) {
                     A830DirectMetalSampler *s = _csSamplers[b.metal_index];
-                    if (s) {
-                        std::memcpy(dstDw, s->_hwDesc, sizeof(uint32_t) * 16u);
-                    } else {
-                        NmA830SamplerDescParams defS{};
-                        defS.min_filter = 1u; defS.mag_filter = 1u; defS.max_anisotropy = 1u;
-                        defS.addr_s = NM_A740_ADDR_CLAMP_TO_EDGE;
-                        defS.addr_t = NM_A740_ADDR_CLAMP_TO_EDGE;
-                        defS.addr_r = NM_A740_ADDR_CLAMP_TO_EDGE;
-                        defS.lod_max_clamp = 16.0f;
-                        (void)nm_a830_pack_sampler_descriptor(&defS, dstDw);
-                    }
+                    std::memcpy(dstDw, s ? s->_hwDesc : a830DefaultSamplerDesc(), sizeof(uint32_t) * 16u);
                 } else if (b.kind == NM_AIR_BIND_TEX_MIP_TABLE) {
                     A830DirectMetalTexture *t = _csTextures[b.metal_index];
                     const uint32_t *const nullTexDw = a830NullTextureDesc();
@@ -419,16 +403,20 @@
                 vaTbl[97u] = ibW;
                 vaTbl[98u] = ibH;
                 vaTbl[99u] = ibDataSz;
-                const uint64_t tblVa = [_cmdBuf->_queue stageInlineBytes:vaTbl length:sizeof(vaTbl) forCmdBuf:_cmdBuf];
-                if (tblVa) {
+                void *tblCpu = nullptr;
+                const uint64_t tblVa = a830AllocCmdBufScratch(_cmdBuf, sizeof(vaTbl), &tblCpu);
+                if (tblVa && tblCpu) {
+                    std::memcpy(tblCpu, vaTbl, sizeof(vaTbl));
                     a830::gen8::packA830UboDescriptor(tblVa, sizeof(vaTbl), slots + 31u * 16u);
+                } else {
+                    std::memset(slots + 31u * 16u, 0, 64u);
                 }
             }
             for (const auto &ps : _pipeline->_prebakedSamplers) {
                 if (ps.descSlot >= numSlots) continue;
                 std::memcpy(slots + ps.descSlot * 16u, ps.hwDesc, sizeof(ps.hwDesc));
             }
-            __atomic_thread_fence(__ATOMIC_SEQ_CST);
+            __atomic_thread_fence(__ATOMIC_RELEASE);
             a830::gen8::emitA830ComputeBindlessBase(_writer, 0u, slabIova);
         }
     }

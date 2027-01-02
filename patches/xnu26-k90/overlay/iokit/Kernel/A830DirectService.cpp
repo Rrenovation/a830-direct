@@ -1161,6 +1161,7 @@ static void a830_feeder_thread(void *, wait_result_t) {
                              (kBlitState == kKernelBlitAbandoned);
 
         bool holdDrainForDcvs = false;
+        bool anyInflight = false;
         if (anyWork) {
             if (lastFreqReadNs == 0ULL || (curNs - lastFreqReadNs) >= 20000000ULL) { // refresh freq cache at 50 Hz (zero MMIO on hot path)
                 uint32_t changes = 0u;
@@ -1209,6 +1210,7 @@ static void a830_feeder_thread(void *, wait_result_t) {
                     thread_wakeup(reinterpret_cast<event_t>(&gKernelBlitDoneEvent));
                 }
             }
+            anyInflight = anyFeederInflight();
             // Phase 8 Zero-Stall Exact adreno8_governor DCVS:
             //   1. When NO frequency change is needed (e.g. steady 1100 MHz during swipes),
             //      annibale_gpu_speed_prepare() updates adreno8_speed_ticked + governor window
@@ -1220,7 +1222,7 @@ static void a830_feeder_thread(void *, wait_result_t) {
             // Single-owner wake from idle downclock / bus rest / RSCC sleep BEFORE submitting any IB:
             // eliminates the AB-BA race where a submission fired onto a resting bus (row 0 / CN0) or
             // concurrent adreno8_unit_sleep() caused EOP timestamps to stall without HFI fatal.
-            if (gpuIdleEntered && anyFeederWorkPending() && !anyFeederInflight()) {
+            if (gpuIdleEntered && anyFeederWorkPending() && !anyInflight) {
                 AnnibaleGPULock();
                 annibale_gpu_speed_tick_now();
                 uint32_t changes = 0u;
@@ -1232,7 +1234,7 @@ static void a830_feeder_thread(void *, wait_result_t) {
             }
             const bool recentActivity = (curNs >= lastActivityNs && (curNs - lastActivityNs) < 250000000ULL);
             if (pendingDcvsFence != 0u) {
-                const bool drained = !anyFeederInflight() && annibale_gpu_done_fast(pendingDcvsFence);
+                const bool drained = !anyInflight && annibale_gpu_done_fast(pendingDcvsFence);
                 if (drained) {
                     if (AnnibaleGPUTryLock()) {
                         annibale_gpu_speed_tick_now();
@@ -1284,7 +1286,7 @@ static void a830_feeder_thread(void *, wait_result_t) {
                        (lastSpeedTickNs == 0ULL || (curNs - lastSpeedTickNs) >= 20000000ULL) &&
                        annibale_gpu_speed_needs_work()) {
                 if (AnnibaleGPUTryLock()) {
-                    if (!anyFeederInflight()) {
+                    if (!anyInflight) {
                         annibale_gpu_speed_tick_now();
                         uint32_t changes = 0u;
                         annibale_gpu_speed(&freqCache, &changes);
@@ -1443,7 +1445,7 @@ static void a830_feeder_thread(void *, wait_result_t) {
             continue;
         }
 
-        if (anyWork && (deferred != 0u || anyFeederInflight() ||
+        if (anyWork && (deferred != 0u || anyInflight ||
                         (curNs >= lastActivityNs && (curNs - lastActivityNs) < gAdaptivePollNs))) {
             // Inside active zero-syscall window or while GPU fences are still retiring:
             // ultra-low-latency yield (~sub-microsecond pickup & retirement, never 50ms sleep!)
@@ -1469,7 +1471,7 @@ static void a830_feeder_thread(void *, wait_result_t) {
 
         // Single-owner idle downclock / bus rest / RSCC sleep on a830_feeder_thread:
         // runs ONLY when zero submissions are pending or in-flight (zero race with ring_doorbell!).
-        if ((curNs - lastIdleTickNs) >= 100000000ULL && !anyFeederInflight() &&
+        if ((curNs - lastIdleTickNs) >= 100000000ULL && !anyInflight &&
             !anyFeederWorkPending() && annibale_gpu_accepting()) {
             if (AnnibaleGPUTryLock()) {
                 annibale_gpu_speed_idle();

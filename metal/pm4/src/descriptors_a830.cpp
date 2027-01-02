@@ -901,31 +901,33 @@ NmEmitStatus nm_a830_pack_texture_descriptor_ex(const NmA830TextureDescParams *p
         pitch = t63.pixel_pitch;
         pitchalign = t63.pitchalign_rel;
         const bool is3D = (hw_type == NMV2_TEX_3D);
-        const uint32_t heightAlign = ((fm.is_r8g8 && params->sample_count <= 1u) || t63.cpp == 1u) ? 32u : 16u;
-        uint64_t pyramidBytes = 0ULL;
-        uint64_t baseSize0 = 0ULL;
-        uint64_t min3dSize = 0ULL;
-        uint32_t firstSliceSize = t63.layer_size;
-        uint32_t lastSliceSize = t63.layer_size;
-        for (uint32_t lvl = 0u; lvl < params->mip_levels; ++lvl) {
-            const uint64_t sz = a830MesaMipSliceSize(t63.pixel_pitch, t63.pitch_align_bytes,
-                                                    static_cast<uint32_t>(params->height),
-                                                    heightAlign, fm.is_bc, fm.bh,
-                                                    lvl, params->mip_levels, is3D,
-                                                    &baseSize0, &min3dSize);
-            if (lvl == 0u) firstSliceSize = static_cast<uint32_t>(sz);
-            lastSliceSize = static_cast<uint32_t>(sz);
-            pyramidBytes += sz;
-            if (pyramidBytes > UINT32_MAX) return NM_EMIT_ERR_BOUNDS_OVERFLOW;
+        if (array_pitch == 0u || is3D) {
+            const uint32_t heightAlign = ((fm.is_r8g8 && params->sample_count <= 1u) || t63.cpp == 1u) ? 32u : 16u;
+            uint64_t pyramidBytes = 0ULL;
+            uint64_t baseSize0 = 0ULL;
+            uint64_t min3dSize = 0ULL;
+            uint32_t firstSliceSize = t63.layer_size;
+            uint32_t lastSliceSize = t63.layer_size;
+            for (uint32_t lvl = 0u; lvl < params->mip_levels; ++lvl) {
+                const uint64_t sz = a830MesaMipSliceSize(t63.pixel_pitch, t63.pitch_align_bytes,
+                                                        static_cast<uint32_t>(params->height),
+                                                        heightAlign, fm.is_bc, fm.bh,
+                                                        lvl, params->mip_levels, is3D,
+                                                        &baseSize0, &min3dSize);
+                if (lvl == 0u) firstSliceSize = static_cast<uint32_t>(sz);
+                lastSliceSize = static_cast<uint32_t>(sz);
+                pyramidBytes += sz;
+                if (pyramidBytes > UINT32_MAX) return NM_EMIT_ERR_BOUNDS_OVERFLOW;
+            }
+            /* Mesa fd6_view.cc:234,435 (fdl_layer_stride): 2D layer_first array pitch =
+             * align(sum(mip size0), 4096); 3D non-layer_first array pitch = slices[0].size0. */
+            if (array_pitch == 0u) {
+                array_pitch = is3D ? firstSliceSize : static_cast<uint32_t>(align_up_u64(pyramidBytes, 4096ULL));
+            }
+            /* Mesa fd6_view.cc:443: MIN_ARRAY_SLIZE_OFFSET (DW7[27:24], shr=12) is only set for 3D,
+             * and takes the LAST mip level's slices[mip_levels - 1].size0 (never hardcoded 4096). */
+            min_slice_sz = is3D ? lastSliceSize : 0u;
         }
-        /* Mesa fd6_view.cc:234,435 (fdl_layer_stride): 2D layer_first array pitch =
-         * align(sum(mip size0), 4096); 3D non-layer_first array pitch = slices[0].size0. */
-        if (array_pitch == 0u) {
-            array_pitch = is3D ? firstSliceSize : static_cast<uint32_t>(align_up_u64(pyramidBytes, 4096ULL));
-        }
-        /* Mesa fd6_view.cc:443: MIN_ARRAY_SLIZE_OFFSET (DW7[27:24], shr=12) is only set for 3D,
-         * and takes the LAST mip level's slices[mip_levels - 1].size0 (never hardcoded 4096). */
-        min_slice_sz = is3D ? lastSliceSize : 0u;
     } else {
         if (pitch == 0u) {
             const uint32_t nbx = fm.is_bc ? ceil_div_u32(params->width, fm.bw) : params->width;

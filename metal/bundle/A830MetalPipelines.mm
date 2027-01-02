@@ -100,6 +100,17 @@ A830_INTERNAL dispatch_queue_t a830AirCompileQueue(void) {
     return q;
 }
 
+static dispatch_queue_t a830AsyncPsoQueue(void) {
+    static dispatch_queue_t q = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(
+            DISPATCH_QUEUE_CONCURRENT, QOS_CLASS_USER_INITIATED, 0);
+        q = dispatch_queue_create("com.a830direct.async-pso", attr);
+    });
+    return q;
+}
+
 static x1e_metal_cache::LargeStackWorker sA830SlotStackWorkers[x1e_air_pool::AirCompilerPool<NmAirCompiler>::kMaxWorkers] = {
     X1E_LARGE_STACK_WORKER_INIT, X1E_LARGE_STACK_WORKER_INIT,
     X1E_LARGE_STACK_WORKER_INIT, X1E_LARGE_STACK_WORKER_INIT,
@@ -761,6 +772,13 @@ static NSArray *a830BuildReflectionBindings(const NmAirReflection &r) {
                        std::strcmp(b.name, "__nm_buf_va_table") == 0) {
                 pso->_usesVaTable = YES;
             }
+            if (b.kind == NM_AIR_BIND_BUFFER_THREADGROUP && b.metal_index < 32u) {
+                bool dup = false;
+                for (uint32_t prev : pso->_dynTgIndices) {
+                    if (prev == b.metal_index) { dup = true; break; }
+                }
+                if (!dup) pso->_dynTgIndices.push_back(b.metal_index);
+            }
             if (b.metal_index < 32u) {
                 pso->_bufSlotMask |= (1u << b.metal_index);
                 if (b.metal_index + 1u > pso->_maxBufSlot) pso->_maxBufSlot = b.metal_index + 1u;
@@ -856,7 +874,7 @@ static NSArray *a830BuildReflectionBindings(const NmAirReflection &r) {
     if (reflection) {
         NSArray *bindings = a830BuildReflectionBindings(compiled.reflection);
         *reflection = [[A830DirectMetalComputeReflection alloc] initWithBindings:bindings];
-        if (!*reflection || bindings.count == 0) {
+        if (a830DebugQcEnabled() && (!*reflection || bindings.count == 0)) {
             fprintf(stderr, "[A830DirectMetal] CS refl diag: fn=%s r.bind=%u built=%lu refl=%p\n",
                     computeFunction.name ? [computeFunction.name UTF8String] : "(null)",
                     compiled.reflection.binding_count, (unsigned long)bindings.count, (__bridge void *)(*reflection));
@@ -893,34 +911,52 @@ static NSArray *a830BuildReflectionBindings(const NmAirReflection &r) {
 
 - (void)newComputePipelineStateWithFunction:(id<MTLFunction>)fn
                           completionHandler:(MTLNewComputePipelineStateCompletionHandler)handler {
-    NSError *err = nil;
-    id<MTLComputePipelineState> pso = [self newComputePipelineStateWithFunction:fn error:&err];
-    if (handler) handler(pso, err);
+    dispatch_async(a830AsyncPsoQueue(), ^{
+        @autoreleasepool {
+            NSError *err = nil;
+            id<MTLComputePipelineState> pso = [self newComputePipelineStateWithFunction:fn error:&err];
+            if (handler) handler(pso, err);
+        }
+    });
 }
 
 - (void)newComputePipelineStateWithFunction:(id<MTLFunction>)fn
                                     options:(MTLPipelineOption)options
                           completionHandler:(MTLNewComputePipelineStateWithReflectionCompletionHandler)handler {
-    NSError *err = nil;
-    MTLAutoreleasedComputePipelineReflection refl = nil;
-    id<MTLComputePipelineState> pso = [self newComputePipelineStateWithFunction:fn options:options reflection:&refl error:&err];
-    if (handler) handler(pso, refl, err);
+    dispatch_async(a830AsyncPsoQueue(), ^{
+        @autoreleasepool {
+            NSError *err = nil;
+            MTLAutoreleasedComputePipelineReflection refl = nil;
+            id<MTLComputePipelineState> pso = [self newComputePipelineStateWithFunction:fn options:options reflection:&refl error:&err];
+            if (handler) handler(pso, refl, err);
+        }
+    });
 }
 
 - (void)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)desc
                             completionHandler:(MTLNewComputePipelineStateCompletionHandler)handler {
-    NSError *err = nil;
-    id<MTLComputePipelineState> pso = [self newComputePipelineStateWithDescriptor:desc error:&err];
-    if (handler) handler(pso, err);
+    MTLComputePipelineDescriptor *descCopy = [desc copy];
+    dispatch_async(a830AsyncPsoQueue(), ^{
+        @autoreleasepool {
+            NSError *err = nil;
+            id<MTLComputePipelineState> pso = [self newComputePipelineStateWithDescriptor:descCopy error:&err];
+            if (handler) handler(pso, err);
+        }
+    });
 }
 
 - (void)newComputePipelineStateWithDescriptor:(MTLComputePipelineDescriptor *)desc
                                       options:(MTLPipelineOption)options
                             completionHandler:(MTLNewComputePipelineStateWithReflectionCompletionHandler)handler {
-    NSError *err = nil;
-    MTLAutoreleasedComputePipelineReflection refl = nil;
-    id<MTLComputePipelineState> pso = [self newComputePipelineStateWithDescriptor:desc options:options reflection:&refl error:&err];
-    if (handler) handler(pso, refl, err);
+    MTLComputePipelineDescriptor *descCopy = [desc copy];
+    dispatch_async(a830AsyncPsoQueue(), ^{
+        @autoreleasepool {
+            NSError *err = nil;
+            MTLAutoreleasedComputePipelineReflection refl = nil;
+            id<MTLComputePipelineState> pso = [self newComputePipelineStateWithDescriptor:descCopy options:options reflection:&refl error:&err];
+            if (handler) handler(pso, refl, err);
+        }
+    });
 }
 
 @end
@@ -1323,7 +1359,7 @@ static NSArray *a830BuildReflectionBindings(const NmAirReflection &r) {
                 }
             }
             pso->_hasRealShaders = YES;
-            if (std::getenv("A830_DEBUG_QC") != nullptr) {
+            if (a830DebugQcEnabled()) {
                 fprintf(stderr, "[A830Dbg] PSO vs=%s fs=%s vfdB=%zu vfdA=%zu vsBind=%zu vsInlSmp=%zu fsBind=%zu fsInlSmp=%zu mrt0Blend=%u(sRGB=%u,dRGB=%u)\n",
                         vsFn.name ? [vsFn.name UTF8String] : "?",
                         fsFn.name ? [fsFn.name UTF8String] : "?",
@@ -1401,18 +1437,28 @@ static NSArray *a830BuildReflectionBindings(const NmAirReflection &r) {
 
 - (void)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)desc
                            completionHandler:(MTLNewRenderPipelineStateCompletionHandler)handler {
-    NSError *err = nil;
-    id<MTLRenderPipelineState> pso = [self newRenderPipelineStateWithDescriptor:desc error:&err];
-    if (handler) handler(pso, err);
+    MTLRenderPipelineDescriptor *descCopy = [desc copy];
+    dispatch_async(a830AsyncPsoQueue(), ^{
+        @autoreleasepool {
+            NSError *err = nil;
+            id<MTLRenderPipelineState> pso = [self newRenderPipelineStateWithDescriptor:descCopy error:&err];
+            if (handler) handler(pso, err);
+        }
+    });
 }
 
 - (void)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)desc
                                      options:(MTLPipelineOption)options
                            completionHandler:(MTLNewRenderPipelineStateWithReflectionCompletionHandler)handler {
-    NSError *err = nil;
-    MTLAutoreleasedRenderPipelineReflection refl = nil;
-    id<MTLRenderPipelineState> pso = [self newRenderPipelineStateWithDescriptor:desc options:options reflection:&refl error:&err];
-    if (handler) handler(pso, refl, err);
+    MTLRenderPipelineDescriptor *descCopy = [desc copy];
+    dispatch_async(a830AsyncPsoQueue(), ^{
+        @autoreleasepool {
+            NSError *err = nil;
+            MTLAutoreleasedRenderPipelineReflection refl = nil;
+            id<MTLRenderPipelineState> pso = [self newRenderPipelineStateWithDescriptor:descCopy options:options reflection:&refl error:&err];
+            if (handler) handler(pso, refl, err);
+        }
+    });
 }
 
 - (id<MTLRenderPipelineState>)newRenderPipelineStateWithMeshDescriptor:(id)desc

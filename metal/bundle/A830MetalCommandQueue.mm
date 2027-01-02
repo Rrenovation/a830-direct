@@ -569,6 +569,8 @@
         uint64_t waitFence = 0ULL;
         bool spill = false;
         uint64_t tryGrowTo = 0ULL;
+        void *allocPtr = nullptr;
+        uint64_t allocIova = 0ULL;
         {
             std::lock_guard<std::mutex> g(_arenaLock);
             const uint32_t curCap = static_cast<uint32_t>(_scratchBo.sizeBytes);
@@ -623,13 +625,17 @@
                             const uint64_t f = _lastSubmittedFence.load(std::memory_order_acquire) + 1ULL;
                             if (f > _scratchSliceFence[targetSlice]) _scratchSliceFence[targetSlice] = f;
                         }
-                        void *ptr = reinterpret_cast<uint8_t *>(_scratchBo.cpuPtr) + allocOff;
-                        if (zeroInit) std::memset(ptr, 0, aligned);
-                        if (outCpu) *outCpu = ptr;
-                        return _scratchBo.iova + allocOff;
+                        allocPtr = reinterpret_cast<uint8_t *>(_scratchBo.cpuPtr) + allocOff;
+                        allocIova = _scratchBo.iova + allocOff;
+                        if (zeroInit && !cb) std::memset(allocPtr, 0, aligned);
                     }
                 }
             }
+        }
+        if (allocIova != 0ULL) {
+            if (zeroInit && cb) std::memset(allocPtr, 0, aligned);
+            if (outCpu) *outCpu = allocPtr;
+            return allocIova;
         }
         if (tryGrowTo > 0ULL) {
             A830BoAllocation newBo{};
@@ -741,7 +747,7 @@
     const uint32_t firstWrite = (localSurfs.write_count > 0u) ? localSurfs.write_sids[0] : 0u;
     const uint32_t firstWait  = (localSurfs.wait_count > 0u) ? localSurfs.wait_sids[0] : 0u;
 
-    std::lock_guard<std::mutex> g(_arenaLock);
+    std::lock_guard<std::mutex> g(_submitRingLock);
     const uint64_t fence = _nextFence.fetch_add(1ULL, std::memory_order_relaxed);
     A830SubmitSlot slot{};
     slot.ib1_iova          = ib1Iova;

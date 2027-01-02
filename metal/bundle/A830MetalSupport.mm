@@ -15,6 +15,21 @@ A830_INTERNAL const uint32_t *a830NullTextureDesc(void) {
     return sNullTexDw;
 }
 
+A830_INTERNAL const uint32_t *a830DefaultSamplerDesc(void) {
+    static uint32_t sDefSmpDw[16];
+    static dispatch_once_t once = 0;
+    dispatch_once(&once, ^{
+        NmA830SamplerDescParams defS{};
+        defS.min_filter = 1u; defS.mag_filter = 1u; defS.max_anisotropy = 1u;
+        defS.addr_s = NM_A740_ADDR_CLAMP_TO_EDGE;
+        defS.addr_t = NM_A740_ADDR_CLAMP_TO_EDGE;
+        defS.addr_r = NM_A740_ADDR_CLAMP_TO_EDGE;
+        defS.lod_max_clamp = 16.0f;
+        (void)nm_a830_pack_sampler_descriptor(&defS, sDefSmpDw);
+    });
+    return sDefSmpDw;
+}
+
 A830_INTERNAL NSString *a830SafeNSString(const char *s, NSString *fallback) {
     NSString *fb = fallback ? fallback : @"";
     if (!s || s[0] == '\0') return fb;

@@ -274,15 +274,14 @@ static uint32_t pack_unorm8(float v) {
     return (r > 255u) ? 255u : r;
 }
 
-static bool is_kmd_protected_a830_reg(uint32_t reg) {
-    /* On gen8+, KMD blocks CP_PROTECT protected non-context registers */
-    if (reg < 0x0800u) return true;
-    if (reg >= 0x0800u && reg <= 0x08FFu) return true; /* CP registers */
-    if (reg >= 0x0E00u && reg <= 0x0FFFu) return true; /* UCHE/CCHE global */
-    if (reg >= 0x8E00u && reg <= 0x8EFFu) {
-        return true; /* KMD CP_PROTECT_NORDWR(0x08e00, 0x00ff): RB_RBP/DBG_ECO/CCU_CNTL/NC_MODE/GMEM_PROTECT */
-    }
-    return false;
+static inline bool is_kmd_protected_a830_range(uint32_t reg, uint32_t count) {
+    /* On gen8+, KMD blocks CP_PROTECT ranges: [0x0000..0x08FF] (incl. CP regs),
+     * [0x0E00..0x0FFF] (UCHE/CCHE global), and [0x8E00..0x8EFF] (CP_PROTECT_NORDWR). */
+    if (count == 0u) return false;
+    const uint32_t hi = reg + count - 1u;
+    return (reg <= 0x08FFu) ||
+           (reg <= 0x0FFFu && hi >= 0x0E00u) ||
+           (reg <= 0x8EFFu && hi >= 0x8E00u);
 }
 
 static nmv2_status_t stream_reserve(const nmv2_pm4_stream_t *stream, uint32_t extra_words) {
@@ -1019,29 +1018,63 @@ static void pack_buffer_uav_desc_a830(uint64_t iova,
     out_dw[4] = nmv2_a8xx_tex_memobj_4(NMV2_TILE6_LINEAR, 0u, 0u, 0u, 0u, 0u);
 }
 
-static nmv2_status_t emit_const_load_direct(nmv2_pm4_stream_t *stream,
-                                            uint32_t stage,
-                                            uint32_t dst_vec4,
-                                            uint32_t size_vec4,
-                                            const uint32_t *dwords) {
-    if (size_vec4 == 0u || !dwords) {
+static nmv2_status_t emit_const_load_direct_bytes(nmv2_pm4_stream_t *stream,
+                                                  uint32_t stage,
+                                                  uint32_t dst_vec4,
+                                                  uint32_t size_vec4,
+                                                  const void *src_bytes,
+                                                  uint32_t copy_bytes) {
+    if (size_vec4 == 0u) {
         return NMV2_OK;
     }
     uint32_t payload_dwords = size_vec4 * 4u;
     if (payload_dwords > 1024u) {
         return NMV2_ERR_CAPACITY;
     }
-
-    uint32_t pkt[3u + 1024u];
-    pkt[0] = nmv2_a8xx_load_state6_0(dst_vec4,
+    uint32_t total_payload = 3u + payload_dwords;
+    uint32_t hdr = 0u;
+    if (!nmv2_pm4_type7_header(stage_load_opcode(stage), total_payload, &hdr)) {
+        return NMV2_ERR_INVALID_ARG;
+    }
+    nmv2_status_t st = stream_reserve(stream, 1u + total_payload);
+    if (st != NMV2_OK) {
+        return st;
+    }
+    uint32_t total_bytes = payload_dwords * 4u;
+    uint32_t *out = &stream->words[stream->word_count];
+    out[0] = hdr;
+    out[1] = nmv2_a8xx_load_state6_0(dst_vec4,
                                      NMV2_ST6_CONSTANTS,
                                      NMV2_SS6_DIRECT,
                                      stage_shader_block(stage),
                                      size_vec4);
-    pkt[1] = 0u;
-    pkt[2] = 0u;
-    memcpy(&pkt[3], dwords, (size_t)payload_dwords * sizeof(uint32_t));
-    return nmv2_pm4_emit_pkt7(stream, stage_load_opcode(stage), pkt, 3u + payload_dwords);
+    out[2] = 0u;
+    out[3] = 0u;
+    uint32_t *dst = &out[4];
+    uint32_t copied = (src_bytes && copy_bytes > 0u)
+                          ? ((copy_bytes < total_bytes) ? copy_bytes : total_bytes)
+                          : 0u;
+    if (copied > 0u) {
+        memcpy(dst, src_bytes, (size_t)copied);
+    }
+    if (copied < total_bytes) {
+        memset((uint8_t *)dst + copied, 0, (size_t)(total_bytes - copied));
+    }
+    stream->word_count += 1u + total_payload;
+    stream->packet_count++;
+    return NMV2_OK;
+}
+
+static inline nmv2_status_t emit_const_load_direct(nmv2_pm4_stream_t *stream,
+                                                   uint32_t stage,
+                                                   uint32_t dst_vec4,
+                                                   uint32_t size_vec4,
+                                                   const uint32_t *dwords) {
+    if (size_vec4 == 0u || !dwords) {
+        return NMV2_OK;
+    }
+    return emit_const_load_direct_bytes(stream, stage, dst_vec4, size_vec4,
+                                        dwords, size_vec4 * 16u);
 }
 
 static nmv2_status_t emit_const_load_indirect(nmv2_pm4_stream_t *stream,
@@ -1172,11 +1205,10 @@ static nmv2_status_t emit_shader_const_ranges(nmv2_pm4_stream_t *stream,
         if (vec4s > 256u) {
             return NMV2_ERR_CAPACITY;
         }
-        uint32_t buf[1024];
-        memset(buf, 0, (size_t)vec4s * 16u);
-        memcpy(buf, shader->imm_values, (size_t)shader->imm_words * sizeof(uint32_t));
-        nmv2_status_t st = emit_const_load_direct(stream, shader->stage,
-                                                  shader->imm_offset_vec4, vec4s, buf);
+        nmv2_status_t st = emit_const_load_direct_bytes(stream, shader->stage,
+                                                        shader->imm_offset_vec4, vec4s,
+                                                        shader->imm_values,
+                                                        shader->imm_words * (uint32_t)sizeof(uint32_t));
         if (st != NMV2_OK) return st;
     }
 
@@ -1208,20 +1240,18 @@ static nmv2_status_t emit_shader_const_ranges(nmv2_pm4_stream_t *stream,
                 return NMV2_ERR_INVALID_ARG;
             }
 
-            uint32_t scratch[1024];
-            memset(scratch, 0, (size_t)vec4s * 16u);
+            const void *src_ptr = NULL;
+            uint32_t copy_bytes = 0u;
             if (cr->src_begin_bytes < dp_total_bytes) {
-                uint32_t avail = dp_total_bytes - cr->src_begin_bytes;
                 uint32_t end_b = (cr->src_end_bytes < dp_total_bytes)
                                      ? cr->src_end_bytes
                                      : dp_total_bytes;
-                uint32_t copy_bytes = end_b - cr->src_begin_bytes;
-                if (copy_bytes > avail) copy_bytes = avail;
-                if (copy_bytes > vec4s * 16u) copy_bytes = vec4s * 16u;
-                memcpy(scratch, dp_bytes + cr->src_begin_bytes, copy_bytes);
+                copy_bytes = end_b - cr->src_begin_bytes;
+                src_ptr = dp_bytes + cr->src_begin_bytes;
             }
-            nmv2_status_t st = emit_const_load_direct(stream, shader->stage,
-                                                      cr->dst_vec4_offset, vec4s, scratch);
+            nmv2_status_t st = emit_const_load_direct_bytes(stream, shader->stage,
+                                                            cr->dst_vec4_offset, vec4s,
+                                                            src_ptr, copy_bytes);
             if (st != NMV2_OK) return st;
             emitted_dp_from_ubo = true;
             continue;
@@ -1233,18 +1263,15 @@ static nmv2_status_t emit_shader_const_ranges(nmv2_pm4_stream_t *stream,
 
         const nmv2_bound_buffer_t *bb = &buffers[cr->binding];
         if (bb->inline_data && bb->inline_size > 0u) {
-            uint32_t scratch[1024];
-            memset(scratch, 0, (size_t)vec4s * 16u);
+            const void *src_ptr = NULL;
+            uint32_t copy_bytes = 0u;
             if (cr->src_begin_bytes < bb->inline_size) {
-                uint32_t avail = bb->inline_size - cr->src_begin_bytes;
-                uint32_t copy_bytes = vec4s * 16u;
-                if (avail < copy_bytes) copy_bytes = avail;
-                memcpy(scratch,
-                       (const uint8_t *)bb->inline_data + cr->src_begin_bytes,
-                       copy_bytes);
+                copy_bytes = bb->inline_size - cr->src_begin_bytes;
+                src_ptr = (const uint8_t *)bb->inline_data + cr->src_begin_bytes;
             }
-            nmv2_status_t st = emit_const_load_direct(stream, shader->stage,
-                                                      cr->dst_vec4_offset, vec4s, scratch);
+            nmv2_status_t st = emit_const_load_direct_bytes(stream, shader->stage,
+                                                            cr->dst_vec4_offset, vec4s,
+                                                            src_ptr, copy_bytes);
             if (st != NMV2_OK) return st;
         } else if (bb->iova != 0u) {
             uint64_t src_va = bb->iova + (uint64_t)cr->src_begin_bytes;
@@ -1991,10 +2018,8 @@ nmv2_status_t nmv2_pm4_emit_pkt4(nmv2_pm4_stream_t *stream,
     if (!nmv2_pm4_type4_header(reg, count, &hdr)) {
         return NMV2_ERR_INVALID_ARG;
     }
-    for (uint32_t i = 0; i < count; i++) {
-        if (is_kmd_protected_a830_reg(reg + i)) {
-            return NMV2_ERR_UNSUPPORTED;
-        }
+    if (is_kmd_protected_a830_range(reg, count)) {
+        return NMV2_ERR_UNSUPPORTED;
     }
     nmv2_status_t st = stream_reserve(stream, 1u + count);
     if (st != NMV2_OK) {
@@ -2008,7 +2033,23 @@ nmv2_status_t nmv2_pm4_emit_pkt4(nmv2_pm4_stream_t *stream,
 }
 
 nmv2_status_t nmv2_pm4_emit_reg(nmv2_pm4_stream_t *stream, uint32_t reg, uint32_t value) {
-    return nmv2_pm4_emit_pkt4(stream, reg, &value, 1u);
+    uint32_t hdr = 0u;
+    if (!nmv2_pm4_type4_header(reg, 1u, &hdr)) {
+        return NMV2_ERR_INVALID_ARG;
+    }
+    if (is_kmd_protected_a830_range(reg, 1u)) {
+        return NMV2_ERR_UNSUPPORTED;
+    }
+    nmv2_status_t st = stream_reserve(stream, 2u);
+    if (st != NMV2_OK) {
+        return st;
+    }
+    uint32_t *out = &stream->words[stream->word_count];
+    out[0] = hdr;
+    out[1] = value;
+    stream->word_count += 2u;
+    stream->packet_count++;
+    return NMV2_OK;
 }
 
 nmv2_status_t nmv2_pm4_emit_reg64(nmv2_pm4_stream_t *stream, uint32_t reg_lo, uint64_t value) {
@@ -2057,10 +2098,8 @@ nmv2_status_t nmv2_pm4_validate(const uint32_t *words,
             return NMV2_ERR_PARSE;
         }
         if (!info.is_type7) {
-            for (uint32_t i = 0; i < info.payload_words; i++) {
-                if (is_kmd_protected_a830_reg(info.reg_or_opcode + i)) {
-                    return NMV2_ERR_UNSUPPORTED;
-                }
+            if (is_kmd_protected_a830_range(info.reg_or_opcode, info.payload_words)) {
+                return NMV2_ERR_UNSUPPORTED;
             }
         }
         pos += info.total_words;

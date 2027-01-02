@@ -660,11 +660,16 @@ private:
     }
 
     uint32_t appendPayload(const void *src, size_t bytes) {
-        const uint32_t alignedOff = reserveAlignedPayload(bytes);
-        if (bytes > 0u && src) {
-            std::memcpy(payload_.data() + alignedOff, src, bytes);
+        const size_t cur = payload_.size();
+        const size_t alignedOff = (cur + 7u) & ~size_t(7u);
+        if (alignedOff > cur) {
+            payload_.resize(alignedOff, 0u);
         }
-        return alignedOff;
+        if (bytes > 0u) {
+            const auto *p = static_cast<const uint8_t *>(src);
+            payload_.insert(payload_.end(), p, p + bytes);
+        }
+        return static_cast<uint32_t>(alignedOff);
     }
 
     uint64_t                     asGen_        = 1ULL;

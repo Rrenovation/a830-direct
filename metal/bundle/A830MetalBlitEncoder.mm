@@ -144,19 +144,34 @@ static void a830DbgLogBlitOp(const char *op, A830DirectMetalTexture *st, A830Dir
             : srcOff;
         if (rowBytes > 0ULL && rowBytes <= effBpr && stgBytes > 0ULL &&
             stgBytes <= (64ULL * 1024ULL * 1024ULL) && needSrc <= sb->_length) {
-            A830DirectMetalBuffer *stg = [[A830DirectMetalBuffer alloc]
-                initWithDevice:sb->_device conn:sb->_conn ctxHandle:sb->_ctxHandle
-                        length:static_cast<NSUInteger>(stgBytes)
-                       options:MTLResourceStorageModeShared zeroInit:NO];
-            if (stg && stg->_bo.iova != 0ULL && stg->_bo.cpuPtr != nullptr) {
+            uint64_t stgIova = 0ULL;
+            void *stgCpu = nullptr;
+            A830DirectMetalBuffer *stg = nil;
+            if (stgBytes <= 262144ULL) {
+                stgIova = [_cmdBuf->_queue allocScratchSlab:static_cast<uint32_t>(stgBytes)
+                                                  outCpuPtr:&stgCpu
+                                                   zeroInit:NO
+                                                  forCmdBuf:_cmdBuf];
+            }
+            if (!stgIova || !stgCpu) {
+                stg = [[A830DirectMetalBuffer alloc]
+                    initWithDevice:sb->_device conn:sb->_conn ctxHandle:sb->_ctxHandle
+                            length:static_cast<NSUInteger>(stgBytes)
+                           options:MTLResourceStorageModeShared zeroInit:NO];
+                if (stg) {
+                    stgIova = stg->_bo.iova;
+                    stgCpu  = stg->_bo.cpuPtr;
+                }
+            }
+            if (stgIova != 0ULL && stgCpu != nullptr) {
                 const uint8_t *sp = reinterpret_cast<const uint8_t *>(sb->_bo.cpuPtr) + srcOff;
-                uint8_t *dp = reinterpret_cast<uint8_t *>(stg->_bo.cpuPtr);
+                uint8_t *dp = reinterpret_cast<uint8_t *>(stgCpu);
                 for (uint64_t r = 0ULL; r < blkH; ++r) {
                     std::memcpy(dp + r * stgBpr, sp + r * effBpr, static_cast<size_t>(rowBytes));
                 }
                 __atomic_thread_fence(__ATOMIC_RELEASE);
-                [_cmdBuf retainResourceIfNeeded:stg];
-                srcVa  = stg->_bo.iova;
+                if (stg) [_cmdBuf retainResourceIfNeeded:stg];
+                srcVa  = stgIova;
                 effBpr = stgBpr;
             }
         }

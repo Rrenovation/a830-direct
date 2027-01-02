@@ -507,7 +507,7 @@ static inline uint8_t mtlSwizzleToNm(MTLTextureSwizzle s) {
     bk->_bo.sizeBytes      = (buffer->_bo.sizeBytes > offset) ? (buffer->_bo.sizeBytes - offset) : 0ULL;
     bk->_bo.cpuPtr         = buffer->_bo.cpuPtr ? (reinterpret_cast<uint8_t *>(buffer->_bo.cpuPtr) + offset) : nullptr;
     _backing = bk;
-    if (std::getenv("A830_DEBUG_QC") != nullptr) {
+    if (a830DebugQcEnabled()) {
         fprintf(stderr, "[A830Dbg] texFromBuf: %lux%lu fmt=%lu off=%lu bpr=%lu bufLen=%lu iova=0x%llx\n",
                 (unsigned long)_width, (unsigned long)_height, (unsigned long)_pixelFormat,
                 (unsigned long)offset, (unsigned long)bpr, (unsigned long)buffer->_length,

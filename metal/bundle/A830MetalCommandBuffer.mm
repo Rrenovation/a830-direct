@@ -171,7 +171,7 @@ static bool a830EmitPm4BatchToCommandBuffer(const a830::pm4::A830Pm4BatchBuilder
     _schedFinished.store(false, std::memory_order_relaxed);
     _compDispatched.store(false, std::memory_order_relaxed);
     _compFinished.store(false, std::memory_order_relaxed);
-    _submitReady        = false;
+    _submitReady.store(false, std::memory_order_relaxed);
     _presentDrawables   = nil;
     _scheduledHandlers  = nil;
     _completedHandlers  = nil;
@@ -444,8 +444,11 @@ static bool a830EmitPm4BatchToCommandBuffer(const a830::pm4::A830Pm4BatchBuilder
 }
 
 - (void)a830RetainEventUnconditionally:(A830DirectMetalSharedEvent *)ev {
-    [self retainResourceIfNeeded:ev];
-    // Unconditional strong reference into _retainedPtrs even for unretainedReferences command buffers:
+    if (_retainedReferences) {
+        [self retainResourceIfNeeded:ev];
+        return;
+    }
+    // Unconditional strong reference even for unretainedReferences command buffers:
     // deferRetainedPtrs:untilFence: moves these into EpochReclaimPool until GPU lastFence retires.
     CFRetain((__bridge CFTypeRef)ev);
     _retainedPtrs.push_back((__bridge const void *)ev);
@@ -634,21 +637,21 @@ static bool a830EmitPm4BatchToCommandBuffer(const a830::pm4::A830Pm4BatchBuilder
     for (const void *p : _retainedPtrs) { if (p) CFRelease(p); }
     _retainedPtrs.clear();
     if (_scheduledHandlers.count > 0) {
-        schedCopy = [_scheduledHandlers copy];
-        [_scheduledHandlers removeAllObjects];
+        schedCopy = _scheduledHandlers;
+        _scheduledHandlers = nil;
         _schedDispatched.store(true, std::memory_order_release);
     } else {
         _schedFinished.store(true, std::memory_order_release);
     }
     if (_completedHandlers.count > 0) {
-        compCopy = [_completedHandlers copy];
-        [_completedHandlers removeAllObjects];
+        compCopy = _completedHandlers;
+        _completedHandlers = nil;
     }
     _compDispatched.store(true, std::memory_order_release);
     os_unfair_lock_unlock(&_cbLock);
     {
         std::lock_guard<std::mutex> slk(_submitLock);
-        _submitReady = true;
+        _submitReady.store(true, std::memory_order_release);
     }
     _submitCond.notify_all();
 
@@ -691,7 +694,7 @@ static bool a830EmitPm4BatchToCommandBuffer(const a830::pm4::A830Pm4BatchBuilder
     [self flushPendingBatch];
     _commitNs = nowNs();
 
-    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
     uint64_t lastFence = 0ULL;
     const size_t ibCount = _ibs.size();
     if (a830ProfEnabled()) {
@@ -834,8 +837,8 @@ static bool a830EmitPm4BatchToCommandBuffer(const a830::pm4::A830Pm4BatchBuilder
         _status = MTLCommandBufferStatusScheduled;
     }
     if (_scheduledHandlers.count > 0) {
-        schedCopy = [_scheduledHandlers copy];
-        [_scheduledHandlers removeAllObjects];
+        schedCopy = _scheduledHandlers;
+        _scheduledHandlers = nil;
         _schedDispatched.store(true, std::memory_order_release);
     } else {
         _schedFinished.store(true, std::memory_order_release);
@@ -849,7 +852,7 @@ static bool a830EmitPm4BatchToCommandBuffer(const a830::pm4::A830Pm4BatchBuilder
     os_unfair_lock_unlock(&_cbLock);
     {
         std::lock_guard<std::mutex> slk(_submitLock);
-        _submitReady = true;
+        _submitReady.store(true, std::memory_order_release);
     }
     _submitCond.notify_all();
 
@@ -1046,9 +1049,10 @@ static inline void a830ReleaseEventSignals(std::vector<A830PendingEventSignal> &
 }
 
 - (void)a830WaitForDeferredSubmitIfNeeded {
+    if (_submitReady.load(std::memory_order_acquire)) return;
     std::unique_lock<std::mutex> lk(_submitLock);
-    if (!_submitReady) {
-        _submitCond.wait(lk, [&]() -> bool { return _submitReady; });
+    if (!_submitReady.load(std::memory_order_relaxed)) {
+        _submitCond.wait(lk, [&]() -> bool { return _submitReady.load(std::memory_order_relaxed); });
     }
 }
 
@@ -1099,16 +1103,16 @@ static inline void a830ReleaseEventSignals(std::vector<A830PendingEventSignal> &
         _status = MTLCommandBufferStatusCompleted;
         sigsCopy.swap(_pendingSignals);
         if (_cpuWritebackBackings && _cpuWritebackBackings.count > 0) {
-            writebackCopy = [_cpuWritebackBackings copy];
-            [_cpuWritebackBackings removeAllObjects];
+            writebackCopy = _cpuWritebackBackings;
+            _cpuWritebackBackings = nil;
         }
         if (_presentDrawables.count > 0) {
-            drawablesCopy = [_presentDrawables copy];
-            [_presentDrawables removeAllObjects];
+            drawablesCopy = _presentDrawables;
+            _presentDrawables = nil;
         }
         if (_completedHandlers.count > 0) {
-            compCopy = [_completedHandlers copy];
-            [_completedHandlers removeAllObjects];
+            compCopy = _completedHandlers;
+            _completedHandlers = nil;
         }
     }
     os_unfair_lock_unlock(&_cbLock);

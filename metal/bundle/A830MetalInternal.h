@@ -206,6 +206,7 @@ extern A830_INTERNAL A830TraceFilter gA830TraceFilter;  // Plain zero-initialize
 A830_INTERNAL void a830InitDebugConfig(void);
 A830_INTERNAL void a830LogDiagOnce(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 A830_INTERNAL const uint32_t *a830NullTextureDesc(void);
+A830_INTERNAL const uint32_t *a830DefaultSamplerDesc(void);
 A830_INTERNAL void a830DebugDumpEmitFail(int status, const void *cfg, uint32_t cfgBytes,
                                          const void *cmds, uint32_t cmdCount,
                                          const void *payload, uint32_t payloadBytes);
@@ -651,6 +652,7 @@ struct A830SharedEventWaiter {
     std::vector<uint32_t>         _immWords;
     std::vector<NmAirBinding>     _bindings;
     std::vector<A830PrebakedInlineSampler> _prebakedSamplers;
+    std::vector<uint32_t>         _dynTgIndices;
     uint32_t                      _maxDescSlot;
     BOOL                          _usesBindless;
     BOOL                          _usesSimdgroupMatrix;
@@ -757,7 +759,8 @@ struct A830SharedEventWaiter {
     std::atomic<uint64_t>         _lastSubmittedFence;
     std::atomic<uint64_t>         _totalDoorbells;
     std::atomic<uint64_t>         _totalCommits;
-    std::mutex                    _arenaLock;  // Per-queue only (NEVER global!)
+    std::mutex                    _arenaLock;  // Per-queue IB/scratch arena lock (NEVER global!)
+    std::mutex                    _submitRingLock; // Decoupled SPSC ring push lock
     std::mutex                    _retireLock;
     std::vector<const void *>     _reapScratch; // Reused reap batch buffer (protected by _retireLock)
     std::unique_ptr<a830::runtime::EpochReclaimPool<const void *, 8192u>> _epochPool;
@@ -886,7 +889,7 @@ struct A830SharedEventWaiter {
     std::atomic<bool>              _schedFinished;
     std::atomic<bool>              _compDispatched;
     std::atomic<bool>              _compFinished;
-    bool                           _submitReady;
+    std::atomic<bool>              _submitReady;
     std::mutex                     _submitLock;
     std::condition_variable        _submitCond;
 }
@@ -1100,6 +1103,7 @@ struct A830SharedEventWaiter {
     NmRenderPassBeginPayload           _savedSplitRp;
     NmRenderPassAttachmentDesc         _savedSplitSepStencil;
     uint32_t                           _dbgRt0Sid; // Cached color0 IOSurface ID for opt-in A830_DEBUG hook
+    uint32_t                           _dbgDsSid;  // Cached depth/stencil IOSurface ID (zero objc boxing)
     BOOL                               _prePassBarrierInserted;
     uint64_t                           _ownRtIovas[8];
     BOOL                               _ownRtStore[8];

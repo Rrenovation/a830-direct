@@ -3,6 +3,29 @@
 #include "A830MetalDeviceClass.h"
 #include <chrono>
 
+static inline uint64_t a830AtomicMaxU64(volatile uint64_t *ptr, uint64_t val) {
+    uint64_t cur = __atomic_load_n(ptr, __ATOMIC_ACQUIRE);
+    while (cur < val) {
+        if (__atomic_compare_exchange_n(ptr, &cur, val, true,
+                                        __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
+            return val;
+        }
+    }
+    return cur;
+}
+
+static inline uint64_t a830AtomicMaxStdU64(std::atomic<uint64_t> &a, uint64_t val) {
+    uint64_t cur = a.load(std::memory_order_acquire);
+    while (cur < val) {
+        if (a.compare_exchange_weak(cur, val,
+                                    std::memory_order_acq_rel,
+                                    std::memory_order_acquire)) {
+            return val;
+        }
+    }
+    return cur;
+}
+
 @implementation A830DirectMetalHeap
 
 + (void)initialize {
@@ -138,16 +161,12 @@
 - (id<MTLDevice>)device { return reinterpret_cast<id<MTLDevice>>(_device); }
 
 - (uint64_t)signaledValue {
-    std::lock_guard<std::mutex> lk(_waitLock);
-    const uint64_t cur = _signaledValue.load(std::memory_order_acquire);
-    const uint64_t hwVal = _eventCpuPtr ? __atomic_load_n(_eventCpuPtr, __ATOMIC_ACQUIRE) : cur;
-    uint64_t newVal = (cur > hwVal) ? cur : hwVal;
-    _signaledValue.store(newVal, std::memory_order_release);
-    if (_eventCpuPtr && hwVal < newVal) {
-        __atomic_store_n(_eventCpuPtr, newVal, __ATOMIC_RELEASE);
-        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+    uint64_t cur = _signaledValue.load(std::memory_order_acquire);
+    if (_eventCpuPtr) {
+        const uint64_t hwVal = __atomic_load_n(_eventCpuPtr, __ATOMIC_ACQUIRE);
+        if (hwVal > cur) cur = a830AtomicMaxStdU64(_signaledValue, hwVal);
     }
-    return newVal;
+    return cur;
 }
 
 - (void)setSignaledValue:(uint64_t)val {
@@ -155,35 +174,41 @@
 }
 
 - (void)a830AdvanceSignaledValue:(uint64_t)val {
-    std::vector<A830SharedEventWaiter> ready;
+    A830SharedEventWaiter stackReady[8];
+    uint32_t stackCount = 0u;
+    std::vector<A830SharedEventWaiter> heapReady;
     uint64_t newVal = val;
     {
         std::lock_guard<std::mutex> lk(_waitLock);
         const uint64_t cur = _signaledValue.load(std::memory_order_acquire);
-        const uint64_t hwVal = _eventCpuPtr ? __atomic_load_n(_eventCpuPtr, __ATOMIC_ACQUIRE) : newVal;
         if (cur > newVal) newVal = cur;
-        if (hwVal > newVal) newVal = hwVal;
-        _signaledValue.store(newVal, std::memory_order_release);
-        if (_eventCpuPtr && hwVal < newVal) {
-            __atomic_store_n(_eventCpuPtr, newVal, __ATOMIC_RELEASE);
-            __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        if (_eventCpuPtr) {
+            const uint64_t hwVal = a830AtomicMaxU64(_eventCpuPtr, newVal);
+            if (hwVal > newVal) newVal = hwVal;
         }
+        newVal = a830AtomicMaxStdU64(_signaledValue, newVal);
 
-        size_t writeIdx = 0u;
-        for (size_t i = 0u; i < _waiters.size(); ++i) {
-            if (_waiters[i].value <= newVal) {
-                ready.push_back(std::move(_waiters[i]));
-            } else {
-                if (writeIdx != i) _waiters[writeIdx] = std::move(_waiters[i]);
-                ++writeIdx;
+        if (!_waiters.empty()) {
+            size_t writeIdx = 0u;
+            for (size_t i = 0u; i < _waiters.size(); ++i) {
+                if (_waiters[i].value <= newVal) {
+                    if (stackCount < 8u) {
+                        stackReady[stackCount++] = std::move(_waiters[i]);
+                    } else {
+                        heapReady.push_back(std::move(_waiters[i]));
+                    }
+                } else {
+                    if (writeIdx != i) _waiters[writeIdx] = std::move(_waiters[i]);
+                    ++writeIdx;
+                }
             }
+            _waiters.erase(_waiters.begin() + static_cast<std::ptrdiff_t>(writeIdx), _waiters.end());
         }
-        _waiters.erase(_waiters.begin() + static_cast<std::ptrdiff_t>(writeIdx), _waiters.end());
         _waitCond.notify_all();
     }
 
-    for (const auto &w : ready) {
-        if (!w.block) continue;
+    auto fireWaiter = [&](const A830SharedEventWaiter &w) {
+        if (!w.block) return;
         MTLSharedEventNotificationBlock blk = w.block;
         dispatch_queue_t q = w.queue ? w.queue : dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0);
         const uint64_t fireVal = newVal;
@@ -191,7 +216,9 @@
         dispatch_async(q, ^{
             blk(reinterpret_cast<id<MTLSharedEvent>>(strongSelf), fireVal);
         });
-    }
+    };
+    for (uint32_t i = 0u; i < stackCount; ++i) fireWaiter(stackReady[i]);
+    for (const auto &w : heapReady) fireWaiter(w);
 }
 
 - (void)a830NoteSubmittedGpuSignal:(uint64_t)val onPrimaryQueue:(uintptr_t)pqKey {
@@ -208,14 +235,8 @@
     std::lock_guard<std::mutex> lk(_waitLock);
     uint64_t cur = _signaledValue.load(std::memory_order_acquire);
     if (_eventCpuPtr) {
-        const uint64_t hwVal = __atomic_load_n(_eventCpuPtr, __ATOMIC_ACQUIRE);
-        if (hwVal < cur) {
-            __atomic_store_n(_eventCpuPtr, cur, __ATOMIC_RELEASE);
-            __atomic_thread_fence(__ATOMIC_SEQ_CST);
-        } else if (hwVal > cur) {
-            cur = hwVal;
-            _signaledValue.store(cur, std::memory_order_release);
-        }
+        const uint64_t hwVal = a830AtomicMaxU64(_eventCpuPtr, cur);
+        if (hwVal > cur) cur = a830AtomicMaxStdU64(_signaledValue, hwVal);
     }
     // Already satisfied on CPU: caller uses a pure cache barrier, never CP_WAIT_REG_MEM.
     if (cur >= val) return NO;
@@ -236,8 +257,7 @@
             if (gpuVal > cur) cur = gpuVal;
         }
         if (cur >= val) {
-            const uint64_t prev = _signaledValue.load(std::memory_order_acquire);
-            if (cur > prev) _signaledValue.store(cur, std::memory_order_release);
+            (void)a830AtomicMaxStdU64(_signaledValue, cur);
             useGpu = false;
             return true;
         }
@@ -277,10 +297,7 @@
         uint64_t cur = _signaledValue.load(std::memory_order_acquire);
         if (_eventCpuPtr) {
             const uint64_t gpuVal = __atomic_load_n(_eventCpuPtr, __ATOMIC_ACQUIRE);
-            if (gpuVal > cur) {
-                cur = gpuVal;
-                _signaledValue.store(cur, std::memory_order_release);
-            }
+            if (gpuVal > cur) cur = a830AtomicMaxStdU64(_signaledValue, gpuVal);
         }
         if (cur >= value) {
             immediateVal = cur;

@@ -1384,7 +1384,8 @@ static inline uint32_t a830BoFlagClass(uint32_t poolFlags) {
 - (BOOL)supportsMemorylessRenderTargets { return YES; }
 - (BOOL)supportsSampleCount:(NSUInteger)cnt {
     if (cnt == 1) return YES;
-    return (cnt == 4 && std::getenv("A830_MSAA") != nullptr) ? YES : NO;
+    static const bool sMsaaEnabled = (std::getenv("A830_MSAA") != nullptr);
+    return (cnt == 4 && sMsaaEnabled) ? YES : NO;
 }
 - (BOOL)supportsVertexAmplificationCount:(NSUInteger)cnt { return (cnt <= 1); }
 - (BOOL)supportPriorityBand { return NO; }
@@ -1574,7 +1575,7 @@ static inline uint32_t a830BoFlagClass(uint32_t poolFlags) {
 // ---- Heaps & Shared Events (QuartzCore / RenderBox) ----
 - (id<MTLHeap>)newHeapWithDescriptor:(MTLHeapDescriptor *)descriptor {
     id<MTLHeap> h = reinterpret_cast<id<MTLHeap>>([[A830DirectMetalHeap alloc] initWithA830Device:self descriptor:descriptor]);
-    if (std::getenv("A830_DEBUG_QC") != nullptr) {
+    if (a830DebugQcEnabled()) {
         fprintf(stderr, "[A830Dbg] newHeap sz=%lu sm=%lu type=%lu -> %p\n",
                 (unsigned long)descriptor.size, (unsigned long)descriptor.storageMode,
                 (unsigned long)descriptor.type, (__bridge void *)h);
@@ -1697,7 +1698,7 @@ static inline uint32_t a830BoFlagClass(uint32_t poolFlags) {
 
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)desc {
     id<MTLTexture> t = reinterpret_cast<id<MTLTexture>>([[A830DirectMetalTexture alloc] initWithDevice:self conn:_boConn ctxHandle:_boCtxHandle descriptor:desc iosurface:nullptr plane:0]);
-    if (std::getenv("A830_DEBUG_QC") != nullptr) {
+    if (a830DebugQcEnabled()) {
         fprintf(stderr, "[A830Dbg] newTex %lux%lu fmt=%lu type=%lu usage=0x%lx sm=%lu -> %p\n",
                 (unsigned long)desc.width, (unsigned long)desc.height, (unsigned long)desc.pixelFormat,
                 (unsigned long)desc.textureType, (unsigned long)desc.usage, (unsigned long)desc.storageMode,
@@ -1710,7 +1711,7 @@ static inline uint32_t a830BoFlagClass(uint32_t poolFlags) {
                                  iosurface:(IOSurfaceRef)iosurface
                                      plane:(NSUInteger)plane {
     id<MTLTexture> t = reinterpret_cast<id<MTLTexture>>([[A830DirectMetalTexture alloc] initWithDevice:self conn:_boConn ctxHandle:_boCtxHandle descriptor:desc iosurface:iosurface plane:plane]);
-    if (std::getenv("A830_DEBUG_QC") != nullptr) {
+    if (a830DebugQcEnabled()) {
         fprintf(stderr, "[A830Dbg] newTexIOSurf %lux%lu fmt=%lu plane=%lu surf=%p -> %p\n",
                 (unsigned long)desc.width, (unsigned long)desc.height, (unsigned long)desc.pixelFormat,
                 (unsigned long)plane, iosurface, (__bridge void *)t);

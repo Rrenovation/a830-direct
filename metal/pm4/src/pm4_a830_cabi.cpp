@@ -707,6 +707,17 @@ struct StageConstShadow {
     uint32_t max_vec4 = 0u;
 };
 
+static inline void reset_stage_const_shadow(StageConstShadow &sc) {
+    if (sc.max_vec4 != 0u) {
+        const uint32_t lim = std::min<uint32_t>(sc.max_vec4, 512u);
+        const uint32_t bm_words = (lim + 63u) >> 6u;
+        const uint32_t blk_words = (lim + 3u) >> 2u;
+        std::memset(sc.valid_bitmap, 0, static_cast<size_t>(bm_words) * sizeof(uint64_t));
+        std::memset(sc.block_indirect_va, 0, static_cast<size_t>(blk_words) * sizeof(uint64_t));
+        sc.max_vec4 = 0u;
+    }
+}
+
 struct GfxStateShadow {
     uint64_t bl_va[8]{};
     uint8_t bl_dirty_mask = 0u;
@@ -1001,12 +1012,8 @@ struct EmitContext {
         std::memset(bl_cs_va, 0, sizeof(bl_cs_va));
         gfx.bl_dirty_mask = 0xFFu;
         std::memset(gfx.bl_va, 0, sizeof(gfx.bl_va));
-        gfx.vs_const.max_vec4 = 0u;
-        std::memset(gfx.vs_const.valid_bitmap, 0, sizeof(gfx.vs_const.valid_bitmap));
-        std::memset(gfx.vs_const.block_indirect_va, 0, sizeof(gfx.vs_const.block_indirect_va));
-        gfx.fs_const.max_vec4 = 0u;
-        std::memset(gfx.fs_const.valid_bitmap, 0, sizeof(gfx.fs_const.valid_bitmap));
-        std::memset(gfx.fs_const.block_indirect_va, 0, sizeof(gfx.fs_const.block_indirect_va));
+        reset_stage_const_shadow(gfx.vs_const);
+        reset_stage_const_shadow(gfx.fs_const);
         gfx.vs_ubo_mask = 0u;
         gfx.fs_ubo_mask = 0u;
         pass_seq = 0u;

@@ -7,6 +7,7 @@
 #include "a830_air_pm4_bridge.hpp"
 #include "a830_gen8_regs.hpp"
 #include "a830_pm4/nmv2_a830_regs.h"
+#include "a830_pm4/nmv2_pm4_a830.h"
 
 #include <cassert>
 #include <cstdio>
@@ -447,6 +448,94 @@ void test_gfx_bindless_uche_dirty_clean() {
                 plain_end, plain_barrier, uche_end, uche_barrier, rebind_clear);
 }
 
+void test_const_tail_zero_and_pkt4_range_guard() {
+    uint32_t words[256];
+    std::memset(words, 0xA5, sizeof(words));
+    nmv2_pm4_stream_t st{};
+    assert(nmv2_pm4_init(&st, words, 256u, nullptr, 0x80000000ULL) == NMV2_OK);
+
+    // 1. O(1) KMD CP_PROTECT interval overlap checks (single-reg + cross-boundary multi-reg)
+    uint32_t dummy[4] = { 1u, 2u, 3u, 4u };
+    assert(nmv2_pm4_emit_pkt4(&st, 0x08FFu, dummy, 1u) == NMV2_ERR_UNSUPPORTED);
+    assert(nmv2_pm4_emit_pkt4(&st, 0x0DFFu, dummy, 2u) == NMV2_ERR_UNSUPPORTED); // crosses 0x0E00
+    assert(nmv2_pm4_emit_pkt4(&st, 0x8DFEu, dummy, 4u) == NMV2_ERR_UNSUPPORTED); // crosses 0x8E00
+    assert(nmv2_pm4_emit_reg(&st, 0x08FFu, 0x1234u) == NMV2_ERR_UNSUPPORTED);
+
+    assert(nmv2_pm4_emit_reg(&st, 0x0900u, 0xCAFEu) == NMV2_OK);
+    assert(words[1] == 0xCAFEu);
+    assert(nmv2_pm4_emit_pkt4(&st, 0x0DFEu, dummy, 2u) == NMV2_OK); // ends at 0x0DFF
+    assert(nmv2_pm4_emit_pkt4(&st, 0x8DFEu, dummy, 2u) == NMV2_OK); // ends at 0x8DFF
+    assert(nmv2_pm4_emit_reg(&st, 0x8F00u, 0xBEEFu) == NMV2_OK);
+
+    // Also verify nmv2_pm4_validate rejects cross-boundary type-4 packets
+    for (auto bad : { std::pair<uint32_t, uint32_t>{0x0DFFu, 2u}, {0x8DFEu, 4u} }) {
+        uint32_t hdr = 0u;
+        assert(nmv2_pm4_type4_header(bad.first, bad.second, &hdr));
+        uint32_t badPkt[5] = { hdr, 0u, 0u, 0u, 0u };
+        assert(nmv2_pm4_validate(badPkt, 1u + bad.second, nullptr) == NMV2_ERR_UNSUPPORTED);
+    }
+
+    // 2. emit_const_load_direct_bytes direct stream write with non-4-dword-aligned imm_words=5
+    uint32_t imm5[5] = { 0x11111111u, 0x22222222u, 0x33333333u, 0x44444444u, 0x55555555u };
+    nmv2_ir3_shader_t cs{};
+    cs.stage           = NMV2_STAGE_COMPUTE;
+    cs.instrlen        = 1u;
+    cs.constlen_vec4   = 8u;
+    cs.max_full_reg    = 4;
+    cs.max_half_reg    = -1;
+    cs.branchstack     = 2u;
+    cs.subgroup_size   = 64u;
+    cs.merged_regs     = true;
+    cs.imm_offset_vec4 = 4u;
+    cs.imm_values      = imm5;
+    cs.imm_words       = 5u;
+    cs.workgroup_size[0] = 64u;
+    cs.workgroup_size[1] = 1u;
+    cs.workgroup_size[2] = 1u;
+
+    nmv2_compute_dispatch_desc_t disp{};
+    disp.cs                = &cs;
+    disp.cs_iova           = 0x81000000ULL;
+    disp.threadgroups[0]   = 1u;
+    disp.threadgroups[1]   = 1u;
+    disp.threadgroups[2]   = 1u;
+    disp.threads_per_tg[0] = 64u;
+    disp.threads_per_tg[1] = 1u;
+    disp.threads_per_tg[2] = 1u;
+
+    std::memset(words, 0xA5, sizeof(words));
+    assert(nmv2_pm4_init(&st, words, 256u, nullptr, 0x80000000ULL) == NMV2_OK);
+    assert(nmv2_pm4_emit_compute_dispatch(&st, &disp) == NMV2_OK);
+
+    bool foundImm = false;
+    uint32_t i = 0u;
+    while (i < st.word_count) {
+        const uint32_t hdr = words[i];
+        if ((hdr >> 28) == 7u) {
+            const uint32_t op = (hdr >> 16) & 0x7Fu;
+            const uint32_t body = hdr & 0x7FFFu;
+            if (op == NMV2_CP_LOAD_STATE6 && body == 3u + 8u && i + 1u + body <= st.word_count) {
+                const uint32_t ls0 = words[i + 1u];
+                const uint32_t dst_off = ls0 & 0x3FFFu;
+                const uint32_t num_unit = (ls0 >> 22) & 0x3FFu;
+                if (dst_off == 4u && num_unit == 2u) {
+                    const uint32_t *p = &words[i + 4u];
+                    for (uint32_t k = 0u; k < 5u; ++k) assert(p[k] == imm5[k]);
+                    for (uint32_t k = 5u; k < 8u; ++k) assert(p[k] == 0u);
+                    foundImm = true;
+                }
+            }
+            i += 1u + body;
+        } else if ((hdr >> 28) == 4u) {
+            i += 1u + (hdr & 0x7Fu);
+        } else {
+            ++i;
+        }
+    }
+    assert(foundImm);
+    std::printf("  [PASS] test_const_tail_zero_and_pkt4_range_guard (O(1) CP_PROTECT cross-range + 5-dw tail zeroed)\n");
+}
+
 void test_a2d_linear_to_ubwc5_emitter() {
     auto lay = a830::pm4::computeA830Ubwc5Layout(1206u, 2622u, a830::pm4::Ubwc5Format::Bgra8Unorm);
     assert(lay.valid);
@@ -608,6 +697,7 @@ int main() {
     test_sampler_cubic_and_filter_matrix();
     test_3d_sysmem_and_gmem_batch_emit();
     test_gfx_bindless_uche_dirty_clean();
+    test_const_tail_zero_and_pkt4_range_guard();
     test_a2d_linear_to_ubwc5_emitter();
     test_k90_1206x2622_4tile_gmem_ib2_fbfetch();
     std::printf("ALL PHASE 3 PM4-A830 HOST TESTS PASSED!\n");
