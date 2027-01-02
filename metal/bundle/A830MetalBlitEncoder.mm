@@ -6,7 +6,8 @@
 #include "a830_gen8_regs.hpp"
 
 static void a830DbgLogBlitOp(const char *op, A830DirectMetalTexture *st, A830DirectMetalTexture *dt,
-                             uint32_t sx, uint32_t sy, uint32_t w, uint32_t h) {
+                             uint32_t sx, uint32_t sy, uint32_t w, uint32_t h,
+                             uint32_t srcL, uint32_t dstL, uint32_t dx, uint32_t dy) {
     const A830DirectMetalTexture *ft = dt ? dt : st;
     const A830TextureBacking *fbk = ft ? ft->_backing : nil;
     const uint32_t sid = (fbk && fbk->_iosurface) ? IOSurfaceGetID(fbk->_iosurface) : 0u;
@@ -21,10 +22,11 @@ static void a830DbgLogBlitOp(const char *op, A830DirectMetalTexture *st, A830Dir
     };
     uint32_t sf, stl, sub, ssid, df, dtl, dub, dsid;
     info(st, sf, stl, sub, ssid); info(dt, df, dtl, dub, dsid);
-    a830LogDiag("[A830-BLIT] pid=%d op=%s src=%ux%u/f%u/t%u/u%u/s%u dst=%ux%u/f%u/t%u/u%u/s%u region=(%u,%u %ux%u)",
+    a830LogDiag("[A830-BLIT] pid=%d op=%s src=%ux%u/f%u/t%u/u%u/s%u dst=%ux%u/f%u/t%u/u%u/s%u region=(%u,%u %ux%u) srcL=%u dstL=%u dst=(%u,%u)",
         static_cast<int>(getpid()), op,
         st ? (unsigned)st->_width : 0u, st ? (unsigned)st->_height : 0u, sf, stl, sub, ssid,
-        dt ? (unsigned)dt->_width : 0u, dt ? (unsigned)dt->_height : 0u, df, dtl, dub, dsid, sx, sy, w, h);
+        dt ? (unsigned)dt->_width : 0u, dt ? (unsigned)dt->_height : 0u, df, dtl, dub, dsid,
+        sx, sy, w, h, srcL, dstL, dx, dy);
 }
 #define A830_BLIT_TRACE(...) do { if (__builtin_expect(gA830TraceFilter.active || ((a830RuntimeCtrlFlags(a830QueueStat(a830CmdBufQueue(_cmdBuf))) & A830_CTRL_LOG_BLIT) != 0u), 0)) a830DbgLogBlitOp(__VA_ARGS__); } while (0)
 
@@ -194,7 +196,7 @@ static void a830DbgLogBlitOp(const char *op, A830DirectMetalTexture *st, A830Dir
     cp.copy_height       = static_cast<uint32_t>(size.height);
     cp.pixel_format      = dt->_nmPixelFormat;
     cp.tex_layout        = [dt a830EffectiveLayout];
-    A830_BLIT_TRACE("B2T", nil, dt, static_cast<uint32_t>(dstOrig.x), static_cast<uint32_t>(dstOrig.y), static_cast<uint32_t>(size.width), static_cast<uint32_t>(size.height));
+    A830_BLIT_TRACE("B2T", nil, dt, static_cast<uint32_t>(dstOrig.x), static_cast<uint32_t>(dstOrig.y), static_cast<uint32_t>(size.width), static_cast<uint32_t>(size.height), 0u, static_cast<uint32_t>(dstLevel), static_cast<uint32_t>(dstOrig.x), static_cast<uint32_t>(dstOrig.y));
     a830CmdBufBatch(_cmdBuf).blitCopyBufferToTexture(cp);
     [_cmdBuf markDirtyRtIova:a830BackingBo(dbk).iova isDepth:NO];
     if ([dt a830IsGpuRotated]) {
@@ -259,7 +261,7 @@ static void a830DbgLogBlitOp(const char *op, A830DirectMetalTexture *st, A830Dir
     cp.copy_height       = static_cast<uint32_t>(size.height);
     cp.pixel_format      = st->_nmPixelFormat;
     cp.tex_layout        = [st a830EffectiveLayout];
-    A830_BLIT_TRACE("T2B", st, nil, static_cast<uint32_t>(srcOrig.x), static_cast<uint32_t>(srcOrig.y), static_cast<uint32_t>(size.width), static_cast<uint32_t>(size.height));
+    A830_BLIT_TRACE("T2B", st, nil, static_cast<uint32_t>(srcOrig.x), static_cast<uint32_t>(srcOrig.y), static_cast<uint32_t>(size.width), static_cast<uint32_t>(size.height), static_cast<uint32_t>(srcLevel), 0u, 0u, 0u);
     a830CmdBufBatch(_cmdBuf).blitCopyTextureToBuffer(cp);
     a830CmdBufMarkGpuWrite(_cmdBuf);
 }
@@ -324,7 +326,7 @@ static void a830DbgLogBlitOp(const char *op, A830DirectMetalTexture *st, A830Dir
         }
     }
 
-    A830_BLIT_TRACE("T2T", st, dt, static_cast<uint32_t>(srcOrig.x), static_cast<uint32_t>(srcOrig.y), static_cast<uint32_t>(size.width), static_cast<uint32_t>(size.height));
+    A830_BLIT_TRACE("T2T", st, dt, static_cast<uint32_t>(srcOrig.x), static_cast<uint32_t>(srcOrig.y), static_cast<uint32_t>(size.width), static_cast<uint32_t>(size.height), static_cast<uint32_t>(srcLevel), static_cast<uint32_t>(dstLevel), static_cast<uint32_t>(dstOrig.x), static_cast<uint32_t>(dstOrig.y));
     if (alignedForA2d) {
         if (sLayout != A830_LAYOUT_LINEAR || dLayout != A830_LAYOUT_LINEAR ||
             srcOrig.x != 0 || srcOrig.y != 0 || dstOrig.x != 0 || dstOrig.y != 0) {

@@ -32,9 +32,68 @@ static os_log_t a830OsLog(void) {
     return sLog;
 }
 
+static void a830LogEnvOverride(const char *msg) {
+    // Emit directly via os_log + kern.annibale.say (cannot call a830LogDiag here:
+    // we run inside a830InitDebugConfig()'s dispatch_once block).
+    char clean[252]{};
+    const size_t n = a830::sanitizeDiagText(msg, clean, sizeof(clean));
+    if (n == 0u) return;
+    os_log_error(a830OsLog(), "%{public}s", clean);
+    const size_t sayLen = (n <= 232u) ? n : 232u;
+    clean[sayLen] = '\0';
+    (void)sysctlbyname("kern.annibale.say", nullptr, nullptr, clean, sayLen + 1u);
+}
+
+static void a830ApplyKernelEnvOverrides(void) {
+    char buf[4096];
+    size_t sz = sizeof(buf) - 1u;
+    if (sysctlbyname("kern.annibale.env", buf, &sz, nullptr, 0) != 0 || sz == 0u || buf[0] == '\0') {
+        return;
+    }
+    if (sz >= sizeof(buf)) sz = sizeof(buf) - 1u;
+    buf[sz] = '\0';
+
+    const char *prog = getprogname();
+    char *p = buf;
+    char *end = buf + sz;
+    while (p < end && *p != '\0') {
+        while (p < end && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) ++p;
+        if (p >= end || *p == '\0') break;
+        char *tok = p;
+        while (p < end && *p != '\0' && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n') ++p;
+        if (p < end) *p++ = '\0';
+
+        char *colon = std::strchr(tok, ':');
+        if (!colon) continue;
+        *colon = '\0';
+        const char *proc = tok;
+        char *spec = colon + 1;
+        if (!((proc[0] == '*' && proc[1] == '\0') || (prog && std::strcmp(proc, prog) == 0))) {
+            continue;
+        }
+        char line[252]{};
+        if (spec[0] == '-') {
+            const char *name = spec + 1;
+            if (name[0] == '\0') continue;
+            unsetenv(name);
+            std::snprintf(line, sizeof(line), "[A830-ENV] kern.annibale.env: %s:%s (prog=%s)",
+                          proc, spec, prog ? prog : "?");
+            a830LogEnvOverride(line);
+        } else if (char *eq = std::strchr(spec, '='); eq && eq != spec) {
+            const char *val = eq + 1;
+            *eq = '\0';
+            setenv(spec, val, 1);
+            std::snprintf(line, sizeof(line), "[A830-ENV] kern.annibale.env: %s:%s=%s (prog=%s)",
+                          proc, spec, val, prog ? prog : "?");
+            a830LogEnvOverride(line);
+        }
+    }
+}
+
 A830_INTERNAL void a830InitDebugConfig(void) {
     static dispatch_once_t once = 0;
     dispatch_once(&once, ^{
+        a830ApplyKernelEnvOverrides();
         uint32_t mask = 0u;
         if (const char *env = std::getenv("A830_DEBUG"); env && *env) {
             if (*env == '0' || (*env >= '1' && *env <= '9')) {

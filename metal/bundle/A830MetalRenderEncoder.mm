@@ -1544,10 +1544,14 @@ static inline void a830MapRenderBarrier(MTLBarrierScope scope,
                 const char dsl = _rp.has_depth_stencil ? loadCh(_rp.depth_stencil.load_action) : '-';
                 const char dss = _rp.has_depth_stencil ? storeCh(_rp.depth_stencil.store_action) : '-';
                 const uint16_t lay = att.layout;
-                a830LogDiag("[A830-RP] pid=%d rt=%ux%u fmt=%u tile=%u ubwc=%u pitch=%u sid=%u plannedMode=%u c0ls=%c/%c dsls=%c/%c vp=(%.0f,%.0f,%.0f,%.0f) sc=(%u,%u,%u,%u) vs=%s fs=%s draws=%u%s prog=%s",
+                const uint32_t resTiled = (pass.resolveCount > 0u && pass.resolves[0].layout == A830_LAYOUT_TILED_6_3) ? 1u : 0u;
+                const uint32_t resUbwc  = (pass.resolveCount > 0u && pass.resolves[0].layout == A830_LAYOUT_UBWC_4) ? 1u : 0u;
+                const uint32_t resPitch = (pass.resolveCount > 0u) ? pass.resolves[0].stride_bytes : 0u;
+                a830LogDiag("[A830-RP] pid=%d rt=%ux%u fmt=%u tile=%u ubwc=%u pitch=%u sid=%u plannedMode=%u samples=%u res=%u/%u/%u c0ls=%c/%c dsls=%c/%c vp=(%.0f,%.0f,%.0f,%.0f) sc=(%u,%u,%u,%u) vs=%s fs=%s draws=%u%s prog=%s",
                     static_cast<int>(getpid()), att.width, att.height, att.pixel_format,
                     lay == A830_LAYOUT_TILED_6_3 ? 1u : 0u, lay == A830_LAYOUT_UBWC_4 ? 1u : 0u, att.stride_bytes,
-                    attSid, static_cast<unsigned>(_rp.render_mode), c0l, c0s, dsl, dss,
+                    attSid, static_cast<unsigned>(_rp.render_mode), static_cast<unsigned>(_rp.sample_count),
+                    resTiled, resUbwc, resPitch, c0l, c0s, dsl, dss,
                     _vpScissor.origin_x, _vpScissor.origin_y, _vpScissor.width, _vpScissor.height,
                     static_cast<unsigned>(_vpScissor.scissor_x), static_cast<unsigned>(_vpScissor.scissor_y),
                     static_cast<unsigned>(_vpScissor.scissor_w), static_cast<unsigned>(_vpScissor.scissor_h),
