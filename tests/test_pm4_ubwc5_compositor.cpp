@@ -2424,8 +2424,6 @@ static void test_batch3_pm4_mesa_26_3_alignment() {
     using namespace a830::pm4;
 
     // P1 #1: pack_gmem_clear_color packs RGB10A2 & R16_UNORM at true channel bit widths.
-    // Force A830_WS_GMEM_MODE via env so GMEM RB_RESOLVE clear path is active (mode 9 default).
-    CHECK(setenv("NMV2_WS_GMEM_MODE", "9", 1) == 0);
     {
         a830_bo_t sbo{};
         a830_render_pass_desc_t rp{};
@@ -2860,7 +2858,6 @@ static void test_batch3_pm4_mesa_26_3_alignment() {
     // P1 #4: deferred SYSMEM depth write followed by A2D D/S clear -> pre-clear CLEAN_DEPTH+INV_DEPTH+WFI.
     {
         // 4a: Direct encoder pass-end defer_end -> next pass A2D depth clear.
-        setenv("NMV2_WS_GMEM_MODE", "9", 1);
         a830_bo_t cbo{}, dbo{};
         a830_render_pass_desc_t rp1{};
         rp1.color_count = 1u; rp1.render_width = 128u; rp1.render_height = 64u; rp1.use_gmem = 0u;
@@ -3100,11 +3097,6 @@ static void test_batch3_pm4_mesa_26_3_alignment() {
 
 
 static void test_p2_batch_b_refined_wfi_ccu_uche_barriers() {
-    const char *oldModeEnv = std::getenv("NMV2_WS_GMEM_MODE");
-    char savedMode[32]{};
-    if (oldModeEnv) std::snprintf(savedMode, sizeof(savedMode), "%s", oldModeEnv);
-    setenv("NMV2_WS_GMEM_MODE", "9", 1);
-
     A830Pm4EmitConfig cfg{};
     cfg.max_dwords_per_ib = 262144u; cfg.max_bo_refs_per_ib = 1024u;
     cfg.max_relocs_per_ib = 1024u;   cfg.max_segments = 16u;
@@ -3410,8 +3402,6 @@ static void test_p2_batch_b_refined_wfi_ccu_uche_barriers() {
         }
     }
 
-    if (oldModeEnv) setenv("NMV2_WS_GMEM_MODE", savedMode, 1);
-    else unsetenv("NMV2_WS_GMEM_MODE");
     std::printf("  [PASS] test_p2_batch_b_refined_wfi_ccu_uche_barriers\n");
 }
 

@@ -30,12 +30,6 @@
                            A830_BARRIER_STATE_CCU_INVALIDATED | \
                            A830_BARRIER_STATE_WFI_DONE)
 
-/* Cross-TU internal env cache accessors (defined in a830_pm4_core.c). */
-A830_PM4_INTERNAL bool a830_pm4i_post_blit_wfi_enabled(void);
-A830_PM4_INTERNAL bool a830_pm4i_concurrent_resolve_enabled(void);
-A830_PM4_INTERNAL bool a830_pm4i_indirect_multi_enabled(void);
-A830_PM4_INTERNAL bool a830_pm4i_pvtmem_2x_enabled(void);
-
 /* Cross-TU internal large helpers (defined in core.c / a2d.c). */
 A830_PM4_INTERNAL a830_status_t a830_pm4i_validate_surface(const a830_surface_desc_t *surf,
                                                            a830_format_info_t *out_fmt);
@@ -448,9 +442,14 @@ static inline uint32_t pack_depth_clear_for_fmt(uint32_t fmt, float v) {
  * vector geometry (Maps) is clipped before rasterizer 16-bit fixed-point overflow. */
 
 static inline bool chip_id_supported(uint64_t chip_id) {
+#ifdef A830_PM4_HOST_TEST
     return chip_id == 0u ||
            chip_id == A830_CHIP_ID ||
            chip_id == A830_CHIP_ID_ALT;
+#else
+    (void)chip_id;
+    return true;
+#endif
 }
 
 static inline uint32_t find_sysval_regid(const a830_ir3_shader_t *shader, uint32_t slot) {
@@ -723,7 +722,7 @@ static inline void encode_cabi_pvtmem_a830(uint64_t va, uint32_t per_item,
         uint32_t eff_total_sp = total_sp;
         if (eff_total_sp == 0u) {
             uint64_t pf = a830_pvtmem_next_pow2(a830_pvtmem_align(per_item, 512ULL));
-            uint64_t slots = (per_wave != 0u && a830_pm4i_pvtmem_2x_enabled()) ? 8192ULL : 4096ULL;
+            uint64_t slots = (per_wave != 0u) ? 8192ULL : 4096ULL;
             uint64_t req_sp = a830_pvtmem_align(pf * slots, 4096ULL);
             if (req_sp <= 0x3FFFF000ULL) {
                 eff_total_sp = (uint32_t)req_sp;

@@ -80,41 +80,8 @@ struct FailSiteState {
     char detail[256]{};
 };
 
-static bool env_flag_default_on(const char *name) {
-    const char *e = std::getenv(name);
-    return !(e && (e[0] == '0' || e[0] == 'f' || e[0] == 'F'));
-}
-
-static bool a830_gmem_ib2_enabled() {
-    static const bool s_on = env_flag_default_on("NM_A830_GMEM_IB2");
-    return s_on;
-}
-
-static bool a830_sds_enabled() {
-    static const bool s_on = env_flag_default_on("NM_A830_SDS");
-    return s_on;
-}
-
-static bool a830_prune_memoryless_enabled() {
-    static const bool s_on = env_flag_default_on("NM_A830_PRUNE_MEMORYLESS");
-    return s_on;
-}
-
-static bool a830_pvtmem_2x_enabled() {
-    static const bool s_on = []() {
-        const char *e = std::getenv("NM_A830_PVTMEM_2X");
-        return !(e && e[0] == '0');
-    }();
-    return s_on;
-}
-
-static bool a830_indirect_multi_enabled() {
-    static const bool s_on = []() {
-        const char *e = std::getenv("NM_A830_INDIRECT_MULTI");
-        return !(e && e[0] == '0');
-    }();
-    return s_on;
-}
+/* Gen8 A830v2 verified defaults locked at compile time (GMEM_IB2=1, SDS=1,
+ * PRUNE_MEMORYLESS=1, PVTMEM_2X=1, INDIRECT_MULTI=1). */
 
 /* Cap thread_local retained buffers at 2 MiB (524,288 u32s) after rare oversized submits. */
 static constexpr size_t kBorrowedMaxRetainedU32 = 524288u;
@@ -1721,7 +1688,10 @@ static a830_status_t emit_configured_draw_a830(EmitContext &ctx,
                                                uint8_t skip_sp_config = 0u,
                                                uint64_t desired_sds_va = 0ULL,
                                                uint32_t desired_sds_dwords = 0u,
-                                               bool gfx_bl_uche_write = false) {
+                                               bool gfx_bl_uche_write = false,
+                                               uint8_t use_dirty_mask = 0u,
+                                               uint32_t dirty_mask = A830_DRAW_DIRTY_ALL,
+                                               uint8_t *out_lrz_changed = nullptr) {
     if (!ensure_stream_scratch_capacity(ctx, estimate_draw_ib_dwords(ctx, draw, vfd_st, fb_info) + 32u)) {
         return A830_ERR_CAPACITY;
     }
@@ -1818,6 +1788,9 @@ static a830_status_t emit_configured_draw_a830(EmitContext &ctx,
 
     cabi.skip_pso_immutable = skip_pso_immutable;
     cabi.skip_sp_config = skip_sp_config;
+    cabi.use_dirty_mask = use_dirty_mask;
+    cabi.dirty_mask = dirty_mask;
+    cabi.out_lrz_changed = out_lrz_changed;
     /* MAPS-B5: dynamic clip state (viewport flags / SET_DEPTH_BIAS) over the PSO template. */
     if (ctx.dyn_neg1_to_1_valid) {
         cabi.depth_clip_neg1_to_1 =
@@ -2695,6 +2668,13 @@ static A830EmitStatus replay_pass_commands_tpl(EmitContext &ctx,
     uint32_t emitted_pso_ci = UINT32_MAX;
     uint32_t emitted_vs_max_vec4 = 0u;
     uint32_t emitted_fs_max_vec4 = 0u;
+    uint32_t emitted_sp_ps_ntex = 0u;
+    uint32_t emitted_fs_nsamp = 0u;
+    bool emitted_flip_winding = false;
+    bool emitted_pr_valid = false;
+    bool emitted_pr_en = false;
+    uint32_t emitted_pr_idx = 0u;
+    uint32_t pending_dirty = A830_DRAW_DIRTY_ALL;
     uint64_t desired_sds_va = 0ULL;
     uint32_t desired_sds_dwords = 0u;
 
@@ -2788,6 +2768,10 @@ static A830EmitStatus replay_pass_commands_tpl(EmitContext &ctx,
         emitted_pso_ci = kNoCi;
         emitted_vs_max_vec4 = 0u;
         emitted_fs_max_vec4 = 0u;
+        emitted_sp_ps_ntex = 0u;
+        emitted_fs_nsamp = 0u;
+        emitted_pr_valid = false;
+        pending_dirty = A830_DRAW_DIRTY_ALL;
         /* Fresh segment: pass flag + LOAD continuation of the pass + the Gen8 sysmem VPC
          * invariant, exactly like the pass entry (which re-clears only on LOAD_CLEAR). */
         ctx.cur_seg_flags |= A830_IB_SEG_CONTAINS_RENDER_PASS;
@@ -2828,6 +2812,88 @@ static A830EmitStatus replay_pass_commands_tpl(EmitContext &ctx,
                 src.add_refs(ctx, at_ci);
             }
         }
+        return A830_EMIT_OK;
+    };
+
+    auto emit_draw_checked = [&](uint32_t at_ci, uint32_t at_op, const char *cap_tag, const char *err_tag) -> A830EmitStatus {
+        if (!a830_rp.use_gmem && !ctx.recording_gmem_ib2 && !(tile_clip && tile_clip->active)) {
+            const A830EmitStatus rst = split_sysmem_midpass(
+                estimate_draw_ib_dwords(ctx, draw, &vfd_st, fb_info), at_ci);
+            if (rst != A830_EMIT_OK) {
+                return fail_at(rst, __FILE__, __LINE__, at_ci, at_op, cap_tag);
+            }
+        }
+        uint32_t fs_ntex = 0u, fs_nsamp = 0u;
+        for (uint32_t ti = 0u; ti < A830_MAX_STAGE_TEXTURES; ++ti) {
+            if (draw.fs_texture_mask & (1u << ti)) fs_ntex = ti + 1u;
+        }
+        for (uint32_t si = 0u; si < A830_MAX_STAGE_SAMPLERS; ++si) {
+            if (draw.fs_sampler_mask & (1u << si)) fs_nsamp = si + 1u;
+        }
+        uint32_t fb_ntex = 0u;
+        if (draw.fs && draw.fs->uses_fb_fetch && fb_info && fb_info->active &&
+            (fb_info->ib2_base_off != UINT32_MAX || fb_info->indirect_iova != 0ULL) &&
+            draw.fs_texture_mask == 0u) {
+            for (uint32_t rt = 0u; rt < 8u; ++rt) {
+                if ((draw.fs->fb_fetch_mask & (1u << rt)) != 0u) fb_ntex = rt + 1u;
+            }
+            if (fb_ntex > 8u) fb_ntex = 8u;
+        }
+        const uint32_t sp_ps_ntex = (fb_ntex > fs_ntex) ? fb_ntex : fs_ntex;
+        const bool same_pso = (emitted_pso_ci == act_pso_ci) && (act_pso_ci != kNoCi);
+        const uint8_t skip_imm = (same_pso || desired_sds_va != 0ULL) ? 1u : 0u;
+        uint32_t draw_dirty = (draw_idx == 0u) ? A830_DRAW_DIRTY_ALL : pending_dirty;
+        if (!same_pso ||
+            ctx.gfx.vs_const.max_vec4 > emitted_vs_max_vec4 ||
+            ctx.gfx.fs_const.max_vec4 > emitted_fs_max_vec4 ||
+            sp_ps_ntex != emitted_sp_ps_ntex ||
+            fs_nsamp != emitted_fs_nsamp) {
+            draw_dirty |= A830_DRAW_DIRTY_SP_CONFIG;
+        }
+        const bool flip_w = ((draw.viewport.width < 0.0) != (draw.viewport.height < 0.0));
+        if (draw_idx > 0u && flip_w != emitted_flip_winding) {
+            draw_dirty |= A830_DRAW_DIRTY_RAST;
+        }
+        bool pr_en = false;
+        uint32_t pr_idx = 0u;
+        if (draw.indexed != 0u) {
+            if (draw.prim_restart_explicit != 0u) {
+                pr_en = (draw.prim_restart_enable != 0u);
+            } else {
+                pr_en = (draw.primitive_type == A830_PRIM_TRIANGLE_STRIP ||
+                         draw.primitive_type == A830_PRIM_LINE_STRIP);
+            }
+            if (pr_en) {
+                pr_idx = (draw.prim_restart_explicit != 0u && draw.prim_restart_has_custom != 0u)
+                             ? ((draw.index_type == 0u) ? (draw.prim_restart_custom_index & 0xFFFFu)
+                                                        : draw.prim_restart_custom_index)
+                             : ((draw.index_type == 0u) ? 0xFFFFu : 0xFFFFFFFFu);
+            }
+        }
+        if (!emitted_pr_valid || pr_en != emitted_pr_en || (pr_en && pr_idx != emitted_pr_idx)) {
+            draw_dirty |= A830_DRAW_DIRTY_PRIM_RESTART;
+        }
+        const uint8_t skip_sp = ((draw_dirty & A830_DRAW_DIRTY_SP_CONFIG) == 0u) ? 1u : 0u;
+        uint8_t lrz_changed = 0u;
+        const uint32_t saved_b = draw.memory_barrier_mask;
+        draw.memory_barrier_mask |= tile_pending_barrier_mask;
+        tile_pending_barrier_mask = 0u;
+        const a830_status_t st = emit_configured_draw_a830(
+            ctx, draw, fb_info, &pipe_st, &vfd_st, pass_idx, draw_idx,
+            skip_imm, skip_sp, desired_sds_va, desired_sds_dwords,
+            gfx_bl_uche_write_mask != 0u, 1u, draw_dirty, &lrz_changed);
+        draw.memory_barrier_mask = saved_b;
+        if (st != A830_OK) return fail_at(map_a830_status(st), __FILE__, __LINE__, at_ci, at_op, err_tag);
+        pending_dirty = lrz_changed ? A830_DRAW_DIRTY_LRZ_VRS : 0u;
+        emitted_pso_ci = act_pso_ci;
+        emitted_vs_max_vec4 = std::max<uint32_t>(emitted_vs_max_vec4, ctx.gfx.vs_const.max_vec4);
+        emitted_fs_max_vec4 = std::max<uint32_t>(emitted_fs_max_vec4, ctx.gfx.fs_const.max_vec4);
+        emitted_sp_ps_ntex = sp_ps_ntex;
+        emitted_fs_nsamp = fs_nsamp;
+        emitted_flip_winding = flip_w;
+        emitted_pr_valid = true;
+        emitted_pr_en = pr_en;
+        emitted_pr_idx = pr_idx;
         return A830_EMIT_OK;
     };
 
@@ -3109,7 +3175,7 @@ static A830EmitStatus replay_pass_commands_tpl(EmitContext &ctx,
 
                 auto maybe_promote_pvtmem_2x = [&](uint64_t pva, uint32_t per_item,
                                                    uint32_t cur_sp, uint8_t per_wave) -> uint32_t {
-                    if (pva == 0ULL || per_item == 0u || per_wave == 0u || !a830_pvtmem_2x_enabled()) {
+                    if (pva == 0ULL || per_item == 0u || per_wave == 0u) {
                         return cur_sp;
                     }
                     const uint64_t pf = a830_pvtmem_next_pow2(a830_pvtmem_align(per_item, 512ULL));
@@ -3152,7 +3218,6 @@ static A830EmitStatus replay_pass_commands_tpl(EmitContext &ctx,
                     }
                 }
                 const bool can_use_sds =
-                    a830_sds_enabled() &&
                     sds_va != 0ULL && (sds_va & 0xFULL) == 0ULL &&
                     sds_dwords > 0u &&
                     (link_ext_ptr != nullptr) &&
@@ -3166,6 +3231,10 @@ static A830EmitStatus replay_pass_commands_tpl(EmitContext &ctx,
                 emitted_pso_ci = kNoCi;
                 emitted_vs_max_vec4 = 0u;
                 emitted_fs_max_vec4 = 0u;
+                pending_dirty |= A830_DRAW_DIRTY_PSO_SDS | A830_DRAW_DIRTY_SP_CONFIG |
+                                 A830_DRAW_DIRTY_RAST | A830_DRAW_DIRTY_VIEWPORT |
+                                 A830_DRAW_DIRTY_BLEND | A830_DRAW_DIRTY_DEPTH_STENCIL |
+                                 A830_DRAW_DIRTY_LRZ_VRS | A830_DRAW_DIRTY_VFD;
 
                 has_pipe = true;
                 break;
@@ -3179,6 +3248,19 @@ static A830EmitStatus replay_pass_commands_tpl(EmitContext &ctx,
                     }
                 }
                 const A830ViewportScissorPayload &vp = *vp_ptr;
+                const bool prev_flip = ((draw.viewport.width < 0.0) != (draw.viewport.height < 0.0));
+                const bool vp_changed =
+                    draw.viewport.origin_x != static_cast<double>(vp.origin_x) ||
+                    draw.viewport.origin_y != static_cast<double>(vp.origin_y) ||
+                    draw.viewport.width    != static_cast<double>(vp.width) ||
+                    draw.viewport.height   != static_cast<double>(vp.height) ||
+                    draw.viewport.znear    != static_cast<double>(vp.znear) ||
+                    draw.viewport.zfar     != static_cast<double>(vp.zfar);
+                const bool sc_changed =
+                    draw.scissor.x      != vp.scissor_x ||
+                    draw.scissor.y      != vp.scissor_y ||
+                    draw.scissor.width  != vp.scissor_w ||
+                    draw.scissor.height != vp.scissor_h;
                 draw.viewport.origin_x = vp.origin_x;
                 draw.viewport.origin_y = vp.origin_y;
                 draw.viewport.width = vp.width;
@@ -3189,10 +3271,18 @@ static A830EmitStatus replay_pass_commands_tpl(EmitContext &ctx,
                 draw.scissor.y = vp.scissor_y;
                 draw.scissor.width = vp.scissor_w;
                 draw.scissor.height = vp.scissor_h;
+                const bool new_flip = ((draw.viewport.width < 0.0) != (draw.viewport.height < 0.0));
+                if (vp_changed) pending_dirty |= A830_DRAW_DIRTY_VIEWPORT;
+                if (sc_changed) pending_dirty |= A830_DRAW_DIRTY_SCISSOR;
+                if (new_flip != prev_flip) pending_dirty |= A830_DRAW_DIRTY_RAST;
                 /* MAPS-B5①: AppleMetalOpenGLRenderer openGLModeEnabled carries the GL [-1,+1]
                  * NDC Z range here (viewport flags bit 0); OR-ed over the PSO template per draw. */
+                const uint32_t new_neg1 = ((vp.flags & A830_VIEWPORT_FLAG_DEPTH_CLIP_NEG1_TO_1) != 0u) ? 1u : 0u;
+                if (!ctx.dyn_neg1_to_1_valid || ctx.dyn_neg1_to_1 != new_neg1) {
+                    pending_dirty |= A830_DRAW_DIRTY_RAST | A830_DRAW_DIRTY_VIEWPORT;
+                }
                 ctx.dyn_neg1_to_1_valid = true;
-                ctx.dyn_neg1_to_1 = ((vp.flags & A830_VIEWPORT_FLAG_DEPTH_CLIP_NEG1_TO_1) != 0u) ? 1u : 0u;
+                ctx.dyn_neg1_to_1 = new_neg1;
                 has_explicit_scissor = true;
                 break;
             }
@@ -3205,6 +3295,9 @@ static A830EmitStatus replay_pass_commands_tpl(EmitContext &ctx,
                     }
                 }
                 const A830DepthStencilPayload &ds = *ds_ptr;
+                const a830_depth_stencil_desc_t prev_ds = draw.depth_stencil;
+                const uint32_t prev_rf = draw.stencil_ref_front;
+                const uint32_t prev_rb = draw.stencil_ref_back;
                 /* MAPS-B1: memoryless-capable attachment presence (emitter.cpp:1777-1790);
                  * the full front/back word unpack follows NativeAdrenoMetalV2.mm:906-913's
                  * a830_v2_pack_stencil_word layout ([2:0]=cmp, [6:4]=fail, [10:8]=zpass,
@@ -3247,10 +3340,21 @@ static A830EmitStatus replay_pass_commands_tpl(EmitContext &ctx,
 
                 draw.stencil_ref_front = ds.stencil_ref & 0xFFu;
                 draw.stencil_ref_back = (ds.stencil_ref >> 8u) & 0xFFu;
+                if (std::memcmp(&prev_ds, &draw.depth_stencil, sizeof(prev_ds)) != 0) {
+                    pending_dirty |= A830_DRAW_DIRTY_DEPTH_STENCIL | A830_DRAW_DIRTY_LRZ_VRS;
+                }
+                if (prev_rf != draw.stencil_ref_front || prev_rb != draw.stencil_ref_back) {
+                    pending_dirty |= A830_DRAW_DIRTY_STENCIL_REF;
+                }
                 break;
             }
             case A830_CMD_SET_BLEND_COLOR: {
+                float prev_bc[4];
+                std::memcpy(prev_bc, draw.blend_color, sizeof(prev_bc));
                 src.get_blend_color(ci, draw.blend_color);
+                if (std::memcmp(prev_bc, draw.blend_color, sizeof(prev_bc)) != 0) {
+                    pending_dirty |= A830_DRAW_DIRTY_BLEND_CONST;
+                }
                 break;
             }
             case A830_CMD_SET_GRAPHICS_BINDLESS: {
@@ -3410,28 +3514,64 @@ static A830EmitStatus replay_pass_commands_tpl(EmitContext &ctx,
                     next_vfd.fetch_step_rate[ai] = (instanced && step_rate > 0u) ? step_rate : 1u;
                     next_vfd.dest_cntl[ai] = (eff_wrmask & 0xFu) | ((dst_reg & 0xFFu) << 4u);
                 }
+                if (vfd_st.binding_count != next_vfd.binding_count ||
+                    vfd_st.attr_count != next_vfd.attr_count ||
+                    (next_vfd.binding_count > 0u &&
+                     (std::memcmp(vfd_st.vb_va, next_vfd.vb_va, next_vfd.binding_count * sizeof(uint64_t)) != 0 ||
+                      std::memcmp(vfd_st.vb_size, next_vfd.vb_size, next_vfd.binding_count * sizeof(uint32_t)) != 0 ||
+                      std::memcmp(vfd_st.vb_stride, next_vfd.vb_stride, next_vfd.binding_count * sizeof(uint32_t)) != 0)) ||
+                    (next_vfd.attr_count > 0u &&
+                     (std::memcmp(vfd_st.fetch_instr, next_vfd.fetch_instr, next_vfd.attr_count * sizeof(uint32_t)) != 0 ||
+                      std::memcmp(vfd_st.fetch_step_rate, next_vfd.fetch_step_rate, next_vfd.attr_count * sizeof(uint32_t)) != 0 ||
+                      std::memcmp(vfd_st.dest_cntl, next_vfd.dest_cntl, next_vfd.attr_count * sizeof(uint32_t)) != 0))) {
+                    pending_dirty |= A830_DRAW_DIRTY_VFD;
+                }
                 vfd_st = next_vfd;
                 break;
             }
             case A830_CMD_SET_DEPTH_BIAS: {
+                const float prev_bias = draw.depth_bias;
+                const float prev_slope = draw.depth_bias_slope_scale;
+                const float prev_clamp = draw.depth_bias_clamp;
+                const uint32_t prev_cull = draw.cull_mode;
+                const uint32_t prev_wind = draw.winding;
                 uint32_t clip_clamp = 0u, db_flags = 0u;
                 src.get_depth_bias(ci, draw.depth_bias, draw.depth_bias_slope_scale,
                                    draw.depth_bias_clamp, clip_clamp, db_flags);
+                if (prev_bias != draw.depth_bias ||
+                    prev_slope != draw.depth_bias_slope_scale ||
+                    prev_clamp != draw.depth_bias_clamp) {
+                    pending_dirty |= A830_DRAW_DIRTY_RAST;
+                }
                 if ((db_flags & A830_DEPTH_BIAS_FLAG_HAS_CULL_STATE) != 0u) {
                     draw.cull_mode = map_cull_mode((db_flags >> A830_DEPTH_BIAS_CULL_SHIFT) & A830_DEPTH_BIAS_CULL_MASK);
                     draw.winding = ((db_flags & A830_DEPTH_BIAS_FLAG_FRONT_CW) != 0u)
                                        ? A830_WINDING_CW : A830_WINDING_CCW;
+                    if (!ctx.dyn_cull_valid || prev_cull != draw.cull_mode || prev_wind != draw.winding) {
+                        pending_dirty |= A830_DRAW_DIRTY_RAST;
+                    }
                     ctx.dyn_cull_valid = true;
                 }
                 if ((db_flags & A830_DEPTH_BIAS_FLAG_APPLY_CLIP_MODE) != 0u) {
                     const bool clamp_mode = (clip_clamp != 0u);
                     const bool vpx = ((db_flags & A830_DEPTH_BIAS_FLAG_VP_XFORM_DISABLE) != 0u);
+                    const uint32_t new_vpx = vpx ? 1u : 0u;
+                    const uint32_t new_zn  = (clamp_mode || vpx) ? 1u : 0u;
+                    const uint32_t new_zf  = (clamp_mode || vpx) ? 1u : 0u;
+                    const uint32_t new_n1  = ((db_flags & A830_DEPTH_BIAS_FLAG_DEPTH_CLIP_NEG1_TO_1) != 0u) ? 1u : 0u;
+                    if (!ctx.dyn_clip_valid || ctx.dyn_vp_xform_disable != new_vpx ||
+                        ctx.dyn_znear_clip_disable != new_zn || ctx.dyn_zfar_clip_disable != new_zf) {
+                        pending_dirty |= A830_DRAW_DIRTY_RAST;
+                    }
+                    if (!ctx.dyn_neg1_to_1_valid || ctx.dyn_neg1_to_1 != new_n1) {
+                        pending_dirty |= A830_DRAW_DIRTY_RAST | A830_DRAW_DIRTY_VIEWPORT;
+                    }
                     ctx.dyn_clip_valid = true;
-                    ctx.dyn_vp_xform_disable = vpx ? 1u : 0u;
-                    ctx.dyn_znear_clip_disable = (clamp_mode || vpx) ? 1u : 0u;
-                    ctx.dyn_zfar_clip_disable = (clamp_mode || vpx) ? 1u : 0u;
+                    ctx.dyn_vp_xform_disable = new_vpx;
+                    ctx.dyn_znear_clip_disable = new_zn;
+                    ctx.dyn_zfar_clip_disable = new_zf;
                     ctx.dyn_neg1_to_1_valid = true;
-                    ctx.dyn_neg1_to_1 = ((db_flags & A830_DEPTH_BIAS_FLAG_DEPTH_CLIP_NEG1_TO_1) != 0u) ? 1u : 0u;
+                    ctx.dyn_neg1_to_1 = new_n1;
                 }
                 break;
             }
@@ -3466,31 +3606,10 @@ static A830EmitStatus replay_pass_commands_tpl(EmitContext &ctx,
                     tile_pending_barrier_mask |= (draw.memory_barrier_mask & ~A830_BARRIER_FB_FETCH);
                     break;
                 }
-                if (!a830_rp.use_gmem && !ctx.recording_gmem_ib2 && !(tile_clip && tile_clip->active)) {
-                    const A830EmitStatus rst = split_sysmem_midpass(
-                        estimate_draw_ib_dwords(ctx, draw, &vfd_st, fb_info), ci);
-                    if (rst != A830_EMIT_OK) {
-                        return fail_at(rst, __FILE__, __LINE__, ci, opcode, "emit_draw capacity");
-                    }
+                if (const A830EmitStatus dst = emit_draw_checked(ci, opcode, "emit_draw capacity", "emit_draw");
+                    dst != A830_EMIT_OK) {
+                    return dst;
                 }
-                const bool same_pso = a830_sds_enabled() && (emitted_pso_ci == act_pso_ci) && (act_pso_ci != kNoCi);
-                const uint8_t skip_imm = (same_pso || desired_sds_va != 0ULL) ? 1u : 0u;
-                const uint8_t skip_sp = (same_pso &&
-                                         ctx.gfx.vs_const.max_vec4 <= emitted_vs_max_vec4 &&
-                                         ctx.gfx.fs_const.max_vec4 <= emitted_fs_max_vec4)
-                                            ? 1u : 0u;
-                const uint32_t saved_b = draw.memory_barrier_mask;
-                draw.memory_barrier_mask |= tile_pending_barrier_mask;
-                tile_pending_barrier_mask = 0u;
-                const a830_status_t st = emit_configured_draw_a830(
-                    ctx, draw, fb_info, &pipe_st, &vfd_st, pass_idx, draw_idx,
-                    skip_imm, skip_sp, desired_sds_va, desired_sds_dwords,
-                    gfx_bl_uche_write_mask != 0u);
-                draw.memory_barrier_mask = saved_b;
-                if (st != A830_OK) return fail_at(map_a830_status(st), __FILE__, __LINE__, ci, opcode, "emit_draw");
-                emitted_pso_ci = act_pso_ci;
-                emitted_vs_max_vec4 = std::max<uint32_t>(emitted_vs_max_vec4, ctx.gfx.vs_const.max_vec4);
-                emitted_fs_max_vec4 = std::max<uint32_t>(emitted_fs_max_vec4, ctx.gfx.fs_const.max_vec4);
                 break;
             }
             case A830_CMD_DRAW_INDEXED_PRIMITIVES: {
@@ -3539,31 +3658,10 @@ static A830EmitStatus replay_pass_commands_tpl(EmitContext &ctx,
                     tile_pending_barrier_mask |= (draw.memory_barrier_mask & ~A830_BARRIER_FB_FETCH);
                     break;
                 }
-                if (!a830_rp.use_gmem && !ctx.recording_gmem_ib2 && !(tile_clip && tile_clip->active)) {
-                    const A830EmitStatus rst = split_sysmem_midpass(
-                        estimate_draw_ib_dwords(ctx, draw, &vfd_st, fb_info), ci);
-                    if (rst != A830_EMIT_OK) {
-                        return fail_at(rst, __FILE__, __LINE__, ci, opcode, "emit_draw_idx capacity");
-                    }
+                if (const A830EmitStatus dst = emit_draw_checked(ci, opcode, "emit_draw_idx capacity", "emit_draw_idx");
+                    dst != A830_EMIT_OK) {
+                    return dst;
                 }
-                const bool same_pso = a830_sds_enabled() && (emitted_pso_ci == act_pso_ci) && (act_pso_ci != kNoCi);
-                const uint8_t skip_imm = (same_pso || desired_sds_va != 0ULL) ? 1u : 0u;
-                const uint8_t skip_sp = (same_pso &&
-                                         ctx.gfx.vs_const.max_vec4 <= emitted_vs_max_vec4 &&
-                                         ctx.gfx.fs_const.max_vec4 <= emitted_fs_max_vec4)
-                                            ? 1u : 0u;
-                const uint32_t saved_b = draw.memory_barrier_mask;
-                draw.memory_barrier_mask |= tile_pending_barrier_mask;
-                tile_pending_barrier_mask = 0u;
-                const a830_status_t st = emit_configured_draw_a830(
-                    ctx, draw, fb_info, &pipe_st, &vfd_st, pass_idx, draw_idx,
-                    skip_imm, skip_sp, desired_sds_va, desired_sds_dwords,
-                    gfx_bl_uche_write_mask != 0u);
-                draw.memory_barrier_mask = saved_b;
-                if (st != A830_OK) return fail_at(map_a830_status(st), __FILE__, __LINE__, ci, opcode, "emit_draw_idx");
-                emitted_pso_ci = act_pso_ci;
-                emitted_vs_max_vec4 = std::max<uint32_t>(emitted_vs_max_vec4, ctx.gfx.vs_const.max_vec4);
-                emitted_fs_max_vec4 = std::max<uint32_t>(emitted_fs_max_vec4, ctx.gfx.fs_const.max_vec4);
                 break;
             }
             case A830_CMD_DRAW_PRIMITIVES_INDIRECT: {
@@ -3618,8 +3716,7 @@ static A830EmitStatus replay_pass_commands_tpl(EmitContext &ctx,
                     }
                     ctx.indirect_wfm_done = true;
                 }
-                const bool can_ind_multi = a830_indirect_multi_enabled() &&
-                                           draw.vs->driver_params_words > 0u &&
+                const bool can_ind_multi = draw.vs->driver_params_words > 0u &&
                                            draw.vs->driver_params_vec4_offset < 512u &&
                                            (draw_count <= 1u || stride >= 16u);
                 const uint32_t loop_cnt = can_ind_multi ? 1u : draw_count;
@@ -3627,31 +3724,10 @@ static A830EmitStatus replay_pass_commands_tpl(EmitContext &ctx,
                     draw.indirect_offset = can_ind_multi ? 0ULL : (static_cast<uint64_t>(di) * stride);
                     draw.indirect_draw_count = can_ind_multi ? draw_count : 1u;
                     draw.indirect_stride = can_ind_multi ? (stride ? stride : 16u) : 0u;
-                    if (!a830_rp.use_gmem && !ctx.recording_gmem_ib2 && !(tile_clip && tile_clip->active)) {
-                        const A830EmitStatus rst = split_sysmem_midpass(
-                            estimate_draw_ib_dwords(ctx, draw, &vfd_st, fb_info), ci);
-                        if (rst != A830_EMIT_OK) {
-                            return fail_at(rst, __FILE__, __LINE__, ci, opcode, "emit_draw_ind capacity");
-                        }
+                    if (const A830EmitStatus dst = emit_draw_checked(ci, opcode, "emit_draw_ind capacity", "emit_draw_ind");
+                        dst != A830_EMIT_OK) {
+                        return dst;
                     }
-                    const bool same_pso = a830_sds_enabled() && (emitted_pso_ci == act_pso_ci) && (act_pso_ci != kNoCi);
-                    const uint8_t skip_imm = (same_pso || desired_sds_va != 0ULL) ? 1u : 0u;
-                    const uint8_t skip_sp = (same_pso &&
-                                             ctx.gfx.vs_const.max_vec4 <= emitted_vs_max_vec4 &&
-                                             ctx.gfx.fs_const.max_vec4 <= emitted_fs_max_vec4)
-                                                ? 1u : 0u;
-                    const uint32_t saved_b = draw.memory_barrier_mask;
-                    draw.memory_barrier_mask |= tile_pending_barrier_mask;
-                    tile_pending_barrier_mask = 0u;
-                    const a830_status_t st = emit_configured_draw_a830(
-                        ctx, draw, fb_info, &pipe_st, &vfd_st, pass_idx, draw_idx,
-                        skip_imm, skip_sp, desired_sds_va, desired_sds_dwords,
-                        gfx_bl_uche_write_mask != 0u);
-                    draw.memory_barrier_mask = saved_b;
-                    if (st != A830_OK) return fail_at(map_a830_status(st), __FILE__, __LINE__, ci, opcode, "emit_draw_ind");
-                    emitted_pso_ci = act_pso_ci;
-                    emitted_vs_max_vec4 = std::max<uint32_t>(emitted_vs_max_vec4, ctx.gfx.vs_const.max_vec4);
-                    emitted_fs_max_vec4 = std::max<uint32_t>(emitted_fs_max_vec4, ctx.gfx.fs_const.max_vec4);
                 }
                 break;
             }
@@ -3737,8 +3813,7 @@ static A830EmitStatus replay_pass_commands_tpl(EmitContext &ctx,
                     }
                     ctx.indirect_wfm_done = true;
                 }
-                const bool can_ind_multi = a830_indirect_multi_enabled() &&
-                                           draw.vs->driver_params_words > 0u &&
+                const bool can_ind_multi = draw.vs->driver_params_words > 0u &&
                                            draw.vs->driver_params_vec4_offset < 512u &&
                                            (draw_count <= 1u || stride >= 20u);
                 const uint32_t loop_cnt = can_ind_multi ? 1u : draw_count;
@@ -3746,31 +3821,10 @@ static A830EmitStatus replay_pass_commands_tpl(EmitContext &ctx,
                     draw.indirect_offset = can_ind_multi ? 0ULL : (static_cast<uint64_t>(di) * stride);
                     draw.indirect_draw_count = can_ind_multi ? draw_count : 1u;
                     draw.indirect_stride = can_ind_multi ? (stride ? stride : 20u) : 0u;
-                    if (!a830_rp.use_gmem && !ctx.recording_gmem_ib2 && !(tile_clip && tile_clip->active)) {
-                        const A830EmitStatus rst = split_sysmem_midpass(
-                            estimate_draw_ib_dwords(ctx, draw, &vfd_st, fb_info), ci);
-                        if (rst != A830_EMIT_OK) {
-                            return fail_at(rst, __FILE__, __LINE__, ci, opcode, "emit_draw_indi capacity");
-                        }
+                    if (const A830EmitStatus dst = emit_draw_checked(ci, opcode, "emit_draw_indi capacity", "emit_draw_indi");
+                        dst != A830_EMIT_OK) {
+                        return dst;
                     }
-                    const bool same_pso = a830_sds_enabled() && (emitted_pso_ci == act_pso_ci) && (act_pso_ci != kNoCi);
-                    const uint8_t skip_imm = (same_pso || desired_sds_va != 0ULL) ? 1u : 0u;
-                    const uint8_t skip_sp = (same_pso &&
-                                             ctx.gfx.vs_const.max_vec4 <= emitted_vs_max_vec4 &&
-                                             ctx.gfx.fs_const.max_vec4 <= emitted_fs_max_vec4)
-                                                ? 1u : 0u;
-                    const uint32_t saved_b = draw.memory_barrier_mask;
-                    draw.memory_barrier_mask |= tile_pending_barrier_mask;
-                    tile_pending_barrier_mask = 0u;
-                    const a830_status_t st = emit_configured_draw_a830(
-                        ctx, draw, fb_info, &pipe_st, &vfd_st, pass_idx, draw_idx,
-                        skip_imm, skip_sp, desired_sds_va, desired_sds_dwords,
-                        gfx_bl_uche_write_mask != 0u);
-                    draw.memory_barrier_mask = saved_b;
-                    if (st != A830_OK) return fail_at(map_a830_status(st), __FILE__, __LINE__, ci, opcode, "emit_draw_indi");
-                    emitted_pso_ci = act_pso_ci;
-                    emitted_vs_max_vec4 = std::max<uint32_t>(emitted_vs_max_vec4, ctx.gfx.vs_const.max_vec4);
-                    emitted_fs_max_vec4 = std::max<uint32_t>(emitted_fs_max_vec4, ctx.gfx.fs_const.max_vec4);
                 }
                 break;
             }
@@ -4745,7 +4799,7 @@ static A830EmitStatus emit_batch_core_tpl(const CmdSource &src,
                         next_cs.pvtmem_total_size = refl.pvtmem_total_size;
                         next_cs.pvtmem_stack_offset = refl.pvtmem_stack_offset;
                         if (next_cs.pvtmem_va != 0ULL && next_cs.pvtmem_size_per_item != 0u &&
-                            next_cs.pvtmem_per_wave && a830_pvtmem_2x_enabled()) {
+                            next_cs.pvtmem_per_wave) {
                             const uint64_t pf = a830_pvtmem_next_pow2(
                                 a830_pvtmem_align(next_cs.pvtmem_size_per_item, 512ULL));
                             const uint64_t req_sp = a830_pvtmem_align(pf * 8192ULL, 4096ULL);
@@ -5171,7 +5225,7 @@ static A830EmitStatus emit_batch_core_tpl(const CmdSource &src,
                  * 4) (pass_drawn_color_mask & (1 << i)) == 0;
                  * 5) Keep sparse MRT slot indices unchanged (clear slot i in-place without shifting);
                  * 6) Never prune the sole attachment of a pass unless another color or DS attachment remains. */
-                if (a830_prune_memoryless_enabled()) {
+                {
                     const bool has_live_ds = rp_pl.has_depth_stencil &&
                                              rp_pl.depth_stencil.pixel_format != A830_CB_FMT_NONE;
                     uint32_t active_color_slots = 0u;
@@ -5456,7 +5510,6 @@ static A830EmitStatus emit_batch_core_tpl(const CmdSource &src,
                     use_gmem_pass_keep &&
                     config != nullptr &&
                     (config->flags & A830_PM4_EMIT_FLAG_GMEM_IB2) != 0u &&
-                    a830_gmem_ib2_enabled() &&
                     (!ctx.sink || ctx.sink->alloc_ib2 != nullptr) &&
                     num_tiles >= 2u &&
                     pass_draws >= 1u &&

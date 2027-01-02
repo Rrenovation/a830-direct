@@ -544,16 +544,14 @@ static a830_status_t emit_gmem_store_cp_blit_a830(a830_pm4_stream_t *stream,
      * overwrites `gmem_offset = 0` with the clear colour while the BLIT is still reading it, and
      * the teardown `CCU_INVALIDATE_COLOR` discards the edge tile's unflushed Color CCU rows —
      * which blanks multi-tile GMEM passes (Maps 173 multi-tile MSAA, Torchlight 3D). Always on
-     * (edge tiles only); `A830_V2_POST_BLIT_WFI=0` is the explicit escape. */
-    if (a830_pm4i_post_blit_wfi_enabled()) {
-        emit_event7_fast(&p, A830_EV_CCU_RESOLVE_CLEAN);
-        emit_event7_fast(&p, A830_EV_CCU_CLEAN_COLOR);
-        b6_on_ccu_clean(stream);
-        emit_event7_fast(&p, A830_EV_CCU_INVALIDATE_COLOR);
-        b6_on_ccu_inv(stream);
-        emit_pkt7_0_fast(&p, A830_CP_WAIT_FOR_IDLE);
-        b6_on_wfi(stream);
-    }
+     * unconditionally (edge tiles only). */
+    emit_event7_fast(&p, A830_EV_CCU_RESOLVE_CLEAN);
+    emit_event7_fast(&p, A830_EV_CCU_CLEAN_COLOR);
+    b6_on_ccu_clean(stream);
+    emit_event7_fast(&p, A830_EV_CCU_INVALIDATE_COLOR);
+    b6_on_ccu_inv(stream);
+    emit_pkt7_0_fast(&p, A830_CP_WAIT_FOR_IDLE);
+    b6_on_wfi(stream);
 
     emit_reg_fast(&p, A830_REG_A7XX_TPL1_A2D_WINDOW_OFFSET, 0u);
 
@@ -1195,11 +1193,6 @@ static bool gmem_tile_clipped_rect(const a830_render_pass_desc_t *desc,
  * (B4). The CCU region switch itself is never skipped unless the whole
  * barrier is skipped (region already matches and coherent). */
 static a830_status_t emit_pass_begin_barrier(a830_pm4_stream_t *stream, bool use_gmem) {
-    uint32_t mode = a830_pm4_ws_gmem_mode();
-    if (mode < 7u) {
-        return a830_pm4_emit_gmem_sysmem_barrier(stream, use_gmem, true, true, false);
-    }
-
     uint32_t s = stream->barrier_state;
     bool ccu_coherent = (s & A830_BARRIER_STATE_CCU_FLUSHED) != 0u &&
                         (s & A830_BARRIER_STATE_CCU_INVALIDATED) != 0u &&
@@ -1210,17 +1203,14 @@ static a830_status_t emit_pass_begin_barrier(a830_pm4_stream_t *stream, bool use
                     (s & A830_BARRIER_STATE_WFI_DONE) != 0u;
     a830_status_t st;
 
-    if (!use_gmem && mode >= 8u &&
+    if (!use_gmem &&
         (s & A830_BARRIER_STATE_SYSMEM_CARVEOUT_READY) != 0u &&
         (s & A830_BARRIER_STATE_CCU_GMEM_REGION) == 0u) {
-        /* Phase 7 SYSMEM Turbo: already in SYSMEM CCU & VPC carveout.
-         * SYSMEM RB->RB is hardware-coherent in the 3 MiB CCU (0 packets,
-         * 0 CCU wipes, 0 WFIs). Genuine RB->TPL1 hazards are ordered by
-         * explicit A830_CMD_BARRIER / flush_segment! */
+        /* Phase 7 SYSMEM Turbo: already in SYSMEM CCU & VPC carveout. */
         return A830_OK;
     }
 
-    if (ccu_coherent && region_ok && mode >= 8u) {
+    if (ccu_coherent && region_ok) {
         return A830_OK; /* fully redundant: zero packets (B4 draw_idx==0 skip) */
     }
 
@@ -1242,17 +1232,9 @@ static a830_status_t emit_pass_begin_barrier(a830_pm4_stream_t *stream, bool use
         b6_on_ccu_inv(stream);
     }
 
-    if (mode >= 8u) {
-        /* B4: single trailing WFI (Mesa tu6_emit_flushes consolidation).
-         * WFI subsumes WMW for the preceding clean/invalidate writeback. */
-        emit_pkt7_0_fast(&p, A830_CP_WAIT_FOR_IDLE);
-        b6_on_wfi(stream);
-    } else {
-        emit_pkt7_0_fast(&p, A830_CP_WAIT_MEM_WRITES);
-        emit_pkt7_0_fast(&p, A830_CP_WAIT_FOR_IDLE);
-        emit_pkt7_0_fast(&p, A830_CP_WAIT_FOR_ME);
-        b6_on_wfi(stream);
-    }
+    /* B4: single trailing WFI (subsumes WMW for preceding clean/inv writeback). */
+    emit_pkt7_0_fast(&p, A830_CP_WAIT_FOR_IDLE);
+    b6_on_wfi(stream);
 
     emit_ccu_cntl_fast(&p, stream, use_gmem);
     emit_vpc_gmem_carveout_fast(&p, stream, use_gmem);
@@ -1262,9 +1244,8 @@ static a830_status_t emit_pass_begin_barrier(a830_pm4_stream_t *stream, bool use
 }
 
 typedef enum {
-    A830_GMEM_PHASE_LEGACY_FULL = 0, /* A830_PM4_GMEM_PASS_KEEP=0 原始路径 */
-    A830_GMEM_PHASE_PASS_ONLY   = 1, /* Pass/Segment 级单次进入与退出 GMEM */
-    A830_GMEM_PHASE_TILE_FAST   = 2, /* Per-Tile 轻量 bin 渲染与并发 resolve */
+    A830_GMEM_PHASE_PASS_ONLY = 1, /* Pass/Segment 级单次进入与退出 GMEM（含 SYSMEM） */
+    A830_GMEM_PHASE_TILE_FAST = 2, /* Per-Tile 轻量 bin 渲染与并发 resolve */
 } a830_gmem_phase_t;
 
 /* MAPS-B2/B3 helpers (AUDIT-LIVE-MAPS-PM4-BLACKSCREEN \u00a73 Fixes 2/3). */
@@ -1669,12 +1650,9 @@ static a830_status_t emit_rp_begin_internal(a830_pm4_stream_t *stream,
                 return st;
             }
         }
-        /* Ensure SYSMEM CCU & VPC carveout is established ONCE before the first A2D clear
-         * so mode>=8 skips redundant per-pass begin barriers AND per-clear WFI/UCHE wipes. */
-        if (a830_pm4_ws_gmem_mode() >= 8u) {
-            st = emit_pass_begin_barrier(stream, false);
-            if (st != A830_OK) return st;
-        }
+        /* Ensure SYSMEM CCU & VPC carveout is established ONCE before the first A2D clear. */
+        st = emit_pass_begin_barrier(stream, false);
+        if (st != A830_OK) return st;
         /* Mesa 26.3.3 tu_cmd_buffer.cc:411-425: if a prior SYSMEM pass left deferred depth
          * writes in CCU, clean + invalidate CCU depth BEFORE this pass's A2D D/S clear. */
         const bool needs_a2d_ds_clear =
@@ -1825,11 +1803,9 @@ static a830_status_t emit_rp_begin_internal(a830_pm4_stream_t *stream,
         emit_reg_fast(&p, A830_REG_GRAS_SC_MSAA_SAMPLE_POS_CNTL, 0u);
         emit_reg_fast(&p, A830_REG_A6XX_RB_MSAA_SAMPLE_POS_CNTL, 0u);
 
-        /* Program color MRTs 0..7.
-         * B6-3a (mode>=8): MRT dirty-mask skips known-zero dead slots. */
+        /* Program color MRTs 0..7 (B6-3a dirty-mask skips known-zero dead slots). */
         uint32_t srgb_mask = 0u;
         uint32_t live_mrt_mask = 0u;
-        uint32_t b6_mrt_mode = a830_pm4_ws_gmem_mode();
         uint32_t b6_old_zero_mask = stream->mrt_zero_mask;
         uint32_t color_flag_regs[24];
         bool any_rt_ubwc = false;
@@ -1875,7 +1851,7 @@ static a830_status_t emit_rp_begin_internal(a830_pm4_stream_t *stream,
                     srgb_mask |= (1u << i);
                 }
             } else {
-                if (b6_mrt_mode >= 8u && (b6_old_zero_mask & (1u << i)) != 0u) {
+                if ((b6_old_zero_mask & (1u << i)) != 0u) {
                     continue;
                 }
                 uint32_t zeros[6] = { 0u, 0u, 0u, 0u, 0u, 0u };
@@ -1883,11 +1859,7 @@ static a830_status_t emit_rp_begin_internal(a830_pm4_stream_t *stream,
                 emit_reg_fast(&p, A830_REG_A6XX_SP_PS_MRT_REG(i), 0u);
             }
         }
-        if (b6_mrt_mode >= 8u) {
-            stream->mrt_zero_mask = (~live_mrt_mask) & 0xFFu;
-        } else {
-            stream->mrt_zero_mask = 0u;
-        }
+        stream->mrt_zero_mask = (~live_mrt_mask) & 0xFFu;
 
         emit_reg_fast(&p, A830_REG_GRAS_LRZ_MRT_BUFFER_INFO_0,
                       (desc->color_count > 0u) ? ((uint32_t)rt_info[0].fmt & 0xFFu) : 0u);
@@ -1974,9 +1946,7 @@ static a830_status_t emit_rp_begin_internal(a830_pm4_stream_t *stream,
         }
 
         /* Phase 8: Mesa 26.3.3 bit-exact Gen8 A830 HW LRZ setup on 1x LOAD_CLEAR depth passes. */
-        const bool is_lrz_first_tile = (!use_gmem) ||
-            (gphase == A830_GMEM_PHASE_LEGACY_FULL && tile_x == 0u && tile_y == 0u) ||
-            (gphase == A830_GMEM_PHASE_PASS_ONLY);
+        const bool is_lrz_first_tile = (!use_gmem) || (gphase == A830_GMEM_PHASE_PASS_ONLY);
         if (is_lrz_first_tile) {
             stream->lrz_valid          = 0u;
             stream->lrz_dir            = 0u;
@@ -2195,7 +2165,6 @@ static a830_status_t emit_rp_end_internal(a830_pm4_stream_t *stream,
         return A830_ERR_INVALID_ARG;
     }
     a830_status_t st;
-    uint32_t b6_mode = a830_pm4_ws_gmem_mode(); /* B6-3a live mode */
     bool depth_present = (desc->depth_surface.bo != NULL) ||
                          ((desc->depth_surface_flags & A830_SURFACE_FLAG_MEMORYLESS) != 0u &&
                           desc->depth_surface.format != A830_FMT_INVALID);
@@ -2405,7 +2374,7 @@ static a830_status_t emit_rp_end_internal(a830_pm4_stream_t *stream,
             st = a830_pm4_begin_block(stream, 8u, &blk);
             if (st != A830_OK) return st;
             uint32_t *p = blk.p;
-            if (((desc->rp_flags & A830_RP_FLAG_USES_FB_FETCH) != 0u) || !a830_pm4i_concurrent_resolve_enabled()) {
+            if ((desc->rp_flags & A830_RP_FLAG_USES_FB_FETCH) != 0u) {
                 emit_pkt7_0_fast(&p, A830_CP_WAIT_FOR_IDLE);
                 b6_on_wfi(stream);
             }
@@ -2420,7 +2389,7 @@ static a830_status_t emit_rp_end_internal(a830_pm4_stream_t *stream,
             st = a830_pm4_begin_block(stream, 8u, &blk);
             if (st != A830_OK) return st;
             uint32_t *p = blk.p;
-            if (!(b6_mode >= 8u && !resolved_any)) {
+            if (resolved_any) {
                 emit_event7_fast(&p, A830_EV_CCU_RESOLVE_CLEAN);
                 b6_on_ccu_clean(stream);
             }
@@ -2449,15 +2418,8 @@ gmem_pass_sysmem_teardown:
             b6_on_ccu_inv(stream);
             emit_event7_fast(&p, A830_EV_CCU_INVALIDATE_DEPTH);
             b6_on_ccu_inv(stream);
-            if (b6_mode >= 8u) {
-                emit_pkt7_0_fast(&p, A830_CP_WAIT_FOR_IDLE);
-                b6_on_wfi(stream);
-            } else {
-                emit_pkt7_0_fast(&p, A830_CP_WAIT_MEM_WRITES);
-                emit_pkt7_0_fast(&p, A830_CP_WAIT_FOR_IDLE);
-                emit_pkt7_0_fast(&p, A830_CP_WAIT_FOR_ME);
-                b6_on_wfi(stream);
-            }
+            emit_pkt7_0_fast(&p, A830_CP_WAIT_FOR_IDLE);
+            b6_on_wfi(stream);
             emit_ccu_cntl_fast(&p, stream, false);
             emit_vpc_gmem_carveout_fast(&p, stream, false);
             blk.p = p;
@@ -2481,7 +2443,7 @@ gmem_pass_sysmem_teardown:
             if (st != A830_OK) return st;
             uint32_t *p = blk.p;
             emit_pkt7_1_fast(&p, A830_CP_SKIP_IB2_ENABLE_GLOBAL, 0u);
-            if (!defer_end || b6_mode < 8u || has_msaa_res) {
+            if (!defer_end || has_msaa_res) {
                 emit_event7_fast(&p, A830_EV_CCU_CLEAN_COLOR);
                 if (!defer_end) {
                     b6_on_ccu_clean(stream);
@@ -2491,7 +2453,7 @@ gmem_pass_sysmem_teardown:
                     emit_event7_fast(&p, A830_EV_CCU_CLEAN_DEPTH);
                     if (!defer_end) b6_on_ccu_clean(stream);
                 }
-            } else if (defer_end && b6_mode >= 8u && !has_msaa_res && (depth_present || stencil_present)) {
+            } else if (depth_present || stencil_present) {
                 stream->flags |= A830_STREAM_INTERNAL_DEFER_DEPTH;
             }
             blk.p = p;
@@ -2558,14 +2520,17 @@ a830_status_t a830_pm4_emit_gmem_tile_begin(a830_pm4_stream_t *stream,
         if (tile_x >= plan->nbins_x || tile_y >= plan->nbins_y) {
             return A830_ERR_INVALID_ARG;
         }
+        a830_status_t st = emit_rp_begin_internal(stream, desc, plan, 0u, 0u, false,
+                                                  A830_GMEM_PHASE_PASS_ONLY);
+        if (st != A830_OK) return st;
         return emit_rp_begin_internal(stream, desc, plan, tile_x, tile_y, true,
-                                      A830_GMEM_PHASE_LEGACY_FULL);
+                                      A830_GMEM_PHASE_TILE_FAST);
     }
     if (tile_x != 0u || tile_y != 0u) {
         return A830_ERR_INVALID_ARG;
     }
     return emit_rp_begin_internal(stream, desc, plan, 0u, 0u, false,
-                                  A830_GMEM_PHASE_LEGACY_FULL);
+                                  A830_GMEM_PHASE_PASS_ONLY);
 }
 
 a830_status_t a830_pm4_emit_gmem_tile_end(a830_pm4_stream_t *stream,
@@ -2580,14 +2545,17 @@ a830_status_t a830_pm4_emit_gmem_tile_end(a830_pm4_stream_t *stream,
         if (tile_x >= plan->nbins_x || tile_y >= plan->nbins_y) {
             return A830_ERR_INVALID_ARG;
         }
-        return emit_rp_end_internal(stream, desc, plan, tile_x, tile_y, true,
-                                    A830_GMEM_PHASE_LEGACY_FULL);
+        a830_status_t st = emit_rp_end_internal(stream, desc, plan, tile_x, tile_y, true,
+                                                A830_GMEM_PHASE_TILE_FAST);
+        if (st != A830_OK) return st;
+        return emit_rp_end_internal(stream, desc, plan, 0u, 0u, false,
+                                    A830_GMEM_PHASE_PASS_ONLY);
     }
     if (tile_x != 0u || tile_y != 0u) {
         return A830_ERR_INVALID_ARG;
     }
     return emit_rp_end_internal(stream, desc, plan, 0u, 0u, false,
-                                A830_GMEM_PHASE_LEGACY_FULL);
+                                A830_GMEM_PHASE_PASS_ONLY);
 }
 
 a830_status_t a830_pm4_emit_gmem_pass_begin(a830_pm4_stream_t *stream,
@@ -2649,12 +2617,15 @@ a830_status_t a830_pm4_emit_render_pass_begin_planned(a830_pm4_stream_t *stream,
     bool has_active_bins = (plan->active_bin_x1 > plan->active_bin_x0 &&
                             plan->active_bin_y1 > plan->active_bin_y0);
     if (plan->use_gmem && has_active_bins) {
+        a830_status_t st = emit_rp_begin_internal(stream, desc, plan, 0u, 0u, false,
+                                                  A830_GMEM_PHASE_PASS_ONLY);
+        if (st != A830_OK) return st;
         return emit_rp_begin_internal(stream, desc, plan,
                                       plan->active_bin_x0, plan->active_bin_y0, true,
-                                      A830_GMEM_PHASE_LEGACY_FULL);
+                                      A830_GMEM_PHASE_TILE_FAST);
     }
     return emit_rp_begin_internal(stream, desc, plan, 0u, 0u, false,
-                                  A830_GMEM_PHASE_LEGACY_FULL);
+                                  A830_GMEM_PHASE_PASS_ONLY);
 }
 
 a830_status_t a830_pm4_emit_render_pass_end_planned(a830_pm4_stream_t *stream,
@@ -2666,12 +2637,15 @@ a830_status_t a830_pm4_emit_render_pass_end_planned(a830_pm4_stream_t *stream,
     bool has_active_bins = (plan->active_bin_x1 > plan->active_bin_x0 &&
                             plan->active_bin_y1 > plan->active_bin_y0);
     if (plan->use_gmem && has_active_bins) {
-        return emit_rp_end_internal(stream, desc, plan,
-                                    plan->active_bin_x0, plan->active_bin_y0, true,
-                                    A830_GMEM_PHASE_LEGACY_FULL);
+        a830_status_t st = emit_rp_end_internal(stream, desc, plan,
+                                                plan->active_bin_x0, plan->active_bin_y0, true,
+                                                A830_GMEM_PHASE_TILE_FAST);
+        if (st != A830_OK) return st;
+        return emit_rp_end_internal(stream, desc, plan, 0u, 0u, false,
+                                    A830_GMEM_PHASE_PASS_ONLY);
     }
     return emit_rp_end_internal(stream, desc, plan, 0u, 0u, false,
-                                A830_GMEM_PHASE_LEGACY_FULL);
+                                A830_GMEM_PHASE_PASS_ONLY);
 }
 
 a830_status_t a830_pm4_emit_render_pass_begin(a830_pm4_stream_t *stream,

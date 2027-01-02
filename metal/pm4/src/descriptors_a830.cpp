@@ -786,17 +786,10 @@ A830EmitStatus a830_pack_texture_descriptor_ex(const A830TextureDescParams *para
 
     enum a830_gen8_tex_swiz base_swiz[4];
     format_default_swizzle_a830(params->pixel_format, base_swiz);
-    /* fix9 (4 Carbon Q3 / SnapMetal a750_3d.cpp:1163-1176):
-     * On Adreno Gen7/Gen8 TPL1, sampling native FMT6_A8_UNORM (0x02) can return 0 in .w.
-     * Remap TPL1 texture sampling of A8_UNORM to FMT6_8_UNORM (0x03) + WZYX + base swizzle
-     * (ZERO, ZERO, ZERO, X) before composing upper TextureView swizzles (ALPHA -> X).
-     * Escape hatch: A830_PM4_A8_NATIVE_FMT=1 restores FMT6_A8_UNORM.
-     */
-    static const bool sA8NativeFmt = []() {
-        const char *e = std::getenv("NATIVE_METAL_A8_NATIVE_FMT");
-        return e && e[0] != '\0' && e[0] != '0';
-    }();
-    if (!sA8NativeFmt && params->pixel_format == A830_CB_FMT_A8_UNORM) {
+    /* On Adreno Gen8 TPL1, sampling native FMT6_A8_UNORM (0x02) can return 0 in .w.
+     * Always remap TPL1 texture sampling of A8_UNORM to FMT6_8_UNORM (0x03) + WZYX +
+     * base swizzle (ZERO, ZERO, ZERO, X) before composing upper TextureView swizzles. */
+    if (params->pixel_format == A830_CB_FMT_A8_UNORM) {
         fm.hw_fmt = PM4_A830_FMT_8_UNORM;
         fm.swap = A830_SWAP_WZYX;
         base_swiz[0] = A830_GEN8_SWIZ_ZERO;

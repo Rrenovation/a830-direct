@@ -39,13 +39,11 @@ A830_PM4_INTERNAL a830_status_t a830_pm4i_emit_clear_2d_raw_ex(a830_pm4_stream_t
                                         ? A830_TILE6_3
                                         : A830_TILE6_LINEAR;
 
-    uint32_t b6_mode = a830_pm4_ws_gmem_mode();
     pm4_block_t blk;
     a830_status_t st = a830_pm4_begin_block(stream, 72u, &blk);
     if (st != A830_OK) return st;
     uint32_t *p = blk.p;
-    if (!(b6_mode >= 8u &&
-          (stream->barrier_state & A830_BARRIER_STATE_SYSMEM_CARVEOUT_READY) != 0u &&
+    if (!((stream->barrier_state & A830_BARRIER_STATE_SYSMEM_CARVEOUT_READY) != 0u &&
           (stream->barrier_state & A830_BARRIER_STATE_CCU_GMEM_REGION) == 0u)) {
         emit_ccu_cntl_fast(&p, stream, false);
     }
@@ -94,7 +92,7 @@ A830_PM4_INTERNAL a830_status_t a830_pm4i_emit_clear_2d_raw_ex(a830_pm4_stream_t
     emit_pkt4_fast(&p, A830_REG_GRAS_A2D_DEST_TL, coords, 2u);
     emit_pkt7_1_fast(&p, A830_CP_BLIT, (uint32_t)A830_BLIT_OP_SCALE);
 
-    if (in_sysmem_rp && b6_mode >= 8u) {
+    if (in_sysmem_rp) {
         if (finfo->is_depth || surface->format == A830_FMT_STENCIL8) {
             emit_event7_fast(&p, A830_EV_CCU_CLEAN_COLOR);
             emit_event7_fast(&p, A830_EV_CCU_CLEAN_DEPTH);
@@ -194,8 +192,7 @@ a830_status_t a830_pm4_emit_blit_2d_surfaces_rot(a830_pm4_stream_t *stream,
     st = a830_pm4_begin_block(stream, 80u, &blk);
     if (st != A830_OK) return st;
     uint32_t *p = blk.p;
-    if (!(a830_pm4_ws_gmem_mode() >= 8u &&
-          (stream->barrier_state & A830_BARRIER_STATE_SYSMEM_CARVEOUT_READY) != 0u &&
+    if (!((stream->barrier_state & A830_BARRIER_STATE_SYSMEM_CARVEOUT_READY) != 0u &&
           (stream->barrier_state & A830_BARRIER_STATE_CCU_GMEM_REGION) == 0u)) {
         emit_ccu_cntl_fast(&p, stream, false);
     }

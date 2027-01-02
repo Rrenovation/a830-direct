@@ -293,7 +293,28 @@ typedef struct a830_pm4_cabi_draw_state {
     uint8_t fs_uses_uav_store;  /* 1 = FS performs UAV/image store (forces SINGLE_PRIM_MODE=1) */
     uint8_t skip_pso_immutable; /* 1 = immutable VS/FS/VPC/PS/MRT regs already active (SDS or same PSO) */
     uint8_t skip_sp_config;     /* 1 = same PSO as previous draw in pass/IB2 (skip SP_UPDATE_CNTL + CONST_CONFIG) */
+    /* Per-draw dirty-state mask (Turnip TU_CMD_DIRTY_* contract).
+     * When use_dirty_mask == 0, all state blocks emit unconditionally (legacy direct callers). */
+    uint8_t  use_dirty_mask;
+    uint32_t dirty_mask;
+    uint8_t *out_lrz_changed;   /* Optional: set to 1 if draw mutated lrz_valid/dir/write_disabled */
 } a830_pm4_cabi_draw_state_t;
+
+/* Per-draw fine-grained dirty bits shared by pm4_a830_cabi and RenderEncoder. */
+#define A830_DRAW_DIRTY_PSO_SDS        (1u << 0)
+#define A830_DRAW_DIRTY_SP_CONFIG      (1u << 1)
+#define A830_DRAW_DIRTY_VIEWPORT       (1u << 2)
+#define A830_DRAW_DIRTY_SCISSOR        (1u << 3)
+#define A830_DRAW_DIRTY_RAST           (1u << 4)
+#define A830_DRAW_DIRTY_MSAA           (1u << 5)
+#define A830_DRAW_DIRTY_BLEND          (1u << 6)
+#define A830_DRAW_DIRTY_BLEND_CONST    (1u << 7)
+#define A830_DRAW_DIRTY_DEPTH_STENCIL  (1u << 8)
+#define A830_DRAW_DIRTY_STENCIL_REF    (1u << 9)
+#define A830_DRAW_DIRTY_LRZ_VRS        (1u << 10)
+#define A830_DRAW_DIRTY_PRIM_RESTART   (1u << 11)
+#define A830_DRAW_DIRTY_VFD            (1u << 12)
+#define A830_DRAW_DIRTY_ALL            0xFFFFFFFFu
 
 a830_status_t a830_pm4_emit_draw_with_cabi_state(a830_pm4_stream_t *stream,
                                                  const a830_draw_desc_t *draw,
@@ -460,24 +481,11 @@ a830_status_t a830_pm4_emit_segment_end_clean(a830_pm4_stream_t *stream,
                                               bool clean_ccu_depth,
                                               bool clean_uche);
 
-/* B6-3a barrier coalescing & live mode (additive; see REPORT.md):
- * Five-state barrier tracking lives in a830_pm4_stream_t::barrier_state.
- * Mode 0..9 hot-switchable: env A830_WS_GMEM_MODE (live) > file
- * /Library/GPUBundles/a830_ws_gmem_mode (2s cache) > default 9.
- * 0..6 = baseline bytes; 7 = B3 state-aware barrier; 8..9 = B3+B4. */
+/* B6-3a five-state barrier coalescing (Gen8 A830v2 locked to B3+B4 mode).
+ * Five-state barrier tracking lives in a830_pm4_stream_t::barrier_state. */
 bool a830_pm4_barrier_rb_to_tpl1_satisfied(const a830_pm4_stream_t *stream);
 bool a830_pm4_barrier_pass_begin_satisfied(const a830_pm4_stream_t *stream,
                                            bool use_gmem);
-uint32_t a830_pm4_ws_gmem_mode(void);
-
-/* fix15a 变更1 (B2): post-blit `CP_WAIT_FOR_IDLE` switch - default OFF (fix13 parity),
- * `A830_V2_POST_BLIT_WFI=1` restores the fix14 per-blit fence. The pure table is public so the host
- * suite can pin it; reset/query entry points exist only in host-test builds. */
-bool a830_pm4_post_blit_wfi_from_env(const char *value);
-#if defined(A830_PM4_HOST_TEST)
-void a830_pm4_test_reset_env_caches(void);
-bool a830_pm4_test_post_blit_wfi_enabled(void);
-#endif
 
 #ifdef __cplusplus
 }

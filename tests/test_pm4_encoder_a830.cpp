@@ -2005,6 +2005,494 @@ void test_metal_default_winding_cw_and_cull() {
     std::printf("  [PASS] test_metal_default_winding_cw_and_cull (default=0x4, CW+front=0x5, CW+back=0x6, CCW=0x0/0x1, typed==batch!)\n");
 }
 
+void test_per_draw_dirty_mask_delta_emission() {
+    auto slice_draws = [](const uint32_t *words, uint32_t count) -> std::vector<std::pair<uint32_t, uint32_t>> {
+        std::vector<std::pair<uint32_t, uint32_t>> out;
+        uint32_t start = 0u;
+        uint32_t i = 0u;
+        while (i < count) {
+            const uint32_t hdr = words[i];
+            if ((hdr >> 28) == 4u) {
+                i += 1u + (hdr & 0x7Fu);
+            } else if ((hdr >> 28) == 7u) {
+                const uint32_t op = (hdr >> 16) & 0x7Fu;
+                const uint32_t cnt = hdr & 0x3FFFu;
+                const uint32_t next = i + 1u + cnt;
+                if (op == A830_CP_DRAW_INDX_OFFSET) {
+                    out.push_back({start, next});
+                    start = next;
+                }
+                i = next;
+            } else {
+                ++i;
+            }
+        }
+        return out;
+    };
+
+    auto slice_has_reg = [](const uint32_t *words, uint32_t begin, uint32_t end, uint32_t target, uint32_t *outVal = nullptr) -> bool {
+        uint32_t i = begin;
+        while (i < end) {
+            const uint32_t hdr = words[i];
+            if ((hdr >> 28) == 4u) {
+                const uint32_t reg = (hdr >> 8) & 0x3FFFFu;
+                const uint32_t cnt = hdr & 0x7Fu;
+                if (target >= reg && target < reg + cnt && i + 1u + (target - reg) < end) {
+                    if (outVal) *outVal = words[i + 1u + (target - reg)];
+                    return true;
+                }
+                i += 1u + cnt;
+            } else if ((hdr >> 28) == 7u) {
+                i += 1u + (hdr & 0x3FFFu);
+            } else {
+                ++i;
+            }
+        }
+        return false;
+    };
+
+    struct SimpleArenaSink {
+        std::vector<uint32_t> ib1;
+        std::vector<uint32_t> ib2;
+        uint32_t ib1Cur = 0u, ib2Cur = 0u;
+        uint32_t ib2Off = 0u, ib2Used = 0u;
+        void reset() {
+            ib1.assign(65536u, 0xDEADBEEFu);
+            ib2.assign(65536u, 0xCAFEBABEu);
+            ib1Cur = ib2Cur = ib2Off = ib2Used = 0u;
+        }
+        static uint32_t *allocIb1(void *u, uint32_t minDw, uint32_t *outCap, uint64_t *outIova) {
+            auto *s = static_cast<SimpleArenaSink *>(u);
+            s->ib1Cur = (s->ib1Cur + 15u) & ~15u;
+            const uint32_t cap = std::max<uint32_t>(minDw, 32768u);
+            assert(s->ib1Cur + cap <= s->ib1.size());
+            *outCap = cap;
+            *outIova = 0x88000000ULL + static_cast<uint64_t>(s->ib1Cur) * 4ULL;
+            return s->ib1.data() + s->ib1Cur;
+        }
+        static int commitIb1(void *u, uint32_t *, uint64_t, uint32_t usedDw, uint32_t) {
+            auto *s = static_cast<SimpleArenaSink *>(u);
+            s->ib1Cur += (usedDw + 15u) & ~15u;
+            return 0;
+        }
+        static uint32_t *allocIb2(void *u, uint32_t minDw, uint32_t *outCap, uint64_t *outIova) {
+            auto *s = static_cast<SimpleArenaSink *>(u);
+            s->ib2Cur = (s->ib2Cur + 15u) & ~15u;
+            const uint32_t cap = std::max<uint32_t>(minDw, 16384u);
+            assert(s->ib2Cur + cap <= s->ib2.size());
+            *outCap = cap;
+            *outIova = 0x98000000ULL + static_cast<uint64_t>(s->ib2Cur) * 4ULL;
+            return s->ib2.data() + s->ib2Cur;
+        }
+        static int commitIb2(void *u, uint32_t *ptr, uint64_t, uint32_t usedDw) {
+            auto *s = static_cast<SimpleArenaSink *>(u);
+            s->ib2Off = static_cast<uint32_t>(ptr - s->ib2.data());
+            s->ib2Used = usedDw;
+            s->ib2Cur += (usedDw + 15u) & ~15u;
+            return 0;
+        }
+    };
+
+    // Shared 1206x2622 GMEM pass with Color + Depth + Stencil so IB2 records all draw state.
+    A830RenderPassBeginPayload rp{};
+    rp.color_count              = 1u;
+    rp.render_width             = 1206u;
+    rp.render_height            = 2622u;
+    rp.sample_count             = 1u;
+    rp.render_mode              = A830_RENDER_MODE_GMEM;
+    rp.colors[0].va             = 0x83000000ULL;
+    rp.colors[0].size_bytes     = 4864ULL * 2624ULL;
+    rp.colors[0].width          = 1206u;
+    rp.colors[0].height         = 2622u;
+    rp.colors[0].stride_bytes   = 4864u;
+    rp.colors[0].pixel_format   = A830_CB_FMT_BGRA8_UNORM;
+    rp.colors[0].layout         = A830_LAYOUT_LINEAR;
+    rp.colors[0].load_action    = A830_LOAD_ACTION_CLEAR;
+    rp.colors[0].store_action   = A830_STORE_ACTION_STORE;
+    rp.colors[0].sample_count   = 1u;
+    rp.has_depth_stencil        = 1u;
+    rp.depth_stencil.va         = 0x85000000ULL;
+    rp.depth_stencil.size_bytes = 4864ULL * 2624ULL;
+    rp.depth_stencil.width      = 1206u;
+    rp.depth_stencil.height     = 2622u;
+    rp.depth_stencil.stride_bytes = 4864u;
+    rp.depth_stencil.pixel_format = A830_CB_FMT_DEPTH32_FLOAT;
+    rp.depth_stencil.layout     = A830_LAYOUT_TILED_6_3;
+    rp.depth_stencil.load_action = A830_LOAD_ACTION_CLEAR;
+    rp.depth_stencil.store_action = A830_STORE_ACTION_DONT_CARE;
+    rp.depth_stencil.sample_count = 1u;
+    rp.depth_stencil.flags      = A830_ATT_FLAG_HAS_SEPARATE_STENCIL;
+    const float clearDepth = 1.0f;
+    std::memcpy(&rp.depth_stencil.clear_value[0], &clearDepth, 4u);
+    rp.stencil_clear_value      = 0u;
+
+    A830RenderPassAttachmentDesc sepSt{};
+    sepSt.va           = 0x86000000ULL;
+    sepSt.size_bytes   = 1280ULL * 2656ULL;
+    sepSt.width        = 1206u;
+    sepSt.height       = 2622u;
+    sepSt.stride_bytes = 1280u;
+    sepSt.pixel_format = A830_CB_FMT_STENCIL8;
+    sepSt.layout       = A830_LAYOUT_TILED_6_3;
+    sepSt.load_action  = A830_LOAD_ACTION_CLEAR;
+    sepSt.store_action = A830_STORE_ACTION_DONT_CARE;
+    sepSt.sample_count = 1u;
+
+    auto makePipe = [](uint64_t vsVa, uint64_t fsVa, bool fbFetch) {
+        A830AirReflection vs{}, fs{};
+        vs.instrlen_blocks = 1u; vs.constlen_vec4s = 8u; vs.full_reg_footprint = 4u;
+        vs.branchstack = 2u; vs.vs_vertex_id_regid = 0u;
+        vs.vs_instance_id_regid = A830_AIR_INVALID_REGID; vs.vs_pos_regid = 0u;
+        fs.instrlen_blocks = 1u; fs.constlen_vec4s = 8u; fs.full_reg_footprint = 4u;
+        fs.branchstack = 2u; fs.fs_mrt_regid[0] = 0u; fs.fs_mrt_written_mask = 1u;
+        fs.fb_fetch_mask = fbFetch ? 1u : 0u;
+        fs.fs_depth_regid = A830_AIR_INVALID_REGID; fs.fs_smask_out_regid = A830_AIR_INVALID_REGID;
+        fs.fs_face_regid = A830_AIR_INVALID_REGID; fs.fs_sample_id_regid = A830_AIR_INVALID_REGID;
+        fs.fs_sample_mask_in_regid = A830_AIR_INVALID_REGID;
+        fs.fs_coord_xy_regid = A830_AIR_INVALID_REGID; fs.fs_coord_zw_regid = A830_AIR_INVALID_REGID;
+        fs.fs_stencilref_regid = A830_AIR_INVALID_REGID;
+        for (int k = 0; k < 7; ++k) fs.fs_ij_regid[k] = A830_AIR_INVALID_REGID;
+        A830AirVsFsLinkage link{};
+        link.stride_in_vpc = 4u; link.pos_loc = 0u;
+        link.psize_loc = 0xFFu; link.layer_loc = 0xFFu; link.viewport_loc = 0xFFu;
+        link.primid_loc = 0xFFu; link.viewid_loc = 0xFFu;
+        link.clip_dist_03_loc = 0xFFu; link.clip_dist_47_loc = 0xFFu;
+        link.vs_out_count = 1u; link.sp_out_reg_count = 1u; link.sp_vpc_dst_count = 1u;
+        link.vs_out_reg[0] = 0u | (0xFu << 8); link.vs_vpc_dst[0] = 0u;
+        A830RenderPipelineMrtState mrt0{};
+        mrt0.pixel_format = A830_CB_FMT_BGRA8_UNORM;
+        mrt0.color_write_mask = 0xFu;
+        mrt0.blend_enable = 1u;
+        mrt0.ps_output_regid = 0u;
+        return a830::pm4::buildNmRenderPipelineBundle(vsVa, vs, fsVa, &fs, &link, 1u, 1u, &mrt0);
+    };
+
+    const auto pipe1 = makePipe(0x84000000ULL, 0x84001000ULL, false);
+    const auto pipe2 = makePipe(0x84002000ULL, 0x84003000ULL, true);
+
+    A830ViewportScissorPayload vp{};
+    vp.width = 640.0f; vp.height = 480.0f; vp.znear = 0.0f; vp.zfar = 1.0f;
+    vp.scissor_x = 0u; vp.scissor_y = 0u; vp.scissor_w = 640u; vp.scissor_h = 480u;
+    vp.viewport_count = 1u;
+
+    A830DepthStencilPayload ds{};
+    ds.depth_test_enable = 1u;
+    ds.depth_write_enable = 1u;
+    ds.depth_compare_func = A830_CB_COMPARE_LESS;
+    ds.stencil_enable = 1u;
+    ds.stencil_front_word = (A830_CB_COMPARE_ALWAYS) | (1u << 16u);
+    ds.stencil_back_word  = (A830_CB_COMPARE_ALWAYS) | (1u << 16u);
+    ds.stencil_read_write_mask = 0xFFFFFFFFu;
+    ds.stencil_ref = 0x0007u;
+
+    A830VertexInputPayload vi{};
+    vi.binding_count = 1u;
+    vi.attr_count = 1u;
+    vi.bindings[0].va = 0x87000000ULL;
+    vi.bindings[0].size_bytes = 4096ULL;
+    vi.bindings[0].stride = 16u;
+    vi.attrs[0].buffer_index = 0u;
+    vi.attrs[0].offset = 0u;
+    vi.attrs[0].vertex_format = 30u; // float4
+    vi.attrs[0].dst_regid = 0u;
+
+    A830Pm4EmitConfig cfg{};
+    cfg.max_dwords_per_ib  = 65536u;
+    cfg.max_bo_refs_per_ib = 512u;
+    cfg.flags = A830_PM4_EMIT_FLAG_GMEM_IB2 | A830_PM4_EMIT_FLAG_NO_RELOC_TABLES;
+
+    auto runBoth = [&](uint32_t drawCount, bool doToggles, SimpleArenaSink &outSink) {
+        a830::pm4::A830Pm4BatchBuilder bb;
+        a830::pm4::A830TypedBatch tb;
+        bb.reset(1ULL, 600ULL, true);
+        tb.reset(1ULL, 600ULL, true);
+        bb.beginRenderPass(rp, nullptr, 0u, &sepSt);
+        tb.beginRenderPass(rp, nullptr, 0u, &sepSt);
+        bb.bindRenderPipeline(pipe1);
+        tb.bindRenderPipeline(&pipe1);
+        bb.setViewportScissor(vp);
+        tb.setViewportScissor(vp);
+        bb.setDepthStencilState(ds);
+        tb.setDepthStencilState(ds);
+        bb.setBlendColor(0.25f, 0.5f, 0.75f, 1.0f);
+        tb.setBlendColor(0.25f, 0.5f, 0.75f, 1.0f);
+        bb.setVertexBuffers(vi);
+        tb.setVertexBuffers(vi);
+        if (!doToggles) {
+            for (uint32_t d = 0u; d < drawCount; ++d) {
+                bb.drawPrimitives(A830_CB_PRIM_TRIANGLE_LIST, d * 3u, 3u, 1u, 0u);
+                tb.drawPrimitives(A830_CB_PRIM_TRIANGLE_LIST, d * 3u, 3u, 1u, 0u);
+            }
+        } else {
+            auto emitD = [&]() {
+                bb.drawPrimitives(A830_CB_PRIM_TRIANGLE_LIST, 0u, 3u, 1u, 0u);
+                tb.drawPrimitives(A830_CB_PRIM_TRIANGLE_LIST, 0u, 3u, 1u, 0u);
+            };
+            emitD(); // draw 0: baseline all state
+            // draw 1: viewport only
+            auto vp1 = vp; vp1.origin_x = 16.0f; vp1.origin_y = 8.0f;
+            bb.setViewportScissor(vp1); tb.setViewportScissor(vp1);
+            emitD();
+            // draw 2: viewport negative height flip -> VIEWPORT + RAST (FRONT_CW flip)
+            auto vp2 = vp1; vp2.height = -480.0f;
+            bb.setViewportScissor(vp2); tb.setViewportScissor(vp2);
+            emitD();
+            // draw 3: scissor only
+            auto vp3 = vp2; vp3.scissor_x = 32u; vp3.scissor_w = 200u;
+            bb.setViewportScissor(vp3); tb.setViewportScissor(vp3);
+            emitD();
+            // draw 4: cull/winding only
+            bb.setCullAndFrontFace(A830_CB_CULL_FRONT, true);
+            tb.setCullAndFrontFace(A830_CB_CULL_FRONT, true);
+            emitD();
+            // draw 5: blend color only
+            bb.setBlendColor(1.0f, 0.0f, 0.5f, 0.5f);
+            tb.setBlendColor(1.0f, 0.0f, 0.5f, 0.5f);
+            emitD();
+            // draw 6: stencil ref only
+            auto ds6 = ds; ds6.stencil_ref = 0x0013u;
+            bb.setDepthStencilState(ds6); tb.setDepthStencilState(ds6);
+            emitD();
+            // draw 7: depth/stencil toggle (depth_write_enable 1->0)
+            auto ds7 = ds6; ds7.depth_write_enable = 0u;
+            bb.setDepthStencilState(ds7); tb.setDepthStencilState(ds7);
+            emitD();
+            // draw 8: PSO + fb_fetch texture switch (must emit SP_UPDATE_CNTL + SP_PS_CONFIG)
+            bb.bindRenderPipeline(pipe2); tb.bindRenderPipeline(&pipe2);
+            bb.setVertexBuffers(vi); tb.setVertexBuffers(vi);
+            emitD();
+            // draw 9: same textured PSO repeated (must NOT re-emit SP_UPDATE_CNTL / SP_PS_CONFIG!)
+            emitD();
+            // draw 10: VFD buffer switch only
+            auto vi10 = vi; vi10.bindings[0].va = 0x87004000ULL;
+            bb.setVertexBuffers(vi10); tb.setVertexBuffers(vi10);
+            emitD();
+        }
+        bb.endRenderPass();
+        tb.endRenderPass();
+
+        SimpleArenaSink sTb{};
+        outSink.reset();
+        sTb.reset();
+        uint32_t segBb = 0u, segTb = 0u;
+        A830Pm4OutputSink sink{};
+        sink.alloc_ib1  = SimpleArenaSink::allocIb1;
+        sink.commit_ib1 = SimpleArenaSink::commitIb1;
+        sink.alloc_ib2  = SimpleArenaSink::allocIb2;
+        sink.commit_ib2 = SimpleArenaSink::commitIb2;
+        sink.user_ctx = &outSink;
+        const A830EmitStatus stBb = a830_pm4_emit_records_to_sink(
+            bb.commandsData(), static_cast<uint32_t>(bb.commandCount()),
+            bb.payloadData(), static_cast<uint32_t>(bb.payloadBytes()),
+            bb.batchFlags(), bb.batchId(), bb.asGen(), &cfg, &sink, &segBb);
+        if (stBb != A830_EMIT_OK) {
+            char site[256]{}; uint32_t fci = 0u, fop = 0u;
+            (void)a830_pm4_take_last_failure(site, sizeof(site), &fci, &fop);
+            std::fprintf(stderr, "stBb=%d site=%s ci=%u op=%u\n", (int)stBb, site, fci, fop);
+            assert(false);
+        }
+        sink.user_ctx = &sTb;
+        assert(a830_pm4_emit_typed_batch_to_sink(
+                   tb, tb.asGen(), &cfg, &sink, &segTb) == A830_EMIT_OK);
+        assert(segBb == segTb && outSink.ib1Cur == sTb.ib1Cur &&
+               outSink.ib2Off == sTb.ib2Off && outSink.ib2Used == sTb.ib2Used);
+        assert(std::memcmp(outSink.ib2.data(), sTb.ib2.data(),
+                           static_cast<size_t>(outSink.ib2Cur) * sizeof(uint32_t)) == 0);
+    };
+
+    // 1. 10 identical draws vs 1 draw: verify 0 fixed-state re-emits and >65% IB2 reduction!
+    SimpleArenaSink s1{}, s10{};
+    runBoth(1u, false, s1);
+    runBoth(10u, false, s10);
+    const auto d10 = slice_draws(s10.ib2.data(), s10.ib2Used);
+    assert(d10.size() == 10u);
+    for (size_t di = 1u; di < 10u; ++di) {
+        const uint32_t b = d10[di].first, e = d10[di].second;
+        assert(!slice_has_reg(s10.ib2.data(), b, e, A830_REG_GRAS_SU_CNTL));
+        assert(!slice_has_reg(s10.ib2.data(), b, e, A830_REG_GRAS_CL_VIEWPORT(0)));
+        assert(!slice_has_reg(s10.ib2.data(), b, e, A830_REG_GRAS_SC_SCREEN_SCISSOR(0)));
+        assert(!slice_has_reg(s10.ib2.data(), b, e, A830_REG_GRAS_SC_VIEWPORT_SCISSOR(0)));
+        assert(!slice_has_reg(s10.ib2.data(), b, e, A830_REG_A6XX_RB_BLEND_CNTL));
+        assert(!slice_has_reg(s10.ib2.data(), b, e, A830_REG_A6XX_RB_BLEND_CONSTANT_RED_FP32));
+        assert(!slice_has_reg(s10.ib2.data(), b, e, A830_REG_A6XX_RB_DEPTH_CNTL));
+        assert(!slice_has_reg(s10.ib2.data(), b, e, A830_REG_A6XX_RB_STENCIL_CNTL));
+        assert(!slice_has_reg(s10.ib2.data(), b, e, A830_REG_A6XX_RB_STENCIL_REF_CNTL));
+        assert(!slice_has_reg(s10.ib2.data(), b, e, A830_REG_SP_UPDATE_CNTL));
+        assert(!slice_has_reg(s10.ib2.data(), b, e, A830_REG_A6XX_SP_PS_CONFIG));
+        assert(!slice_has_reg(s10.ib2.data(), b, e, A830_REG_GRAS_LRZ_CNTL));
+        assert(!slice_has_reg(s10.ib2.data(), b, e, A830_REG_A6XX_VFD_CNTL_0));
+        assert(!slice_has_reg(s10.ib2.data(), b, e, A830_REG_A6XX_VFD_VERTEX_BUFFER_BASE(0)));
+    }
+    const double reductionPct = 100.0 * (1.0 - static_cast<double>(s10.ib2Used) /
+                                               static_cast<double>(s1.ib2Used * 10u));
+    assert(reductionPct > 65.0);
+
+    // 2. Single-state toggle precision checks across 11 draws (typed == batch verified above).
+    SimpleArenaSink sTog{};
+    runBoth(0u, true, sTog);
+    const auto dt = slice_draws(sTog.ib2.data() + sTog.ib2Off, sTog.ib2Used);
+    assert(dt.size() == 11u);
+    const uint32_t *tw = sTog.ib2.data() + sTog.ib2Off;
+    // draw 1: viewport only
+    assert(slice_has_reg(tw, dt[1].first, dt[1].second, A830_REG_GRAS_CL_VIEWPORT(0)));
+    assert(slice_has_reg(tw, dt[1].first, dt[1].second, A830_REG_GRAS_SC_VIEWPORT_SCISSOR(0)));
+    assert(!slice_has_reg(tw, dt[1].first, dt[1].second, A830_REG_GRAS_SC_SCREEN_SCISSOR(0)));
+    assert(!slice_has_reg(tw, dt[1].first, dt[1].second, A830_REG_A6XX_RB_BLEND_CNTL));
+    assert(!slice_has_reg(tw, dt[1].first, dt[1].second, A830_REG_A6XX_RB_DEPTH_CNTL));
+    assert(!slice_has_reg(tw, dt[1].first, dt[1].second, A830_REG_SP_UPDATE_CNTL));
+    assert(!slice_has_reg(tw, dt[1].first, dt[1].second, A830_REG_A6XX_VFD_CNTL_0));
+    // draw 2: negative height flip -> VIEWPORT + RAST (FRONT_CW flipped from 1 to 0)
+    uint32_t su2 = 0u;
+    assert(slice_has_reg(tw, dt[2].first, dt[2].second, A830_REG_GRAS_CL_VIEWPORT(0)));
+    assert(slice_has_reg(tw, dt[2].first, dt[2].second, A830_REG_GRAS_SU_CNTL, &su2));
+    assert((su2 & 0x4u) == 0u);
+    // draw 3: scissor only
+    assert(slice_has_reg(tw, dt[3].first, dt[3].second, A830_REG_GRAS_SC_SCREEN_SCISSOR(0)));
+    assert(!slice_has_reg(tw, dt[3].first, dt[3].second, A830_REG_GRAS_CL_VIEWPORT(0)));
+    assert(!slice_has_reg(tw, dt[3].first, dt[3].second, A830_REG_GRAS_SU_CNTL));
+    // draw 4: cull/winding only
+    uint32_t su4 = 0u;
+    assert(slice_has_reg(tw, dt[4].first, dt[4].second, A830_REG_GRAS_SU_CNTL, &su4));
+    assert((su4 & 0x7u) == 0x1u); // CULL_FRONT=1, flipped FRONT_CW=0 because height is -480
+    assert(!slice_has_reg(tw, dt[4].first, dt[4].second, A830_REG_GRAS_CL_VIEWPORT(0)));
+    assert(!slice_has_reg(tw, dt[4].first, dt[4].second, A830_REG_GRAS_SC_SCREEN_SCISSOR(0)));
+    // draw 5: blend color only
+    assert(slice_has_reg(tw, dt[5].first, dt[5].second, A830_REG_A6XX_RB_BLEND_CONSTANT_RED_FP32));
+    assert(!slice_has_reg(tw, dt[5].first, dt[5].second, A830_REG_A6XX_RB_BLEND_CNTL));
+    assert(!slice_has_reg(tw, dt[5].first, dt[5].second, A830_REG_GRAS_SU_CNTL));
+    // draw 6: stencil ref only
+    uint32_t sref6 = 0u;
+    assert(slice_has_reg(tw, dt[6].first, dt[6].second, A830_REG_A6XX_RB_STENCIL_REF_CNTL, &sref6));
+    assert((sref6 & 0xFFu) == 0x13u);
+    assert(!slice_has_reg(tw, dt[6].first, dt[6].second, A830_REG_A6XX_RB_DEPTH_CNTL));
+    assert(!slice_has_reg(tw, dt[6].first, dt[6].second, A830_REG_A6XX_RB_STENCIL_CNTL));
+    // draw 7: depth_write_enable 1->0 -> DEPTH_CNTL + LRZ_CNTL
+    assert(slice_has_reg(tw, dt[7].first, dt[7].second, A830_REG_A6XX_RB_DEPTH_CNTL));
+    assert(slice_has_reg(tw, dt[7].first, dt[7].second, A830_REG_GRAS_LRZ_CNTL));
+    assert(!slice_has_reg(tw, dt[7].first, dt[7].second, A830_REG_GRAS_SU_CNTL));
+    assert(!slice_has_reg(tw, dt[7].first, dt[7].second, A830_REG_A6XX_RB_BLEND_CNTL));
+    // draw 8: PSO + fb_fetch texture switch -> SP_UPDATE_CNTL + SP_PS_CONFIG
+    assert(slice_has_reg(tw, dt[8].first, dt[8].second, A830_REG_SP_UPDATE_CNTL));
+    assert(slice_has_reg(tw, dt[8].first, dt[8].second, A830_REG_A6XX_SP_PS_CONFIG));
+    // draw 9: same textured PSO repeated -> NO SP_UPDATE_CNTL / SP_PS_CONFIG!
+    assert(!slice_has_reg(tw, dt[9].first, dt[9].second, A830_REG_SP_UPDATE_CNTL));
+    assert(!slice_has_reg(tw, dt[9].first, dt[9].second, A830_REG_A6XX_SP_PS_CONFIG));
+    // draw 10: VFD buffer switch only
+    assert(slice_has_reg(tw, dt[10].first, dt[10].second, A830_REG_A6XX_VFD_VERTEX_BUFFER_BASE(0)));
+    assert(slice_has_reg(tw, dt[10].first, dt[10].second, A830_REG_A6XX_VFD_CNTL_0));
+    assert(!slice_has_reg(tw, dt[10].first, dt[10].second, A830_REG_GRAS_SU_CNTL));
+    assert(!slice_has_reg(tw, dt[10].first, dt[10].second, A830_REG_A6XX_RB_BLEND_CNTL));
+
+    // 3. Direct LRZ invalidation/flip safety test via use_dirty_mask = 1
+    {
+        uint32_t lwords[1024]{};
+        a830_pm4_stream_t lst{};
+        assert(a830_pm4_init(&lst, lwords, 1024u, nullptr, 0x80000000ULL) == A830_OK);
+        lst.lrz_valid = 1u;
+        lst.lrz_clear_dir = 1u;
+        lst.lrz_depth_fmt = (uint8_t)A830_DEPTH6_32;
+
+        a830_ir3_shader_t lvs{}, lfs{};
+        lvs.stage = A830_STAGE_VERTEX; lvs.instrlen = 1u; lvs.constlen_vec4 = 4u;
+        lfs.stage = A830_STAGE_FRAGMENT; lfs.instrlen = 1u; lfs.constlen_vec4 = 4u;
+        a830_draw_desc_t ld{};
+        ld.vs = &lvs; ld.vs_iova = 0x84000000ULL;
+        ld.fs = &lfs; ld.fs_iova = 0x84001000ULL;
+        ld.primitive_type = A830_PRIM_TRIANGLE;
+        ld.vertex_count = 3u; ld.instance_count = 1u;
+        ld.viewport.width = 64.0; ld.viewport.height = 64.0; ld.viewport.zfar = 1.0;
+        ld.scissor.width = 64u; ld.scissor.height = 64u;
+        ld.depth_stencil.depth_test_enable = 1u;
+        ld.depth_stencil.depth_write_enable = 1u;
+        ld.depth_stencil.depth_compare_func = A830_COMPARE_LESS;
+
+        uint8_t lrzMut = 0u;
+        a830_pm4_cabi_draw_state_t lc{};
+        lc.use_dirty_mask = 1u;
+        lc.dirty_mask = A830_DRAW_DIRTY_DEPTH_STENCIL; // LRZ_VRS intentionally NOT set
+        lc.out_lrz_changed = &lrzMut;
+        assert(a830_pm4_emit_draw_with_cabi_state(&lst, &ld, &lc) == A830_OK);
+        assert(lrzMut == 1u && lst.lrz_dir == 1u && lst.lrz_valid == 1u);
+        uint32_t lrzVal1 = 0u;
+        assert(slice_has_reg(lwords, 0u, lst.word_count, A830_REG_GRAS_LRZ_CNTL, &lrzVal1));
+        assert((lrzVal1 & 1u) == 1u);
+
+        const uint32_t off2 = lst.word_count;
+        lrzMut = 0u;
+        ld.depth_stencil.depth_compare_func = A830_COMPARE_GREATER; // direction flip invalidates LRZ!
+        assert(a830_pm4_emit_draw_with_cabi_state(&lst, &ld, &lc) == A830_OK);
+        assert(lrzMut == 1u && lst.lrz_valid == 0u);
+        uint32_t lrzVal2 = 0xFFFFFFFFu;
+        assert(slice_has_reg(lwords, off2, lst.word_count, A830_REG_GRAS_LRZ_CNTL, &lrzVal2));
+        assert(lrzVal2 == 0u);
+    }
+
+    // 4. Regression (BLOCKER 1): opaque Draw 0 (color_blend_mask=0) -> setBlendColor ->
+    //    blended Draw 1 (color_blend_mask!=0, BLEND dirty without BLEND_CONST) must still emit
+    //    RB_BLEND_CONSTANT_RED_FP32..ALPHA_FP32 with exact setBlendColor values.
+    {
+        auto fbits = [](float v) -> uint32_t {
+            uint32_t u = 0u;
+            std::memcpy(&u, &v, sizeof(u));
+            return u;
+        };
+        uint32_t bwords[1024]{};
+        a830_pm4_stream_t bst{};
+        assert(a830_pm4_init(&bst, bwords, 1024u, nullptr, 0x80000000ULL) == A830_OK);
+
+        a830_ir3_shader_t bvs{}, bfs{};
+        bvs.stage = A830_STAGE_VERTEX; bvs.instrlen = 1u; bvs.constlen_vec4 = 4u;
+        bfs.stage = A830_STAGE_FRAGMENT; bfs.instrlen = 1u; bfs.constlen_vec4 = 4u;
+        a830_draw_desc_t bd{};
+        bd.vs = &bvs; bd.vs_iova = 0x84000000ULL;
+        bd.fs = &bfs; bd.fs_iova = 0x84001000ULL;
+        bd.primitive_type = A830_PRIM_TRIANGLE;
+        bd.vertex_count = 3u; bd.instance_count = 1u;
+        bd.viewport.width = 64.0; bd.viewport.height = 64.0; bd.viewport.zfar = 1.0;
+        bd.scissor.width = 64u; bd.scissor.height = 64u;
+        bd.color_blend_mask = 0u;
+
+        a830_pm4_cabi_draw_state_t bc{};
+        bc.use_dirty_mask = 1u;
+        bc.dirty_mask = A830_DRAW_DIRTY_ALL;
+        assert(a830_pm4_emit_draw_with_cabi_state(&bst, &bd, &bc) == A830_OK);
+        assert(!slice_has_reg(bwords, 0u, bst.word_count, A830_REG_A6XX_RB_BLEND_CONSTANT_RED_FP32));
+
+        // setBlendColor called while opaque, then switch to blended PSO (BLEND dirty only)
+        bd.blend_color[0] = 0.25f; bd.blend_color[1] = 0.5f;
+        bd.blend_color[2] = 0.75f; bd.blend_color[3] = 1.0f;
+        bd.color_blend_mask = 1u;
+        bd.color_blend[0].blend_enable = 1u;
+        bd.color_blend[0].write_mask = 0xFu;
+        bc.dirty_mask = A830_DRAW_DIRTY_BLEND; // intentionally omit A830_DRAW_DIRTY_BLEND_CONST
+        const uint32_t boff1 = bst.word_count;
+        assert(a830_pm4_emit_draw_with_cabi_state(&bst, &bd, &bc) == A830_OK);
+        for (uint32_t ch = 0u; ch < 4u; ++ch) {
+            uint32_t got = 0u;
+            assert(slice_has_reg(bwords, boff1, bst.word_count,
+                                 A830_REG_A6XX_RB_BLEND_CONSTANT_RED_FP32 + ch, &got));
+            assert(got == fbits(bd.blend_color[ch]));
+        }
+
+        // Fast path check: !emit_blend && emit_bconst emits only RB_BLEND_CONSTANT_* (no RB_BLEND_CNTL)
+        bd.blend_color[0] = 0.8f; bd.blend_color[1] = 0.6f;
+        bd.blend_color[2] = 0.4f; bd.blend_color[3] = 0.2f;
+        bc.dirty_mask = A830_DRAW_DIRTY_BLEND_CONST;
+        const uint32_t boff2 = bst.word_count;
+        assert(a830_pm4_emit_draw_with_cabi_state(&bst, &bd, &bc) == A830_OK);
+        assert(!slice_has_reg(bwords, boff2, bst.word_count, A830_REG_A6XX_RB_BLEND_CNTL));
+        for (uint32_t ch = 0u; ch < 4u; ++ch) {
+            uint32_t got = 0u;
+            assert(slice_has_reg(bwords, boff2, bst.word_count,
+                                 A830_REG_A6XX_RB_BLEND_CONSTANT_RED_FP32 + ch, &got));
+            assert(got == fbits(bd.blend_color[ch]));
+        }
+    }
+
+    std::printf("  [PASS] test_per_draw_dirty_mask_delta_emission (1-draw=%u dw, 10-draw=%u dw, reduction=%.1f%%, 11 toggles + LRZ flip + opaque->blend const OK!)\n",
+                s1.ib2Used, s10.ib2Used, reductionPct);
+}
+
 } // namespace
 
 int main() {
@@ -2021,6 +2509,7 @@ int main() {
     test_sink_bit_exact_equivalence();
     test_typed_batch_bit_exact_equivalence();
     test_metal_default_winding_cw_and_cull();
+    test_per_draw_dirty_mask_delta_emission();
     std::printf("ALL PHASE 3 PM4-A830 HOST TESTS PASSED!\n");
     return 0;
 }
