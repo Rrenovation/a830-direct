@@ -170,14 +170,13 @@ build_nm_pm4_archive() {
   local need_rebuild=0
   if [ ! -f "$archive" ]; then
     need_rebuild=1
-  elif "$ar" t "$archive" 2>/dev/null | grep -qx 'pm4_a830_cabi.o'; then
+  elif "$ar" t "$archive" 2>/dev/null | grep -qxE 'pm4_a830_cabi\.o|gmem_a830\.o'; then
     need_rebuild=1
   else
     for src in \
       "$REPO_ROOT/abi/a830_surface_layout.h" \
       "$A830_PM4_DIR/include/a830_pm4/a830_contract.h" \
       "$A830_PM4_DIR/include/a830_pm4/a830_hw_regs.h" \
-      "$A830_PM4_DIR/include/a830_pm4/pm4_a830_regs_ext.h" \
       "$A830_PM4_DIR/include/a830_pm4/a830_mtl_bridge.hpp" \
       "$A830_PM4_DIR/include/a830_pm4/a830_emit_dump.h" \
       "$A830_PM4_DIR/include/a830_pm4/pso_sds_a830.h" \
@@ -191,7 +190,6 @@ build_nm_pm4_archive() {
       "$A830_PM4_DIR/src/a830_pm4_compute.c" \
       "$A830_PM4_DIR/include/a830_pm4/layout_a830.h" \
       "$A830_PM4_DIR/src/descriptors_a830.cpp" \
-      "$A830_PM4_DIR/src/gmem_a830.cpp" \
       "$A830_PM4_DIR/src/pso_sds_a830.cpp" \
       "$A830_PM4_DIR/src/a830_blit_ops.cpp" \
       "$A830_PM4_DIR/src/render_pass_a830.cpp"; do
@@ -233,7 +231,6 @@ build_nm_pm4_archive() {
     "$cc"  "${c_flags[@]}"   -c "$A830_PM4_DIR/src/a830_pm4_3d.c"      -o "$out_dir/a830_pm4_3d.o" & pids+=("$!")
     "$cc"  "${c_flags[@]}"   -c "$A830_PM4_DIR/src/a830_pm4_compute.c" -o "$out_dir/a830_pm4_compute.o" & pids+=("$!")
     "$cxx" "${cxx_flags[@]}" -c "$A830_PM4_DIR/src/descriptors_a830.cpp"             -o "$out_dir/descriptors_a830.o" & pids+=("$!")
-    "$cxx" "${cxx_flags[@]}" -c "$A830_PM4_DIR/src/gmem_a830.cpp"                    -o "$out_dir/gmem_a830.o" & pids+=("$!")
     "$cxx" "${cxx_flags[@]}" -c "$A830_PM4_DIR/src/pso_sds_a830.cpp"                 -o "$out_dir/pso_sds_a830.o" & pids+=("$!")
     "$cxx" "${cxx_flags[@]}" -c "$A830_PM4_DIR/src/a830_blit_ops.cpp"                -o "$out_dir/a830_blit_ops.o" & pids+=("$!")
     "$cxx" "${cxx_flags[@]}" -c "$A830_PM4_DIR/src/render_pass_a830.cpp"             -o "$out_dir/render_pass_a830.o" & pids+=("$!")
@@ -242,12 +239,12 @@ build_nm_pm4_archive() {
     for p in "${pids[@]}"; do wait "$p" || rc=1; done
     [ "$rc" = 0 ] || { echo "ERROR: a830_pm4 ${mode} compilation failed!" >&2; exit 1; }
 
-    rm -f "$archive"
+    rm -f "$out_dir/gmem_a830.o" "$archive"
     "$ar" rcs "$archive" \
       "$out_dir/a830_pm4_core.o" "$out_dir/a830_pm4_a2d.o" \
       "$out_dir/a830_pm4_gmem.o" "$out_dir/a830_pm4_3d.o" \
       "$out_dir/a830_pm4_compute.o" \
-      "$out_dir/descriptors_a830.o" "$out_dir/gmem_a830.o" \
+      "$out_dir/descriptors_a830.o" \
       "$out_dir/pso_sds_a830.o" "$out_dir/a830_blit_ops.o" \
       "$out_dir/render_pass_a830.o"
     ls -lh "$archive"

@@ -10,6 +10,13 @@
 #pragma once
 
 #include "pm4_a830.hpp"
+#if __has_include("a830_pm4/a830_hw_regs.h")
+#include "a830_pm4/a830_hw_regs.h"
+#elif __has_include("include/a830_pm4/a830_hw_regs.h")
+#include "include/a830_pm4/a830_hw_regs.h"
+#else
+#include "a830_hw_regs.h"
+#endif
 
 #include <stdint.h>
 #include <stddef.h>
@@ -22,79 +29,79 @@ namespace a830::gen8 {
 namespace reg {
 
 // ---- GRAS / RB / VPC / PC / VFD (A8XX verified) ----
-inline constexpr uint32_t kGrasClCntl                = 0x8200u; // A8XX
+inline constexpr uint32_t kGrasClCntl                = A830_REG_GRAS_CL_CNTL; // A8XX
 inline constexpr uint32_t kGrasClVportXOffset        = 0x8100u; // 6 floats: XScale,XOff,YScale,YOff,ZScale,ZOff
 inline constexpr uint32_t kGrasScScreenScissorTl     = 0x8110u; // TL + BR
-inline constexpr uint32_t kGrasScWindowScissorTl     = 0x8235u; // A8XX (was 0x80f0 on A6XX/A7XX)
+inline constexpr uint32_t kGrasScWindowScissorTl     = A830_REG_GRAS_SC_WINDOW_SCISSOR_TL; // A8XX (was 0x80f0 on A6XX/A7XX)
 inline constexpr uint32_t kGrasBinFoveatFdmOffset0   = 0x80b0u; // A8XX init magic
 
 inline constexpr uint32_t kRbMrt0BufInfo             = 0x8820u; // stride 8 per MRT
-inline constexpr uint32_t kRbWindowOffset            = 0x8890u;
-inline constexpr uint32_t kRbResolveOperation        = 0x88e3u;
-inline constexpr uint32_t kRbMrt0GmemDimension       = 0x8930u; // A8XX
+inline constexpr uint32_t kRbWindowOffset            = A830_REG_A6XX_RB_WINDOW_OFFSET;
+inline constexpr uint32_t kRbResolveOperation        = A830_REG_A6XX_RB_RESOLVE_OPERATION;
+inline constexpr uint32_t kRbMrt0GmemDimension       = A830_REG_RB_MRT_GMEM_DIMENSION(0); // A8XX
 inline constexpr uint32_t kRbCcuCntl                 = 0x8e07u; // A7XX-/A8XX
 
-inline constexpr uint32_t kVpcSoCntl                 = 0x9304u; // A8XX
+inline constexpr uint32_t kVpcSoCntl                 = A830_REG_VPC_SO_CNTL; // A8XX
 inline constexpr uint32_t kPcModeCntl                = 0x9801u; // A8XX
-inline constexpr uint32_t kPcDgenRastCntl            = 0x9812u; // A8XX (32768 dgen tri quirk -> LINES=1)
+inline constexpr uint32_t kPcDgenRastCntl            = A830_REG_PC_DGEN_RAST_CNTL; // A8XX (32768 dgen tri quirk -> LINES=1)
 
-inline constexpr uint32_t kVfdCntl0                  = 0xa000u;
-inline constexpr uint32_t kVfdFetchInstrBase         = 0xa090u; // stride 2
+inline constexpr uint32_t kVfdCntl0                  = A830_REG_A6XX_VFD_CNTL_0;
+inline constexpr uint32_t kVfdFetchInstrBase         = A830_REG_A6XX_VFD_FETCH_INSTR_INSTR(0); // stride 2
 
 // ---- SP Compute (A8XX verified against Mesa 26.3.3 a6xx.xml) ----
-inline constexpr uint32_t kSpCsCntl0                 = 0xa9b0u;
-inline constexpr uint32_t kSpCsCntl1                 = 0xa9b1u;
-inline constexpr uint32_t kSpCsProgramCounterOffset  = 0xa9b3u;
-inline constexpr uint32_t kSpCsBaseLo                = 0xa9b4u; // 64-bit, 128B aligned!
-inline constexpr uint32_t kSpCsBaseHi                = 0xa9b5u;
-inline constexpr uint32_t kSpCsPvtMemParam           = 0xa9b6u;
-inline constexpr uint32_t kSpCsPvtMemBaseLo          = 0xa9b7u; // 64-bit, 32B aligned
-inline constexpr uint32_t kSpCsPvtMemBaseHi          = 0xa9b8u;
-inline constexpr uint32_t kSpCsPvtMemSize            = 0xa9b9u;
-inline constexpr uint32_t kSpCsConfig                = 0xa9bbu;
-inline constexpr uint32_t kSpCsInstrSize             = 0xa9bcu; // instrlen in 128B units
-inline constexpr uint32_t kSpCsPvtMemStackOffset     = 0xa9bdu;
-inline constexpr uint32_t kSpCsHysteresis            = 0xa9beu;
-inline constexpr uint32_t kSpCsBindlessInvalidate    = 0xa9c0u;
-inline constexpr uint32_t kSpCsWieCntl0              = 0xa9c2u; // wgid, wgsize, wgoffset, localid
-inline constexpr uint32_t kSpCsWieCntl1              = 0xa9c3u; // linearlocalid, threadsize, rastorder
-inline constexpr uint32_t kSpCsVgsCntl               = 0xa9c5u; // A7XX-/A8XX = 0
-inline constexpr uint32_t kSpPsWaveCntl              = 0xa9c6u; // A8XX
-inline constexpr uint32_t kSpCsConstConfig           = 0xa9cdu; // A7XX-/A8XX (constlen, enabled)
-inline constexpr uint32_t kSpCsNdrange0              = 0xa9d4u; // A7XX-/A8XX: dim, localsize xyz-1
-inline constexpr uint32_t kSpCsNdrange1              = 0xa9d5u; // globalsize_x
-inline constexpr uint32_t kSpCsNdrange2              = 0xa9d6u; // globaloff_x
-inline constexpr uint32_t kSpCsNdrange3              = 0xa9d7u; // globalsize_y
-inline constexpr uint32_t kSpCsNdrange4              = 0xa9d8u; // globaloff_y
-inline constexpr uint32_t kSpCsNdrange5              = 0xa9d9u; // globalsize_z
-inline constexpr uint32_t kSpCsNdrange6              = 0xa9dau; // globaloff_z
-inline constexpr uint32_t kSpCsWgeCntl               = 0xa9dbu; // A7XX-/A8XX
-inline constexpr uint32_t kSpCsKernelGroupX          = 0xa9dcu; // A7XX-/A8XX
-inline constexpr uint32_t kSpCsKernelGroupY          = 0xa9ddu;
-inline constexpr uint32_t kSpCsKernelGroupZ          = 0xa9deu;
-inline constexpr uint32_t kSpCsNdrange7              = 0xa9dfu; // A7XX-/A8XX: last localsize xyz-1
-inline constexpr uint32_t kSpCsBindlessBase0         = 0xa9e8u; // 8 slots, stride 2
+inline constexpr uint32_t kSpCsCntl0                 = A830_REG_A6XX_SP_CS_CNTL_0;
+inline constexpr uint32_t kSpCsCntl1                 = A830_REG_A6XX_SP_CS_CNTL_1;
+inline constexpr uint32_t kSpCsProgramCounterOffset  = A830_REG_A6XX_SP_CS_PROGRAM_COUNTER_OFFSET;
+inline constexpr uint32_t kSpCsBaseLo                = A830_REG_A6XX_SP_CS_BASE; // 64-bit, 128B aligned!
+inline constexpr uint32_t kSpCsBaseHi                = A830_REG_A6XX_SP_CS_BASE + 1u;
+inline constexpr uint32_t kSpCsPvtMemParam           = A830_REG_A6XX_SP_CS_PVT_MEM_PARAM;
+inline constexpr uint32_t kSpCsPvtMemBaseLo          = A830_REG_A6XX_SP_CS_PVT_MEM_BASE; // 64-bit, 32B aligned
+inline constexpr uint32_t kSpCsPvtMemBaseHi          = A830_REG_A6XX_SP_CS_PVT_MEM_BASE + 1u;
+inline constexpr uint32_t kSpCsPvtMemSize            = A830_REG_A6XX_SP_CS_PVT_MEM_SIZE;
+inline constexpr uint32_t kSpCsConfig                = A830_REG_A6XX_SP_CS_CONFIG;
+inline constexpr uint32_t kSpCsInstrSize             = A830_REG_A6XX_SP_CS_INSTR_SIZE; // instrlen in 128B units
+inline constexpr uint32_t kSpCsPvtMemStackOffset     = A830_REG_A6XX_SP_CS_PVT_MEM_STACK_OFFSET;
+inline constexpr uint32_t kSpCsHysteresis            = A830_REG_SP_CS_HYSTERESIS;
+inline constexpr uint32_t kSpCsBindlessInvalidate    = PM4_A830_REG_SP_CS_BINDLESS_INVALIDATE;
+inline constexpr uint32_t kSpCsWieCntl0              = A830_REG_A6XX_SP_CS_WIE_CNTL_0; // wgid, wgsize, wgoffset, localid
+inline constexpr uint32_t kSpCsWieCntl1              = A830_REG_A7XX_SP_CS_WIE_CNTL_1; // linearlocalid, threadsize, rastorder
+inline constexpr uint32_t kSpCsVgsCntl               = A830_REG_A7XX_SP_CS_VGS_CNTL; // A7XX-/A8XX = 0
+inline constexpr uint32_t kSpPsWaveCntl              = A830_REG_SP_PS_WAVE_CNTL; // A8XX
+inline constexpr uint32_t kSpCsConstConfig           = A830_REG_A7XX_SP_CS_CONST_CONFIG; // A7XX-/A8XX (constlen, enabled)
+inline constexpr uint32_t kSpCsNdrange0              = A830_REG_A7XX_SP_CS_NDRANGE_0; // A7XX-/A8XX: dim, localsize xyz-1
+inline constexpr uint32_t kSpCsNdrange1              = A830_REG_A7XX_SP_CS_NDRANGE_1; // globalsize_x
+inline constexpr uint32_t kSpCsNdrange2              = A830_REG_A7XX_SP_CS_NDRANGE_2; // globaloff_x
+inline constexpr uint32_t kSpCsNdrange3              = A830_REG_A7XX_SP_CS_NDRANGE_3; // globalsize_y
+inline constexpr uint32_t kSpCsNdrange4              = A830_REG_A7XX_SP_CS_NDRANGE_4; // globaloff_y
+inline constexpr uint32_t kSpCsNdrange5              = A830_REG_A7XX_SP_CS_NDRANGE_5; // globalsize_z
+inline constexpr uint32_t kSpCsNdrange6              = A830_REG_A7XX_SP_CS_NDRANGE_6; // globaloff_z
+inline constexpr uint32_t kSpCsWgeCntl               = A830_REG_A7XX_SP_CS_WGE_CNTL; // A7XX-/A8XX
+inline constexpr uint32_t kSpCsKernelGroupX          = A830_REG_A7XX_SP_CS_KERNEL_GROUP_X; // A7XX-/A8XX
+inline constexpr uint32_t kSpCsKernelGroupY          = A830_REG_A7XX_SP_CS_KERNEL_GROUP_Y;
+inline constexpr uint32_t kSpCsKernelGroupZ          = A830_REG_A7XX_SP_CS_KERNEL_GROUP_Z;
+inline constexpr uint32_t kSpCsNdrange7              = A830_REG_A7XX_SP_CS_NDRANGE_7; // A7XX-/A8XX: last localsize xyz-1
+inline constexpr uint32_t kSpCsBindlessBase0         = A830_REG_A7XX_SP_CS_BINDLESS_BASE(0); // 8 slots, stride 2
 
-inline constexpr uint32_t kSpModeCntl                = 0xab00u;
-inline constexpr uint32_t kSpUpdateCntl              = 0xab1fu; // A8XX: bits 0..5 = VS..CS_STATE
+inline constexpr uint32_t kSpModeCntl                = A830_REG_A6XX_SP_MODE_CNTL;
+inline constexpr uint32_t kSpUpdateCntl              = A830_REG_SP_UPDATE_CNTL; // A8XX: bits 0..5 = VS..CS_STATE
 
 // ---- A2D 2D Blit / UBWC 5.0 Engine (Silicon-verified on REDMI K90 Stage 4) ----
-inline constexpr uint32_t kGrasA2dBlitCntl           = 0x8500u; // A8XX GRAS_A2D_BLT_CNTL (was 0x8400 on A6XX)
-inline constexpr uint32_t kGrasA2dSrcXMin            = 0x8501u; // A8XX GRAS_A2D_SRC_XMIN..YMAX (0x8501..0x8504)
-inline constexpr uint32_t kGrasA2dSrcXMax            = 0x8502u;
-inline constexpr uint32_t kGrasA2dSrcYMin            = 0x8503u;
-inline constexpr uint32_t kGrasA2dSrcYMax            = 0x8504u;
-inline constexpr uint32_t kGrasA2dDestTl             = 0x8505u; // A8XX GRAS_A2D_DEST_TL
-inline constexpr uint32_t kGrasA2dDestBr             = 0x8506u; // A8XX GRAS_A2D_DEST_BR
-inline constexpr uint32_t kRbA2dBlitCntl             = 0x8c00u; // RB_A2D_BLT_CNTL (+0x1 PIXEL_CNTL)
-inline constexpr uint32_t kRbA2dDestInfo             = 0x8c17u; // RB_A2D_DEST_BUFFER_INFO (0x8c17..0x8c1a)
-inline constexpr uint32_t kRbA2dDestLo               = 0x8c18u; // RB_A2D_DEST_BUFFER_BASE lo
-inline constexpr uint32_t kRbA2dDestStride           = 0x8c1au; // RB_A2D_DEST_BUFFER_PITCH (bytes >> 6)
-inline constexpr uint32_t kRbA2dDestFlagLo           = 0x8c20u; // RB_A2D_DEST_FLAG_BUFFER_BASE lo
-inline constexpr uint32_t kRbA2dDestFlagPitch        = 0x8c22u; // RB_A2D_DEST_FLAG_BUFFER_PITCH
-inline constexpr uint32_t kRbA2dSrcSolidC0           = 0x8c2cu; // RB_A2D_CLEAR_COLOR_DW0 (4 regs per-channel)
-inline constexpr uint32_t kSpA2dOutputInfo           = 0xa9bfu; // A7XX/A8XX SP_A2D_OUTPUT_INFO
-inline constexpr uint32_t kTpl1A2dBlitCntl           = 0xb2d2u; // A7XX/A8XX TPL1_A2D_BLT_CNTL (TYPE bits 29..31)
+inline constexpr uint32_t kGrasA2dBlitCntl           = A830_REG_GRAS_A2D_BLT_CNTL; // A8XX GRAS_A2D_BLT_CNTL (was 0x8400 on A6XX)
+inline constexpr uint32_t kGrasA2dSrcXMin            = A830_REG_GRAS_A2D_SRC_XMIN; // A8XX GRAS_A2D_SRC_XMIN..YMAX (0x8501..0x8504)
+inline constexpr uint32_t kGrasA2dSrcXMax            = A830_REG_GRAS_A2D_SRC_XMAX;
+inline constexpr uint32_t kGrasA2dSrcYMin            = A830_REG_GRAS_A2D_SRC_YMIN;
+inline constexpr uint32_t kGrasA2dSrcYMax            = A830_REG_GRAS_A2D_SRC_YMAX;
+inline constexpr uint32_t kGrasA2dDestTl             = A830_REG_GRAS_A2D_DEST_TL; // A8XX GRAS_A2D_DEST_TL
+inline constexpr uint32_t kGrasA2dDestBr             = A830_REG_GRAS_A2D_DEST_BR; // A8XX GRAS_A2D_DEST_BR
+inline constexpr uint32_t kRbA2dBlitCntl             = A830_REG_A6XX_RB_A2D_BLT_CNTL; // RB_A2D_BLT_CNTL (+0x1 PIXEL_CNTL)
+inline constexpr uint32_t kRbA2dDestInfo             = A830_REG_A6XX_RB_A2D_DEST_BUFFER_INFO; // RB_A2D_DEST_BUFFER_INFO (0x8c17..0x8c1a)
+inline constexpr uint32_t kRbA2dDestLo               = A830_REG_A6XX_RB_A2D_DEST_BUFFER_BASE; // RB_A2D_DEST_BUFFER_BASE lo
+inline constexpr uint32_t kRbA2dDestStride           = A830_REG_A6XX_RB_A2D_DEST_BUFFER_PITCH; // RB_A2D_DEST_BUFFER_PITCH (bytes >> 6)
+inline constexpr uint32_t kRbA2dDestFlagLo           = A830_REG_A6XX_RB_A2D_DEST_FLAG_BUFFER_BASE; // RB_A2D_DEST_FLAG_BUFFER_BASE lo
+inline constexpr uint32_t kRbA2dDestFlagPitch        = A830_REG_A6XX_RB_A2D_DEST_FLAG_BUFFER_BASE + 2u; // RB_A2D_DEST_FLAG_BUFFER_PITCH
+inline constexpr uint32_t kRbA2dSrcSolidC0           = A830_REG_A6XX_RB_A2D_CLEAR_COLOR_DW0; // RB_A2D_CLEAR_COLOR_DW0 (4 regs per-channel)
+inline constexpr uint32_t kSpA2dOutputInfo           = A830_REG_A7XX_SP_A2D_OUTPUT_INFO; // A7XX/A8XX SP_A2D_OUTPUT_INFO
+inline constexpr uint32_t kTpl1A2dBlitCntl           = A830_REG_TPL1_A2D_BLT_CNTL; // A7XX/A8XX TPL1_A2D_BLT_CNTL (TYPE bits 29..31)
 inline constexpr uint32_t kSpPs2dSrcInfo             = 0xb4c0u;
 inline constexpr uint32_t kSpPs2dSrcSize             = 0xb4c1u;
 inline constexpr uint32_t kSpPs2dSrcLo               = 0xb4c2u;
@@ -108,51 +115,51 @@ inline constexpr uint32_t kSpPs2dSrcFlagPitch        = 0xb4d3u;
 // 2. A8XX CP_LOAD_STATE6 & VGT Event Constants (Mesa 26.3.3 Verified)
 // =========================================================================
 enum StateBlock : uint32_t {
-    kSbVsTex    = 0x0u,
-    kSbFsTex    = 0x4u,
-    kSbCsTex    = 0x5u,
-    kSbVsShader = 0x8u,
-    kSbFsShader = 0xcu,
-    kSbCsShader = 0xdu,
-    kSbUav      = 0xeu,
-    kSbCsUav    = 0xfu,
+    kSbVsTex    = A830_SB6_VS_TEX,
+    kSbFsTex    = A830_SB6_FS_TEX,
+    kSbCsTex    = A830_SB6_CS_TEX,
+    kSbVsShader = A830_SB6_VS_SHADER,
+    kSbFsShader = A830_SB6_FS_SHADER,
+    kSbCsShader = A830_SB6_CS_SHADER,
+    kSbUav      = A830_SB6_UAV,
+    kSbCsUav    = A830_SB6_CS_UAV,
 };
 
 enum StateType : uint32_t {
-    kStShader    = 0u,
-    kStConstants = 1u,
-    kStUbo       = 2u,
-    kStUav       = 3u,
+    kStShader    = A830_ST6_SHADER,
+    kStConstants = A830_ST6_CONSTANTS,
+    kStUbo       = A830_ST6_UBO,
+    kStUav       = A830_ST6_UAV,
 };
 
 enum StateSrc : uint32_t {
-    kSsDirect   = 0u,
-    kSsBindless = 1u,
-    kSsIndirect = 2u,
-    kSsUbo      = 3u,
+    kSsDirect   = A830_SS6_DIRECT,
+    kSsBindless = A830_SS6_BINDLESS,
+    kSsIndirect = A830_SS6_INDIRECT,
+    kSsUbo      = A830_SS6_UBO,
 };
 
 // A7XX-/A8XX VGT event codes (for CP_EVENT_WRITE7)
 enum A8Event : uint32_t {
-    kA8EvDummy             = 0x01u,
+    kA8EvDummy             = A830_EV_DUMMY_EVENT,
     kA8EvCacheFlushTs      = 0x04u,
-    kA8EvCcuInvDepth       = 0x18u,
-    kA8EvCcuInvColor       = 0x19u,
-    kA8EvCcuResolveClean   = 0x1au,
+    kA8EvCcuInvDepth       = A830_EV_CCU_INVALIDATE_DEPTH,
+    kA8EvCcuInvColor       = A830_EV_CCU_INVALIDATE_COLOR,
+    kA8EvCcuResolveClean   = A830_EV_CCU_RESOLVE_CLEAN,
     kA8EvCchFastClearClean = 0x1bu, // A8XX-specific!
-    kA8EvCcuFlushColor     = 0x1du,
-    kA8EvCcuCleanColor     = 0x21u,
-    kA8EvCacheClean        = 0x31u, // A7XX-/A8XX UCHE clean
-    kA8EvCacheFlush7       = 0x32u, // A7XX-/A8XX UCHE flush+inv
-    kA8EvCacheInvalidate7  = 0x33u, // A7XX-/A8XX UCHE invalidate
+    kA8EvCcuFlushColor     = A830_EV_CCU_FLUSH_COLOR,
+    kA8EvCcuCleanColor     = A830_EV_CCU_CLEAN_COLOR,
+    kA8EvCacheClean        = A830_EV_CACHE_CLEAN, // A7XX-/A8XX UCHE clean
+    kA8EvCacheFlush7       = A830_EV_CACHE_FLUSH7, // A7XX-/A8XX UCHE flush+inv
+    kA8EvCacheInvalidate7  = A830_EV_CACHE_INVALIDATE7, // A7XX-/A8XX UCHE invalidate
 };
 
 // Invalid ir3 regid sentinel: regid(63, 0) = 252 (0xFC)
 inline constexpr uint32_t kInvalidRegId = (63u << 2);
 
 // Adreno 830 Gen8 bindless descriptor size encoding (a6xx.xml:4213-4220: NEVER 2 for 64B!)
-inline constexpr uint32_t kBindlessDesc16B = 1u;
-inline constexpr uint32_t kBindlessDesc64B = 3u;
+inline constexpr uint32_t kBindlessDesc16B = PM4_A830_BINDLESS_DESC_16B;
+inline constexpr uint32_t kBindlessDesc64B = PM4_A830_BINDLESS_DESC_64B;
 inline constexpr uint64_t kGen8MaxSsboBytes = 2147483648ULL; // 2 GiB (Errata #6)
 
 // Pack A8XX 16-dword UBO descriptor (DW0..1 = A6XX_UBO, DW2..15 = 0).
@@ -511,14 +518,14 @@ inline void emitA830A2dSolidColor(pm4::Pm4Writer &w,
         : 0u;
 
     // 1. CCU SYSMEM + window scissor/offsets (matches LinearToUbwc5 prologue for A8XX)
-    w.emitRaw(pm4::pkt7Header(0x17u /* CP_THREAD_CONTROL */, 1u));
-    w.emitRaw(1u /* BR */ | (1u << 27) /* CONCURRENT_BIN_DISABLE */);
+    w.emitRaw(pm4::pkt7Header(A830_CP_THREAD_CONTROL, 1u));
+    w.emitRaw(1u /* BR */ | A830_CP_THREAD_CONTROL_CONCURRENT_BIN_DISABLE);
     w.emitWaitForIdle();
-    w.emitReg(0x88e5u /* RB_CCU_CACHE_CNTL */, (0xC0u << 16));
-    w.emitReg(0x8890u /* RB_WINDOW_OFFSET */, 0u);
-    w.emitReg(0xab07u /* SP_WINDOW_OFFSET */, 0u);
-    w.emitReg(0xb307u /* TPL1_WINDOW_OFFSET */, 0u);
-    w.emitReg(0xb2d1u /* TPL1_A2D_WINDOW_OFFSET */, 0u);
+    w.emitReg(A830_REG_RB_CCU_CACHE_CNTL, (0xC0u << 16));
+    w.emitReg(reg::kRbWindowOffset, 0u);
+    w.emitReg(A830_REG_SP_WINDOW_OFFSET, 0u);
+    w.emitReg(A830_REG_A6XX_TPL1_WINDOW_OFFSET, 0u);
+    w.emitReg(A830_REG_A7XX_TPL1_A2D_WINDOW_OFFSET, 0u);
 
     // 2. A2D control on GRAS (0x8500), RB (0x8c00), TPL1 (0xb2d2 TYPE=1), SP output (value 0xF180)
     w.emitReg(reg::kGrasA2dBlitCntl, solidCntl);
@@ -556,7 +563,7 @@ inline void emitA830A2dSolidColor(pm4::Pm4Writer &w,
     w.emitRaw(static_cast<uint32_t>(kA8EvCcuFlushColor));
     w.emitRaw(pm4::pkt7Header(pm4::kCpEventWrite7, 1u));
     w.emitRaw(static_cast<uint32_t>(kA8EvCacheClean));
-    w.emitRaw(pm4::pkt7Header(0x12u /* CP_WAIT_MEM_WRITES */, 0u));
+    w.emitRaw(pm4::pkt7Header(A830_CP_WAIT_MEM_WRITES, 0u));
     w.emitWaitForIdle();
 }
 
@@ -576,27 +583,27 @@ inline bool emitA830A2dLinearToUbwc5(pm4::Pm4Writer &w,
     if (!w.reserve(64u)) return false;
 
     // 1. Force BR pipe + SYSMEM CCU (6 CCUs * 128 KiB = 0xC0<<12) + invalidate CCU color
-    w.emitRaw(pm4::pkt7Header(0x17u /* CP_THREAD_CONTROL */, 1u));
-    w.emitRaw(1u /* BR */ | (1u << 27) /* CONCURRENT_BIN_DISABLE */);
+    w.emitRaw(pm4::pkt7Header(A830_CP_THREAD_CONTROL, 1u));
+    w.emitRaw(1u /* BR */ | A830_CP_THREAD_CONTROL_CONCURRENT_BIN_DISABLE);
     w.emitWaitForIdle();
-    w.emitReg(0x88e5u /* RB_CCU_CACHE_CNTL */, (0xC0u << 16));
+    w.emitReg(A830_REG_RB_CCU_CACHE_CNTL, (0xC0u << 16));
     w.emitRaw(pm4::pkt7Header(pm4::kCpEventWrite7, 1u));
     w.emitRaw(static_cast<uint32_t>(kA8EvCcuInvColor));
     w.emitWaitForIdle();
 
     // 2. Zero window offsets across RB / SP / TPL1
-    w.emitReg(0x8890u /* RB_WINDOW_OFFSET */, 0u);
-    w.emitReg(0xab07u /* SP_WINDOW_OFFSET */, 0u);
-    w.emitReg(0xb307u /* TPL1_WINDOW_OFFSET */, 0u);
-    w.emitReg(0xb2d1u /* TPL1_A2D_WINDOW_OFFSET */, 0u);
+    w.emitReg(reg::kRbWindowOffset, 0u);
+    w.emitReg(A830_REG_SP_WINDOW_OFFSET, 0u);
+    w.emitReg(A830_REG_A6XX_TPL1_WINDOW_OFFSET, 0u);
+    w.emitReg(A830_REG_A7XX_TPL1_A2D_WINDOW_OFFSET, 0u);
 
     // 3. Configure A2D control (FMT6_8_8_8_8_UNORM = 0x30, mask = 0xF)
     const uint32_t bltCntl = (0x30u << 8) | (0xFu << 20);
     const uint32_t rbBlit[2] = { bltCntl, 0u };
-    w.emitRegs(0x8c00u /* RB_A2D_BLT_CNTL + PIXEL_CNTL */, rbBlit, 2u);
-    w.emitReg(0x8500u /* GRAS_A2D_BLT_CNTL */, bltCntl);
-    w.emitReg(0xb2d2u /* TPL1_A2D_BLT_CNTL */, (1u << 29)); // TEX_2D
-    w.emitReg(0xa9bfu /* SP_A2D_OUTPUT_INFO */, (0x30u << 3) | (0xFu << 12));
+    w.emitRegs(reg::kRbA2dBlitCntl, rbBlit, 2u);
+    w.emitReg(reg::kGrasA2dBlitCntl, bltCntl);
+    w.emitReg(reg::kTpl1A2dBlitCntl, (1u << 29)); // TEX_2D
+    w.emitReg(reg::kSpA2dOutputInfo, (0x30u << 3) | (0xFu << 12));
 
     // 4. Source: Linear BGRA8
     const uint32_t srcRegs[5] = {
@@ -606,7 +613,7 @@ inline bool emitA830A2dLinearToUbwc5(pm4::Pm4Writer &w,
         static_cast<uint32_t>(srcLinearIova >> 32),
         srcLinearPitch << 3,
     };
-    w.emitRegs(0xb2c0u /* TPL1_A2D_SRC_TEXTURE_INFO..PITCH */, srcRegs, 5u);
+    w.emitRegs(A830_REG_A7XX_TPL1_A2D_SRC_TEXTURE_INFO, srcRegs, 5u);
 
     // 5. Destination: UBWC 5.0 BGRA8 (TILE6_3 + FLAGS=1)
     const uint64_t dstPixIova  = dstUbwcBaseIova + lay.pixel_offset;
@@ -617,14 +624,14 @@ inline bool emitA830A2dLinearToUbwc5(pm4::Pm4Writer &w,
         static_cast<uint32_t>(dstPixIova >> 32),
         lay.pitch >> 6,
     };
-    w.emitRegs(0x8c17u /* RB_A2D_DEST_BUFFER_INFO..PITCH */, dstRegs, 4u);
+    w.emitRegs(reg::kRbA2dDestInfo, dstRegs, 4u);
 
     const uint32_t flagRegs[3] = {
         static_cast<uint32_t>(dstFlagIova & 0xFFFFFFFFULL),
         static_cast<uint32_t>(dstFlagIova >> 32),
         (lay.ubwc_pitch >> 6) | ((lay.ubwc_layer_size >> 7) << 11),
     };
-    w.emitRegs(0x8c20u /* RB_A2D_DEST_FLAG_BUFFER_BASE..PITCH */, flagRegs, 3u);
+    w.emitRegs(reg::kRbA2dDestFlagLo, flagRegs, 3u);
 
     // 6. Coordinates
     const uint32_t coords[6] = {
@@ -632,7 +639,7 @@ inline bool emitA830A2dLinearToUbwc5(pm4::Pm4Writer &w,
         0u, (height - 1u) << 8,
         0u, ((width - 1u) & 0x3FFFu) | (((height - 1u) & 0x3FFFu) << 16),
     };
-    w.emitRegs(0x8501u /* GRAS_A2D_SRC_XMIN..DEST_BR */, coords, 6u);
+    w.emitRegs(reg::kGrasA2dSrcXMin, coords, 6u);
 
     // 7. Execute CP_BLIT(BLIT_OP_SCALE=3) + flush CCU & clean UCHE to DRAM/LLCC
     w.emitRaw(pm4::pkt7Header(pm4::kCpBlit, 1u));
@@ -641,7 +648,7 @@ inline bool emitA830A2dLinearToUbwc5(pm4::Pm4Writer &w,
     w.emitRaw(static_cast<uint32_t>(kA8EvCcuFlushColor));
     w.emitRaw(pm4::pkt7Header(pm4::kCpEventWrite7, 1u));
     w.emitRaw(static_cast<uint32_t>(kA8EvCacheClean));
-    w.emitRaw(pm4::pkt7Header(0x12u /* CP_WAIT_MEM_WRITES */, 0u));
+    w.emitRaw(pm4::pkt7Header(A830_CP_WAIT_MEM_WRITES, 0u));
     w.emitWaitForIdle();
     return !w.overflowed();
 }
@@ -680,10 +687,10 @@ inline bool emitA830A2dUbwc5ToLinear(pm4::Pm4Writer &w,
     const uint32_t linSwap   = 1u; /* A830_SWAP_WXYZ (BGRA / BGR10A2 Apple IOSurface byte order) */
 
     // 1. Force BR pipe + SYSMEM CCU (6 CCUs * 128 KiB = 0xC0<<16) + invalidate CCU color
-    w.emitRaw(pm4::pkt7Header(0x17u /* CP_THREAD_CONTROL */, 1u));
-    w.emitRaw(1u /* BR */ | (1u << 27) /* CONCURRENT_BIN_DISABLE */);
+    w.emitRaw(pm4::pkt7Header(A830_CP_THREAD_CONTROL, 1u));
+    w.emitRaw(1u /* BR */ | A830_CP_THREAD_CONTROL_CONCURRENT_BIN_DISABLE);
     w.emitWaitForIdle();
-    w.emitReg(0x88e5u /* RB_CCU_CACHE_CNTL */, (0xC0u << 16));
+    w.emitReg(A830_REG_RB_CCU_CACHE_CNTL, (0xC0u << 16));
     w.emitRaw(pm4::pkt7Header(pm4::kCpEventWrite7, 1u));
     w.emitRaw(static_cast<uint32_t>(kA8EvCcuInvColor));
     w.emitWaitForIdle();
@@ -694,18 +701,18 @@ inline bool emitA830A2dUbwc5ToLinear(pm4::Pm4Writer &w,
         ((width - 1u) & 0x3FFFu) | (((height - 1u) & 0x3FFFu) << 16),
     };
     w.emitRegs(reg::kGrasScWindowScissorTl, winScissor, 2u);
-    w.emitReg(0x8890u /* RB_WINDOW_OFFSET */, 0u);
-    w.emitReg(0xab07u /* SP_WINDOW_OFFSET */, 0u);
-    w.emitReg(0xb307u /* TPL1_WINDOW_OFFSET */, 0u);
-    w.emitReg(0xb2d1u /* TPL1_A2D_WINDOW_OFFSET */, 0u);
+    w.emitReg(reg::kRbWindowOffset, 0u);
+    w.emitReg(A830_REG_SP_WINDOW_OFFSET, 0u);
+    w.emitReg(A830_REG_A6XX_TPL1_WINDOW_OFFSET, 0u);
+    w.emitReg(A830_REG_A7XX_TPL1_A2D_WINDOW_OFFSET, 0u);
 
     // 3. Configure A2D control
     const uint32_t bltCntl = (dstHwFmt << 8) | (0xFu << 20) | (r2dIfmt << 24);
     const uint32_t rbBlit[2] = { bltCntl, 0u };
-    w.emitRegs(0x8c00u /* RB_A2D_BLT_CNTL + PIXEL_CNTL */, rbBlit, 2u);
-    w.emitReg(0x8500u /* GRAS_A2D_BLT_CNTL */, bltCntl);
-    w.emitReg(0xb2d2u /* TPL1_A2D_BLT_CNTL */, (1u << 29)); // TEX_2D
-    w.emitReg(0xa9bfu /* SP_A2D_OUTPUT_INFO */, spIsF16 | (dstHwFmt << 3) | (0xFu << 12));
+    w.emitRegs(reg::kRbA2dBlitCntl, rbBlit, 2u);
+    w.emitReg(reg::kGrasA2dBlitCntl, bltCntl);
+    w.emitReg(reg::kTpl1A2dBlitCntl, (1u << 29)); // TEX_2D
+    w.emitReg(reg::kSpA2dOutputInfo, spIsF16 | (dstHwFmt << 3) | (0xFu << 12));
 
     // 4. Source: UBWC 5.0 (TILE6_3=3, SWAP=WZYX=0, FLAGS=1)
     const uint64_t srcPixIova  = srcUbwcBaseIova + lay.pixel_offset;
@@ -717,14 +724,14 @@ inline bool emitA830A2dUbwc5ToLinear(pm4::Pm4Writer &w,
         static_cast<uint32_t>(srcPixIova >> 32),
         ((lay.pitch >> 6) & 0xFFFFu) << 9,
     };
-    w.emitRegs(0xb2c0u /* TPL1_A2D_SRC_TEXTURE_INFO..PITCH */, srcRegs, 5u);
+    w.emitRegs(A830_REG_A7XX_TPL1_A2D_SRC_TEXTURE_INFO, srcRegs, 5u);
 
     const uint32_t srcFlagRegs[3] = {
         static_cast<uint32_t>(srcFlagIova & 0xFFFFFFFFULL),
         static_cast<uint32_t>(srcFlagIova >> 32),
         (lay.ubwc_pitch >> 6) & 0xFFu,
     };
-    w.emitRegs(0xb2cau /* TPL1_A2D_SRC_TEXTURE_FLAG_BASE..PITCH */, srcFlagRegs, 3u);
+    w.emitRegs(A830_REG_A7XX_TPL1_A2D_SRC_TEXTURE_FLAG_BASE, srcFlagRegs, 3u);
 
     // 5. Destination: Linear (TILE=0, SWAP=WXYZ=1, FLAGS=0)
     const uint32_t dstRegs[4] = {
@@ -733,10 +740,10 @@ inline bool emitA830A2dUbwc5ToLinear(pm4::Pm4Writer &w,
         static_cast<uint32_t>(dstLinearIova >> 32),
         (dstLinearPitch >> 6) & 0xFFFFu,
     };
-    w.emitRegs(0x8c17u /* RB_A2D_DEST_BUFFER_INFO..PITCH */, dstRegs, 4u);
+    w.emitRegs(reg::kRbA2dDestInfo, dstRegs, 4u);
 
     const uint32_t dstFlagZero[3] = { 0u, 0u, 0u };
-    w.emitRegs(0x8c20u /* RB_A2D_DEST_FLAG_BUFFER_BASE..PITCH */, dstFlagZero, 3u);
+    w.emitRegs(reg::kRbA2dDestFlagLo, dstFlagZero, 3u);
 
     // 6. Coordinates
     const uint32_t coords[6] = {
@@ -744,7 +751,7 @@ inline bool emitA830A2dUbwc5ToLinear(pm4::Pm4Writer &w,
         0u, (height - 1u) << 8,
         0u, ((width - 1u) & 0x3FFFu) | (((height - 1u) & 0x3FFFu) << 16),
     };
-    w.emitRegs(0x8501u /* GRAS_A2D_SRC_XMIN..DEST_BR */, coords, 6u);
+    w.emitRegs(reg::kGrasA2dSrcXMin, coords, 6u);
 
     // 7. Execute CP_BLIT(BLIT_OP_SCALE=3) + full CCU/UCHE flush & invalidate to DRAM/LLCC
     w.emitRaw(pm4::pkt7Header(pm4::kCpBlit, 1u));
@@ -759,7 +766,7 @@ inline bool emitA830A2dUbwc5ToLinear(pm4::Pm4Writer &w,
     w.emitRaw(static_cast<uint32_t>(kA8EvCacheClean));
     w.emitRaw(pm4::pkt7Header(pm4::kCpEventWrite7, 1u));
     w.emitRaw(static_cast<uint32_t>(kA8EvCacheInvalidate7));
-    w.emitRaw(pm4::pkt7Header(0x12u /* CP_WAIT_MEM_WRITES */, 0u));
+    w.emitRaw(pm4::pkt7Header(A830_CP_WAIT_MEM_WRITES, 0u));
     w.emitWaitForIdle();
     return !w.overflowed();
 }
@@ -784,10 +791,10 @@ inline bool emitA830A2dLinearToLinear(pm4::Pm4Writer &w,
 
     const uint32_t bltCntl = (0x30u << 8) | (0xFu << 20);
     const uint32_t rbBlit[2] = { bltCntl, 0u };
-    w.emitRegs(0x8c00u /* RB_A2D_BLT_CNTL + PIXEL_CNTL */, rbBlit, 2u);
-    w.emitReg(0x8500u /* GRAS_A2D_BLT_CNTL */, bltCntl);
-    w.emitReg(0xb2d2u /* TPL1_A2D_BLT_CNTL */, (1u << 29));
-    w.emitReg(0xa9bfu /* SP_A2D_OUTPUT_INFO */, (0x30u << 3) | (0xFu << 12));
+    w.emitRegs(reg::kRbA2dBlitCntl, rbBlit, 2u);
+    w.emitReg(reg::kGrasA2dBlitCntl, bltCntl);
+    w.emitReg(reg::kTpl1A2dBlitCntl, (1u << 29));
+    w.emitReg(reg::kSpA2dOutputInfo, (0x30u << 3) | (0xFu << 12));
 
     const uint32_t srcRegs[5] = {
         0x30u | (0u << 8) | (0u << 10) | (1u << 20) | (1u << 22),
@@ -796,9 +803,9 @@ inline bool emitA830A2dLinearToLinear(pm4::Pm4Writer &w,
         static_cast<uint32_t>(srcLinearIova >> 32),
         ((srcLinearPitch >> 6) & 0xFFFFu) << 9,
     };
-    w.emitRegs(0xb2c0u /* TPL1_A2D_SRC_TEXTURE_INFO..PITCH */, srcRegs, 5u);
+    w.emitRegs(A830_REG_A7XX_TPL1_A2D_SRC_TEXTURE_INFO, srcRegs, 5u);
     const uint32_t flagZero[3] = { 0u, 0u, 0u };
-    w.emitRegs(0xb2cau /* TPL1_A2D_SRC_TEXTURE_FLAG_BASE..PITCH */, flagZero, 3u);
+    w.emitRegs(A830_REG_A7XX_TPL1_A2D_SRC_TEXTURE_FLAG_BASE, flagZero, 3u);
 
     const uint32_t dstRegs[4] = {
         0x30u | (0u << 8) | (0u << 10),
@@ -806,15 +813,15 @@ inline bool emitA830A2dLinearToLinear(pm4::Pm4Writer &w,
         static_cast<uint32_t>(dstLinearIova >> 32),
         (dstLinearPitch >> 6) & 0xFFFFu,
     };
-    w.emitRegs(0x8c17u /* RB_A2D_DEST_BUFFER_INFO..PITCH */, dstRegs, 4u);
-    w.emitRegs(0x8c20u /* RB_A2D_DEST_FLAG_BUFFER_BASE..PITCH */, flagZero, 3u);
+    w.emitRegs(reg::kRbA2dDestInfo, dstRegs, 4u);
+    w.emitRegs(reg::kRbA2dDestFlagLo, flagZero, 3u);
 
     const uint32_t coords[6] = {
         0u, (width - 1u) << 8,
         0u, (height - 1u) << 8,
         0u, ((width - 1u) & 0x3FFFu) | (((height - 1u) & 0x3FFFu) << 16),
     };
-    w.emitRegs(0x8501u /* GRAS_A2D_SRC_XMIN..DEST_BR */, coords, 6u);
+    w.emitRegs(reg::kGrasA2dSrcXMin, coords, 6u);
 
     w.emitRaw(pm4::pkt7Header(pm4::kCpBlit, 1u));
     w.emitRaw(3u);
@@ -828,7 +835,7 @@ inline bool emitA830A2dLinearToLinear(pm4::Pm4Writer &w,
     w.emitRaw(static_cast<uint32_t>(kA8EvCacheClean));
     w.emitRaw(pm4::pkt7Header(pm4::kCpEventWrite7, 1u));
     w.emitRaw(static_cast<uint32_t>(kA8EvCacheInvalidate7));
-    w.emitRaw(pm4::pkt7Header(0x12u /* CP_WAIT_MEM_WRITES */, 0u));
+    w.emitRaw(pm4::pkt7Header(A830_CP_WAIT_MEM_WRITES, 0u));
     w.emitWaitForIdle();
     return !w.overflowed();
 }

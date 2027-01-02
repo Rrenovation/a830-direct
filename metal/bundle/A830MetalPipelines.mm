@@ -9,7 +9,7 @@
 #include "air_to_nir/air_cache_cabi.h"
 #include "air_to_nir_gen8_errata.h"
 #define A830_PM4_NO_ADRENO_ALIASES 1
-#include "a830_pm4/pm4_a830_regs_ext.h"
+#include "a830_pm4/a830_hw_regs.h"
 
 static a830::pm4::A830RenderPipelineBundle a830BuildRenderPipelineBundle(
     uint64_t vsIova, const A830AirReflection &vs,

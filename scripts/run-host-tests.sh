@@ -184,7 +184,6 @@ clang++ -std=c++20 -O2 -fsanitize=address,undefined -DA830_PM4_HOST_TEST=1 -Wall
   -I"$ROOT/abi" -I"$ROOT/metal/pm4" -I"$ROOT/metal/pm4/include" -I"$ROOT/metal/bridge" -I"$ROOT/compiler/air_to_nir/include" \
   "${PM4_ENC_OBJS[@]}" \
   "$ROOT/metal/pm4/src/descriptors_a830.cpp" \
-  "$ROOT/metal/pm4/src/gmem_a830.cpp" \
   "$ROOT/metal/pm4/src/pso_sds_a830.cpp" \
   "$ROOT/metal/pm4/src/a830_blit_ops.cpp" \
   "$ROOT/metal/pm4/src/render_pass_a830.cpp" \
@@ -228,7 +227,6 @@ clang++ -std=c++20 -O2 -fsanitize=address,undefined -Wall -Wextra -Wno-unused-pa
   -I"$ROOT/abi" -I"$ROOT/metal/pm4" -I"$ROOT/metal/pm4/include" \
   "${PM4_ENC_OBJS[@]}" \
   "$ROOT/metal/pm4/src/descriptors_a830.cpp" \
-  "$ROOT/metal/pm4/src/gmem_a830.cpp" \
   "$ROOT/metal/pm4/src/pso_sds_a830.cpp" \
   "$ROOT/metal/pm4/src/a830_blit_ops.cpp" \
   "$ROOT/metal/pm4/src/render_pass_a830.cpp" \
@@ -299,7 +297,6 @@ clang++ -std=c++20 -O2 -fsanitize=address,undefined -DA830_PM4_HOST_TEST=1 -Wall
   -I"$ROOT/abi" -I"$ROOT/metal/pm4" -I"$ROOT/metal/pm4/include" \
   "${PM4_ENC_OBJS[@]}" \
   "$ROOT/metal/pm4/src/descriptors_a830.cpp" \
-  "$ROOT/metal/pm4/src/gmem_a830.cpp" \
   "$ROOT/metal/pm4/src/pso_sds_a830.cpp" \
   "$ROOT/metal/pm4/src/a830_blit_ops.cpp" \
   "$ROOT/metal/pm4/src/render_pass_a830.cpp" \

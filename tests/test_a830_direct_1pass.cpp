@@ -20,7 +20,6 @@
 #include "a830_pm4/a830_hw_regs.h"
 #include "a830_pm4/a830_mtl_bridge.hpp"
 #include "a830_pm4/a830_pm4_encoder.h"
-#include "a830_pm4/pm4_a830_regs_ext.h"
 #include "a830_pm4/pso_sds_a830.h"
 #include "a830_pm4/render_pass_a830.h"
 

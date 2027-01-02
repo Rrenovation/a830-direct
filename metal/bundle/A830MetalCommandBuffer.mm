@@ -4,7 +4,7 @@
 #include "A830MetalResources.h"
 #include "A830MetalQueue.h"
 #include "A830MetalEncoders.h"
-#include "a830_pm4/pm4_a830_regs_ext.h"
+#include "a830_pm4/a830_hw_regs.h"
 #include "a830_pm4/a830_pm4_encoder.h"
 
 static dispatch_semaphore_t a830QueueSemaphore(id queue) {

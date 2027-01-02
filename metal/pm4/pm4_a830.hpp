@@ -15,6 +15,13 @@
 #pragma once
 
 #include "a830_surface_layout.h"
+#if __has_include("a830_pm4/a830_hw_regs.h")
+#include "a830_pm4/a830_hw_regs.h"
+#elif __has_include("include/a830_pm4/a830_hw_regs.h")
+#include "include/a830_pm4/a830_hw_regs.h"
+#else
+#include "a830_hw_regs.h"
+#endif
 
 #include <stdint.h>
 #include <stddef.h>
@@ -25,10 +32,10 @@ namespace a830::pm4 {
 // =========================================================================
 // 1. Adreno 830v2 (SM8750 / Gen8.0.1) Immutable Hardware Constants
 // =========================================================================
-inline constexpr uint32_t kChipIdA830v2        = 0x44050001u;
+inline constexpr uint32_t kChipIdA830v2        = A830_GPU_CHIP_ID;
 inline constexpr uint64_t kGmemBaseAddr        = 0x04000000ULL; // GEN8_UCHE_CCHE_GC_GMEM_RANGE_MIN_LO
-inline constexpr uint32_t kGmemTotalBytes      = 12u * 1024u * 1024u; // 12 MiB
-inline constexpr uint32_t kCcuCount            = 6u;
+inline constexpr uint32_t kGmemTotalBytes      = A830_PM4_GMEM_BYTES; // 12 MiB
+inline constexpr uint32_t kCcuCount            = A830_NUM_CCU;
 // Per-CCU reserved slices inside GMEM (color + depth caches)
 inline constexpr uint32_t kCcuColorReserve     = kCcuCount * (128u * 1024u); // 768 KiB
 inline constexpr uint32_t kCcuDepthReserve     = kCcuCount * (64u * 1024u);  // 384 KiB
@@ -76,38 +83,38 @@ inline constexpr uint32_t pkt7Header(uint32_t opcode, uint32_t count) {
 // 3. Adreno Gen8 CP Opcodes & Event Write7 Codes
 // =========================================================================
 enum Opcode : uint32_t {
-    kCpNop                   = 0x10u,
-    kCpWaitForMe             = 0x13u,
+    kCpNop                   = A830_CP_NOP,
+    kCpWaitForMe             = A830_CP_WAIT_FOR_ME,
     kCpCondExec              = 0x22u,
-    kCpWaitForIdle           = 0x26u,
-    kCpDrawIndirect          = 0x28u,
-    kCpBlit                  = 0x2Cu,
-    kCpSetBinData5           = 0x2Fu,
-    kCpLoadState6Geom        = 0x32u,
-    kCpExecCs                = 0x33u,
-    kCpLoadState6Frag        = 0x34u,
-    kCpDrawIndxOffset        = 0x38u,
-    kCpMemWrite              = 0x3Du,
-    kCpRegToMem              = 0x3Eu,
-    kCpIndirectBuffer        = 0x3Fu,
-    kCpExecCsIndirect        = 0x41u,
-    kCpSetDrawState          = 0x43u,
-    kCpEventWrite7           = 0x46u,
-    kCpSetMode               = 0x63u,
-    kCpSetVisibilityOverride = 0x64u,
-    kCpSetMarker             = 0x65u,
+    kCpWaitForIdle           = A830_CP_WAIT_FOR_IDLE,
+    kCpDrawIndirect          = A830_CP_DRAW_INDIRECT,
+    kCpBlit                  = A830_CP_BLIT,
+    kCpSetBinData5           = A830_CP_SET_BIN_DATA5,
+    kCpLoadState6Geom        = A830_CP_LOAD_STATE6_GEOM,
+    kCpExecCs                = A830_CP_EXEC_CS,
+    kCpLoadState6Frag        = A830_CP_LOAD_STATE6_FRAG,
+    kCpDrawIndxOffset        = A830_CP_DRAW_INDX_OFFSET,
+    kCpMemWrite              = A830_CP_MEM_WRITE,
+    kCpRegToMem              = PM4_A830_PKT_CP_REG_TO_MEM,
+    kCpIndirectBuffer        = A830_CP_INDIRECT_BUFFER,
+    kCpExecCsIndirect        = A830_CP_EXEC_CS_INDIRECT,
+    kCpSetDrawState          = A830_CP_SET_DRAW_STATE,
+    kCpEventWrite7           = A830_CP_EVENT_WRITE7,
+    kCpSetMode               = A830_CP_SET_MODE,
+    kCpSetVisibilityOverride = A830_CP_SET_VISIBILITY_OVERRIDE,
+    kCpSetMarker             = A830_CP_SET_MARKER,
 };
 
 // Gen8 CP_EVENT_WRITE7 event types (a6xx/a8xx XML)
 enum Event7 : uint32_t {
     kEvCacheFlushTs       = 0x04u,
     kEvCacheInvalidate    = 0x14u, // UCHE invalidate
-    kEvCcuInvalidateDepth = 0x18u,
-    kEvCcuInvalidateColor = 0x19u,
-    kEvCcuResolveClean    = 0x1Au, // CCU clean color
+    kEvCcuInvalidateDepth = A830_EV_CCU_INVALIDATE_DEPTH,
+    kEvCcuInvalidateColor = A830_EV_CCU_INVALIDATE_COLOR,
+    kEvCcuResolveClean    = A830_EV_CCU_RESOLVE_CLEAN, // CCU clean color
     kEvCcuCleanDepth      = 0x1Bu,
-    kEvLrzClear           = 0x25u,
-    kEvLrzFlush           = 0x26u,
+    kEvLrzClear           = A830_EV_LRZ_CLEAR,
+    kEvLrzFlush           = A830_EV_LRZ_CACHE_FLUSH,
     kEvCcheInvalidate     = 0x2Du, // A8xx-specific Color Cache (CCHE) invalidate!
 };
 
@@ -121,12 +128,12 @@ enum DrawStateEnable : uint32_t {
 
 // Render pass marker modes for CP_SET_MARKER (verified against Mesa 26.3.3 adreno_pm4.xml a6xx_marker)
 enum RenderMarker : uint32_t {
-    kMarkerDirectRender = 0x1u, // RM6_DIRECT_RENDER
-    kMarkerBinning      = 0x2u, // RM6_BIN_VISIBILITY
-    kMarkerGmemRender   = 0x4u, // RM6_BIN_RENDER_START
-    kMarkerResolve      = 0x6u, // RM6_BIN_RESOLVE
-    kMarkerCompute      = 0x8u, // RM6_COMPUTE
-    kMarkerBlit2d       = 0xCu, // RM6_BLIT2DSCALE
+    kMarkerDirectRender = A830_RM6_DIRECT_RENDER,
+    kMarkerBinning      = A830_RM6_BIN_VISIBILITY,
+    kMarkerGmemRender   = A830_RM6_BIN_RENDER_START,
+    kMarkerResolve      = A830_RM6_BIN_RESOLVE,
+    kMarkerCompute      = A830_RM6_COMPUTE,
+    kMarkerBlit2d       = A830_RM6_BLIT2DSCALE,
 };
 
 // Primitive topologies for CP_DRAW_INDX_OFFSET

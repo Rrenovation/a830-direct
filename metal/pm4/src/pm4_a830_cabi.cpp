@@ -14,9 +14,7 @@
 #include "a830_pm4/a830_blit_ops.h"
 #include "a830_pm4/a830_typed_batch.hpp"
 #include "a830_pm4/descriptors_a830.h"
-#include "a830_pm4/gmem_a830.h"
 #include "a830_pm4/layout_a830.h"
-#include "a830_pm4/pm4_a830_regs_ext.h"
 #include "a830_pm4/pso_sds_a830.h"
 
 #define A830_PM4_NO_ADRENO_ALIASES 1
@@ -4572,10 +4570,9 @@ static A830EmitStatus emit_batch_core_tpl(const CmdSource &src,
                     (void)end_err; (void)end_err_ci; (void)end_err_msg;
                 }
 
-                A830GmemTilePlan plan_check{};
-                const A830EmitStatus plan_chk_st = a830_plan_gmem_tiles(&rp_pl, &plan_check);
-                if (plan_chk_st == A830_EMIT_ERR_UNSUPPORTED_FEATURE) {
-                    return fail_at(plan_chk_st, __FILE__, __LINE__, ci, opcode, "pass format/ubwc unsupported");
+                if (rp_pl.has_depth_stencil && rp_pl.depth_stencil.pixel_format != A830_CB_FMT_NONE &&
+                    rp_pl.depth_stencil.layout == A830_LAYOUT_UBWC_4) {
+                    return fail_at(A830_EMIT_ERR_UNSUPPORTED_FEATURE, __FILE__, __LINE__, ci, opcode, "ds UBWC unsupported");
                 }
 
                 a830_render_pass_desc_t rp{};

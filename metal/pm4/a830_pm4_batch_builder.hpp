@@ -10,7 +10,6 @@
 
 #include "a830_pm4/a830_mtl_bridge.hpp"
 #include "a830_pm4/descriptors_a830.h"
-#include "a830_pm4/gmem_a830.h"
 #include "a830_pm4/pm4_a830_cabi.h"
 
 #include <cstdint>

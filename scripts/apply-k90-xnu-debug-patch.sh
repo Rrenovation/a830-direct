@@ -55,22 +55,31 @@ PATCHES=(
   "$PACK/patches/09-a830-memory-pool-and-slot-fallback.patch"
 )
 
-KERNEL_HEADERS=(
+# Class A: Active XNU kernel headers synced to iokit/Kernel/a830/ and consumed
+# directly or transitively by A830DirectService.cpp (zero STL, C++17 -fno-exceptions -fno-rtti).
+ACTIVE_KERNEL_HEADERS=(
   "$ROOT/abi/a830_ring_abi.h"
   "$ROOT/abi/a830_surface_layout.h"
+  "$ROOT/metal/pm4/include/a830_pm4/a830_hw_regs.h"
   "$ROOT/metal/pm4/pm4_a830.hpp"
   "$ROOT/metal/pm4/a830_gen8_regs.hpp"
   "$ROOT/kernel/smmu/a830_smmu_regs.hpp"
-  "$ROOT/kernel/smmu/a830_pagetable.hpp"
   "$ROOT/kernel/smmu/a830_tlb_batch.hpp"
   "$ROOT/kernel/dispatch/a830_surface_fence.hpp"
   "$ROOT/kernel/dispatch/a830_hwsched_queue.hpp"
   "$ROOT/kernel/dispatch/a830_dispatcher.hpp"
   "$ROOT/kernel/scanout/a830_scanout_ubwc5.hpp"
   "$ROOT/kernel/hw/a830_hw_bridge.hpp"
+)
+
+# Class B: Host reference model & header-compat headers (NOT included by A830DirectService.cpp).
+MODEL_KERNEL_HEADERS=(
+  "$ROOT/kernel/smmu/a830_pagetable.hpp"
   "$ROOT/kernel/xnu/a830_xnu_service.hpp"
   "$ROOT/kernel/xnu/a830_xnu_io_adapter.hpp"
 )
+
+KERNEL_HEADERS=("${ACTIVE_KERNEL_HEADERS[@]}" "${MODEL_KERNEL_HEADERS[@]}")
 
 if [[ "$MODE" == "check-sync" ]]; then
   echo "==> Checking SHA-256 sync of ${#KERNEL_HEADERS[@]} kernel headers + A830DirectService.cpp against $TARGET"

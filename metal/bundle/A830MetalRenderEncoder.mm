@@ -5,7 +5,7 @@
 #include "A830MetalQueue.h"
 #include "A830MetalEncoders.h"
 #define A830_PM4_NO_ADRENO_ALIASES 1
-#include "a830_pm4/pm4_a830_regs_ext.h"
+#include "a830_pm4/a830_hw_regs.h"
 
 static inline a830_compare_func_t a830MapCmpFunc(uint32_t fn) {
     return (fn <= static_cast<uint32_t>(A830_COMPARE_ALWAYS))
