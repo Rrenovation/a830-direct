@@ -34,7 +34,11 @@
 #include <sys/sysctl.h>
 
 #include "MiniIOSurface.h"
-#include "a830/a830_xnu_io_adapter.hpp"
+#include "a830/a830_ring_abi.h"
+#include "a830/a830_surface_fence.hpp"
+#include "a830/a830_scanout_ubwc5.hpp"
+#include "a830/a830_hw_bridge.hpp"
+#include "a830/pm4_a830.hpp"
 #include "a830/a830_gen8_regs.hpp"
 
 extern "C" {
@@ -97,6 +101,7 @@ extern bool adreno8_gpu_coherent;
 extern uint64_t adreno8_retired_total;
 
 vm_map_address_t phystokv_range(uint64_t pa, vm_size_t *max_len);
+vm_offset_t      ml_io_map(vm_offset_t phys_addr, vm_size_t size);
 
 /* Stage 2 zero-lock HWSCHED slot bridge exported from bsd/dev/adreno8/adreno8_context.c */
 struct a830_k90_slot_hw {
@@ -137,6 +142,13 @@ namespace {
 static constexpr uint64_t kK90BoVaStart         = 0x100000000ULL;  // ADRENO8_GPU_BO_START (4 GiB)
 static constexpr uint64_t kK90BoVaEnd           = 0x1000000000ULL; // ADRENO8_GPU_BO_END (64 GiB)
 static constexpr uint64_t kMaxBoBytes           = 512ULL * 1024ULL * 1024ULL;
+static_assert(kK90BoVaStart > 0ULL && kK90BoVaStart < kK90BoVaEnd,
+              "kK90BoVaStart/End range invalid");
+static_assert((kK90BoVaStart & (0x200000ULL - 1ULL)) == 0ULL &&
+              (kK90BoVaEnd & (0x200000ULL - 1ULL)) == 0ULL,
+              "kK90BoVaStart/End must be 2 MiB aligned");
+static_assert(kMaxBoBytes <= (kK90BoVaEnd - kK90BoVaStart),
+              "kMaxBoBytes exceeds BO VA window");
 static constexpr uint32_t kMaxHwSlots           = 16u;             // Hardware HWSCHED slots (0=RB0, 1=shared RB1, 2..15=dedicated RB1)
 static constexpr uint32_t kMaxFeederSlots       = 64u;             // Virtual SPSC feeder slots multiplexing onto 16 HW slots for full-system sole-driver Metal
 static constexpr uint32_t kMaxInflight          = 12u;
@@ -3483,15 +3495,8 @@ extern "C" void a830_dpu_restore_linear_after_ubwc5(void) {
     if (!gDpuMmio.ensureMapped()) {
         return;
     }
-    const uint32_t bases[2] = {
-        a830::scanout::kMdpOffset + a830::scanout::kVig0Base,
-        a830::scanout::kMdpOffset + a830::scanout::kVig1Base,
-    };
-    for (uint32_t i = 0u; i < 2u; ++i) {
-        gDpuMmio.write32(a830::hw::MmioRegion::Mdss, bases[i] + a830::scanout::sspp::kSrc2Addr, 0u);
-        gDpuMmio.write32(a830::hw::MmioRegion::Mdss, bases[i] + a830::scanout::sspp::kYStride1, 0u);
-    }
-    gDpuMmio.barrier();
+    a830::hw::Sm8750DpuUbwc5Hw<K90DpuMmio> dpuHw(gDpuMmio);
+    dpuHw.restoreLinearAfterUbwc5();
 }
 
 extern "C" void a830_dpu_quiesce_ubwc5(void) {
@@ -3503,28 +3508,11 @@ extern "C" void a830_dpu_quiesce_ubwc5(void) {
     }
     // Called ONLY from fbd_quiesce() after linear splash scanout has latched,
     // restoring static UBWC/fetch & MDSS top registers to bootloader defaults before exit.
-    if (gDpuUbwc5PipeState.bootMdssSaved) {
-        gDpuMmio.write32(a830::hw::MmioRegion::Mdss, a830::scanout::kMdssUbwcStatic,
-                         gDpuUbwc5PipeState.bootMdssStatic);
-        gDpuMmio.write32(a830::hw::MmioRegion::Mdss, a830::scanout::kMdssUbwcCtrl2,
-                         gDpuUbwc5PipeState.bootMdssCtrl2);
-        gDpuMmio.write32(a830::hw::MmioRegion::Mdss, a830::scanout::kMdssUbwcPredictionMode,
-                         gDpuUbwc5PipeState.bootMdssPred);
-    }
-    const uint32_t bases[2] = {
-        a830::scanout::kMdpOffset + a830::scanout::kVig0Base,
-        a830::scanout::kMdpOffset + a830::scanout::kVig1Base,
-    };
-    for (uint32_t i = 0u; i < 2u; ++i) {
-        gDpuMmio.write32(a830::hw::MmioRegion::Mdss, bases[i] + a830::scanout::sspp::kSrc2Addr, 0u);
-        gDpuMmio.write32(a830::hw::MmioRegion::Mdss, bases[i] + a830::scanout::sspp::kYStride1, 0u);
-        gDpuMmio.write32(a830::hw::MmioRegion::Mdss, bases[i] + a830::scanout::sspp::kUbwcStaticCtrl, 0u);
-        gDpuMmio.write32(a830::hw::MmioRegion::Mdss, bases[i] + a830::scanout::sspp::kFetchConfig,
-                         a830::scanout::sspp::kFetchConfigReset);
-        gDpuMmio.write32(a830::hw::MmioRegion::Mdss, bases[i] + a830::scanout::sspp::kUbwcErrorStatus,
-                         (1u << 31));
-    }
-    gDpuMmio.barrier();
+    a830::hw::Sm8750DpuUbwc5Hw<K90DpuMmio> dpuHw(gDpuMmio);
+    dpuHw.quiesceUbwc5(gDpuUbwc5PipeState.bootMdssSaved,
+                       gDpuUbwc5PipeState.bootMdssStatic,
+                       gDpuUbwc5PipeState.bootMdssCtrl2,
+                       gDpuUbwc5PipeState.bootMdssPred);
 }
 
 extern "C" void a830_dpu_log_ubwc5_latch(uint32_t iosurface_id,

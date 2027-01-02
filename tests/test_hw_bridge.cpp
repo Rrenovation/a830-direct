@@ -316,11 +316,74 @@ static void test_dpu_ubwc5_dual_pipe_flip() {
     printf("  [PASS] test_dpu_ubwc5_dual_pipe_flip\n");
 }
 
+static void test_dpu_ubwc5_restore_and_quiesce() {
+    MockSm8750Mmio mmio;
+    Sm8750DpuUbwc5Hw<MockSm8750Mmio> dpuHw(mmio);
+    const uint32_t v0 = kMdpOffset + kVig0Base;
+    const uint32_t v1 = kMdpOffset + kVig1Base;
+
+    auto checkWrite = [&](size_t idx, uint32_t off, uint32_t val) {
+        CHECK(idx < mmio.writes.size());
+        CHECK(mmio.writes[idx].reg == MmioRegion::Mdss);
+        CHECK(mmio.writes[idx].off == off);
+        CHECK(mmio.writes[idx].val == val);
+    };
+
+    // 1. restoreLinearAfterUbwc5(): exact 4 writes (VIG0/VIG1 SRC2_ADDR, YSTRIDE1) + 1 barrier
+    mmio.writes.clear();
+    mmio.barriers = 0u;
+    dpuHw.restoreLinearAfterUbwc5();
+    CHECK(mmio.writes.size() == 4u);
+    CHECK(mmio.barriers == 1u);
+    checkWrite(0u, v0 + sspp::kSrc2Addr, 0u);
+    checkWrite(1u, v0 + sspp::kYStride1, 0u);
+    checkWrite(2u, v1 + sspp::kSrc2Addr, 0u);
+    checkWrite(3u, v1 + sspp::kYStride1, 0u);
+
+    // 2. quiesceUbwc5(false): skip MDSS top, emit exact 10 pipe writes + 1 barrier
+    mmio.writes.clear();
+    mmio.barriers = 0u;
+    dpuHw.quiesceUbwc5(false);
+    CHECK(mmio.writes.size() == 10u);
+    CHECK(mmio.barriers == 1u);
+    for (uint32_t p = 0u; p < 2u; ++p) {
+        const uint32_t base = (p == 0u) ? v0 : v1;
+        const size_t o = p * 5u;
+        checkWrite(o + 0u, base + sspp::kSrc2Addr,        0u);
+        checkWrite(o + 1u, base + sspp::kYStride1,        0u);
+        checkWrite(o + 2u, base + sspp::kUbwcStaticCtrl,  0u);
+        checkWrite(o + 3u, base + sspp::kFetchConfig,     sspp::kFetchConfigReset);
+        checkWrite(o + 4u, base + sspp::kUbwcErrorStatus, (1u << 31));
+    }
+
+    // 3. quiesceUbwc5(true, ...): restore 3 MDSS top regs first, then 10 pipe writes + 1 barrier
+    mmio.writes.clear();
+    mmio.barriers = 0u;
+    dpuHw.quiesceUbwc5(true, 0x11223344u, 0x55667788u, 0x99AABBCCu);
+    CHECK(mmio.writes.size() == 13u);
+    CHECK(mmio.barriers == 1u);
+    checkWrite(0u, kMdssUbwcStatic,         0x11223344u);
+    checkWrite(1u, kMdssUbwcCtrl2,          0x55667788u);
+    checkWrite(2u, kMdssUbwcPredictionMode, 0x99AABBCCu);
+    for (uint32_t p = 0u; p < 2u; ++p) {
+        const uint32_t base = (p == 0u) ? v0 : v1;
+        const size_t o = 3u + p * 5u;
+        checkWrite(o + 0u, base + sspp::kSrc2Addr,        0u);
+        checkWrite(o + 1u, base + sspp::kYStride1,        0u);
+        checkWrite(o + 2u, base + sspp::kUbwcStaticCtrl,  0u);
+        checkWrite(o + 3u, base + sspp::kFetchConfig,     sspp::kFetchConfigReset);
+        checkWrite(o + 4u, base + sspp::kUbwcErrorStatus, (1u << 31));
+    }
+
+    printf("  [PASS] test_dpu_ubwc5_restore_and_quiesce\n");
+}
+
 int main() {
     printf("Running SM8750 kernel/hw Bridge tests...\n");
     test_smmu_hw_split_ttbr_and_tlb_batch();
     test_gpu_hw_8step_reset_llcc_and_dispatcher_integration();
     test_dpu_ubwc5_dual_pipe_flip();
+    test_dpu_ubwc5_restore_and_quiesce();
     printf("ALL SM8750 KERNEL/HW BRIDGE TESTS PASSED!\n");
     return 0;
 }

@@ -6,7 +6,7 @@
 # `hackios-xnu-kernel-redmi-k90-annibale`.
 #
 # Usage:
-#   ./scripts/apply-k90-xnu-debug-patch.sh [--check | --revert] <target-k90-xnu-repo>
+#   ./scripts/apply-k90-xnu-debug-patch.sh [--check | --check-sync | --revert] <target-k90-xnu-repo>
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -14,12 +14,15 @@ PACK="$ROOT/patches/xnu26-k90"
 MODE="apply"
 
 if [[ $# -lt 1 ]]; then
-  echo "Usage: $0 [--check | --revert] <target-k90-xnu-repo>" >&2
+  echo "Usage: $0 [--check | --check-sync | --revert] <target-k90-xnu-repo>" >&2
   exit 1
 fi
 
 if [[ "$1" == "--check" ]]; then
   MODE="check"
+  shift
+elif [[ "$1" == "--check-sync" ]]; then
+  MODE="check-sync"
   shift
 elif [[ "$1" == "--revert" ]]; then
   MODE="revert"
@@ -68,6 +71,43 @@ KERNEL_HEADERS=(
   "$ROOT/kernel/xnu/a830_xnu_service.hpp"
   "$ROOT/kernel/xnu/a830_xnu_io_adapter.hpp"
 )
+
+if [[ "$MODE" == "check-sync" ]]; then
+  echo "==> Checking SHA-256 sync of ${#KERNEL_HEADERS[@]} kernel headers + A830DirectService.cpp against $TARGET"
+  drift=0
+  total=0
+  check_pair() {
+    local src="$1"
+    local dst="$2"
+    local label="$3"
+    total=$((total + 1))
+    if [[ ! -f "$dst" ]]; then
+      echo "  [MISSING] $label ($dst)" >&2
+      drift=$((drift + 1))
+      return
+    fi
+    local sh dh
+    sh="$(sha256sum "$src" | awk '{print $1}')"
+    dh="$(sha256sum "$dst" | awk '{print $1}')"
+    if [[ "$sh" != "$dh" ]]; then
+      echo "  [DRIFT]   $label (src=$sh dst=$dh)" >&2
+      drift=$((drift + 1))
+    fi
+  }
+  for h in "${KERNEL_HEADERS[@]}"; do
+    base="$(basename "$h")"
+    check_pair "$h" "$TARGET/xnu/files/iokit/Kernel/a830/$base" "a830/$base"
+  done
+  check_pair "$PACK/overlay/iokit/Kernel/A830DirectService.cpp" \
+             "$TARGET/xnu/files/iokit/Kernel/A830DirectService.cpp" \
+             "A830DirectService.cpp"
+  if [[ "$drift" -ne 0 ]]; then
+    echo "ERROR: $drift/$total files out of sync with $TARGET" >&2
+    exit 1
+  fi
+  echo "OK: $total/$total files SHA-256 synced with $TARGET!"
+  exit 0
+fi
 
 if [[ "$MODE" == "check" ]]; then
   echo "==> Dry-run checking all ${#PATCHES[@]} A830Direct debug patches against $TARGET"

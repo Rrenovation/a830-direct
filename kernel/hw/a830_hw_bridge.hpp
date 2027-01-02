@@ -533,6 +533,47 @@ public:
         return true;
     }
 
+    // Clear dual-pipe UBWC metadata plane address/stride after returning to
+    // linear scanout; leave non-double-buffered static registers untouched.
+    void restoreLinearAfterUbwc5() {
+        const uint32_t bases[2] = {
+            scanout::kMdpOffset + scanout::kVig0Base,
+            scanout::kMdpOffset + scanout::kVig1Base,
+        };
+        for (uint32_t i = 0u; i < 2u; ++i) {
+            mmio_.write32(MmioRegion::Mdss, bases[i] + scanout::sspp::kSrc2Addr, 0u);
+            mmio_.write32(MmioRegion::Mdss, bases[i] + scanout::sspp::kYStride1, 0u);
+        }
+        mmio_.barrier();
+    }
+
+    // Restore static UBWC/fetch and optional MDSS top registers to bootloader
+    // defaults on quiescent teardown after linear splash scanout has latched.
+    void quiesceUbwc5(bool restoreBootMdss = false,
+                      uint32_t bootMdssStatic = 0u,
+                      uint32_t bootMdssCtrl2 = 0u,
+                      uint32_t bootMdssPred = 0u) {
+        if (restoreBootMdss) {
+            mmio_.write32(MmioRegion::Mdss, scanout::kMdssUbwcStatic,         bootMdssStatic);
+            mmio_.write32(MmioRegion::Mdss, scanout::kMdssUbwcCtrl2,          bootMdssCtrl2);
+            mmio_.write32(MmioRegion::Mdss, scanout::kMdssUbwcPredictionMode, bootMdssPred);
+        }
+        const uint32_t bases[2] = {
+            scanout::kMdpOffset + scanout::kVig0Base,
+            scanout::kMdpOffset + scanout::kVig1Base,
+        };
+        for (uint32_t i = 0u; i < 2u; ++i) {
+            mmio_.write32(MmioRegion::Mdss, bases[i] + scanout::sspp::kSrc2Addr,        0u);
+            mmio_.write32(MmioRegion::Mdss, bases[i] + scanout::sspp::kYStride1,        0u);
+            mmio_.write32(MmioRegion::Mdss, bases[i] + scanout::sspp::kUbwcStaticCtrl,  0u);
+            mmio_.write32(MmioRegion::Mdss, bases[i] + scanout::sspp::kFetchConfig,
+                          scanout::sspp::kFetchConfigReset);
+            mmio_.write32(MmioRegion::Mdss, bases[i] + scanout::sspp::kUbwcErrorStatus,
+                          (1u << 31));
+        }
+        mmio_.barrier();
+    }
+
 private:
     MmioOps  &mmio_;
     uint32_t  ctlOffset_;
