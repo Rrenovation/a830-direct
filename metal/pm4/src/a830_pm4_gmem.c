@@ -2668,3 +2668,29 @@ a830_status_t a830_pm4_emit_render_pass_end(a830_pm4_stream_t *stream,
     return a830_pm4_emit_render_pass_end_planned(stream, desc, &plan);
 }
 
+/* Mesa 26.3.3 tu_cmd_buffer.cc:3261, 2782-2805 serial-BR binning pass setup. */
+a830_status_t a830_pm4_emit_bin_size_window_binning(a830_pm4_stream_t *stream,
+                                                    uint32_t render_w,
+                                                    uint32_t render_h,
+                                                    uint32_t bin_w,
+                                                    uint32_t bin_h) {
+    if (!stream || render_w == 0u || render_h == 0u || bin_w == 0u || bin_h == 0u) {
+        return A830_ERR_INVALID_ARG;
+    }
+    pm4_block_t blk;
+    a830_status_t st = a830_pm4_begin_block(stream, 64u, &blk);
+    if (st != A830_OK) return st;
+    uint32_t *p = blk.p;
+    emit_thread_control_fast(&p, A830_CP_SET_THREAD_BR);
+    emit_bin_size_a830_fast(&p, bin_w, bin_h, A830_BINNING_PASS, true);
+    emit_window_scissor_fast(&p, 0u, 0u, render_w - 1u, render_h - 1u);
+    emit_marker_fast(&p, A830_RM6_BIN_VISIBILITY, false);
+    emit_pkt7_1_fast(&p, A830_CP_SET_VISIBILITY_OVERRIDE, 1u);
+    emit_pkt7_1_fast(&p, A830_CP_SET_MODE, 1u);
+    emit_pkt7_0_fast(&p, A830_CP_WAIT_FOR_IDLE);
+    emit_reg_fast(&p, A830_REG_A6XX_VFD_RENDER_MODE, A830_BINNING_PASS);
+    blk.p = p;
+    a830_pm4_end_block(stream, &blk);
+    return A830_OK;
+}
+

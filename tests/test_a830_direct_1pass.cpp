@@ -1163,6 +1163,358 @@ void test13_early_preamble_and_fs_prefetch_pm4() {
     std::printf("  [PASS] test13_early_preamble_and_fs_prefetch_pm4 (sds=%u dw, matched=7)\n", sdsWords);
 }
 
+void test14_dual_sds_and_vsc_hw_binning() {
+    // 1. Group 1 (BINNING) VS_BINNING SDS compilation
+    A830BinningVsPayload bs{};
+    bs.bs_va = UINT64_C(0x50100000);
+    bs.bs_instrlen = 2u;
+    bs.bs_constlen_vec4s = 4u;
+    bs.bs_full_regs = 4u;
+    bs.bs_half_regs = 0u;
+    bs.bs_branchstack = 2u;
+    bs.bs_flags = 1u | (1u << 1) | (1u << 4);
+    bs.bs_vtx_regid = 0u;
+    bs.bs_inst_regid = 0xFCu;
+    bs.bs_vs_out_count = 1u;
+    bs.bs_sp_out_reg_count = 1u;
+    bs.bs_sp_vpc_dst_count = 1u;
+    bs.bs_vs_out_reg[0] = 0x0F00u;
+    bs.bs_vs_vpc_dst[0] = 0u;
+    bs.bs_vpc_stride = 4u;
+    bs.bs_pos_loc = 0u;
+    bs.bs_psize_loc = 0xFFu;
+    bs.bs_clip_dist_03_loc = 0xFFu;
+    bs.bs_clip_dist_47_loc = 0xFFu;
+    bs.bs_layer_loc = 0xFFu;
+    bs.bs_viewport_loc = 0xFFu;
+    /* 3D multi-attribute VS: pos kept at r0.xyzw, normal & uv pruned -> 0xFC0. */
+    bs.bs_vfd_dest_count = 3u;
+    bs.bs_vfd_dest_cntl[0] = 0x000Fu;
+    bs.bs_vfd_dest_cntl[1] = 0xFC0u;
+    bs.bs_vfd_dest_cntl[2] = 0xFC0u;
+
+    uint32_t bsSds[128]{};
+    uint32_t bsWords = 0u;
+    CHECK(a830_pm4_compile_binning_vs_sds(&bs, bsSds, 128u, &bsWords) == A830_EMIT_OK);
+    CHECK(bsWords > 0u);
+    uint32_t pktsCnt = 0u;
+    CHECK(a830_pm4_validate(bsSds, bsWords, &pktsCnt) == A830_OK);
+    std::vector<RegWrite> bsRegs;
+    walkPackets(bsSds, bsWords, &bsRegs, nullptr);
+    bool sawRenderCtl = false, sawPs0 = false, sawVfd1 = false, sawVs0 = false;
+    bool sawPcVsIn = false, sawDest0 = false, sawDest1 = false, sawDest2 = false;
+    for (const auto &rw : bsRegs) {
+        if (rw.reg == A830_REG_A6XX_SP_VS_CNTL_0) { CHECK((rw.val & (1u << 21)) != 0u); sawVs0 = true; }
+        if (rw.reg == A830_REG_A6XX_SP_PS_CNTL_0) { CHECK(rw.val == 0u); sawPs0 = true; }
+        if (rw.reg == A830_REG_A7XX_SP_RENDER_CNTL) { CHECK(rw.val == 1u); sawRenderCtl = true; }
+        if (rw.reg == A830_REG_A6XX_VFD_DEST_CNTL_INSTR(0)) { CHECK(rw.val == 0x000Fu); sawDest0 = true; }
+        if (rw.reg == A830_REG_A6XX_VFD_DEST_CNTL_INSTR(1)) { CHECK(rw.val == 0xFC0u); sawDest1 = true; }
+        if (rw.reg == A830_REG_A6XX_VFD_DEST_CNTL_INSTR(2)) { CHECK(rw.val == 0xFC0u); sawDest2 = true; }
+        if (rw.reg == A830_REG_PC_VS_INPUT_CNTL) {
+            CHECK(rw.val == a830_gen8_pc_vs_input_cntl(3u, 1u));
+            sawPcVsIn = true;
+        }
+        if (rw.reg == A830_REG_A6XX_VFD_CNTL_1) { CHECK((rw.val & 0xFFFFu) == 0xFC00u); sawVfd1 = true; }
+    }
+    CHECK(sawVs0 && sawPs0 && sawRenderCtl && sawDest0 && sawDest1 && sawDest2 && sawPcVsIn && sawVfd1);
+
+    // 2. Dual-group single-packet CP_SET_DRAW_STATE
+    {
+        uint32_t sdsBuf[16]{};
+        a830_bo_t sbo{1ULL, UINT64_C(0x50200000), 4096u, nullptr, 0u, 0u, 0ULL};
+        a830_pm4_stream_t ss{};
+        a830_pm4_init(&ss, sdsBuf, 16u, &sbo, sbo.iova);
+        CHECK(a830_pm4_emit_dual_sds_packet(&ss, UINT64_C(0x60000000), 44u,
+                                            UINT64_C(0x60000100), bsWords) == A830_OK);
+        CHECK(ss.word_count == 7u);
+        std::vector<PktView> pvs;
+        walkPackets(sdsBuf, ss.word_count, nullptr, &pvs);
+        CHECK(pvs.size() == 1u && pvs[0].op == A830_CP_SET_DRAW_STATE && pvs[0].payloadWords == 6u);
+        const uint32_t g0 = sdsBuf[pvs[0].payloadOff + 0u];
+        const uint32_t g1 = sdsBuf[pvs[0].payloadOff + 3u];
+        CHECK((g0 & A830_CP_SET_DRAW_STATE_GMEM) != 0u &&
+              (g0 & A830_CP_SET_DRAW_STATE_SYSMEM) != 0u &&
+              (g0 & A830_CP_SET_DRAW_STATE_BINNING) == 0u &&
+              ((g0 >> 24) & 0x3Fu) == 0u);
+        CHECK((g1 & A830_CP_SET_DRAW_STATE_BINNING) != 0u &&
+              (g1 & A830_CP_SET_DRAW_STATE_GMEM) == 0u &&
+              (g1 & A830_CP_SET_DRAW_STATE_SYSMEM) == 0u &&
+              ((g1 >> 24) & 0x3Fu) == 1u);
+
+        a830_pm4_init(&ss, sdsBuf, 16u, &sbo, sbo.iova);
+        CHECK(a830_pm4_emit_dual_sds_packet(&ss, UINT64_C(0x60000000), 44u, 0ULL, 0u) == A830_OK);
+        CHECK(ss.word_count == 7u);
+        std::vector<PktView> pvsOff;
+        walkPackets(sdsBuf, ss.word_count, nullptr, &pvsOff);
+        CHECK(pvsOff.size() == 1u && pvsOff[0].op == A830_CP_SET_DRAW_STATE && pvsOff[0].payloadWords == 6u);
+        const uint32_t g0Only = sdsBuf[pvsOff[0].payloadOff + 0u];
+        const uint32_t g1Dis  = sdsBuf[pvsOff[0].payloadOff + 3u];
+        CHECK((g0Only & A830_CP_SET_DRAW_STATE_GMEM) != 0u &&
+              (g0Only & A830_CP_SET_DRAW_STATE_SYSMEM) != 0u &&
+              (g0Only & A830_CP_SET_DRAW_STATE_BINNING) != 0u &&
+              ((g0Only >> 24) & 0x3Fu) == 0u);
+        CHECK((g1Dis & A830_CP_SET_DRAW_STATE_DISABLE) != 0u &&
+              (g1Dis & 0xFFFFu) == 0u &&
+              ((g1Dis >> 24) & 0x3Fu) == 1u &&
+              sdsBuf[pvsOff[0].payloadOff + 4u] == 0u &&
+              sdsBuf[pvsOff[0].payloadOff + 5u] == 0u);
+    }
+
+    // 3. CP_DRAW_INDX_OFFSET emits A830_USE_VISIBILITY (VIS_CULL bits [9:8] == 1)
+    {
+        A830RenderPipelinePayload pl{};
+        A830RenderPipelineMrtExtPayload mrt{};
+        A830RenderPipelineLinkageExtPayload link{};
+        A830RenderPipelineExt2Payload ext2{};
+        makeDummyPsoQuartet(pl, mrt, link, ext2);
+        a830_ir3_shader_t vs{}, fs{};
+        a830_pso_draw_template_t pso{};
+        a830_pso_fill_draw_template(&pl, &mrt, &link, &ext2, &vs, &fs, &pso);
+        a830_draw_fast_t draw{};
+        draw.vs = &vs;
+        draw.fs = &fs;
+        draw.vs_iova = pl.vs_va;
+        draw.fs_iova = pl.fs_va;
+        draw.primitive_type = A830_PRIM_TRIANGLE;
+        draw.vertex_count = 3u;
+        draw.instance_count = 1u;
+        draw.viewport = {0.0, 0.0, 64.0, 64.0, 0.0, 1.0};
+        draw.scissor = {0u, 0u, 64u, 64u};
+        a830_draw_dyn_state_t dyn{};
+        a830_vfd_state_t vfd{};
+        dyn.vfd = &vfd;
+        dyn.rp_sample_count = 1u;
+        dyn.rp_use_gmem = 1u;
+        dyn.skip_pso_immutable = 1u;
+        uint32_t dBuf[1024]{};
+        a830_bo_t dbo{1ULL, UINT64_C(0x50300000), 4096u, nullptr, 0u, 0u, 0ULL};
+        a830_pm4_stream_t ds{};
+        a830_pm4_init(&ds, dBuf, 1024u, &dbo, dbo.iova);
+        CHECK(a830_pm4_emit_draw_direct(&ds, &draw, &pso, &dyn) == A830_OK);
+        std::vector<PktView> dp;
+        walkPackets(dBuf, ds.word_count, nullptr, &dp);
+        bool sawDraw = false;
+        for (const auto &pk : dp) {
+            if (pk.isType7 && pk.op == A830_CP_DRAW_INDX_OFFSET) {
+                CHECK(((dBuf[pk.payloadOff] >> 8) & 0x3u) == A830_USE_VISIBILITY);
+                sawDraw = true;
+            }
+        }
+        CHECK(sawDraw);
+    }
+
+    // 4. VSC layout & K90 1206x2622 2-tile skip + multi-tile (>=4) GMEM HW-Binning IB1
+    A830VscLayout lay{};
+    a830_vsc_compute_layout(&lay);
+    CHECK((lay.total_bytes & 4095u) == 0u && lay.total_bytes > 655360u);
+    CHECK(lay.prim_strm_offset == 0u &&
+          lay.draw_strm_offset == 32u * A830_VSC_PRIM_STRM_PITCH &&
+          lay.draw_overflow_offset >= lay.state_buf_offset + 128u);
+
+    A830RpPassMeta meta{};
+    meta.pass_draws = 4u;
+    meta.drawn_color_mask = 1u;
+    meta.uses_blend = 1u;
+    meta.used_sds = 1u;
+
+    A830RpBinningInput bin{};
+    bin.vsc_bo_iova = UINT64_C(0x78000000);
+    bin.vsc_bo_size = lay.total_bytes;
+    bin.total_verts = 24u;
+    bin.all_psos_binnable = 1u;
+    bin.disable_hw_binning = 0u;
+
+    // 4a. 1x BGRA8 1206x2622 fits in 1x2=2 GMEM tiles (<= 2), so HW binning is skipped.
+    {
+        A830RenderPassBeginPayload rp2{};
+        rp2.render_width = 1206u;
+        rp2.render_height = 2622u;
+        rp2.sample_count = 1u;
+        rp2.render_mode = A830_RENDER_MODE_GMEM;
+        rp2.color_count = 1u;
+        rp2.colors[0] = makeLinearColorAtt(UINT64_C(0x70000000), 1206u, 2622u,
+                                           A830_CB_FMT_BGRA8_UNORM,
+                                           A830_LOAD_CLEAR, A830_STORE_STORE);
+        rp2.colors[0].stride_bytes = 1216u * 4u;
+        rp2.colors[0].size_bytes = static_cast<uint64_t>(rp2.colors[0].stride_bytes) * 2624u;
+        rp2.colors[0].width = 1216u;
+        rp2.colors[0].height = 2624u;
+        A830RpPlanResult plan2{};
+        CHECK(a830_rp_build_and_plan(&rp2, nullptr, 0u, nullptr, &meta, 16384u, &plan2) == A830_EMIT_OK);
+        CHECK(plan2.use_gmem == 1u && plan2.num_tiles == 2u);
+        MockDirectIb1 ib1Skip;
+        ib1Skip.reset();
+        A830DirectIb1Ops opsSkip = ib1Skip.ops();
+        CHECK(a830_rp_stitch_ib1_with_draw_cs_ex(&opsSkip, &plan2, &meta,
+                                                 UINT64_C(0x90000000), 16u, 16384u, &bin) == A830_EMIT_OK);
+        ib1Skip.validateAll();
+        std::vector<PktView> sp;
+        walkPackets(ib1Skip.segs[0].words.data(), ib1Skip.segs[0].used, nullptr, &sp);
+        for (const auto &pk : sp) {
+            CHECK(!(pk.isType7 && pk.op == A830_CP_SET_BIN_DATA5_OFFSET));
+            CHECK(!(pk.isType7 && pk.op == A830_CP_SET_PSEUDO_REG));
+        }
+    }
+
+    // 4b. 1x RGBA32F 1206x2622 (~51 MiB on 12 MiB GMEM) forces >= 4 tiles and enables HW binning.
+    // Large linear (>16 MiB) requires pass_draws >= 8 with clear+blend (or >= 16) to stay in GMEM.
+    A830RpPassMeta metaBin = meta;
+    metaBin.pass_draws = 8u;
+    A830RenderPassBeginPayload rp{};
+    rp.render_width = 1206u;
+    rp.render_height = 2622u;
+    rp.sample_count = 1u;
+    rp.render_mode = A830_RENDER_MODE_GMEM;
+    rp.color_count = 1u;
+    rp.colors[0] = makeLinearColorAtt(UINT64_C(0x70000000), 1206u, 2622u,
+                                      A830_CB_FMT_RGBA32_FLOAT,
+                                      A830_LOAD_CLEAR, A830_STORE_STORE);
+    rp.colors[0].stride_bytes = 1216u * 16u;
+    rp.colors[0].size_bytes = static_cast<uint64_t>(rp.colors[0].stride_bytes) * 2624u;
+    rp.colors[0].width = 1216u;
+    rp.colors[0].height = 2624u;
+
+    A830RpPlanResult plan{};
+    CHECK(a830_rp_build_and_plan(&rp, nullptr, 0u, nullptr, &metaBin, 16384u, &plan) == A830_EMIT_OK);
+    CHECK(plan.use_gmem == 1u && plan.num_tiles >= 4u);
+
+    MockDirectIb1 ib1;
+    ib1.reset();
+    A830DirectIb1Ops ops = ib1.ops();
+    CHECK(a830_rp_stitch_ib1_with_draw_cs_ex(&ops, &plan, &metaBin,
+                                             UINT64_C(0x90000000), 16u, 16384u, &bin) == A830_EMIT_OK);
+    ib1.validateAll();
+
+    std::vector<RegWrite> regs;
+    std::vector<PktView> pkts;
+    walkPackets(ib1.segs[0].words.data(), ib1.segs[0].used, &regs, &pkts);
+    const uint32_t *w = ib1.segs[0].words.data();
+
+    uint32_t nPseudo = 0u, nCondW5 = 0u, nRegToMem = 0u, nMemToOc = 0u;
+    uint32_t nBinData5 = 0u, nRegTest = 0u, nCondExec = 0u, nBvBr = 0u;
+    uint32_t nSkipG1 = 0u, nSkipG0 = 0u, nSkipL1 = 0u, nSkipL0 = 0u;
+    uint32_t nThreadBv = 0u, nIncBv = 0u, nIncBr = 0u;
+    uint32_t nRmBinVis = 0u, nRmBinVisEnd = 0u, nRmEndDraws = 0u;
+    uint32_t rbGmemPassOff = UINT32_MAX, binStartOff = UINT32_MAX;
+    uint32_t binIb2Off = UINT32_MAX, binDisAllOff = UINT32_MAX;
+    uint32_t binEndOff = UINT32_MAX, rmVisEndOff = UINT32_MAX;
+    uint32_t restoreGrasBinOff = UINT32_MAX, restoreRbCntlOff = UINT32_MAX;
+    uint32_t firstTileStartOff = UINT32_MAX;
+    uint32_t off = 0u;
+    while (off < ib1.segs[0].used) {
+        a830_pm4_packet_info_t info{};
+        CHECK(a830_pm4_plan(w + off, ib1.segs[0].used - off, &info));
+        if (!info.is_type7) {
+            for (uint32_t k = 0u; k < info.payload_words; ++k) {
+                const uint32_t r = info.reg_or_opcode + k;
+                const uint32_t v = w[off + 1u + k];
+                if (r == A830_REG_A7XX_RB_BUFFER_CNTL && v == 0u && rbGmemPassOff == UINT32_MAX) {
+                    rbGmemPassOff = off;
+                }
+                if (rmVisEndOff != UINT32_MAX && firstTileStartOff == UINT32_MAX) {
+                    if (r == A830_REG_GRAS_SC_BIN_CNTL && ((v >> 11) & 0x7u) == A830_RENDERING_PASS) {
+                        restoreGrasBinOff = off;
+                    }
+                    if (r == A830_REG_RB_CNTL && ((v >> 11) & 0x7u) == A830_RENDERING_PASS) {
+                        restoreRbCntlOff = off;
+                    }
+                }
+            }
+        } else {
+            const uint32_t po = off + 1u;
+            switch (info.reg_or_opcode) {
+                case A830_CP_THREAD_CONTROL:
+                    if ((w[po] & 0x3u) == A830_CP_SET_THREAD_BV) ++nThreadBv;
+                    break;
+                case A830_CP_SET_PSEUDO_REG: ++nPseudo; CHECK(info.payload_words == 9u); break;
+                case A830_CP_COND_WRITE5:    ++nCondW5; break;
+                case A830_CP_REG_TO_MEM:     ++nRegToMem; CHECK(info.payload_words == 3u); break;
+                case A830_CP_MEM_TO_OC_MEM:  ++nMemToOc; CHECK(info.payload_words == 4u); break;
+                case A830_CP_INDIRECT_BUFFER:
+                    if (binStartOff != UINT32_MAX && binIb2Off == UINT32_MAX) binIb2Off = off;
+                    break;
+                case A830_CP_SET_DRAW_STATE:
+                    if (binIb2Off != UINT32_MAX && binEndOff == UINT32_MAX &&
+                        (w[po] & A830_CP_SET_DRAW_STATE_DISABLE_ALL) != 0u) {
+                        binDisAllOff = off;
+                    }
+                    break;
+                case A830_CP_SET_BIN_DATA5_OFFSET:
+                    ++nBinData5;
+                    CHECK(info.payload_words == 5u);
+                    CHECK((w[po] & A830_CP_SET_BIN_DATA5_ABS_MASK) != 0u);
+                    break;
+                case A830_CP_REG_TEST:
+                    ++nRegTest;
+                    CHECK((w[po] & A830_REG_TEST_SOURCE_OC_MEM) != 0u);
+                    break;
+                case A830_CP_COND_REG_EXEC:
+                    ++nCondExec;
+                    CHECK(info.payload_words == 2u && w[po + 1u] == 4u);
+                    break;
+                case A830_CP_BV_BR_COUNT_OPS: ++nBvBr; break;
+                case A830_CP_SKIP_IB2_ENABLE_GLOBAL:
+                    if (w[po]) ++nSkipG1; else ++nSkipG0;
+                    break;
+                case A830_CP_SKIP_IB2_ENABLE_LOCAL:
+                    CHECK(A830_CP_SKIP_IB2_ENABLE_LOCAL == 0x23u);
+                    if (w[po]) ++nSkipL1; else ++nSkipL0;
+                    break;
+                case A830_CP_EVENT_WRITE7: {
+                    const uint32_t ev = w[po] & 0xFFu;
+                    if (ev == A830_EV_VSC_BINNING_START && binStartOff == UINT32_MAX) binStartOff = off;
+                    if (ev == A830_EV_VSC_BINNING_END && binEndOff == UINT32_MAX) binEndOff = off;
+                    if (w[po] & (1u << 16)) ++nIncBv;
+                    if (w[po] & (1u << 17)) ++nIncBr;
+                    break;
+                }
+                case A830_CP_SET_MARKER: {
+                    const uint32_t m = w[po] & 0x7Fu;
+                    if (m == A830_RM6_BIN_VISIBILITY) ++nRmBinVis;
+                    if (m == A830_RM7_BIN_VISIBILITY_END) { ++nRmBinVisEnd; rmVisEndOff = off; }
+                    if (m == A830_RM6_BIN_RENDER_START && firstTileStartOff == UINT32_MAX) firstTileStartOff = off;
+                    if (m == A830_RM6_BIN_END_OF_DRAWS) ++nRmEndDraws;
+                    break;
+                }
+                default: break;
+            }
+        }
+        off += info.total_words;
+    }
+    CHECK(nPseudo == 1u && nCondW5 == 0u && nRegToMem == 1u && nMemToOc == 1u);
+    CHECK(nBinData5 == plan.num_tiles && nRegTest == plan.num_tiles && nCondExec == plan.num_tiles);
+    CHECK(nSkipG1 == plan.num_tiles && nSkipL1 == plan.num_tiles && nSkipG0 >= plan.num_tiles && nSkipL0 >= plan.num_tiles);
+    CHECK(nThreadBv == 0u && nBvBr == 0u && nIncBv == 0u && nIncBr == 0u);
+    CHECK(nRmBinVis == 1u && nRmBinVisEnd == 1u && nRmEndDraws == plan.num_tiles);
+    CHECK(rbGmemPassOff != UINT32_MAX && rbGmemPassOff < binStartOff);
+    CHECK(binIb2Off > binStartOff && binDisAllOff > binIb2Off && binDisAllOff < binEndOff);
+    CHECK(rmVisEndOff > binEndOff && restoreGrasBinOff > rmVisEndOff && restoreRbCntlOff > rmVisEndOff);
+    CHECK(restoreGrasBinOff < firstTileStartOff && restoreRbCntlOff < firstTileStartOff);
+    CHECK(countRegWrites(regs, A830_REG_VSC_BIN_SIZE) >= 1u);
+    CHECK(countRegWrites(regs, A830_REG_VSC_EXPANDED_BIN_CNTL) == 1u);
+    CHECK(countRegWrites(regs, A830_REG_VSC_PIPE_CONFIG_REG(0)) == 1u);
+
+    // 5. Fallback gates: disable_hw_binning=1 and total_verts < 12 skip binning cleanly
+    for (int mode = 0; mode < 2; ++mode) {
+        A830RpBinningInput off = bin;
+        if (mode == 0) off.disable_hw_binning = 1u;
+        else off.total_verts = 6u;
+        ib1.reset();
+        ops = ib1.ops();
+        CHECK(a830_rp_stitch_ib1_with_draw_cs_ex(&ops, &plan, &meta,
+                                                 UINT64_C(0x90000000), 16u, 16384u, &off) == A830_EMIT_OK);
+        ib1.validateAll();
+        std::vector<PktView> fp;
+        walkPackets(ib1.segs[0].words.data(), ib1.segs[0].used, nullptr, &fp);
+        for (const auto &pk : fp) {
+            CHECK(!(pk.isType7 && pk.op == A830_CP_SET_BIN_DATA5_OFFSET));
+            CHECK(!(pk.isType7 && pk.op == A830_CP_SET_PSEUDO_REG));
+        }
+    }
+    std::printf("  [PASS] test14_dual_sds_and_vsc_hw_binning (tiles=%u, bs=%u dw, vsc=%u B)\n",
+                plan.num_tiles, bsWords, lay.total_bytes);
+}
+
 } // namespace
 
 static_assert(sizeof(a830_draw_fast_t) <= 512, "a830_draw_fast_t > 512 B");
@@ -1191,6 +1543,7 @@ int main() {
     test11_direct_draw_vs_driver_params();
     test12_sysmem_10_clear_single_ensure();
     test13_early_preamble_and_fs_prefetch_pm4();
-    std::printf("[ALL PASS] test_a830_direct_1pass (13/13, NO pm4_a830_cabi.cpp)\n");
+    test14_dual_sds_and_vsc_hw_binning();
+    std::printf("[ALL PASS] test_a830_direct_1pass (14/14, NO pm4_a830_cabi.cpp)\n");
     return 0;
 }

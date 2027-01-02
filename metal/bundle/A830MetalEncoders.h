@@ -212,7 +212,11 @@ struct A830RenderEncoderState {
     uint32_t                           desiredSdsDwords = 0u;
     uint64_t                           activeSdsVa = 0ULL;
     uint32_t                           activeSdsDwords = 0u;
+    uint64_t                           activeBsSdsVa = 0ULL;
+    uint32_t                           activeBsSdsDwords = 0u;
     uint8_t                            usedSds = 0u;
+    uint8_t                            allPsosBinnable = 1u;
+    uint32_t                           totalVerts = 0u;
     uint8_t                            emittedSinglePrimCat = 0u;
     uint8_t                            emittedPrEn = 0u;
     uint32_t                           emittedPrIdx = 0u;
@@ -276,7 +280,11 @@ struct A830RenderEncoderState {
         dirtyMask              = A830_DRAW_DIRTY_ALL;
         activeSdsVa            = 0ULL;
         activeSdsDwords        = 0u;
+        activeBsSdsVa          = 0ULL;
+        activeBsSdsDwords      = 0u;
         usedSds                = 0u;
+        allPsosBinnable        = 1u;
+        totalVerts             = 0u;
         emittedPso             = nullptr;
         emittedSinglePrimCat   = 0u;
         emittedPrEn            = 0u;

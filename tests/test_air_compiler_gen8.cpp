@@ -29,7 +29,7 @@ void test_gen8_compiler_create() {
     assert(a830_air_compiler_has_mesa_backend(c) == 1);
     const char *rev = a830_air_compiler_revision();
     assert(rev != nullptr && rev[0] != '\0');
-    assert(std::strstr(rev, "air-to-nir-v39-") != nullptr);
+    assert(std::strstr(rev, "air-to-nir-v40-") != nullptr);
     a830_air_compiler_destroy(c);
 
     // Unsupported chip id must be rejected cleanly
@@ -1275,7 +1275,7 @@ void check_no_tex_prefetch_child() {
 
 void test_pillar_a_ep_fp16_unroll_prefetch(const char *self_argv0) {
     const char *rev = a830_air_compiler_revision();
-    assert(std::strstr(rev, "air-to-nir-v39-") != nullptr);
+    assert(std::strstr(rev, "air-to-nir-v40-") != nullptr);
     assert(std::strstr(rev, "-noep") == nullptr);
     assert(std::strstr(rev, "-noprefetch") == nullptr);
 
@@ -1462,6 +1462,225 @@ exit:
     std::printf("  [PASS] test_pillar_a_ep_fp16_unroll_prefetch (A1 ep+noep, A2 hpow+fs_unroll4 0 spill, A3 prefetch+noprefetch)\n");
 }
 
+void test_binning_vs_variant_and_cache_v13() {
+    A830AirCompiler *c = nullptr;
+    assert(a830_air_compiler_create(A830_AIR_CHIP_ADRENO_830, &c) == A830_AIR_OK);
+
+    // 1. Standard VS with position + varying -> must emit bs variant, zero vs_writes_mem
+    const std::string vs_ll = R"LL(
+target datalayout = "e-p:64:64:64-i32:32:32-f32:32:32-n8:16:32"
+target triple = "air64-apple-ios18.0.0"
+
+%vs_out = type { <4 x float>, <4 x float> }
+
+define %vs_out @v_bin_pos(i32 %vid, ptr addrspace(2) %cb) {
+entry:
+  %p0 = getelementptr inbounds <4 x float>, ptr addrspace(2) %cb, i32 %vid
+  %pos = load <4 x float>, ptr addrspace(2) %p0, align 16
+  %uv = fmul <4 x float> %pos, <float 0.5, float 0.5, float 1.0, float 1.0>
+  %r0 = insertvalue %vs_out undef, <4 x float> %pos, 0
+  %r1 = insertvalue %vs_out %r0, <4 x float> %uv, 1
+  ret %vs_out %r1
+}
+
+!air.vertex = !{!0}
+!0 = !{ptr @v_bin_pos, !1, !2}
+!1 = !{!4, !5}
+!2 = !{!3, !6}
+!3 = !{i32 0, !"air.vertex_id", !"air.arg_type_name", !"uint", !"air.arg_name", !"vid"}
+!4 = !{!"air.position", !"air.arg_type_name", !"float4"}
+!5 = !{!"air.vertex_output", !"user(locn0)", !"air.arg_type_name", !"float4"}
+!6 = !{i32 1, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.address_space", i32 2, !"air.read", !"air.arg_type_name", !"float4*", !"air.arg_name", !"cb"}
+)LL";
+    std::vector<uint8_t> vs_bc;
+    assert(assembleLlToBc(vs_ll, vs_bc));
+    A830AirCompileRequest req{};
+    req.bitcode_bytes = vs_bc.data();
+    req.bitcode_size  = vs_bc.size();
+    req.function_name = "v_bin_pos";
+    req.flags         = A830_AIR_FLAG_ALLOW_FP16 | A830_AIR_FLAG_BINDLESS;
+    A830AirCompiledShader vs{};
+    assert(a830_air_compile(c, &req, &vs) == A830_AIR_OK);
+    assert(vs.bs_binary != nullptr && vs.bs_binary_bytes > 0u);
+    assert(vs.reflection.bs_binary_bytes == vs.bs_binary_bytes);
+    assert(vs.reflection.bs_sizedwords > 0u);
+    assert((vs.reflection.flags & A830_AIR_REFL_VS_WRITES_MEM) == 0u);
+    assert(vs.reflection.bs_pos_regid != A830_AIR_INVALID_REGID);
+    assert(vs.reflection.bs_vs_out_count >= 1u);
+    assert(vs.reflection.bs_constlen_vec4s <= vs.reflection.constlen_vec4s);
+
+    // Cache v13 round-trip (disk + in-memory blob) preserves bs_binary & bs_* reflection
+    A830AirCacheKey key{};
+    assert(a830_air_cache_compute_key(A830_AIR_CHIP_ADRENO_830, &req, &key) == A830_AIR_OK);
+    char tmpl[] = "/tmp/a830_bscache_XXXXXX";
+    char *dir = mkdtemp(tmpl);
+    assert(dir != nullptr);
+    assert(a830_air_cache_store(dir, &key, &vs) == A830_AIR_CACHE_STORED);
+    A830AirCompiledShader vs_disk{};
+    assert(a830_air_cache_load(dir, A830_AIR_CHIP_ADRENO_830, &key, &vs_disk) == A830_AIR_CACHE_HIT);
+    assert(vs_disk.bs_binary != nullptr && vs_disk.bs_binary_bytes == vs.bs_binary_bytes);
+    assert(std::memcmp(vs_disk.bs_binary, vs.bs_binary, vs.bs_binary_bytes) == 0);
+    assert(vs_disk.reflection.bs_pos_regid == vs.reflection.bs_pos_regid);
+    assert(vs_disk.reflection.bs_vs_out_reg[0] == vs.reflection.bs_vs_out_reg[0]);
+    assert(vs_disk.reflection.bs_vpc_stride == vs.reflection.bs_vpc_stride);
+    a830_air_shader_free(&vs_disk);
+    uint8_t *blob = nullptr;
+    size_t blob_sz = 0u;
+    assert(a830_air_cache_encode_blob(&key, &vs, &blob, &blob_sz) == A830_AIR_CACHE_STORED);
+    A830AirCompiledShader vs_blob{};
+    assert(a830_air_cache_decode_blob(blob, blob_sz, A830_AIR_CHIP_ADRENO_830, &key, &vs_blob) == A830_AIR_CACHE_HIT);
+    assert(vs_blob.bs_binary_bytes == vs.bs_binary_bytes);
+    assert(std::memcmp(vs_blob.bs_binary, vs.bs_binary, vs.bs_binary_bytes) == 0);
+    a830_air_shader_free(&vs_blob);
+    std::free(blob);
+    std::string rmCmd = std::string("rm -rf ") + dir;
+    (void)std::system(rmCmd.c_str());
+    a830_air_shader_free(&vs);
+
+    // 2. VS writing device memory must flag A830_AIR_REFL_VS_WRITES_MEM
+    const std::string vs_wr_ll = R"LL(
+target datalayout = "e-p:64:64:64-i32:32:32-f32:32:32-n8:16:32"
+target triple = "air64-apple-ios18.0.0"
+
+define <4 x float> @v_writes_mem(i32 %vid, ptr addrspace(1) %out) {
+entry:
+  %p = getelementptr inbounds <4 x float>, ptr addrspace(1) %out, i32 %vid
+  store <4 x float> <float 1.0, float 2.0, float 3.0, float 4.0>, ptr addrspace(1) %p, align 16
+  ret <4 x float> <float 0.0, float 0.0, float 0.0, float 1.0>
+}
+
+!air.vertex = !{!0}
+!0 = !{ptr @v_writes_mem, !1, !2}
+!1 = !{!4}
+!2 = !{!3, !5}
+!3 = !{i32 0, !"air.vertex_id", !"air.arg_type_name", !"uint", !"air.arg_name", !"vid"}
+!4 = !{!"air.position", !"air.arg_type_name", !"float4"}
+!5 = !{i32 1, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.address_space", i32 1, !"air.write", !"air.arg_type_name", !"float4*", !"air.arg_name", !"out"}
+)LL";
+    std::vector<uint8_t> wr_bc;
+    assert(assembleLlToBc(vs_wr_ll, wr_bc));
+    A830AirCompileRequest wr_req{};
+    wr_req.bitcode_bytes = wr_bc.data();
+    wr_req.bitcode_size  = wr_bc.size();
+    wr_req.function_name = "v_writes_mem";
+    wr_req.flags         = A830_AIR_FLAG_ALLOW_FP16 | A830_AIR_FLAG_BINDLESS;
+    A830AirCompiledShader vs_wr{};
+    assert(a830_air_compile(c, &wr_req, &vs_wr) == A830_AIR_OK);
+    assert((vs_wr.reflection.flags & A830_AIR_REFL_VS_WRITES_MEM) != 0u);
+    a830_air_shader_free(&vs_wr);
+
+    // 3. FS and CS must keep bs_binary == NULL and bs_binary_bytes == 0
+    std::vector<uint8_t> fs_bc;
+    assert(assembleLlToBc(kFsPrefetchTestLl, fs_bc));
+    A830AirCompileRequest fs_req{};
+    fs_req.bitcode_bytes = fs_bc.data();
+    fs_req.bitcode_size  = fs_bc.size();
+    fs_req.function_name = "fs_pf";
+    fs_req.flags         = A830_AIR_FLAG_ALLOW_FP16 | A830_AIR_FLAG_BINDLESS | A830_AIR_FLAG_FS_DESC_SET_1;
+    A830AirCompiledShader fs{};
+    assert(a830_air_compile(c, &fs_req, &fs) == A830_AIR_OK);
+    assert(fs.bs_binary == nullptr && fs.bs_binary_bytes == 0u && fs.reflection.bs_binary_bytes == 0u);
+    a830_air_shader_free(&fs);
+
+    const std::string cs_ll = R"LL(
+target datalayout = "e-p:64:64:64-i32:32:32-f32:32:32-n8:16:32"
+target triple = "air64-apple-ios18.0.0"
+
+define void @k_nobs(ptr addrspace(1) %out, i32 %gid) {
+entry:
+  %p = getelementptr inbounds float, ptr addrspace(1) %out, i32 %gid
+  store float 1.0, ptr addrspace(1) %p, align 4
+  ret void
+}
+!air.kernel = !{!0}
+!0 = !{ptr @k_nobs, !1, !2}
+!1 = !{}
+!2 = !{!3, !4}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.address_space", i32 1, !"air.write", !"air.arg_type_name", !"float*", !"air.arg_name", !"out"}
+!4 = !{i32 1, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"gid"}
+)LL";
+    std::vector<uint8_t> cs_bc;
+    assert(assembleLlToBc(cs_ll, cs_bc));
+    A830AirCompileRequest cs_req{};
+    cs_req.bitcode_bytes = cs_bc.data();
+    cs_req.bitcode_size  = cs_bc.size();
+    cs_req.function_name = "k_nobs";
+    cs_req.flags         = A830_AIR_FLAG_ALLOW_FP16 | A830_AIR_FLAG_BINDLESS;
+    A830AirCompiledShader cs{};
+    assert(a830_air_compile(c, &cs_req, &cs) == A830_AIR_OK);
+    assert(cs.bs_binary == nullptr && cs.bs_binary_bytes == 0u && cs.reflection.bs_binary_bytes == 0u);
+    a830_air_shader_free(&cs);
+
+    // 4. Multi-attribute 3D VS (pos + normal + uv): bs prunes normal & uv, sets bs_attr_* 1:1
+    const std::string vs_3d_ll = R"LL(
+target datalayout = "e-p:64:64:64-i32:32:32-f32:32:32-n8:16:32"
+target triple = "air64-apple-ios18.0.0"
+
+%v3d_out = type { <4 x float>, <4 x float>, <2 x float> }
+
+define %v3d_out @v_3d_attrs(<4 x float> %pos, <4 x float> %nrm, <2 x float> %uv) {
+entry:
+  %r0 = insertvalue %v3d_out undef, <4 x float> %pos, 0
+  %r1 = insertvalue %v3d_out %r0, <4 x float> %nrm, 1
+  %r2 = insertvalue %v3d_out %r1, <2 x float> %uv, 2
+  ret %v3d_out %r2
+}
+
+!air.vertex = !{!0}
+!0 = !{ptr @v_3d_attrs, !1, !2}
+!1 = !{!6, !7, !8}
+!2 = !{!3, !4, !5}
+!3 = !{i32 0, !"air.vertex_input", !"air.location_index", i32 0, i32 1, !"air.arg_type_name", !"float4", !"air.arg_name", !"pos"}
+!4 = !{i32 1, !"air.vertex_input", !"air.location_index", i32 1, i32 1, !"air.arg_type_name", !"float4", !"air.arg_name", !"nrm"}
+!5 = !{i32 2, !"air.vertex_input", !"air.location_index", i32 2, i32 1, !"air.arg_type_name", !"float2", !"air.arg_name", !"uv"}
+!6 = !{!"air.position", !"air.arg_type_name", !"float4"}
+!7 = !{!"air.vertex_output", !"user(locn0)", !"air.arg_type_name", !"float4"}
+!8 = !{!"air.vertex_output", !"user(locn1)", !"air.arg_type_name", !"float2"}
+)LL";
+    std::vector<uint8_t> v3d_bc;
+    assert(assembleLlToBc(vs_3d_ll, v3d_bc));
+    A830AirCompileRequest v3d_req{};
+    v3d_req.bitcode_bytes = v3d_bc.data();
+    v3d_req.bitcode_size  = v3d_bc.size();
+    v3d_req.function_name = "v_3d_attrs";
+    v3d_req.flags         = A830_AIR_FLAG_ALLOW_FP16 | A830_AIR_FLAG_BINDLESS;
+    A830AirCompiledShader v3d{};
+    assert(a830_air_compile(c, &v3d_req, &v3d) == A830_AIR_OK);
+    assert(v3d.bs_binary != nullptr && v3d.bs_binary_bytes > 0u);
+    assert((v3d.reflection.bs_flags & (1u << 4)) != 0u);
+    bool sawPosKept = false;
+    uint32_t prunedCnt = 0u;
+    for (uint32_t ii = 0u; ii < v3d.reflection.input_count; ++ii) {
+        const auto &inSlot = v3d.reflection.inputs[ii];
+        if (inSlot.sysval) continue;
+        if (inSlot.location == 0u) {
+            assert(v3d.reflection.bs_attr_regid[ii] != A830_AIR_INVALID_REGID);
+            assert(v3d.reflection.bs_attr_compmask[ii] != 0u);
+            sawPosKept = true;
+        } else {
+            assert(v3d.reflection.bs_attr_regid[ii] == A830_AIR_INVALID_REGID);
+            assert(v3d.reflection.bs_attr_compmask[ii] == 0u);
+            ++prunedCnt;
+        }
+    }
+    assert(sawPosKept && prunedCnt == 2u);
+    A830AirCacheKey v3d_key{};
+    assert(a830_air_cache_compute_key(A830_AIR_CHIP_ADRENO_830, &v3d_req, &v3d_key) == A830_AIR_OK);
+    uint8_t *v3d_blob = nullptr;
+    size_t v3d_blob_sz = 0u;
+    assert(a830_air_cache_encode_blob(&v3d_key, &v3d, &v3d_blob, &v3d_blob_sz) == A830_AIR_CACHE_STORED);
+    A830AirCompiledShader v3d_rt{};
+    assert(a830_air_cache_decode_blob(v3d_blob, v3d_blob_sz, A830_AIR_CHIP_ADRENO_830, &v3d_key, &v3d_rt) == A830_AIR_CACHE_HIT);
+    assert(std::memcmp(v3d_rt.reflection.bs_attr_regid, v3d.reflection.bs_attr_regid, 32) == 0);
+    assert(std::memcmp(v3d_rt.reflection.bs_attr_compmask, v3d.reflection.bs_attr_compmask, 32) == 0);
+    a830_air_shader_free(&v3d_rt);
+    std::free(v3d_blob);
+    a830_air_shader_free(&v3d);
+
+    a830_air_compiler_destroy(c);
+    std::printf("  [PASS] test_binning_vs_variant_and_cache_v13 (VS bs + 3D bs_attr + Cache v13 + VS_WRITES_MEM + FS/CS zero)\n");
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -1490,6 +1709,7 @@ int main(int argc, char **argv) {
     test_stib_nonzero_lod_mip_table();
     test_is_null_texture_lowering();
     test_pillar_a_ep_fp16_unroll_prefetch(argv[0]);
+    test_binning_vs_variant_and_cache_v13();
     std::printf("ALL PHASE 2/9 NM_AIR GEN8 HOST TESTS PASSED!\n");
     return 0;
 }

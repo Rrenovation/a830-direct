@@ -79,9 +79,182 @@ static a830_status_t emit_cp_indirect_buffer(a830_pm4_stream_t *s, uint64_t iova
     return a830_pm4_emit_pkt7(s, A830_CP_INDIRECT_BUFFER, ib_pkt, 3u);
 }
 
+static a830_status_t emit_pkt7_1(a830_pm4_stream_t *s, uint32_t op, uint32_t w0) {
+    return a830_pm4_emit_pkt7(s, op, &w0, 1u);
+}
+
+static a830_status_t emit_ev7(a830_pm4_stream_t *s, uint32_t ev_word0) {
+    return emit_pkt7_1(s, A830_CP_EVENT_WRITE7, ev_word0);
+}
+
+static a830_status_t emit_vsc_pseudo_regs(a830_pm4_stream_t *s,
+                                          uint64_t vsc_base,
+                                          const A830VscLayout *lay) {
+    const uint64_t draw_va = vsc_base + lay->draw_strm_offset;
+    const uint64_t size_va = vsc_base + lay->size_buf_offset;
+    const uint64_t prim_va = vsc_base + lay->prim_strm_offset;
+    const uint32_t pkt[9] = {
+        A830_PSEUDO_VSC_PIPE_DATA_DRAW_BASE,
+        static_cast<uint32_t>(draw_va & 0xFFFFFFFFULL),
+        static_cast<uint32_t>(draw_va >> 32u),
+        A830_PSEUDO_VSC_SIZE_BASE,
+        static_cast<uint32_t>(size_va & 0xFFFFFFFFULL),
+        static_cast<uint32_t>(size_va >> 32u),
+        A830_PSEUDO_VSC_PIPE_DATA_PRIM_BASE,
+        static_cast<uint32_t>(prim_va & 0xFFFFFFFFULL),
+        static_cast<uint32_t>(prim_va >> 32u),
+    };
+    return a830_pm4_emit_pkt7(s, A830_CP_SET_PSEUDO_REG, pkt, 9u);
+}
+
+static a830_status_t emit_mem_to_oc_mem_vsc(a830_pm4_stream_t *s,
+                                            uint64_t state_va) {
+    const uint32_t pkt[4] = {
+        A830_VSC_NUM_PIPES,
+        0u,
+        static_cast<uint32_t>(state_va & 0xFFFFFFFFULL),
+        static_cast<uint32_t>(state_va >> 32u),
+    };
+    return a830_pm4_emit_pkt7(s, A830_CP_MEM_TO_OC_MEM, pkt, 4u);
+}
+
+/* Mesa 26.3.3 fd6_gmem.cc:1134-1166 pure serial-BR binning pass (no BV/BR counters). */
+static a830_status_t emit_hw_binning_pass(a830_pm4_stream_t *s,
+                                          uint32_t render_w,
+                                          uint32_t render_h,
+                                          const A830VscConfig *vsc,
+                                          const A830VscLayout *lay,
+                                          uint64_t vsc_base,
+                                          uint64_t draw_cs_iova,
+                                          uint32_t draw_cs_words) {
+    a830_status_t st = emit_vsc_pseudo_regs(s, vsc_base, lay);
+    if (st != A830_OK) return st;
+
+    st = a830_pm4_emit_bin_size_window_binning(s, render_w, render_h, vsc->tile_w, vsc->tile_h);
+    if (st != A830_OK) return st;
+
+    /* update_vsc_pipe (A8XX VSC_BIN_SIZE + EXPANDED_BIN_CNTL + 32 configs + strides + 0x0D08) */
+    st = a830_pm4_emit_reg(s, A830_REG_VSC_BIN_SIZE,
+                           a830_gen8_pack_bin_size(vsc->tile_w, vsc->tile_h));
+    if (st != A830_OK) return st;
+    st = a830_pm4_emit_reg(s, A830_REG_VSC_EXPANDED_BIN_CNTL,
+                           a830_gen8_vsc_expanded_bin_cntl(vsc->tiles_x, vsc->tiles_y));
+    if (st != A830_OK) return st;
+    st = a830_pm4_emit_pkt4(s, A830_REG_VSC_PIPE_CONFIG_REG(0), vsc->pipe_config, A830_VSC_NUM_PIPES);
+    if (st != A830_OK) return st;
+    st = a830_pm4_emit_reg(s, A830_REG_VSC_PIPE_DATA_PRIM_STRIDE, A830_VSC_PRIM_STRM_PITCH);
+    if (st != A830_OK) return st;
+    st = a830_pm4_emit_reg(s, A830_REG_VSC_PIPE_DATA_PRIM_LENGTH, A830_VSC_PRIM_STRM_PITCH - A830_VSC_PAD);
+    if (st != A830_OK) return st;
+    st = a830_pm4_emit_reg(s, A830_REG_VSC_PIPE_DATA_DRAW_STRIDE, A830_VSC_DRAW_STRM_PITCH);
+    if (st != A830_OK) return st;
+    st = a830_pm4_emit_reg(s, A830_REG_VSC_PIPE_DATA_DRAW_LENGTH, A830_VSC_DRAW_STRM_PITCH - A830_VSC_PAD);
+    if (st != A830_OK) return st;
+    st = a830_pm4_emit_reg(s, A830_REG_VSC_UNKNOWN_0D08, 0u);
+    if (st != A830_OK) return st;
+
+    st = emit_ev7(s, A830_EV_VSC_BINNING_START);
+    if (st != A830_OK) return st;
+    st = a830_pm4_emit_reg(s, A830_REG_A6XX_RB_WINDOW_OFFSET, 0u);
+    if (st != A830_OK) return st;
+    st = a830_pm4_emit_reg(s, A830_REG_A6XX_TPL1_WINDOW_OFFSET, 0u);
+    if (st != A830_OK) return st;
+
+    st = emit_cp_indirect_buffer(s, draw_cs_iova, draw_cs_words);
+    if (st != A830_OK) return st;
+
+    /* Clear PROGRAM_BINNING draw state immediately after binning IB2 (fd6_gmem.cc:1134-1136). */
+    emit_sds_disable_all(s);
+
+    st = emit_ev7(s, A830_EV_VSC_BINNING_END);
+    if (st != A830_OK) return st;
+    st = emit_ev7(s, A830_EV_CACHE_CLEAN);
+    if (st != A830_OK) return st;
+    st = a830_pm4_emit_pkt7(s, A830_CP_WAIT_FOR_IDLE, nullptr, 0u);
+    if (st != A830_OK) return st;
+    st = a830_pm4_emit_pkt7(s, A830_CP_WAIT_FOR_ME, nullptr, 0u);
+    if (st != A830_OK) return st;
+
+    /* Hardware VSC_PIPE_DATA_*_LENGTH = PITCH - 64 already truncates safely; omit dead overflow writes. */
+    st = emit_pkt7_1(s, A830_CP_SET_VISIBILITY_OVERRIDE, 0u);
+    if (st != A830_OK) return st;
+    st = emit_pkt7_1(s, A830_CP_SET_MODE, 0u);
+    if (st != A830_OK) return st;
+    st = emit_pkt7_1(s, A830_CP_SET_MARKER,
+                     a830_gen8_cp_set_marker(A830_RM7_BIN_VISIBILITY_END, 0u));
+    if (st != A830_OK) return st;
+
+    /* Copy VSC_CHANNEL_VISIBILITY(0..31) to DRAM for OC_MEM load (tu_cmd_buffer.cc:3742-3758). */
+    const uint64_t state_va = vsc_base + lay->state_buf_offset;
+    const uint32_t r2m[3] = {
+        a830_gen8_reg_to_mem_0(A830_REG_VSC_CHANNEL_VISIBILITY(0), A830_VSC_NUM_PIPES),
+        static_cast<uint32_t>(state_va & 0xFFFFFFFFULL),
+        static_cast<uint32_t>(state_va >> 32u),
+    };
+    st = a830_pm4_emit_pkt7(s, A830_CP_REG_TO_MEM, r2m, 3u);
+    if (st != A830_OK) return st;
+    st = a830_pm4_emit_pkt7(s, A830_CP_WAIT_MEM_WRITES, nullptr, 0u);
+    if (st != A830_OK) return st;
+    return a830_pm4_emit_pkt7(s, A830_CP_WAIT_FOR_ME, nullptr, 0u);
+}
+
 } // namespace
 
 extern "C" {
+
+bool a830_vsc_plan_pipes(uint32_t tiles_x,
+                         uint32_t tiles_y,
+                         uint32_t tile_w,
+                         uint32_t tile_h,
+                         A830VscConfig *out) {
+    std::memset(out, 0, sizeof(*out));
+    if (tiles_x == 0u || tiles_y == 0u || tile_w == 0u || tile_h == 0u) {
+        return false;
+    }
+    if ((tile_w & 31u) != 0u || (tile_h & 15u) != 0u) {
+        return false;
+    }
+    uint32_t pipe_w = 1u;
+    uint32_t pipe_h = 1u;
+    uint32_t pipes_x = tiles_x;
+    uint32_t pipes_y = tiles_y;
+    while (pipes_x * pipes_y > A830_VSC_NUM_PIPES) {
+        if (pipe_w < pipe_h) {
+            ++pipe_w;
+            pipes_x = (tiles_x + pipe_w - 1u) / pipe_w;
+        } else {
+            ++pipe_h;
+            pipes_y = (tiles_y + pipe_h - 1u) / pipe_h;
+        }
+    }
+    /* Each VSC_CHANNEL_VISIBILITY register holds 32 tile bits (a6xx.xml:1384). */
+    if (pipe_w * pipe_h > 32u || pipes_x * pipes_y > A830_VSC_NUM_PIPES) {
+        return false;
+    }
+    const uint32_t last_w = (tiles_x - 1u) % pipe_w + 1u;
+    const uint32_t last_h = (tiles_y - 1u) % pipe_h + 1u;
+    for (uint32_t y = 0u; y < pipes_y; ++y) {
+        for (uint32_t x = 0u; x < pipes_x; ++x) {
+            const uint32_t px = pipe_w * x;
+            const uint32_t py = pipe_h * y;
+            const uint32_t pw = (x == pipes_x - 1u) ? last_w : pipe_w;
+            const uint32_t ph = (y == pipes_y - 1u) ? last_h : pipe_h;
+            const uint32_t n = pipes_x * y + x;
+            out->pipe_config[n] = a830_gen8_vsc_pipe_config(px, py, pw, ph);
+            out->pipe_sizes[n]  = (pw * ph) & 0x3Fu;
+        }
+    }
+    out->tile_w     = tile_w;
+    out->tile_h     = tile_h;
+    out->tiles_x    = tiles_x;
+    out->tiles_y    = tiles_y;
+    out->pipe_w     = pipe_w;
+    out->pipe_h     = pipe_h;
+    out->pipes_x    = pipes_x;
+    out->pipes_y    = pipes_y;
+    out->used_pipes = pipes_x * pipes_y;
+    return true;
+}
 
 A830EmitStatus a830_rp_build_and_plan(
     const A830RenderPassBeginPayload *in_rp_pl,
@@ -617,13 +790,14 @@ static A830EmitStatus emit_prepass_barriers_into_stream(
     return A830_EMIT_OK;
 }
 
-A830EmitStatus a830_rp_stitch_ib1_with_draw_cs(
+A830EmitStatus a830_rp_stitch_ib1_with_draw_cs_ex(
     const A830DirectIb1Ops *ops,
     const A830RpPlanResult *plan,
     const A830RpPassMeta *meta,
     uint64_t draw_cs_iova,
     uint32_t draw_cs_words,
-    uint32_t max_dwords_per_ib) {
+    uint32_t max_dwords_per_ib,
+    const A830RpBinningInput *bin) {
     const a830_render_pass_desc_t &rp = plan->rp;
     const a830_gmem_plan_t &gplan = plan->gplan;
     const bool has_draw_ib2 = (draw_cs_words > 0u && draw_cs_iova != 0ULL);
@@ -693,18 +867,74 @@ A830EmitStatus a830_rp_stitch_ib1_with_draw_cs(
         if (pst != A830_OK) return map_status(pst);
         ops->commit(ops->ctx);
     } else {
+        const uint32_t bins_x = gplan.active_bin_x1 - gplan.active_bin_x0;
+        const uint32_t bins_y = gplan.active_bin_y1 - gplan.active_bin_y0;
+        const uint32_t total_tiles = bins_x * bins_y;
+        A830VscLayout vsc_lay{};
+        a830_vsc_compute_layout(&vsc_lay);
+        A830VscConfig vsc_cfg{};
+        const uint32_t full_tiles_x = (rp.render_width + gplan.tile_w - 1u) / gplan.tile_w;
+        const uint32_t full_tiles_y = (rp.render_height + gplan.tile_h - 1u) / gplan.tile_h;
+        const bool use_hw_binning =
+            (bin != nullptr) &&
+            (bin->disable_hw_binning == 0u) &&
+            (bin->all_psos_binnable != 0u) &&
+            (bin->vsc_bo_iova != 0ULL) &&
+            (bin->vsc_bo_size >= vsc_lay.total_bytes) &&
+            has_draw_ib2 &&
+            (meta->pass_draws >= A830_HW_BINNING_MIN_DRAWS) &&
+            (bin->total_verts >= A830_HW_BINNING_MIN_VERTS) &&
+            (total_tiles >= A830_HW_BINNING_MIN_TILES) &&
+            a830_vsc_plan_pipes(full_tiles_x, full_tiles_y, gplan.tile_w, gplan.tile_h, &vsc_cfg);
+
+        const uint32_t bin_pass_need = use_hw_binning ? 200u : 0u;
+        const uint32_t bin_rebind_need = use_hw_binning ? 32u : 0u;
+        const uint32_t bin_tile_extra = use_hw_binning ? 40u : 0u;
+        const uint32_t bin_end_extra = use_hw_binning ? 16u : 0u;
         const uint32_t split_need =
-            kGmemPassBeginWords + kGmemTileBookendWords + 16u + kGmemPassEndReserveWords + 24u;
-        a830_pm4_stream_t *s = ops->ensure(ops->ctx, kPrepassBarrierMaxWords + split_need);
+            kGmemPassBeginWords + bin_rebind_need +
+            kGmemTileBookendWords + bin_tile_extra + 16u +
+            kGmemPassEndReserveWords + bin_end_extra + 24u;
+
+        a830_pm4_stream_t *s = ops->ensure(
+            ops->ctx, kPrepassBarrierMaxWords + bin_pass_need + split_need);
         if (!s) return A830_EMIT_ERR_OUT_OF_CAPACITY;
         const A830EmitStatus pre_st = emit_prepass_barriers_into_stream(s, ops, plan, meta);
         if (pre_st != A830_EMIT_OK) return pre_st;
+
+        const uint64_t vsc_state_va = use_hw_binning ? (bin->vsc_bo_iova + vsc_lay.state_buf_offset) : 0ULL;
         bool gmem_pass_open = false;
+        if (use_hw_binning) {
+            /* Configure GMEM CCU/VPC(24K)/RB_BUFFER_CNTL/MSAA/MRTs/DS before binning. */
+            a830_status_t bst = a830_pm4_emit_gmem_pass_begin(s, &rp, &gplan);
+            if (bst != A830_OK) return map_status(bst);
+            bst = emit_hw_binning_pass(
+                s, rp.render_width, rp.render_height, &vsc_cfg, &vsc_lay,
+                bin->vsc_bo_iova, draw_cs_iova, draw_cs_words);
+            if (bst != A830_OK) return map_status(bst);
+            /* Restore GMEM RENDERING_PASS regs overwritten by emit_hw_binning_pass. */
+            const uint32_t bin_val = a830_gen8_rb_cntl(gplan.tile_w, gplan.tile_h,
+                                                       A830_RENDERING_PASS, 1u);
+            bst = a830_pm4_emit_reg(s, A830_REG_GRAS_SC_BIN_CNTL, bin_val);
+            if (bst != A830_OK) return map_status(bst);
+            bst = a830_pm4_emit_reg(s, A830_REG_RB_CNTL, bin_val);
+            if (bst != A830_OK) return map_status(bst);
+            bst = emit_pkt7_1(s, A830_CP_SET_VISIBILITY_OVERRIDE, 1u);
+            if (bst != A830_OK) return map_status(bst);
+            bst = emit_pkt7_1(s, A830_CP_SET_MODE, 0u);
+            if (bst != A830_OK) return map_status(bst);
+            bst = a830_pm4_emit_reg(s, A830_REG_A6XX_VFD_RENDER_MODE, A830_RENDERING_PASS);
+            if (bst != A830_OK) return map_status(bst);
+            bst = emit_mem_to_oc_mem_vsc(s, vsc_state_va);
+            if (bst != A830_OK) return map_status(bst);
+            gmem_pass_open = true;
+        }
         for (uint32_t ty = gplan.active_bin_y0; ty < gplan.active_bin_y1; ++ty) {
             for (uint32_t tx = gplan.active_bin_x0; tx < gplan.active_bin_x1; ++tx) {
                 const uint32_t need =
-                    (gmem_pass_open ? 0u : kGmemPassBeginWords) +
-                    kGmemTileBookendWords + 16u + kGmemPassEndReserveWords + 24u;
+                    (gmem_pass_open ? 0u : (kGmemPassBeginWords + bin_rebind_need)) +
+                    kGmemTileBookendWords + bin_tile_extra + 16u +
+                    kGmemPassEndReserveWords + bin_end_extra + 24u;
                 const uint32_t avail = (s->word_capacity > s->word_count)
                     ? (s->word_capacity - s->word_count)
                     : 0u;
@@ -722,11 +952,64 @@ A830EmitStatus a830_rp_stitch_ib1_with_draw_cs(
                 if (!gmem_pass_open) {
                     const a830_status_t bst = a830_pm4_emit_gmem_pass_begin(s, &rp, &gplan);
                     if (bst != A830_OK) return map_status(bst);
+                    if (use_hw_binning) {
+                        a830_status_t vst = emit_vsc_pseudo_regs(s, bin->vsc_bo_iova, &vsc_lay);
+                        if (vst != A830_OK) return map_status(vst);
+                        vst = emit_mem_to_oc_mem_vsc(s, vsc_state_va);
+                        if (vst != A830_OK) return map_status(vst);
+                        vst = a830_pm4_emit_reg(s, A830_REG_A6XX_VFD_RENDER_MODE, A830_RENDERING_PASS);
+                        if (vst != A830_OK) return map_status(vst);
+                    }
                     gmem_pass_open = true;
                 }
                 a830_status_t tst = a830_pm4_emit_gmem_tile_begin_fast(s, &rp, &gplan, tx, ty);
                 if (tst != A830_OK) return map_status(tst);
-                if (has_draw_ib2) {
+                if (use_hw_binning) {
+                    const uint32_t pipe_x = tx / vsc_cfg.pipe_w;
+                    const uint32_t pipe_y = ty / vsc_cfg.pipe_h;
+                    const uint32_t pipe = pipe_y * vsc_cfg.pipes_x + pipe_x;
+                    const uint32_t slot = (ty % vsc_cfg.pipe_h) * vsc_cfg.pipe_w + (tx % vsc_cfg.pipe_w);
+                    const uint32_t slot_mask = 1u << slot;
+
+                    tst = a830_pm4_emit_pkt7(s, A830_CP_WAIT_FOR_ME, nullptr, 0u);
+                    if (tst != A830_OK) return map_status(tst);
+                    tst = emit_pkt7_1(s, A830_CP_SET_MODE, 0u);
+                    if (tst != A830_OK) return map_status(tst);
+                    /* 5-dw A830 CP_SET_BIN_DATA5_OFFSET (ABS_MASK, adreno_pm4.xml:1235-1248). */
+                    const uint32_t bdo[5] = {
+                        a830_gen8_set_bin_data5_0(vsc_cfg.pipe_sizes[pipe], slot, 1u, 1u),
+                        slot_mask,
+                        pipe * A830_VSC_DRAW_STRM_PITCH,
+                        pipe * 4u,
+                        pipe * A830_VSC_PRIM_STRM_PITCH,
+                    };
+                    tst = a830_pm4_emit_pkt7(s, A830_CP_SET_BIN_DATA5_OFFSET, bdo, 5u);
+                    if (tst != A830_OK) return map_status(tst);
+                    tst = emit_pkt7_1(s, A830_CP_REG_TEST,
+                                      a830_gen8_reg_test_oc_mem(pipe, slot, 1u));
+                    if (tst != A830_OK) return map_status(tst);
+                    tst = emit_pkt7_1(s, A830_CP_SET_VISIBILITY_OVERRIDE, 0u);
+                    if (tst != A830_OK) return map_status(tst);
+                    tst = emit_pkt7_1(s, A830_CP_SKIP_IB2_ENABLE_GLOBAL, 1u);
+                    if (tst != A830_OK) return map_status(tst);
+                    tst = emit_pkt7_1(s, A830_CP_SKIP_IB2_ENABLE_LOCAL, 1u);
+                    if (tst != A830_OK) return map_status(tst);
+                    /* Skip only draw_cs on empty tiles; clears/stores remain unconditional. */
+                    const uint32_t cre[2] = { a830_gen8_cond_reg_exec_pred_0(0u, 1u), 4u };
+                    tst = a830_pm4_emit_pkt7(s, A830_CP_COND_REG_EXEC, cre, 2u);
+                    if (tst != A830_OK) return map_status(tst);
+                    tst = emit_cp_indirect_buffer(s, draw_cs_iova, draw_cs_words);
+                    if (tst != A830_OK) return map_status(tst);
+                    tst = emit_pkt7_1(s, A830_CP_SKIP_IB2_ENABLE_GLOBAL, 0u);
+                    if (tst != A830_OK) return map_status(tst);
+                    tst = emit_pkt7_1(s, A830_CP_SKIP_IB2_ENABLE_LOCAL, 0u);
+                    if (tst != A830_OK) return map_status(tst);
+                    tst = emit_pkt7_1(s, A830_CP_SET_VISIBILITY_OVERRIDE, 1u);
+                    if (tst != A830_OK) return map_status(tst);
+                    tst = emit_pkt7_1(s, A830_CP_SET_MARKER,
+                                      a830_gen8_cp_set_marker(A830_RM6_BIN_END_OF_DRAWS, 1u));
+                    if (tst != A830_OK) return map_status(tst);
+                } else if (has_draw_ib2) {
                     tst = emit_cp_indirect_buffer(s, draw_cs_iova, draw_cs_words);
                     if (tst != A830_OK) return map_status(tst);
                 }
@@ -737,6 +1020,13 @@ A830EmitStatus a830_rp_stitch_ib1_with_draw_cs(
         if (gmem_pass_open) {
             const a830_status_t est = a830_pm4_emit_gmem_pass_end(s, &rp, &gplan);
             if (est != A830_OK) return map_status(est);
+            if (use_hw_binning) {
+                (void)emit_pkt7_1(s, A830_CP_SKIP_IB2_ENABLE_GLOBAL, 0u);
+                (void)emit_pkt7_1(s, A830_CP_SKIP_IB2_ENABLE_LOCAL, 0u);
+                (void)emit_pkt7_1(s, A830_CP_SET_VISIBILITY_OVERRIDE, 1u);
+                (void)emit_pkt7_1(s, A830_CP_SET_MODE, 0u);
+                (void)a830_pm4_emit_reg(s, A830_REG_A6XX_VFD_RENDER_MODE, A830_RENDERING_PASS);
+            }
             if (meta->used_sds != 0u) emit_sds_disable_all(s);
         }
         ops->commit(ops->ctx);
@@ -757,6 +1047,17 @@ A830EmitStatus a830_rp_stitch_ib1_with_draw_cs(
         *ops->sysmem_end_deferred = 0u;
     }
     return A830_EMIT_OK;
+}
+
+A830EmitStatus a830_rp_stitch_ib1_with_draw_cs(
+    const A830DirectIb1Ops *ops,
+    const A830RpPlanResult *plan,
+    const A830RpPassMeta *meta,
+    uint64_t draw_cs_iova,
+    uint32_t draw_cs_words,
+    uint32_t max_dwords_per_ib) {
+    return a830_rp_stitch_ib1_with_draw_cs_ex(
+        ops, plan, meta, draw_cs_iova, draw_cs_words, max_dwords_per_ib, nullptr);
 }
 
 } // extern "C"

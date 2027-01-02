@@ -438,6 +438,175 @@ A830EmitStatus a830_pm4_compile_pso_draw_state(
         pl, mrt_ext, link_ext, ext2, nullptr, out_words, out_capacity_words, out_word_count);
 }
 
+A830EmitStatus a830_pm4_compile_binning_vs_sds(
+    const A830BinningVsPayload *bs,
+    uint32_t *out_words,
+    uint32_t out_capacity_words,
+    uint32_t *out_word_count) {
+    if (!bs || bs->bs_va == 0ULL || bs->bs_vfd_dest_count > 32u || !out_words || !out_word_count) {
+        return A830_EMIT_ERR_INVALID_ARGUMENT;
+    }
+    uint32_t tmp[128]{};
+    a830_bo_t bo{1ULL, UINT64_C(0x20000000), 1024u, nullptr, 0u, 0u, 0ULL};
+    a830_pm4_stream_t st_s{};
+    a830_pm4_init(&st_s, tmp, 128u, &bo, bo.iova);
+
+    const uint32_t full_fp = bs->bs_full_regs;
+    const uint32_t half_fp = bs->bs_half_regs;
+    const uint32_t instrlen = bs->bs_instrlen ? bs->bs_instrlen : 1u;
+    const uint32_t merged = 1u; /* A8xx mergedregs=1 always */
+    const uint32_t early_p = ((bs->bs_flags & 1u) != 0u) ? 1u : 0u;
+    const uint32_t bs_hw = bs->bs_branchstack;
+
+    a830_status_t st = a830_pm4_emit_reg(
+        &st_s, A830_REG_A6XX_SP_VS_CNTL_0,
+        a830_gen8_sp_vs_cntl_0(half_fp, full_fp, bs_hw, merged, early_p));
+    if (st != A830_OK) return map_status(st);
+    st = a830_pm4_emit_reg(&st_s, A830_REG_A6XX_SP_VS_INSTR_SIZE, instrlen);
+    if (st != A830_OK) return map_status(st);
+    st = a830_pm4_emit_reg(&st_s, A830_REG_A6XX_SP_VS_PROGRAM_COUNTER_OFFSET, 0u);
+    if (st != A830_OK) return map_status(st);
+    st = a830_pm4_emit_reg64(&st_s, A830_REG_A6XX_SP_VS_BASE, bs->bs_va);
+    if (st != A830_OK) return map_status(st);
+
+    const uint8_t pvt_pw = ((bs->bs_flags & (1u << 2)) != 0u) ? 1u : 0u;
+    uint32_t pvt_param = 0u, pvt_sz = 0u, pvt_stack = 0u;
+    uint64_t pvt_base = 0ULL;
+    a830_pm4_encode_cabi_pvtmem(bs->bs_pvtmem_va, bs->bs_pvtmem_size_per_item,
+                                bs->bs_pvtmem_total_size, pvt_pw,
+                                &pvt_param, &pvt_base, &pvt_sz, &pvt_stack);
+    st = a830_pm4_emit_reg(&st_s, A830_REG_A6XX_SP_VS_PVT_MEM_PARAM, pvt_param);
+    if (st != A830_OK) return map_status(st);
+    st = a830_pm4_emit_reg64(&st_s, A830_REG_A6XX_SP_VS_PVT_MEM_BASE, pvt_base);
+    if (st != A830_OK) return map_status(st);
+    st = a830_pm4_emit_reg(&st_s, A830_REG_A6XX_SP_VS_PVT_MEM_SIZE, pvt_sz);
+    if (st != A830_OK) return map_status(st);
+    st = a830_pm4_emit_reg(&st_s, A830_REG_A6XX_SP_VS_PVT_MEM_STACK_OFFSET, pvt_stack);
+    if (st != A830_OK) return map_status(st);
+    st = a830_pm4_emit_reg(&st_s, A830_REG_A7XX_SP_VS_VGS_CNTL, 0u);
+    if (st != A830_OK) return map_status(st);
+
+    /* Binning pass disables FS entirely (tu6_emit_vpc with fs == NULL). */
+    st = a830_pm4_emit_reg(&st_s, A830_REG_A6XX_SP_PS_CNTL_0, 0u);
+    if (st != A830_OK) return map_status(st);
+    st = a830_pm4_emit_reg(&st_s, A830_REG_RB_PS_CNTL, 0u);
+    if (st != A830_OK) return map_status(st);
+    st = a830_pm4_emit_reg(&st_s, A830_REG_A7XX_SP_RENDER_CNTL, 1u /* fs_disable */);
+    if (st != A830_OK) return map_status(st);
+
+    /* Minimal VS -> VPC -> PC linkage for binning pass (pos/psize/layer/viewport/clip only). */
+    st = a830_pm4_emit_reg(&st_s, A830_REG_VPC_SO_MAPPING_WPTR, 0u);
+    if (st != A830_OK) return map_status(st);
+    st = a830_pm4_emit_reg(&st_s, A830_REG_VPC_SO_CNTL, 0u);
+    if (st != A830_OK) return map_status(st);
+    st = a830_pm4_emit_reg(&st_s, A830_REG_PC_DGEN_SO_CNTL, 0u);
+    if (st != A830_OK) return map_status(st);
+
+    const uint32_t out_reg_cnt = std::clamp<uint32_t>(bs->bs_sp_out_reg_count, 1u, 4u);
+    const uint32_t vpc_dst_cnt = std::clamp<uint32_t>(bs->bs_sp_vpc_dst_count, 1u, 2u);
+    st = a830_pm4_emit_pkt4(&st_s, A830_REG_A6XX_SP_VS_OUTPUT_REG(0), bs->bs_vs_out_reg, out_reg_cnt);
+    if (st != A830_OK) return map_status(st);
+    st = a830_pm4_emit_pkt4(&st_s, A830_REG_A6XX_SP_VS_VPC_DEST_REG(0), bs->bs_vs_vpc_dst, vpc_dst_cnt);
+    if (st != A830_OK) return map_status(st);
+
+    const uint32_t eff_stride = bs->bs_vpc_stride ? bs->bs_vpc_stride : 4u;
+    const uint32_t eff_out = bs->bs_vs_out_count ? bs->bs_vs_out_count : 1u;
+    const uint32_t pos_loc = sanitize_loc(bs->bs_pos_loc);
+    const uint32_t psize_loc = sanitize_loc(bs->bs_psize_loc);
+    const uint32_t c03_loc = sanitize_loc(bs->bs_clip_dist_03_loc);
+    const uint32_t c47_loc = sanitize_loc(bs->bs_clip_dist_47_loc);
+    const uint32_t layer_loc = sanitize_loc(bs->bs_layer_loc);
+    const uint32_t vp_loc = sanitize_loc(bs->bs_viewport_loc);
+    const uint32_t clip_mask = bs->bs_clip_mask & 0xFFu;
+
+    st = a830_pm4_emit_reg(&st_s, A830_REG_VPC_VS_CNTL,
+                           (eff_stride & 0xFFu) | (pos_loc << 8) | (psize_loc << 16));
+    if (st != A830_OK) return map_status(st);
+    st = a830_pm4_emit_reg(&st_s, A830_REG_VPC_VS_CLIP_CULL_CNTL,
+                           clip_mask | (c03_loc << 8) | (c47_loc << 16));
+    if (st != A830_OK) return map_status(st);
+    st = a830_pm4_emit_reg(&st_s, A830_REG_VPC_VS_SIV_CNTL,
+                           layer_loc | (vp_loc << 8) | (0xFFu << 16));
+    if (st != A830_OK) return map_status(st);
+    st = a830_pm4_emit_reg(&st_s, A830_REG_GRAS_SU_VS_SIV_CNTL,
+                           ((layer_loc != 255u) ? 1u : 0u) |
+                           ((vp_loc != 255u) ? (1u << 1) : 0u));
+    if (st != A830_OK) return map_status(st);
+    st = a830_pm4_emit_reg(&st_s, A830_REG_A6XX_SP_VS_OUTPUT_CNTL, eff_out & 0x3Fu);
+    if (st != A830_OK) return map_status(st);
+    st = a830_pm4_emit_reg(&st_s, A830_REG_VPC_PS_CNTL, (0xFFu << 8) | (0xFFu << 24));
+    if (st != A830_OK) return map_status(st);
+    st = a830_pm4_emit_reg(&st_s, A830_REG_PC_VS_CNTL,
+                           (eff_stride & 0xFFu) |
+                           ((psize_loc != 255u) ? (1u << 8) : 0u) |
+                           ((layer_loc != 255u) ? (1u << 9) : 0u) |
+                           ((vp_loc != 255u) ? (1u << 10) : 0u) |
+                           (clip_mask << 16));
+    if (st != A830_OK) return map_status(st);
+    st = a830_pm4_emit_reg(&st_s, A830_REG_PC_PS_CNTL, 0u);
+    if (st != A830_OK) return map_status(st);
+
+    /* Remap VFD_DEST_CNTL_INSTR(0..N-1), PC_VS_INPUT_CNTL, and VFD_CNTL_1 for bs
+     * (Mesa tu6_emit_vfd_dest: pruned attributes encode compmask=0, regid=0xFC -> 0xFC0). */
+    if (bs->bs_vfd_dest_count > 0u) {
+        st = a830_pm4_emit_pkt4(&st_s, A830_REG_A6XX_VFD_DEST_CNTL_INSTR(0),
+                                bs->bs_vfd_dest_cntl, bs->bs_vfd_dest_count);
+        if (st != A830_OK) return map_status(st);
+    }
+    const uint32_t vtx_r = sanitize_regid(bs->bs_vtx_regid);
+    const uint32_t inst_r = sanitize_regid(bs->bs_inst_regid);
+    const uint32_t bs_sideband_cnt = ((vtx_r != 0xFCu) ? 1u : 0u) +
+                                     ((inst_r != 0xFCu) ? 1u : 0u);
+    st = a830_pm4_emit_reg(&st_s, A830_REG_PC_VS_INPUT_CNTL,
+                           a830_gen8_pc_vs_input_cntl(bs->bs_vfd_dest_count, bs_sideband_cnt));
+    if (st != A830_OK) return map_status(st);
+    st = a830_pm4_emit_reg(&st_s, A830_REG_A6XX_VFD_CNTL_1,
+                           vtx_r | (inst_r << 8) | 0xFCFC0000u);
+    if (st != A830_OK) return map_status(st);
+
+    *out_word_count = st_s.word_count;
+    if (st_s.word_count > out_capacity_words) return A830_EMIT_ERR_OUT_OF_CAPACITY;
+    std::memcpy(out_words, tmp, static_cast<size_t>(st_s.word_count) * sizeof(uint32_t));
+    return A830_EMIT_OK;
+}
+
+a830_status_t a830_pm4_emit_dual_sds_packet(
+    a830_pm4_stream_t *stream,
+    uint64_t g0_iova,
+    uint32_t g0_dwords,
+    uint64_t g1_iova,
+    uint32_t g1_dwords) {
+    if (g1_iova != 0ULL && g1_dwords > 0u) {
+        const uint32_t pkt[6] = {
+            a830_gen8_set_draw_state_0(g0_dwords, 0u,
+                                       A830_CP_SET_DRAW_STATE_DIRTY |
+                                       A830_CP_SET_DRAW_STATE_GMEM |
+                                       A830_CP_SET_DRAW_STATE_SYSMEM),
+            static_cast<uint32_t>(g0_iova & 0xFFFFFFFFULL),
+            static_cast<uint32_t>(g0_iova >> 32u),
+            a830_gen8_set_draw_state_0(g1_dwords, 1u,
+                                       A830_CP_SET_DRAW_STATE_DIRTY |
+                                       A830_CP_SET_DRAW_STATE_BINNING),
+            static_cast<uint32_t>(g1_iova & 0xFFFFFFFFULL),
+            static_cast<uint32_t>(g1_iova >> 32u),
+        };
+        return a830_pm4_emit_pkt7(stream, A830_CP_SET_DRAW_STATE, pkt, 6u);
+    }
+    const uint32_t pkt[6] = {
+        a830_gen8_set_draw_state_0(g0_dwords, 0u,
+                                   A830_CP_SET_DRAW_STATE_DIRTY |
+                                   A830_CP_SET_DRAW_STATE_GMEM |
+                                   A830_CP_SET_DRAW_STATE_SYSMEM |
+                                   A830_CP_SET_DRAW_STATE_BINNING),
+        static_cast<uint32_t>(g0_iova & 0xFFFFFFFFULL),
+        static_cast<uint32_t>(g0_iova >> 32u),
+        a830_gen8_set_draw_state_0(0u, 1u, A830_CP_SET_DRAW_STATE_DISABLE),
+        0u,
+        0u,
+    };
+    return a830_pm4_emit_pkt7(stream, A830_CP_SET_DRAW_STATE, pkt, 6u);
+}
+
 uint32_t a830_map_vertex_format_vfd_ex(uint32_t vfmt,
                                        bool *out_is_float,
                                        uint32_t *out_writemask,

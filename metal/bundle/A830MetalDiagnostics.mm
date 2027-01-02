@@ -127,6 +127,9 @@ A830_INTERNAL void a830InitDebugConfig(void) {
         if (a830EnvFlagOn("A830_GPU_TIMESTAMPS") || a830EnvFlagOn("NM_GPU_TIMESTAMPS")) {
             envCtrl |= A830_CTRL_GPU_TIMESTAMPS;
         }
+        if (a830EnvFlagOn("A830_DISABLE_HW_BINNING")) {
+            envCtrl |= A830_CTRL_DISABLE_HW_BINNING;
+        }
         if (mask == 0u) {
             uint32_t kmask = 0u;
             size_t klen = sizeof(kmask);

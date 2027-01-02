@@ -39,7 +39,7 @@ bool a830_tex_prefetch_disabled() {
     return sDisabled;
 }
 
-constexpr const char *kRevisionPrefix = "air-to-nir-v39-a830ep-a750r3-up84-a830w3";
+constexpr const char *kRevisionPrefix = "air-to-nir-v40-a830bs-a750r3-up84-a830w3";
 constexpr const char *kRevisionMesaSuffix = "+mesa-26.3.3-a830direct";
 
 char *dup_string(const std::string &s, size_t *out_len = nullptr) {
@@ -2246,6 +2246,17 @@ A830AirStatus a830_air_compile(A830AirCompiler *compiler,
     std::memcpy(out_shader->ir3_bytes, res.ir3_bytes.data(), res.ir3_bytes.size());
     out_shader->ir3_byte_count = res.ir3_bytes.size();
 
+    if (!res.bs_bytes.empty()) {
+        out_shader->bs_binary = static_cast<uint8_t *>(std::malloc(res.bs_bytes.size()));
+        if (!out_shader->bs_binary) {
+            a830_air_shader_free(out_shader);
+            out_shader->error_detail_utf8 = dup_string("out of memory allocating binning VS IR3 binary buffer");
+            return A830_AIR_ERR_OUT_OF_MEMORY;
+        }
+        std::memcpy(out_shader->bs_binary, res.bs_bytes.data(), res.bs_bytes.size());
+        out_shader->bs_binary_bytes = res.bs_bytes.size();
+    }
+
     out_shader->disasm_utf8 = dup_string(res.disasm_text, &out_shader->disasm_bytes);
     out_shader->nir_utf8 = dup_string(res.nir_text, &out_shader->nir_bytes);
 
@@ -2271,6 +2282,7 @@ A830AirStatus a830_air_compile(A830AirCompiler *compiler,
 void a830_air_shader_free(A830AirCompiledShader *shader) {
     if (!shader) return;
     std::free(shader->ir3_bytes);
+    std::free(shader->bs_binary);
     std::free(shader->disasm_utf8);
     std::free(shader->nir_utf8);
     std::free(shader->error_detail_utf8);

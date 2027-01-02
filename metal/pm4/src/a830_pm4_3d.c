@@ -1970,7 +1970,7 @@ static a830_status_t emit_draw_core(a830_pm4_stream_t *stream,
                 uint64_t avail_elems = (draw->index_bo->size - draw->index_offset) / elem_sz;
                 max_indices = (avail_elems > 0xFFFFFFFFULL) ? 0xFFFFFFFFu : (uint32_t)avail_elems;
             }
-            uint32_t dc0 = a830_gen8_drawcall_0(di_prim, A830_DI_SRC_SEL_DMA, A830_IGNORE_VISIBILITY, isz);
+            uint32_t dc0 = a830_gen8_drawcall_0(di_prim, A830_DI_SRC_SEL_DMA, A830_USE_VISIBILITY, isz);
             if (use_ind_multi) {
                 uint32_t stride = (draw->indirect_stride >= 20u) ? draw->indirect_stride : 20u;
                 uint32_t w1 = 4u | ((draw->vs->driver_params_vec4_offset & 0x1FFu) << 8u);
@@ -1990,7 +1990,7 @@ static a830_status_t emit_draw_core(a830_pm4_stream_t *stream,
             }
         } else {
             uint32_t dc0 = a830_gen8_drawcall_0(di_prim, A830_DI_SRC_SEL_AUTO_INDEX,
-                                                A830_IGNORE_VISIBILITY, A830_INDEX4_SIZE_32_BIT);
+                                                A830_USE_VISIBILITY, A830_INDEX4_SIZE_32_BIT);
             if (use_ind_multi) {
                 uint32_t stride = (draw->indirect_stride >= 16u) ? draw->indirect_stride : 16u;
                 uint32_t w1 = 2u | ((draw->vs->driver_params_vec4_offset & 0x1FFu) << 8u);
@@ -2020,7 +2020,7 @@ static a830_status_t emit_draw_core(a830_pm4_stream_t *stream,
             uint64_t avail_elems = (draw->index_bo->size - draw->index_offset) / elem_sz;
             max_indices = (avail_elems > 0xFFFFFFFFULL) ? 0xFFFFFFFFu : (uint32_t)avail_elems;
         }
-        uint32_t dc0 = a830_gen8_drawcall_0(di_prim, A830_DI_SRC_SEL_DMA, A830_IGNORE_VISIBILITY, isz);
+        uint32_t dc0 = a830_gen8_drawcall_0(di_prim, A830_DI_SRC_SEL_DMA, A830_USE_VISIBILITY, isz);
         if ((dyn->rp_use_gmem != 0u || dyn->use_dirty_mask != 0u) &&
             draw->primitive_type == A830_PRIM_TRIANGLE &&
             draw->vertex_count > 65535u) {
@@ -2064,7 +2064,7 @@ static a830_status_t emit_draw_core(a830_pm4_stream_t *stream,
         return A830_OK;
     } else {
         uint32_t dc0 = a830_gen8_drawcall_0(di_prim, A830_DI_SRC_SEL_AUTO_INDEX,
-                                            A830_IGNORE_VISIBILITY, A830_INDEX4_SIZE_32_BIT);
+                                            A830_USE_VISIBILITY, A830_INDEX4_SIZE_32_BIT);
         if ((dyn->rp_use_gmem != 0u || dyn->use_dirty_mask != 0u) &&
             draw->primitive_type == A830_PRIM_TRIANGLE &&
             draw->vertex_count > 65535u) {
@@ -2112,6 +2112,14 @@ static a830_status_t emit_draw_core(a830_pm4_stream_t *stream,
         a830_pm4_end_block(stream, &blk);
         return A830_OK;
     }
+}
+
+void a830_pm4_encode_cabi_pvtmem(uint64_t va, uint32_t per_item,
+                                 uint32_t total_sp, uint8_t per_wave,
+                                 uint32_t *out_param, uint64_t *out_base,
+                                 uint32_t *out_sz, uint32_t *out_stack) {
+    encode_cabi_pvtmem_a830(va, per_item, total_sp, per_wave,
+                            out_param, out_base, out_sz, out_stack);
 }
 
 a830_status_t a830_pm4_emit_draw_direct(a830_pm4_stream_t *stream,

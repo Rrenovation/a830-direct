@@ -1334,8 +1334,38 @@ static NSArray *a830BuildReflectionBindings(const A830AirReflection &r) {
     if (_boConn && _boCtxHandle) {
         A830FsPrefetchPayload fsPrefetch{};
         const A830FsPrefetchPayload *fsPrefetchPtr = nullptr;
-        if (hasVs && a830AllocBo(_boConn, _boCtxHandle, vsShader.ir3_byte_count, A830_BO_CPU_MAP, pso->_vsBo)) {
-            std::memcpy(pso->_vsBo.cpuPtr, vsShader.ir3_bytes, vsShader.ir3_byte_count);
+        uint64_t bsIova = 0ULL;
+        uint32_t vfdAttrInputIdx[16]{};
+        bool vfdAttrBsOk = true;
+        uint64_t bsPvtVa = 0ULL;
+        uint32_t bsPvtPerItem = 0u;
+        uint32_t bsPvtTotal = 0u;
+        const bool bsPvtCompatible =
+            !(vsShader.reflection.pvtmem_size_bytes > 0u &&
+              vsShader.reflection.bs_pvtmem_size_bytes > 0u &&
+              (((vsShader.reflection.flags & A830_AIR_REFL_PVTMEM_PER_WAVE) != 0u) !=
+               ((vsShader.reflection.bs_flags & (1u << 2)) != 0u)));
+        bool wantBs = hasVs &&
+            vsShader.bs_binary != nullptr && vsShader.bs_binary_bytes > 0u &&
+            !(vsShader.reflection.flags & A830_AIR_REFL_VS_WRITES_MEM) &&
+            ((vsShader.reflection.bs_flags & (1u << 4)) != 0u) &&
+            bsPvtCompatible;
+        const uint64_t bsOff = (vsShader.ir3_byte_count + 127ULL) & ~127ULL;
+        const uint64_t bsAlignedBytes = (vsShader.bs_binary_bytes + 127ULL) & ~127ULL;
+        const uint64_t vsAllocBytes = wantBs ? (bsOff + bsAlignedBytes) : vsShader.ir3_byte_count;
+        if (hasVs && a830AllocBo(_boConn, _boCtxHandle, vsAllocBytes, A830_BO_CPU_MAP, pso->_vsBo)) {
+            uint8_t *vsCpu = reinterpret_cast<uint8_t *>(pso->_vsBo.cpuPtr);
+            std::memcpy(vsCpu, vsShader.ir3_bytes, vsShader.ir3_byte_count);
+            if (wantBs) {
+                if (bsOff > vsShader.ir3_byte_count) {
+                    std::memset(vsCpu + vsShader.ir3_byte_count, 0, bsOff - vsShader.ir3_byte_count);
+                }
+                std::memcpy(vsCpu + bsOff, vsShader.bs_binary, vsShader.bs_binary_bytes);
+                if (bsAlignedBytes > vsShader.bs_binary_bytes) {
+                    std::memset(vsCpu + bsOff + vsShader.bs_binary_bytes, 0, bsAlignedBytes - vsShader.bs_binary_bytes);
+                }
+                bsIova = pso->_vsBo.iova + bsOff;
+            }
             pso->_vsIr3Bytes = static_cast<uint32_t>(vsShader.ir3_byte_count);
             const auto &vr = vsShader.reflection;
             pso->_vsConstsUboIdx    = vr.consts_ubo_idx;
@@ -1408,6 +1438,12 @@ static NSArray *a830BuildReflectionBindings(const A830AirReflection &r) {
                         pso->_vfdBindings.push_back(bs);
                     }
                     if (pso->_vfdAttrs.size() < 16u) {
+                        const uint32_t ai = static_cast<uint32_t>(pso->_vfdAttrs.size());
+                        if (ii < 32u) {
+                            vfdAttrInputIdx[ai] = ii;
+                        } else {
+                            vfdAttrBsOk = false;
+                        }
                         A830VfdAttrSpec as{};
                         as.bindingSlot = static_cast<uint32_t>(metalToBinding[mb]);
                         as.offset      = static_cast<uint32_t>(ad.offset);
@@ -1502,28 +1538,50 @@ static NSArray *a830BuildReflectionBindings(const A830AirReflection &r) {
             }
             // Allocate 6-SP private scratch memory BOs if VS or FS spills registers (pvtmem_size_bytes > 0).
             // SP_*_PVT_MEM_SIZE is PER-SP stride; Adreno 830 has 6 SPs (matches nmv2_pm4_encoder.c:5399).
-            auto allocStagePvt = [&](uint32_t rawBytes, bool perWave, A830BoAllocation &outBo,
-                                     uint64_t &outVa, uint32_t &outPerItem, uint32_t &outPerSp) {
-                uint64_t pf = (static_cast<uint64_t>(rawBytes) + 511ULL) & ~511ULL;
+            auto calcPvtLayout = [](uint32_t rawBytes, bool perWave, uint64_t &outP2, uint64_t &outPerSp) {
+                const uint64_t pf = (static_cast<uint64_t>(rawBytes) + 511ULL) & ~511ULL;
                 uint64_t p2 = 512ULL;
                 while (p2 < pf && p2 < (1ULL << 20)) p2 <<= 1u;
                 const uint64_t slots = perWave ? 8192ULL : 4096ULL;
-                const uint64_t perSp = ((p2 * slots) + 4095ULL) & ~4095ULL;
-                const uint64_t totBo = perSp * 6ULL;
-                if (a830AllocBo(_boConn, _boCtxHandle, totBo, 0u, outBo)) {
+                outP2    = p2;
+                outPerSp = ((p2 * slots) + 4095ULL) & ~4095ULL;
+            };
+            auto allocStagePvt = [&](uint32_t rawBytes, bool perWave, A830BoAllocation &outBo,
+                                     uint64_t &outVa, uint32_t &outPerItem, uint32_t &outPerSp) {
+                uint64_t p2 = 0ULL, perSp = 0ULL;
+                calcPvtLayout(rawBytes, perWave, p2, perSp);
+                if (a830AllocBo(_boConn, _boCtxHandle, perSp * 6ULL, 0u, outBo)) {
                     outVa      = outBo.iova;
                     outPerItem = static_cast<uint32_t>(p2);
                     outPerSp   = static_cast<uint32_t>(perSp);
                 }
             };
-            if (vsShader.reflection.pvtmem_size_bytes > 0u) {
-                const bool pw = (vsShader.reflection.flags & A830_AIR_REFL_PVTMEM_PER_WAVE) != 0u;
-                allocStagePvt(vsShader.reflection.pvtmem_size_bytes, pw, pso->_vsPvtBo,
-                              pso->_pipeBundle.ext2.vs_pvtmem_va,
-                              pso->_pipeBundle.ext2.vs_pvtmem_size_per_item,
-                              pso->_pipeBundle.ext2.vs_pvtmem_total_size);
-                if (pw && pso->_pipeBundle.ext2.vs_pvtmem_va) {
-                    pso->_pipeBundle.ext2.ext2_flags |= A830_EXT2_FLAG_VS_PVT_PER_WAVE;
+            const bool bsNeedsPvt = (wantBs && bsIova != 0ULL && vsShader.reflection.bs_pvtmem_size_bytes > 0u);
+            const bool bsPw = (vsShader.reflection.bs_flags & (1u << 2)) != 0u;
+            if (vsShader.reflection.pvtmem_size_bytes > 0u || bsNeedsPvt) {
+                const bool vsPw = (vsShader.reflection.flags & A830_AIR_REFL_PVTMEM_PER_WAVE) != 0u;
+                uint64_t vsP2 = 0ULL, vsPerSp = 0ULL, bsP2 = 0ULL, bsPerSp = 0ULL;
+                if (vsShader.reflection.pvtmem_size_bytes > 0u) {
+                    calcPvtLayout(vsShader.reflection.pvtmem_size_bytes, vsPw, vsP2, vsPerSp);
+                }
+                if (bsNeedsPvt) {
+                    calcPvtLayout(vsShader.reflection.bs_pvtmem_size_bytes, bsPw, bsP2, bsPerSp);
+                }
+                const uint64_t sharedPerSp = (vsPerSp > bsPerSp) ? vsPerSp : bsPerSp;
+                if (a830AllocBo(_boConn, _boCtxHandle, sharedPerSp * 6ULL, 0u, pso->_vsPvtBo)) {
+                    if (vsShader.reflection.pvtmem_size_bytes > 0u) {
+                        pso->_pipeBundle.ext2.vs_pvtmem_va            = pso->_vsPvtBo.iova;
+                        pso->_pipeBundle.ext2.vs_pvtmem_size_per_item = static_cast<uint32_t>(vsP2);
+                        pso->_pipeBundle.ext2.vs_pvtmem_total_size    = static_cast<uint32_t>(vsPerSp);
+                        if (vsPw) pso->_pipeBundle.ext2.ext2_flags |= A830_EXT2_FLAG_VS_PVT_PER_WAVE;
+                    }
+                    if (bsNeedsPvt) {
+                        bsPvtVa      = pso->_vsPvtBo.iova;
+                        bsPvtPerItem = static_cast<uint32_t>(bsP2);
+                        bsPvtTotal   = static_cast<uint32_t>(bsPerSp);
+                    }
+                } else if (bsNeedsPvt) {
+                    wantBs = false;
                 }
             }
             if (hasFs && fsShader.reflection.pvtmem_size_bytes > 0u) {
@@ -1678,6 +1736,65 @@ static NSArray *a830BuildReflectionBindings(const A830AirReflection &r) {
                 sdsWords > 0u) {
                 pso->_sdsIova               = pso->_pm4Bo.iova;
                 pso->_sdsDwords             = sdsWords;
+                if (wantBs && bsIova != 0ULL && vfdAttrBsOk && pso->_vfdAttrs.size() <= 32u) {
+                    const uint32_t alignedG0Words = (sdsWords + 3u) & ~3u;
+                    if (alignedG0Words < 1024u) {
+                        const auto &vr = vsShader.reflection;
+                        A830BinningVsPayload bsPl{};
+                        bsPl.bs_va                 = bsIova;
+                        bsPl.bs_instrlen           = vr.bs_instrlen_blocks ? vr.bs_instrlen_blocks : 1u;
+                        bsPl.bs_constlen_vec4s     = vr.bs_constlen_vec4s;
+                        bsPl.bs_full_regs          = vr.bs_full_reg_footprint;
+                        bsPl.bs_half_regs          = vr.bs_half_reg_footprint;
+                        bsPl.bs_branchstack        = vr.bs_branchstack;
+                        bsPl.bs_flags              = vr.bs_flags;
+                        bsPl.bs_pvtmem_size_per_item = bsPvtPerItem;
+                        bsPl.bs_pvtmem_total_size  = bsPvtTotal;
+                        bsPl.bs_pvtmem_va          = bsPvtVa;
+                        bsPl.bs_vtx_regid          = vr.bs_vtx_regid;
+                        bsPl.bs_inst_regid         = vr.bs_inst_regid;
+                        bsPl.bs_vs_out_count       = vr.bs_vs_out_count;
+                        bsPl.bs_sp_out_reg_count   = vr.bs_sp_out_reg_count;
+                        bsPl.bs_sp_vpc_dst_count   = vr.bs_sp_vpc_dst_count;
+                        static_assert(sizeof(bsPl.bs_vs_out_reg) == sizeof(vr.bs_vs_out_reg),
+                                      "bs_vs_out_reg size mismatch");
+                        static_assert(sizeof(bsPl.bs_vs_vpc_dst) == sizeof(vr.bs_vs_vpc_dst),
+                                      "bs_vs_vpc_dst size mismatch");
+                        std::memcpy(bsPl.bs_vs_out_reg, vr.bs_vs_out_reg, sizeof(bsPl.bs_vs_out_reg));
+                        std::memcpy(bsPl.bs_vs_vpc_dst, vr.bs_vs_vpc_dst, sizeof(bsPl.bs_vs_vpc_dst));
+                        bsPl.bs_vpc_stride         = vr.bs_vpc_stride;
+                        bsPl.bs_pos_loc            = vr.bs_pos_loc;
+                        bsPl.bs_psize_loc          = vr.bs_psize_loc;
+                        bsPl.bs_clip_mask          = vr.bs_clip_mask;
+                        bsPl.bs_clip_dist_03_loc   = vr.bs_clip_dist_03_loc;
+                        bsPl.bs_clip_dist_47_loc   = vr.bs_clip_dist_47_loc;
+                        bsPl.bs_layer_loc          = vr.bs_layer_loc;
+                        bsPl.bs_viewport_loc       = vr.bs_viewport_loc;
+                        const uint32_t vfdCnt      = static_cast<uint32_t>(pso->_vfdAttrs.size());
+                        bsPl.bs_vfd_dest_count     = vfdCnt;
+                        for (uint32_t ai = 0u; ai < vfdCnt; ++ai) {
+                            const uint32_t ii  = vfdAttrInputIdx[ai];
+                            const uint32_t reg = vr.bs_attr_regid[ii];
+                            const uint32_t cm  = vr.bs_attr_compmask[ii];
+                            bsPl.bs_vfd_dest_cntl[ai] =
+                                (reg == A830_AIR_INVALID_REGID || cm == 0u)
+                                    ? (A830_AIR_INVALID_REGID << 4u)
+                                    : ((cm & 0xFu) | ((reg & 0xFFu) << 4u));
+                        }
+                        uint32_t bsSdsWords = 0u;
+                        if (a830_pm4_compile_binning_vs_sds(
+                                &bsPl,
+                                reinterpret_cast<uint32_t *>(pso->_pm4Bo.cpuPtr) + alignedG0Words,
+                                1024u - alignedG0Words,
+                                &bsSdsWords) == A830_EMIT_OK &&
+                            bsSdsWords > 0u &&
+                            alignedG0Words + bsSdsWords <= 1024u) {
+                            pso->_bsSdsIova  = pso->_pm4Bo.iova + static_cast<uint64_t>(alignedG0Words) * 4ULL;
+                            pso->_bsSdsWords = bsSdsWords;
+                            pso->_binnable   = true;
+                        }
+                    }
+                }
                 pso->_psoHeader.magic       = a830::pm4::kPrebakedPsoMagic;
                 pso->_psoHeader.chipId      = a830::pm4::kChipIdA830v2;
                 pso->_psoHeader.pm4Dwords   = sdsWords;

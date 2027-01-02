@@ -10,7 +10,7 @@
 extern "C" {
 #endif
 
-#define A830_AIR_CACHE_FORMAT_VERSION UINT32_C(12) /* v12: Gen8 VS/FS early_preamble + SP_PS_INITIAL_TEX prefetch + native half pow/powr + FS RO unroll */
+#define A830_AIR_CACHE_FORMAT_VERSION UINT32_C(13) /* v13: VS binning (bs) variant binary + reflection + A830_AIR_REFL_VS_WRITES_MEM */
 #define A830_AIR_CACHE_KEY_BYTES      UINT32_C(32)
 #define A830_AIR_CACHE_KEY_HEX_LEN    UINT32_C(65) /* 64 lowercase hex chars + NUL */
 

@@ -90,6 +90,7 @@ enum A830AirReflectionFlags {
     A830_AIR_REFL_CS_ROUND_ROBIN        = 1u << 21, /* SP_CS_CNTL_0.COMPUTERRMODEEN */
     A830_AIR_REFL_CS_HAS_BARRIER        = 1u << 22, /* v->has_barrier: all WG waves must be concurrent */
     A830_AIR_REFL_USES_SIMDGROUP_MATRIX = 1u << 23, /* Uses simdgroup_matrix_8x8 / async_copy (virtual 32-lane simdgroup) */
+    A830_AIR_REFL_VS_WRITES_MEM         = 1u << 24, /* VS writes SSBO/global/image/atomic (unsafe for HW binning) */
 };
 
 typedef enum A830AirBindingKind {
@@ -443,11 +444,52 @@ typedef struct A830AirReflection {
     uint32_t            vs_clip_dist0_regid;         /* VARYING_SLOT_CLIP_DIST0 output regid (0xFC if unused) */
     uint32_t            vs_clip_dist1_regid;         /* VARYING_SLOT_CLIP_DIST1 output regid (0xFC if unused) */
     uint32_t            vs_clip_mask;                /* 8-bit clip distance write mask (bits 0..7) */
+
+    /* Hardware Binning VS (bs) variant reflection (non-zero only for VS with Mesa v->binning).
+     * bs_flags: bit 0 = early_preamble, bit 1 = merged_regs, bit 2 = pvtmem_per_wave,
+     *           bit 4 = every non-sysval bs input matches a full VS input slot & half flag
+     *                   (Group 1 SDS remaps VFD_DEST_CNTL_INSTR via bs_attr_regid/compmask). */
+    uint32_t            bs_sizedwords;
+    uint32_t            bs_binary_bytes;
+    uint32_t            bs_instrlen_blocks;
+    int32_t             bs_max_full_reg;
+    int32_t             bs_max_half_reg;
+    uint32_t            bs_full_reg_footprint;
+    uint32_t            bs_half_reg_footprint;
+    uint32_t            bs_branchstack;
+    uint32_t            bs_constlen_vec4s;
+    uint32_t            bs_flags;
+    uint32_t            bs_pvtmem_size_bytes;
+    uint32_t            bs_vtx_regid;
+    uint32_t            bs_inst_regid;
+    uint32_t            bs_pos_regid;
+    uint32_t            bs_psize_regid;
+    uint32_t            bs_clip_dist0_regid;
+    uint32_t            bs_clip_dist1_regid;
+    uint32_t            bs_clip_mask;
+    uint32_t            bs_layer_regid;
+    uint32_t            bs_viewport_regid;
+    uint32_t            bs_vs_out_count;
+    uint32_t            bs_sp_out_reg_count;
+    uint32_t            bs_sp_vpc_dst_count;
+    uint32_t            bs_vs_out_reg[4];
+    uint32_t            bs_vs_vpc_dst[2];
+    uint32_t            bs_vpc_stride;
+    uint32_t            bs_pos_loc;
+    uint32_t            bs_psize_loc;
+    uint32_t            bs_clip_dist_03_loc;
+    uint32_t            bs_clip_dist_47_loc;
+    uint32_t            bs_layer_loc;
+    uint32_t            bs_viewport_loc;
+    uint8_t             bs_attr_regid[32];    /* 1:1 with inputs[0..input_count-1]; 0xFC if pruned/sysval */
+    uint8_t             bs_attr_compmask[32]; /* 1:1 with inputs[0..input_count-1]; 0 if pruned/sysval */
 } A830AirReflection;
 
 typedef struct A830AirCompiledShader {
     uint8_t        *ir3_bytes;
     size_t          ir3_byte_count;
+    uint8_t        *bs_binary;       /* Optional binning VS (bs) binary; NULL for FS/CS */
+    size_t          bs_binary_bytes; /* 0 for FS/CS or when binning VS is unavailable */
     char           *disasm_utf8;
     size_t          disasm_bytes;
     char           *nir_utf8;

@@ -2240,6 +2240,149 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
                 return res;
             }
         }
+
+        // Detect VS memory writes / atomics so HW binning skips unsafe side-effecting VS.
+        bool vs_writes_mem = false;
+        if (shader->nir) {
+            nir_foreach_function_impl(impl, shader->nir) {
+                nir_foreach_block(blk, impl) {
+                    nir_foreach_instr(ins, blk) {
+                        if (ins->type != nir_instr_type_intrinsic) continue;
+                        const nir_intrinsic_op op = nir_instr_as_intrinsic(ins)->intrinsic;
+                        switch (op) {
+                        case nir_intrinsic_store_ssbo:
+                        case nir_intrinsic_store_ssbo_ir3:
+                        case nir_intrinsic_store_global:
+                        case nir_intrinsic_store_global_2x32:
+                        case nir_intrinsic_image_store:
+                        case nir_intrinsic_bindless_image_store:
+                        case nir_intrinsic_ssbo_atomic:
+                        case nir_intrinsic_ssbo_atomic_swap:
+                        case nir_intrinsic_global_atomic:
+                        case nir_intrinsic_global_atomic_swap:
+                        case nir_intrinsic_image_atomic:
+                        case nir_intrinsic_image_atomic_swap:
+                        case nir_intrinsic_bindless_image_atomic:
+                        case nir_intrinsic_bindless_image_atomic_swap:
+                            vs_writes_mem = true;
+                            break;
+                        default:
+                            break;
+                        }
+                        if (vs_writes_mem) break;
+                    }
+                    if (vs_writes_mem) break;
+                }
+                if (vs_writes_mem) break;
+            }
+        }
+        if (vs_writes_mem) refl.flags |= A830_AIR_REFL_VS_WRITES_MEM;
+
+        // Extract Mesa native binning VS variant (v->binning, compiled inside create_variant()).
+        const struct ir3_shader_variant *bs = v->binning;
+        if (bs && bs->bin && bs->info.size > 0 && bs->info.sizedwords > 0 &&
+            !bs->info.double_threadsize && bs->constlen <= v->constlen && bs->constlen <= 511u) {
+            res.bs_bytes.resize(bs->info.size);
+            std::memcpy(res.bs_bytes.data(), bs->bin, bs->info.size);
+            refl.bs_sizedwords = bs->info.sizedwords;
+            refl.bs_binary_bytes = bs->info.size;
+            refl.bs_instrlen_blocks = bs->instrlen;
+            refl.bs_max_full_reg = bs->info.max_reg;
+            refl.bs_max_half_reg = bs->info.max_half_reg;
+            refl.bs_full_reg_footprint = (bs->info.max_reg >= 0) ? static_cast<uint32_t>(bs->info.max_reg + 1) : 0u;
+            refl.bs_half_reg_footprint = (bs->info.max_half_reg >= 0) ? static_cast<uint32_t>(bs->info.max_half_reg + 1) : 0u;
+            refl.bs_branchstack = ir3_shader_branchstack_hw(bs);
+            refl.bs_constlen_vec4s = bs->constlen;
+            refl.bs_pvtmem_size_bytes = bs->pvtmem_size;
+            uint32_t bsf = 0u;
+            if (bs->early_preamble) bsf |= (1u << 0);
+            if (bs->mergedregs)     bsf |= (1u << 1);
+            if (bs->pvtmem_per_wave) bsf |= (1u << 2);
+
+            std::memset(refl.bs_attr_regid, 0xFC, sizeof(refl.bs_attr_regid));
+            std::memset(refl.bs_attr_compmask, 0, sizeof(refl.bs_attr_compmask));
+            bool vfd_ok = true;
+            for (unsigned i = 0; i < bs->inputs_count; ++i) {
+                if (bs->inputs[i].sysval || bs->inputs[i].compmask == 0u) continue;
+                if (bs->inputs[i].half) { vfd_ok = false; break; }
+                bool found = false;
+                for (unsigned j = 0; j < v->inputs_count; ++j) {
+                    if (!v->inputs[j].sysval &&
+                        v->inputs[j].slot == bs->inputs[i].slot &&
+                        v->inputs[j].half == bs->inputs[i].half) {
+                        if (j >= 32u) { vfd_ok = false; break; }
+                        refl.bs_attr_regid[j] = static_cast<uint8_t>(bs->inputs[i].regid & 0xFFu);
+                        refl.bs_attr_compmask[j] = static_cast<uint8_t>(bs->inputs[i].compmask & 0xFu);
+                        found = true;
+                        break;
+                    }
+                }
+                if (!found || !vfd_ok) { vfd_ok = false; break; }
+            }
+            if (vfd_ok) bsf |= (1u << 4);
+            refl.bs_flags = bsf;
+
+            refl.bs_vtx_regid = ir3_find_sysval_regid(bs, SYSTEM_VALUE_VERTEX_ID);
+            refl.bs_inst_regid = ir3_find_sysval_regid(bs, SYSTEM_VALUE_INSTANCE_ID);
+            refl.bs_pos_regid = ir3_find_output_regid(bs, VARYING_SLOT_POS);
+            refl.bs_psize_regid = ir3_find_output_regid(bs, VARYING_SLOT_PSIZ);
+            refl.bs_layer_regid = ir3_find_output_regid(bs, VARYING_SLOT_LAYER);
+            refl.bs_viewport_regid = ir3_find_output_regid(bs, VARYING_SLOT_VIEWPORT);
+            refl.bs_clip_dist0_regid = ir3_find_output_regid(bs, VARYING_SLOT_CLIP_DIST0);
+            refl.bs_clip_dist1_regid = ir3_find_output_regid(bs, VARYING_SLOT_CLIP_DIST1);
+            uint32_t bcm = bs->clip_mask;
+            if (bcm == 0u) {
+                if (VALIDREG(refl.bs_clip_dist0_regid)) bcm |= 0xFu;
+                if (VALIDREG(refl.bs_clip_dist1_regid)) bcm |= 0xF0u;
+            }
+            refl.bs_clip_mask = bcm & 0xFFu;
+
+            refl.bs_pos_loc = 0xFFu;
+            refl.bs_psize_loc = 0xFFu;
+            refl.bs_clip_dist_03_loc = 0xFFu;
+            refl.bs_clip_dist_47_loc = 0xFFu;
+            refl.bs_layer_loc = 0xFFu;
+            refl.bs_viewport_loc = 0xFFu;
+
+            struct BsVar { uint32_t regid; uint32_t mask; uint32_t loc; } bvars[8]{};
+            uint32_t bcnt = 0u;
+            uint32_t bloc = 0u;
+            auto push_bvar = [&](uint32_t reg_id, uint32_t mask, uint32_t &out_loc) {
+                if (!VALIDREG(reg_id) || bcnt >= 8u) return;
+                uint32_t ncomp = 0u;
+                for (uint32_t b = 0u; b < 4u; ++b) {
+                    if (mask & (1u << b)) ++ncomp;
+                }
+                out_loc = bloc;
+                bvars[bcnt++] = {reg_id & 0xFFu, mask & 0xFu, bloc};
+                bloc += ncomp;
+            };
+            push_bvar(refl.bs_layer_regid, 0x1u, refl.bs_layer_loc);
+            push_bvar(refl.bs_viewport_regid, 0x1u, refl.bs_viewport_loc);
+            push_bvar(refl.bs_pos_regid, 0xFu, refl.bs_pos_loc);
+            push_bvar(refl.bs_psize_regid, 0x1u, refl.bs_psize_loc);
+            if (VALIDREG(refl.bs_clip_dist0_regid)) {
+                const uint32_t m0 = (refl.bs_clip_mask & 0xFu) ? (refl.bs_clip_mask & 0xFu) : 0xFu;
+                push_bvar(refl.bs_clip_dist0_regid, m0, refl.bs_clip_dist_03_loc);
+            }
+            if (VALIDREG(refl.bs_clip_dist1_regid)) {
+                const uint32_t m1 = ((refl.bs_clip_mask >> 4) & 0xFu) ? ((refl.bs_clip_mask >> 4) & 0xFu) : 0xFu;
+                push_bvar(refl.bs_clip_dist1_regid, m1, refl.bs_clip_dist_47_loc);
+            }
+            if (bcnt == 0u) {
+                bvars[bcnt++] = {0u, 0x1u, 0u};
+                bloc = 1u;
+            }
+            refl.bs_vpc_stride = bloc;
+            refl.bs_vs_out_count = bcnt;
+            refl.bs_sp_out_reg_count = (bcnt + 1u) / 2u;
+            refl.bs_sp_vpc_dst_count = (bcnt + 3u) / 4u;
+            for (uint32_t i = 0u; i < bcnt; ++i) {
+                const uint32_t hw = bvars[i].regid | (bvars[i].mask << 8);
+                refl.bs_vs_out_reg[i / 2u] |= (hw << ((i & 1u) * 16u));
+                refl.bs_vs_vpc_dst[i / 4u] |= ((bvars[i].loc & 0xFFu) << ((i & 3u) * 8u));
+            }
+        }
     } else if (entry.stage == AirStage::Fragment) {
         refl.fs_fragcoord_compmask = v->fragcoord_compmask;
         refl.fs_face_regid = ir3_find_sysval_regid(v, SYSTEM_VALUE_FRONT_FACE);

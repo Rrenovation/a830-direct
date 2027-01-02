@@ -17,6 +17,69 @@
 extern "C" {
 #endif
 
+#define A830_VSC_NUM_PIPES       UINT32_C(32)
+#define A830_VSC_PAD             UINT32_C(0x40)
+#define A830_VSC_DRAW_STRM_PITCH (UINT32_C(0x1000) + A830_VSC_PAD) /* tu_device.cc:3080 */
+#define A830_VSC_PRIM_STRM_PITCH (UINT32_C(0x4000) + A830_VSC_PAD) /* tu_device.cc:3081 */
+
+#define A830_HW_BINNING_MIN_TILES UINT32_C(3)
+#define A830_HW_BINNING_MIN_DRAWS UINT32_C(2)
+#define A830_HW_BINNING_MIN_VERTS UINT32_C(12)
+
+typedef struct A830VscLayout {
+    uint32_t prim_strm_offset;
+    uint32_t draw_strm_offset;
+    uint32_t size_buf_offset;
+    uint32_t state_buf_offset;
+    uint32_t draw_overflow_offset;
+    uint32_t prim_overflow_offset;
+    uint32_t total_bytes; /* 4 KiB page-aligned (_vscBo allocation size) */
+} A830VscLayout;
+
+static inline void a830_vsc_compute_layout(A830VscLayout *out) {
+    const uint32_t prim_sz = A830_VSC_PRIM_STRM_PITCH * A830_VSC_NUM_PIPES;
+    const uint32_t draw_sz = A830_VSC_DRAW_STRM_PITCH * A830_VSC_NUM_PIPES;
+    const uint32_t sz_buf  = 4u * A830_VSC_NUM_PIPES;
+    const uint32_t st_buf  = 4u * A830_VSC_NUM_PIPES;
+    out->prim_strm_offset     = 0u;
+    out->draw_strm_offset     = prim_sz;
+    out->size_buf_offset      = out->draw_strm_offset + draw_sz;
+    out->state_buf_offset     = out->size_buf_offset + sz_buf;
+    out->draw_overflow_offset = out->state_buf_offset + st_buf;
+    out->prim_overflow_offset = out->draw_overflow_offset + 64u;
+    out->total_bytes          = (out->prim_overflow_offset + 64u + 4095u) & ~4095u;
+}
+
+typedef struct A830VscConfig {
+    uint32_t tile_w;
+    uint32_t tile_h;
+    uint32_t tiles_x;
+    uint32_t tiles_y;
+    uint32_t pipe_w;
+    uint32_t pipe_h;
+    uint32_t pipes_x;
+    uint32_t pipes_y;
+    uint32_t used_pipes;
+    uint32_t pipe_config[A830_VSC_NUM_PIPES];
+    uint32_t pipe_sizes[A830_VSC_NUM_PIPES];
+} A830VscConfig;
+
+typedef struct A830RpBinningInput {
+    uint64_t vsc_bo_iova;
+    uint32_t vsc_bo_size;
+    uint32_t total_verts;
+    uint8_t  all_psos_binnable;
+    uint8_t  disable_hw_binning;
+    uint8_t  reserved[2];
+} A830RpBinningInput;
+
+/* 32-pipe VSC partition (Mesa 26.3.3 tu_util.cc:440-505). */
+bool a830_vsc_plan_pipes(uint32_t tiles_x,
+                         uint32_t tiles_y,
+                         uint32_t tile_w,
+                         uint32_t tile_h,
+                         A830VscConfig *out);
+
 typedef struct A830MidPassBarrierPatch {
     uint32_t word_off; /* Start word offset of the 8-dw fixed CP_NOP barrier slot. */
 } A830MidPassBarrierPatch;
@@ -94,8 +157,18 @@ void a830_rp_patch_draw_cs(
     uint32_t bar_patch_count);
 
 /* Stitches pre-pass sync, deferred SYSMEM settle, A2D D/S pre-clear sync,
+ * optional Gen8 serial-BR HW-Binning pass + per-tile visibility culling,
  * GMEM multi-tile or SYSMEM rp_begin/CP_INDIRECT_BUFFER(draw_cs)/rp_end, and
  * trailing CP_SET_DRAW_STATE(DISABLE_ALL) directly into the CB's IB1 stream. */
+A830EmitStatus a830_rp_stitch_ib1_with_draw_cs_ex(
+    const A830DirectIb1Ops *ops,
+    const A830RpPlanResult *plan,
+    const A830RpPassMeta *meta,
+    uint64_t draw_cs_iova,
+    uint32_t draw_cs_words,
+    uint32_t max_dwords_per_ib,
+    const A830RpBinningInput *bin);
+
 A830EmitStatus a830_rp_stitch_ib1_with_draw_cs(
     const A830DirectIb1Ops *ops,
     const A830RpPlanResult *plan,

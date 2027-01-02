@@ -9,6 +9,10 @@
 #include "a830_pm4/descriptors_a830.h"
 #include "a830_pm4/a830_emit_dump.h"
 
+#ifndef A830_CTRL_DISABLE_HW_BINNING
+#define A830_CTRL_DISABLE_HW_BINNING (1u << 28)
+#endif
+
 #ifndef A830_INTERNAL
 #define A830_INTERNAL __attribute__((visibility("hidden")))
 #endif

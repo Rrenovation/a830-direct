@@ -61,7 +61,7 @@ enum a830_pm4_opcode {
     A830_CP_THREAD_CONTROL           = 0x17u, /* 23 */
     A830_CP_BV_BR_COUNT_OPS          = 0x1Bu, /* 27 */
     A830_CP_SKIP_IB2_ENABLE_GLOBAL   = 0x1Du, /* 29 */
-    A830_CP_SKIP_IB2_ENABLE_LOCAL    = 0x22u, /* 34 */
+    A830_CP_SKIP_IB2_ENABLE_LOCAL    = 0x23u, /* 35 (adreno_pm4.xml:500) */
     A830_CP_WAIT_FOR_IDLE            = 0x26u, /* 38 */
     A830_CP_DRAW_INDIRECT            = 0x28u, /* 40 */
     A830_CP_DRAW_INDX_INDIRECT       = 0x29u, /* 41 */
@@ -74,14 +74,19 @@ enum a830_pm4_opcode {
     A830_CP_LOAD_STATE6_FRAG         = 0x34u, /* 52 */
     A830_CP_LOAD_STATE6              = 0x36u, /* 54 */
     A830_CP_DRAW_INDX_OFFSET         = 0x38u, /* 56 */
+    A830_CP_REG_TEST                 = 0x39u, /* 57 (adreno_pm4.xml:524) */
     A830_CP_CCHE_INVALIDATE          = 0x3Au, /* 58 */
     A830_CP_WAIT_REG_MEM             = 0x3Cu, /* 60 */
     A830_CP_MEM_WRITE                = 0x3Du, /* 61 */
+    A830_CP_REG_TO_MEM               = 0x3Eu, /* 62 (adreno_pm4.xml:302) */
     A830_CP_INDIRECT_BUFFER          = 0x3Fu, /* 63 */
     A830_CP_EXEC_CS_INDIRECT         = 0x41u, /* 65 */
     A830_CP_SET_DRAW_STATE           = 0x43u, /* 67 */
+    A830_CP_COND_WRITE5              = 0x45u, /* 69 (adreno_pm4.xml:311) */
     A830_CP_EVENT_WRITE7             = 0x46u, /* 70 (A7xx/A8xx) */
     A830_CP_COND_REG_EXEC            = 0x47u, /* 71 */
+    A830_CP_MEM_TO_OC_MEM            = 0x49u, /* 73 (adreno_pm4.xml:652) */
+    A830_CP_SET_PSEUDO_REG           = 0x56u, /* 86 (adreno_pm4.xml:485) */
     A830_CP_CONTEXT_REG_BUNCH        = 0x5Cu, /* 92 */
     A830_CP_NON_CONTEXT_REG_BUNCH    = 0x5Du, /* 93 */
     A830_CP_SET_MODE                 = 0x63u, /* 99 */
@@ -127,6 +132,7 @@ enum a830_gen8_marker {
     A830_RM6_BIN_RENDER_END          = 7u,
     A830_RM6_COMPUTE                 = 8u,
     A830_RM6_BLIT2DSCALE             = 12u,
+    A830_RM7_BIN_VISIBILITY_END      = 15u, /* adreno_pm4.xml:1840 */
     A830_RM8_DEPTH_PASS_START        = 32u,
     A830_RM8_DEPTH_PASS_END          = 33u,
     A830_RM8_SET_RENDER_TARGET       = 34u,
@@ -139,6 +145,29 @@ enum a830_cp_thread {
     A830_CP_SET_THREAD_BV            = 2u,
     A830_CP_SET_THREAD_BOTH          = 3u
 };
+
+/* adreno_pm4.xml:1924-1926 */
+enum a830_cp_pseudo_reg {
+    A830_PSEUDO_VSC_PIPE_DATA_DRAW_BASE = 8u,
+    A830_PSEUDO_VSC_SIZE_BASE           = 9u,
+    A830_PSEUDO_VSC_PIPE_DATA_PRIM_BASE = 10u,
+};
+
+/* adreno_pm4.xml:1102-1111 (CP_SET_DRAW_STATE word 0) */
+#define A830_CP_SET_DRAW_STATE_DIRTY       (UINT32_C(1) << 16)
+#define A830_CP_SET_DRAW_STATE_DISABLE     (UINT32_C(1) << 17)
+#define A830_CP_SET_DRAW_STATE_DISABLE_ALL (UINT32_C(1) << 18)
+#define A830_CP_SET_DRAW_STATE_BINNING     (UINT32_C(1) << 20)
+#define A830_CP_SET_DRAW_STATE_GMEM        (UINT32_C(1) << 21)
+#define A830_CP_SET_DRAW_STATE_SYSMEM      (UINT32_C(1) << 22)
+#define A830_CP_SET_DRAW_STATE_GROUP_ID(g) (((uint32_t)(g) & 0x3Fu) << 24)
+
+/* adreno_pm4.xml:1219, 1975-1980, 2010-2038 */
+#define A830_CP_SET_BIN_DATA5_ABS_MASK     (UINT32_C(1) << 28)
+#define A830_REG_TEST_SOURCE_OC_MEM        (UINT32_C(1) << 18)
+#define A830_REG_TEST_SKIP_WFM             (UINT32_C(1) << 25)
+#define A830_COND_EXEC_PRED_TEST           (UINT32_C(1) << 28)
+#define A830_COND_EXEC_SKIP_WFM            (UINT32_C(1) << 23)
 
 #define A830_CP_THREAD_CONTROL_CONCURRENT_BIN_DISABLE (1u << 27)
 #define A830_CP_THREAD_CONTROL_SYNC_THREADS           (1u << 31)
@@ -518,6 +547,19 @@ enum a830_a6xx_ztest_mode {
 #define A830_REG_GRAS_SU_POLY_OFFSET_OFFSET_CLAMP   0x0000808Cu
 #define A830_REG_GRAS_SU_DEPTH_BUFFER_INFO          0x0000808Du
 #define A830_REG_VSC_BIN_SIZE                       0x00000C02u
+#define A830_REG_VSC_SIZE_BASE                      0x00000C03u
+#define A830_REG_VSC_EXPANDED_BIN_CNTL              0x00000C06u
+#define A830_REG_VSC_PIPE_CONFIG_REG(i)             (0x00000C10u + (uint32_t)(i))
+#define A830_REG_VSC_PIPE_DATA_PRIM_BASE            0x00000C30u
+#define A830_REG_VSC_PIPE_DATA_PRIM_STRIDE          0x00000C32u
+#define A830_REG_VSC_PIPE_DATA_PRIM_LENGTH          0x00000C33u
+#define A830_REG_VSC_PIPE_DATA_DRAW_BASE            0x00000C34u
+#define A830_REG_VSC_PIPE_DATA_DRAW_STRIDE          0x00000C36u
+#define A830_REG_VSC_PIPE_DATA_DRAW_LENGTH          0x00000C37u
+#define A830_REG_VSC_CHANNEL_VISIBILITY(i)          (0x00000C38u + (uint32_t)(i))
+#define A830_REG_VSC_PIPE_DATA_PRIM_SIZE(i)         (0x00000C58u + (uint32_t)(i))
+#define A830_REG_VSC_PIPE_DATA_DRAW_SIZE(i)         (0x00000C78u + (uint32_t)(i))
+#define A830_REG_VSC_UNKNOWN_0D08                   0x00000D08u
 #define A830_REG_GRAS_CL_VIEWPORT_ZCLAMP(i)         (0x000080C0u + 2u * (uint32_t)(i))
 #define A830_REG_GRAS_CL_CNTL                       0x00008200u
 #define A830_REG_GRAS_CL_ARRAY_SIZE                 0x00008204u
@@ -924,6 +966,52 @@ static inline uint32_t a830_gen8_cp_thread_control(enum a830_cp_thread th,
     return ((uint32_t)th & 0x3u) |
            (concurrent_bin_disable ? A830_CP_THREAD_CONTROL_CONCURRENT_BIN_DISABLE : 0u) |
            (sync_threads ? A830_CP_THREAD_CONTROL_SYNC_THREADS : 0u);
+}
+
+/* Gen8 A8XX VSC & Binning helpers (Mesa a6xx.xml:1336-1407, adreno_pm4.xml:1099-2038). */
+static inline uint32_t a830_gen8_vsc_expanded_bin_cntl(uint32_t nx, uint32_t ny) {
+    return ((nx & 0x3FFu) << 1) | ((ny & 0x3FFu) << 11);
+}
+
+static inline uint32_t a830_gen8_vsc_pipe_config(uint32_t x, uint32_t y,
+                                                 uint32_t w, uint32_t h) {
+    return (x & 0x3FFu) |
+           ((y & 0x3FFu) << 10) |
+           ((w & 0x3Fu) << 20) |
+           ((h & 0x3Fu) << 26);
+}
+
+static inline uint32_t a830_gen8_set_bin_data5_0(uint32_t vsc_size,
+                                                 uint32_t vsc_n,
+                                                 uint32_t rel_mask,
+                                                 uint32_t abs_mask_en) {
+    return (rel_mask & 0xFFFFu) |
+           ((vsc_size & 0x3Fu) << 16) |
+           ((vsc_n & 0x1Fu) << 22) |
+           (abs_mask_en ? A830_CP_SET_BIN_DATA5_ABS_MASK : 0u);
+}
+
+static inline uint32_t a830_gen8_set_draw_state_0(uint32_t count_dw,
+                                                  uint32_t group_id,
+                                                  uint32_t enable_mask) {
+    return (count_dw & 0xFFFFu) | enable_mask | A830_CP_SET_DRAW_STATE_GROUP_ID(group_id);
+}
+
+static inline uint32_t a830_gen8_reg_to_mem_0(uint32_t reg, uint32_t cnt) {
+    return (reg & 0x3FFFFu) | ((cnt & 0xFFFu) << 18);
+}
+
+static inline uint32_t a830_gen8_reg_test_oc_mem(uint32_t oc_off, uint32_t bit, uint32_t skip_wfm) {
+    return (oc_off & 0x3FFFFu) |
+           A830_REG_TEST_SOURCE_OC_MEM |
+           ((bit & 0x1Fu) << 20) |
+           (skip_wfm ? A830_REG_TEST_SKIP_WFM : 0u);
+}
+
+static inline uint32_t a830_gen8_cond_reg_exec_pred_0(uint32_t pred_bit, uint32_t skip_wfm) {
+    return A830_COND_EXEC_PRED_TEST |
+           ((pred_bit & 0x1Fu) << 18) |
+           (skip_wfm ? A830_COND_EXEC_SKIP_WFM : 0u);
 }
 
 static inline uint32_t a830_gen8_rb_ccu_cache_cntl(uint32_t color_off_bytes,

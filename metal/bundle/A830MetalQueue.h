@@ -51,6 +51,10 @@ struct A830CmdBufBumpAllocs {
     A830BoAllocation              _scratchBo;  // Demand-scaled 8-slice fenced staging ring BO
     A830BoAllocation              _staticNopBo; // Static 4 KiB read-only 1-dw CP_NOP BO (0 alloc / 0 WC memset)
     uint64_t                      _staticNopIova;
+    A830BoAllocation              _vscBo;      // Lazy 648 KiB GPU-private RW VSC binning BO (root queue only)
+    std::atomic<uint64_t>         _vscBoIova;
+    uint32_t                      _vscBoSize;
+    std::mutex                    _vscBoLock;
     uint64_t                      _ibArenaMaxBytes;
     uint64_t                      _scratchArenaMaxBytes;
     uint32_t                      _ibArenaPressure;
@@ -102,6 +106,7 @@ struct A830CmdBufBumpAllocs {
                    overflow:(std::vector<const void *> &)ov
                  untilFence:(uint64_t)fence;
 - (uint32_t)reapRetiredResources;
+- (BOOL)a830EnsureVscBoIova:(uint64_t *)outIova size:(uint32_t *)outSize;
 - (void)a830RetireEventSlot:(uint32_t)slotId afterFence:(uint64_t)fence;
 - (void)borrowRetVec:(std::vector<const void *> &)outRet;
 - (void)returnRetVec:(std::vector<const void *> &)ret;

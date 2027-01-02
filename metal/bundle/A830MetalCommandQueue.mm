@@ -240,6 +240,9 @@
         a830FreeBo(_conn, _ctxHandle, _scratchBo);
         a830FreeBo(_conn, _ctxHandle, _staticNopBo);
         _staticNopIova = 0ULL;
+        a830FreeBo(_conn, _ctxHandle, _vscBo);
+        _vscBoIova.store(0ULL, std::memory_order_relaxed);
+        _vscBoSize = 0u;
         if (_ring) io.unmapMem64(_conn, _ringToken, mach_task_self(), reinterpret_cast<mach_vm_address_t>(_ring));
         if (_hwTs) io.unmapMem64(_conn, _hwTsToken, mach_task_self(), reinterpret_cast<mach_vm_address_t>(_hwTs));
         if (_stat) io.unmapMem64(_conn, _statToken, mach_task_self(), reinterpret_cast<mach_vm_address_t>(_stat));
@@ -258,6 +261,38 @@
 }
 
 - (A830DirectMetalCommandQueue *)canonicalPrimaryQueue { return _sharedTarget ? _sharedTarget : self; }
+
+- (BOOL)a830EnsureVscBoIova:(uint64_t *)outIova size:(uint32_t *)outSize {
+    if (_sharedTarget) {
+        return [_sharedTarget a830EnsureVscBoIova:outIova size:outSize];
+    }
+    const uint64_t cached = _vscBoIova.load(std::memory_order_acquire);
+    if (__builtin_expect(cached != 0ULL, 1)) {
+        *outIova = cached;
+        *outSize = _vscBoSize;
+        return YES;
+    }
+    std::lock_guard<std::mutex> lg(_vscBoLock);
+    const uint64_t again = _vscBoIova.load(std::memory_order_relaxed);
+    if (again != 0ULL) {
+        *outIova = again;
+        *outSize = _vscBoSize;
+        return YES;
+    }
+    A830VscLayout lay{};
+    a830_vsc_compute_layout(&lay);
+    if (!a830AllocBo(_conn, _ctxHandle, lay.total_bytes, A830_BO_CPU_MAP | A830_BO_NO_EXEC, _vscBo)) {
+        a830NoteErrorOnce("vsc-bo", -3, "CommandQueue VSC binning BO alloc failed (%u bytes)", lay.total_bytes);
+        return NO;
+    }
+    std::memset(_vscBo.cpuPtr, 0, lay.total_bytes);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    _vscBoSize = lay.total_bytes;
+    _vscBoIova.store(_vscBo.iova, std::memory_order_release);
+    *outIova = _vscBo.iova;
+    *outSize = _vscBoSize;
+    return YES;
+}
 - (id<MTLDevice>)device { return reinterpret_cast<id<MTLDevice>>(_device); }
 
 - (id<MTLCommandBuffer>)commandBuffer {

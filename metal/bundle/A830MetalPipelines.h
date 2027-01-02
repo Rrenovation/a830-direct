@@ -64,6 +64,9 @@
     A830BoAllocation              _pm4Bo;
     uint64_t                      _sdsIova;
     uint32_t                      _sdsDwords;
+    uint64_t                      _bsSdsIova;
+    uint32_t                      _bsSdsWords;
+    bool                          _binnable;
     a830::pm4::PrebakedPsoHeader  _psoHeader;
     a830::pm4::A830RenderPipelineBundle _pipeBundle;
     a830_ir3_shader_t             _vsIr3;

@@ -66,6 +66,55 @@ A830EmitStatus a830_pm4_compile_pso_draw_state(
     uint32_t out_capacity_words,
     uint32_t *out_word_count);
 
+/* Group 1 (BINNING) VS SDS payload compiled from A830AirReflection::bs_*. */
+typedef struct A830BinningVsPayload {
+    uint64_t bs_va;
+    uint32_t bs_instrlen;
+    uint32_t bs_constlen_vec4s;
+    uint32_t bs_full_regs;
+    uint32_t bs_half_regs;
+    uint32_t bs_branchstack;
+    uint32_t bs_flags; /* bit 0=early_preamble, bit 1=merged_regs, bit 2=pvtmem_per_wave, bit 4=matches_vs_vfd */
+    uint32_t bs_pvtmem_size_per_item;
+    uint32_t bs_pvtmem_total_size;
+    uint64_t bs_pvtmem_va;
+    uint32_t bs_vtx_regid;
+    uint32_t bs_inst_regid;
+    uint32_t bs_vs_out_count;
+    uint32_t bs_sp_out_reg_count;
+    uint32_t bs_sp_vpc_dst_count;
+    uint32_t bs_vs_out_reg[4];
+    uint32_t bs_vs_vpc_dst[2];
+    uint32_t bs_vpc_stride;
+    uint32_t bs_pos_loc;
+    uint32_t bs_psize_loc;
+    uint32_t bs_clip_mask;
+    uint32_t bs_clip_dist_03_loc;
+    uint32_t bs_clip_dist_47_loc;
+    uint32_t bs_layer_loc;
+    uint32_t bs_viewport_loc;
+    uint32_t bs_vfd_dest_count;    /* 1:1 with draw_cs VFD_DEST_CNTL_INSTR(0..N-1), max 32 */
+    uint32_t bs_vfd_dest_cntl[32]; /* (compmask & 0xF) | (regid << 4); pruned = 0xFC0 */
+} A830BinningVsPayload;
+
+/* Compiles Group 1 (BINNING) VS_BINNING SDS register block (SP_VS_* + FS disabled +
+ * minimal VPC + VFD_DEST_CNTL_INSTR + PC_VS_INPUT_CNTL + VFD_CNTL_1). Caller may place
+ * it immediately after Group 0 in _pm4Bo. */
+A830EmitStatus a830_pm4_compile_binning_vs_sds(
+    const A830BinningVsPayload *bs,
+    uint32_t *out_words,
+    uint32_t out_capacity_words,
+    uint32_t *out_word_count);
+
+/* Emits single 6-dw CP_SET_DRAW_STATE binding Group 0 (GMEM|SYSMEM) + Group 1 (BINNING).
+ * When g1 == 0, binds Group 0 (GMEM|SYSMEM|BINNING) and explicitly disables Group 1. */
+a830_status_t a830_pm4_emit_dual_sds_packet(
+    a830_pm4_stream_t *stream,
+    uint64_t g0_iova,
+    uint32_t g0_dwords,
+    uint64_t g1_iova,
+    uint32_t g1_dwords);
+
 /* Maps A830_VTX_FMT_* to A8XX VFD hardware format (FMT6_*). */
 uint32_t a830_map_vertex_format_vfd(uint32_t vfmt, bool *out_is_float);
 

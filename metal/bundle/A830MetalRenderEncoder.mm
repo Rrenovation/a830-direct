@@ -1186,7 +1186,21 @@ static inline void a830MapRenderBarrier(MTLBarrierScope scope,
     }
 
     const A830DirectIb1Ops ops = a830CmdBufDirectIb1Ops(_cmdBuf);
-    st = a830_rp_stitch_ib1_with_draw_cs(&ops, &plan, &meta, es->drawCsIova, es->drawCsWords, kMaxDwordsPerIb);
+    A830RpBinningInput bin{};
+    const uint32_t ctrl = a830RuntimeCtrlFlags(stPage);
+    bin.total_verts        = es->totalVerts;
+    // GMEM fb_fetch mid-pass barriers emit A830_EV_SUBPASS_SLICE_FENCE (0x36); skip BV binning until verified on silicon.
+    bin.all_psos_binnable  = (es->allPsosBinnable != 0u && es->barrierPatchCount == 0u) ? 1u : 0u;
+    bin.disable_hw_binning = ((ctrl & A830_CTRL_DISABLE_HW_BINNING) != 0u) ? 1u : 0u;
+    if (plan.use_gmem && plan.num_tiles >= A830_HW_BINNING_MIN_TILES &&
+        es->passDrawCount >= A830_HW_BINNING_MIN_DRAWS &&
+        es->totalVerts >= A830_HW_BINNING_MIN_VERTS &&
+        bin.all_psos_binnable != 0u && bin.disable_hw_binning == 0u) {
+        [a830CmdBufQueue(_cmdBuf) a830EnsureVscBoIova:&bin.vsc_bo_iova size:&bin.vsc_bo_size];
+    }
+    st = a830_rp_stitch_ib1_with_draw_cs_ex(&ops, &plan, &meta,
+                                            es->drawCsIova, es->drawCsWords,
+                                            kMaxDwordsPerIb, &bin);
     if (st != A830_EMIT_OK) {
         a830NoteErrorOnce("rp-stitch", static_cast<NSInteger>(st),
                           "st=%d gmem=%u draws=%u ib2=%u", static_cast<int>(st),
@@ -1739,32 +1753,42 @@ static inline void a830MapRenderBarrier(MTLBarrierScope scope,
     }
     es->gfxBlDirtyMask = 0u;
 
-    // 2. Bind/disable pre-baked PSO CP_SET_DRAW_STATE group 0 lazily after any fb_fetch barrier.
+    // 2. Bind/disable pre-baked PSO CP_SET_DRAW_STATE group 0 (GMEM|SYSMEM) + optional group 1 (BINNING).
     if (es->desiredSdsVa != 0ULL && es->desiredSdsDwords > 0u) {
-        if (es->activeSdsVa != es->desiredSdsVa || es->activeSdsDwords != es->desiredSdsDwords) {
-            const uint32_t sdsPkt[3] = {
-                (es->desiredSdsDwords & 0xFFFFu) | (1u << 16u) | (7u << 20u),
-                static_cast<uint32_t>(es->desiredSdsVa & 0xFFFFFFFFULL),
-                static_cast<uint32_t>(es->desiredSdsVa >> 32u),
-            };
-            if (a830_pm4_emit_pkt7(&es->drawCsStream, A830_CP_SET_DRAW_STATE, sdsPkt, 3u) != A830_OK) {
+        const uint64_t g1Iova  = es->pipeline->_bsSdsIova;
+        const uint32_t g1Words = es->pipeline->_bsSdsWords;
+        if (es->activeSdsVa != es->desiredSdsVa || es->activeSdsDwords != es->desiredSdsDwords ||
+            es->activeBsSdsVa != g1Iova || es->activeBsSdsDwords != g1Words) {
+            if (a830_pm4_emit_dual_sds_packet(&es->drawCsStream,
+                                              es->desiredSdsVa, es->desiredSdsDwords,
+                                              g1Iova, g1Words) != A830_OK) {
                 [_cmdBuf markEncodingError:MTLCommandBufferErrorInternal
                                     detail:@"A830DirectMetal SDS bind emit failed"];
                 return NO;
             }
-            es->activeSdsVa     = es->desiredSdsVa;
-            es->activeSdsDwords = es->desiredSdsDwords;
-            es->usedSds         = 1u;
+            es->activeSdsVa       = es->desiredSdsVa;
+            es->activeSdsDwords   = es->desiredSdsDwords;
+            es->activeBsSdsVa     = g1Iova;
+            es->activeBsSdsDwords = g1Words;
+            es->usedSds           = 1u;
         }
-    } else if (es->activeSdsVa != 0ULL) {
-        const uint32_t disG0[3] = { (1u << 17u), 0u, 0u };
-        if (a830_pm4_emit_pkt7(&es->drawCsStream, A830_CP_SET_DRAW_STATE, disG0, 3u) != A830_OK) {
-            [_cmdBuf markEncodingError:MTLCommandBufferErrorInternal
-                                detail:@"A830DirectMetal SDS disable emit failed"];
-            return NO;
+        if (!es->pipeline->_binnable || g1Iova == 0ULL || g1Words == 0u) {
+            es->allPsosBinnable = 0u;
         }
-        es->activeSdsVa     = 0ULL;
-        es->activeSdsDwords = 0u;
+    } else {
+        es->allPsosBinnable = 0u;
+        if (es->activeSdsVa != 0ULL) {
+            const uint32_t disG0[3] = { PM4_A830_CP_SET_DRAW_STATE_DISABLE_ALL, 0u, 0u };
+            if (a830_pm4_emit_pkt7(&es->drawCsStream, A830_CP_SET_DRAW_STATE, disG0, 3u) != A830_OK) {
+                [_cmdBuf markEncodingError:MTLCommandBufferErrorInternal
+                                    detail:@"A830DirectMetal SDS disable emit failed"];
+                return NO;
+            }
+            es->activeSdsVa       = 0ULL;
+            es->activeSdsDwords   = 0u;
+            es->activeBsSdsVa     = 0ULL;
+            es->activeBsSdsDwords = 0u;
+        }
     }
 
     // 3. Single truth: pass read-only pre-baked PSO template directly (0 copy).
@@ -1886,7 +1910,13 @@ static inline void a830MapRenderBarrier(MTLBarrierScope scope,
     es->drawFast.base_vertex     = 0;
     es->drawFast.base_instance   = static_cast<uint32_t>(baseInst);
     es->drawFast.prim_restart_explicit = 0u;
-    [self a830EmitPreparedDraw];
+    if ([self a830EmitPreparedDraw]) {
+        const uint64_t verts = (count > UINT64_MAX / instCount)
+            ? UINT64_MAX
+            : static_cast<uint64_t>(count) * static_cast<uint64_t>(instCount);
+        const uint64_t sum = static_cast<uint64_t>(es->totalVerts) + verts;
+        es->totalVerts = (sum > UINT32_MAX) ? UINT32_MAX : static_cast<uint32_t>(sum);
+    }
 }
 
 - (void)drawIndexedPrimitives:(MTLPrimitiveType)type
@@ -1929,7 +1959,9 @@ static inline void a830MapRenderBarrier(MTLBarrierScope scope,
     es->drawFast.indirect_draw_count  = 1u;
     es->drawFast.indirect_stride      = 16u;
     es->drawFast.prim_restart_explicit = 0u;
-    [self a830EmitPreparedDraw];
+    if ([self a830EmitPreparedDraw]) {
+        es->totalVerts = (es->totalVerts > UINT32_MAX - 12u) ? UINT32_MAX : (es->totalVerts + 12u);
+    }
 }
 
 - (void)a830ResolvePrimRestartForIndexType:(uint32_t)nmIdxType
@@ -1988,7 +2020,9 @@ static inline void a830MapRenderBarrier(MTLBarrierScope scope,
     es->drawFast.prim_restart_enable      = ((prFlags & A830_CB_PRIM_RESTART_FLAG_DISABLE) == 0u && prFlags != 0u) ? 1u : 0u;
     es->drawFast.prim_restart_has_custom  = ((prFlags & A830_CB_PRIM_RESTART_FLAG_CUSTOM_INDEX) != 0u) ? 1u : 0u;
     es->drawFast.prim_restart_custom_index = prIdx;
-    [self a830EmitPreparedDraw];
+    if ([self a830EmitPreparedDraw]) {
+        es->totalVerts = (es->totalVerts > UINT32_MAX - 12u) ? UINT32_MAX : (es->totalVerts + 12u);
+    }
     es->drawFast.index_bo = nullptr;
 }
 
@@ -2029,7 +2063,13 @@ static inline void a830MapRenderBarrier(MTLBarrierScope scope,
     es->drawFast.prim_restart_enable       = ((prFlags & A830_CB_PRIM_RESTART_FLAG_DISABLE) == 0u && prFlags != 0u) ? 1u : 0u;
     es->drawFast.prim_restart_has_custom   = ((prFlags & A830_CB_PRIM_RESTART_FLAG_CUSTOM_INDEX) != 0u) ? 1u : 0u;
     es->drawFast.prim_restart_custom_index = prIdx;
-    [self a830EmitPreparedDraw];
+    if ([self a830EmitPreparedDraw]) {
+        const uint64_t verts = (indexCount > UINT64_MAX / instCount)
+            ? UINT64_MAX
+            : static_cast<uint64_t>(indexCount) * static_cast<uint64_t>(instCount);
+        const uint64_t sum = static_cast<uint64_t>(es->totalVerts) + verts;
+        es->totalVerts = (sum > UINT32_MAX) ? UINT32_MAX : static_cast<uint32_t>(sum);
+    }
     es->drawFast.index_bo = nullptr;
 }
 

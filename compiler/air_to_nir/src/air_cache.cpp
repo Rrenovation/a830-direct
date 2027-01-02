@@ -443,6 +443,40 @@ void serialize_reflection_scalars(std::vector<uint8_t> &b, const A830AirReflecti
     put_u32(b, r.vs_clip_dist0_regid);
     put_u32(b, r.vs_clip_dist1_regid);
     put_u32(b, r.vs_clip_mask);
+    put_u32(b, r.bs_sizedwords);
+    put_u32(b, r.bs_binary_bytes);
+    put_u32(b, r.bs_instrlen_blocks);
+    put_i32(b, r.bs_max_full_reg);
+    put_i32(b, r.bs_max_half_reg);
+    put_u32(b, r.bs_full_reg_footprint);
+    put_u32(b, r.bs_half_reg_footprint);
+    put_u32(b, r.bs_branchstack);
+    put_u32(b, r.bs_constlen_vec4s);
+    put_u32(b, r.bs_flags);
+    put_u32(b, r.bs_pvtmem_size_bytes);
+    put_u32(b, r.bs_vtx_regid);
+    put_u32(b, r.bs_inst_regid);
+    put_u32(b, r.bs_pos_regid);
+    put_u32(b, r.bs_psize_regid);
+    put_u32(b, r.bs_clip_dist0_regid);
+    put_u32(b, r.bs_clip_dist1_regid);
+    put_u32(b, r.bs_clip_mask);
+    put_u32(b, r.bs_layer_regid);
+    put_u32(b, r.bs_viewport_regid);
+    put_u32(b, r.bs_vs_out_count);
+    put_u32(b, r.bs_sp_out_reg_count);
+    put_u32(b, r.bs_sp_vpc_dst_count);
+    for (int i = 0; i < 4; ++i) put_u32(b, r.bs_vs_out_reg[i]);
+    for (int i = 0; i < 2; ++i) put_u32(b, r.bs_vs_vpc_dst[i]);
+    put_u32(b, r.bs_vpc_stride);
+    put_u32(b, r.bs_pos_loc);
+    put_u32(b, r.bs_psize_loc);
+    put_u32(b, r.bs_clip_dist_03_loc);
+    put_u32(b, r.bs_clip_dist_47_loc);
+    put_u32(b, r.bs_layer_loc);
+    put_u32(b, r.bs_viewport_loc);
+    b.insert(b.end(), r.bs_attr_regid, r.bs_attr_regid + 32);
+    b.insert(b.end(), r.bs_attr_compmask, r.bs_attr_compmask + 32);
 }
 
 bool deserialize_reflection_scalars(Reader &rd, A830AirReflection &r) {
@@ -495,7 +529,27 @@ bool deserialize_reflection_scalars(Reader &rd, A830AirReflection &r) {
     ok = ok && rd.get_u32(r.imm_const_offset_vec4) &&
          rd.get_u32(r.vs_driver_param_offset_vec4) && rd.get_u32(r.vs_driver_param_dwords) &&
          rd.get_u32(r.vs_clip_dist0_regid) && rd.get_u32(r.vs_clip_dist1_regid) &&
-         rd.get_u32(r.vs_clip_mask);
+         rd.get_u32(r.vs_clip_mask) &&
+         rd.get_u32(r.bs_sizedwords) && rd.get_u32(r.bs_binary_bytes) &&
+         rd.get_u32(r.bs_instrlen_blocks) &&
+         rd.get_i32(r.bs_max_full_reg) && rd.get_i32(r.bs_max_half_reg) &&
+         rd.get_u32(r.bs_full_reg_footprint) && rd.get_u32(r.bs_half_reg_footprint) &&
+         rd.get_u32(r.bs_branchstack) && rd.get_u32(r.bs_constlen_vec4s) &&
+         rd.get_u32(r.bs_flags) && rd.get_u32(r.bs_pvtmem_size_bytes) &&
+         rd.get_u32(r.bs_vtx_regid) && rd.get_u32(r.bs_inst_regid) &&
+         rd.get_u32(r.bs_pos_regid) && rd.get_u32(r.bs_psize_regid) &&
+         rd.get_u32(r.bs_clip_dist0_regid) && rd.get_u32(r.bs_clip_dist1_regid) &&
+         rd.get_u32(r.bs_clip_mask) && rd.get_u32(r.bs_layer_regid) &&
+         rd.get_u32(r.bs_viewport_regid) && rd.get_u32(r.bs_vs_out_count) &&
+         rd.get_u32(r.bs_sp_out_reg_count) && rd.get_u32(r.bs_sp_vpc_dst_count);
+    for (int i = 0; i < 4 && ok; ++i) ok = rd.get_u32(r.bs_vs_out_reg[i]);
+    for (int i = 0; i < 2 && ok; ++i) ok = rd.get_u32(r.bs_vs_vpc_dst[i]);
+    ok = ok && rd.get_u32(r.bs_vpc_stride) && rd.get_u32(r.bs_pos_loc) &&
+         rd.get_u32(r.bs_psize_loc) && rd.get_u32(r.bs_clip_dist_03_loc) &&
+         rd.get_u32(r.bs_clip_dist_47_loc) && rd.get_u32(r.bs_layer_loc) &&
+         rd.get_u32(r.bs_viewport_loc) &&
+         rd.get_bytes(r.bs_attr_regid, 32) &&
+         rd.get_bytes(r.bs_attr_compmask, 32);
     return ok;
 }
 
@@ -789,6 +843,8 @@ static A830AirCacheStatus encode_cache_blob(const A830AirCacheKey *key,
 
     const A830AirReflection &r = shader->reflection;
     if (r.binary_bytes != shader->ir3_byte_count ||
+        r.bs_binary_bytes != shader->bs_binary_bytes ||
+        (shader->bs_binary_bytes > 0u && !shader->bs_binary) ||
         r.binding_count > 4096u || r.input_count > 1024u || r.output_count > 1024u ||
         r.func_constant_count > 4096u || r.ubo_range_count > 4096u ||
         r.inline_sampler_count > 256u || r.imm_word_count > 65536u ||
@@ -805,10 +861,13 @@ static A830AirCacheStatus encode_cache_blob(const A830AirCacheKey *key,
 
     // Build payload first so we can SHA-256 checksum it cleanly
     std::vector<uint8_t> payload;
-    payload.reserve(shader->ir3_byte_count + 1024);
+    payload.reserve(shader->ir3_byte_count + shader->bs_binary_bytes + 1024);
     put_bytes(payload, rev.data(), rev.size());
     serialize_reflection_scalars(payload, r);
     put_bytes(payload, shader->ir3_bytes, shader->ir3_byte_count);
+    if (shader->bs_binary_bytes > 0u) {
+        put_bytes(payload, shader->bs_binary, shader->bs_binary_bytes);
+    }
 
     for (uint32_t i = 0; i < r.binding_count; ++i) {
         const auto &x = r.bindings[i];
@@ -915,7 +974,7 @@ static A830AirCacheStatus encode_cache_blob(const A830AirCacheKey *key,
     put_u32(file_buf, r.ubo_range_count);
     put_u32(file_buf, r.inline_sampler_count);
     put_u32(file_buf, r.imm_word_count);
-    put_u32(file_buf, 0u); // reserved0
+    put_u32(file_buf, static_cast<uint32_t>(shader->bs_binary_bytes)); // reserved0: bs_binary_bytes (v13)
     put_u32(file_buf, 0u); // reserved1
     put_bytes(file_buf, key->bytes, 32);
     if (file_buf.size() != 96) return A830_AIR_CACHE_ERR_INVALID;
@@ -1173,8 +1232,10 @@ static A830AirCacheStatus decode_cache_blob(const uint8_t *raw_data,
         return A830_AIR_CACHE_ERR_MISMATCH;
     }
     if (std::memcmp(file_key, key->bytes, 32) != 0) return A830_AIR_CACHE_ERR_MISMATCH;
-    if (rsv0 != 0u || rsv1 != 0u) return A830_AIR_CACHE_ERR_CORRUPT;
-    if (payload_bytes != raw_size - 128u || ir3_len == 0 || ir3_len > payload_bytes || rev_len > 256u) {
+    if (rsv1 != 0u) return A830_AIR_CACHE_ERR_CORRUPT;
+    const uint32_t bs_len = rsv0;
+    if (payload_bytes != raw_size - 128u || ir3_len == 0 || ir3_len > payload_bytes ||
+        bs_len > (payload_bytes - ir3_len) || rev_len > 256u) {
         return A830_AIR_CACHE_ERR_CORRUPT;
     }
 
@@ -1194,7 +1255,8 @@ static A830AirCacheStatus decode_cache_blob(const uint8_t *raw_data,
     if (file_rev != expected_rev) return A830_AIR_CACHE_ERR_MISMATCH;
 
     A830AirReflection &r = out_shader->reflection;
-    if (!deserialize_reflection_scalars(rd, r) || r.binary_bytes != ir3_len || r.chip_id != chip_id) {
+    if (!deserialize_reflection_scalars(rd, r) || r.binary_bytes != ir3_len ||
+        r.bs_binary_bytes != bs_len || r.chip_id != chip_id) {
         a830_air_shader_free(out_shader);
         return A830_AIR_CACHE_ERR_CORRUPT;
     }
@@ -1208,6 +1270,18 @@ static A830AirCacheStatus decode_cache_blob(const uint8_t *raw_data,
     if (!rd.get_bytes(out_shader->ir3_bytes, ir3_len)) {
         a830_air_shader_free(out_shader);
         return A830_AIR_CACHE_ERR_CORRUPT;
+    }
+    if (bs_len > 0u) {
+        out_shader->bs_binary = static_cast<uint8_t *>(std::malloc(bs_len));
+        if (!out_shader->bs_binary) {
+            a830_air_shader_free(out_shader);
+            return A830_AIR_CACHE_ERR_OOM;
+        }
+        out_shader->bs_binary_bytes = bs_len;
+        if (!rd.get_bytes(out_shader->bs_binary, bs_len)) {
+            a830_air_shader_free(out_shader);
+            return A830_AIR_CACHE_ERR_CORRUPT;
+        }
     }
 
     auto alloc_arr = [&]<typename T>(T *&ptr, uint32_t cnt, uint32_t max_cnt) -> A830AirCacheStatus {

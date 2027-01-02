@@ -146,6 +146,7 @@ struct LoweringResult {
     std::string nir_text;
     std::string disasm_text;
     std::vector<uint8_t> ir3_bytes;
+    std::vector<uint8_t> bs_bytes;
     A830AirReflection reflection{};
     LoweredReflectionMeta meta;
     std::vector<A830AirUboRange> ubo_ranges;

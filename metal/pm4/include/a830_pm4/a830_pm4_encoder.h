@@ -702,6 +702,17 @@ a830_status_t a830_pm4_emit_segment_end_clean(a830_pm4_stream_t *stream,
                                               bool clean_ccu_depth,
                                               bool clean_uche);
 
+/* Gen8 A830 HW-binning helpers (single source of truth for PVT_MEM & binning regs). */
+void a830_pm4_encode_cabi_pvtmem(uint64_t va, uint32_t per_item,
+                                 uint32_t total_sp, uint8_t per_wave,
+                                 uint32_t *out_param, uint64_t *out_base,
+                                 uint32_t *out_sz, uint32_t *out_stack);
+a830_status_t a830_pm4_emit_bin_size_window_binning(a830_pm4_stream_t *stream,
+                                                    uint32_t render_w,
+                                                    uint32_t render_h,
+                                                    uint32_t bin_w,
+                                                    uint32_t bin_h);
+
 /* B6-3a five-state barrier coalescing (Gen8 A830v2 locked to B3+B4 mode).
  * Five-state barrier tracking lives in a830_pm4_stream_t::barrier_state. */
 bool a830_pm4_barrier_rb_to_tpl1_satisfied(const a830_pm4_stream_t *stream);
