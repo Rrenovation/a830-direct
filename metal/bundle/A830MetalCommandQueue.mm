@@ -163,10 +163,12 @@
     _epochPool = std::make_unique<a830::runtime::EpochReclaimPool<const void *, 8192u>>();
     _epochLastFence = 0ULL;
     if (!a830AllocBo(_conn, _ctxHandle, initIbBytes, A830_BO_CPU_MAP | A830_BO_IB1, _ibArenaBo) ||
-        !a830AllocBo(_conn, _ctxHandle, initScratchBytes, A830_BO_CPU_MAP, _scratchBo)) {
-        a830NoteErrorOnce("queue-bo", -3, "CommandQueue IB/scratch BO alloc failed");
+        !a830AllocBo(_conn, _ctxHandle, initScratchBytes, A830_BO_CPU_MAP, _scratchBo) ||
+        !a830AllocBo(_conn, _ctxHandle, 4096ULL, A830_BO_CPU_MAP | A830_BO_IB1, _staticNopBo)) {
+        a830NoteErrorOnce("queue-bo", -3, "CommandQueue IB/scratch/nop BO alloc failed");
         a830FreeBo(_conn, _ctxHandle, _ibArenaBo);
         a830FreeBo(_conn, _ctxHandle, _scratchBo);
+        a830FreeBo(_conn, _ctxHandle, _staticNopBo);
         if (_ownsContext) {
             A830DestroyContextReq dreq{ _ctxHandle, 0u };
             io.callStruct(_conn, A830_METHOD_DESTROY_CONTEXT, &dreq, sizeof(dreq), nullptr, nullptr);
@@ -176,6 +178,9 @@
         _ctxHandle = 0u;
         return nil;
     }
+    *reinterpret_cast<uint32_t *>(_staticNopBo.cpuPtr) = a830::pm4::pkt7Header(a830::pm4::kCpNop, 0u);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    _staticNopIova = _staticNopBo.iova;
     _ibCursorDw = 0u;
     std::memset(_ibSliceFence, 0, sizeof(_ibSliceFence));
     std::memset(_ibSliceActive, 0, sizeof(_ibSliceActive));
@@ -213,6 +218,8 @@
     if (_conn && _ctxHandle && io.loaded()) {
         a830FreeBo(_conn, _ctxHandle, _ibArenaBo);
         a830FreeBo(_conn, _ctxHandle, _scratchBo);
+        a830FreeBo(_conn, _ctxHandle, _staticNopBo);
+        _staticNopIova = 0ULL;
         if (_ring) io.unmapMem64(_conn, _ringToken, mach_task_self(), reinterpret_cast<mach_vm_address_t>(_ring));
         if (_hwTs) io.unmapMem64(_conn, _hwTsToken, mach_task_self(), reinterpret_cast<mach_vm_address_t>(_hwTs));
         if (_stat) io.unmapMem64(_conn, _statToken, mach_task_self(), reinterpret_cast<mach_vm_address_t>(_stat));

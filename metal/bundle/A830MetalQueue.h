@@ -11,6 +11,7 @@
 #include "ib_arena.hpp"
 #include "epoch_pool.hpp"
 #include "a830_pm4/a830_typed_batch.hpp"
+#include "a830_pm4/a830_pm4_encoder.h"
 
 struct A830CmdBufBumpAllocs {
     uint64_t  scratchIova = 0ULL;
@@ -39,6 +40,8 @@ struct A830CmdBufBumpAllocs {
     const A830StatPage           *_stat;
     A830BoAllocation              _ibArenaBo;  // Demand-scaled 4-slice fenced IB1 ring BO
     A830BoAllocation              _scratchBo;  // Demand-scaled 8-slice fenced staging ring BO
+    A830BoAllocation              _staticNopBo; // Static 4 KiB read-only 1-dw CP_NOP BO (0 alloc / 0 WC memset)
+    uint64_t                      _staticNopIova;
     uint64_t                      _ibArenaMaxBytes;
     uint64_t                      _scratchArenaMaxBytes;
     uint32_t                      _ibArenaPressure;
@@ -183,6 +186,16 @@ struct A830CmdBufBumpAllocs {
     uint16_t                       _retFilterCount;
     // Per-CB lock-free bump sub-allocators (scratch + direct-to-IB1/IB2, zero intermediate copy)
     A830CmdBufBumpAllocs           _bump;
+    // Shared 1-Pass direct IB1 stream & b6 dirty tracking (used by BlitEncoder; ready for Stage 3).
+    a830_pm4_stream_t              _directIb1Stream;
+    uint64_t                       _directIb1SegIova;
+    uint32_t                       _directIb1SegWordCap;
+    uint32_t                       _directIb1BaseWord;
+    size_t                         _directIb1IbIndex;
+    uint8_t                        _directIb1PreambleEmitted;
+    uint8_t                        _directCcuColorDirty;
+    uint8_t                        _directCcuDepthDirty;
+    uint8_t                        _directUcheDirty;
     std::atomic<bool>              _owesSlot;
     std::atomic<bool>              _schedDispatched;
     std::atomic<bool>              _schedFinished;
@@ -252,6 +265,9 @@ struct A830CmdBufBumpAllocs {
 static inline const A830StatPage *a830QueueStat(A830DirectMetalCommandQueue *q) { return q->_stat; }
 static inline io_connect_t a830QueueConn(A830DirectMetalCommandQueue *q) { return q->_conn; }
 static inline uint32_t a830QueueCtx(A830DirectMetalCommandQueue *q) { return q->_ctxHandle; }
+static inline uint64_t a830QueueStaticNopIova(A830DirectMetalCommandQueue *q) {
+    return (q->_sharedTarget ? q->_sharedTarget : q)->_staticNopIova;
+}
 static inline A830DirectMetalDevice *a830QueueDevice(A830DirectMetalCommandQueue *q) { return q->_device; }
 static inline dispatch_queue_t a830QueueHandlerQueue(A830DirectMetalCommandQueue *q) { return q->_handlerQueue; }
 static inline dispatch_queue_t a830QueueFenceWaitQueue(A830DirectMetalCommandQueue *q) { return q->_fenceWaitQueue; }
@@ -267,6 +283,10 @@ static inline bool a830CmdBufDirtyRtAny(A830DirectMetalCommandBuffer *cb) { retu
 static inline bool a830CmdBufDirtyRtHasDepth(A830DirectMetalCommandBuffer *cb) { return cb->_dirtyRtHasDepth; }
 static inline void a830CmdBufSetDirtyRtOverflow(A830DirectMetalCommandBuffer *cb) { cb->_dirtyRtOverflow = true; }
 static inline bool a830CmdBufIbsEmpty(A830DirectMetalCommandBuffer *cb) { return cb->_ibs.empty(); }
+static inline bool a830CmdBufIsCleanForCpuCopy(A830DirectMetalCommandBuffer *cb) {
+    return cb->_batch.commandCount() == 0u && cb->_ibs.empty() &&
+           !cb->_hasGpuBufferWrites && cb->_dirtyRtCount == 0u && !cb->_dirtyRtOverflow;
+}
 static inline bool a830CmdBufMarkIbSlice(A830DirectMetalCommandBuffer *cb, uint32_t slice) {
     const uint8_t bit = static_cast<uint8_t>(1u << slice);
     if ((cb->_ibSliceMask & bit) != 0u) return false;
@@ -285,6 +305,36 @@ static inline void a830CmdBufTakeSliceMasks(A830DirectMetalCommandBuffer *cb, ui
     cb->_scratchSliceMask = 0u;
     cb->_ibSliceMask = 0u;
 }
+static inline void a830CmdBufDirectMarkCcuColorDirty(A830DirectMetalCommandBuffer *cb) {
+    cb->_directCcuColorDirty = 1u;
+}
+static inline void a830CmdBufDirectMarkUcheDirty(A830DirectMetalCommandBuffer *cb) {
+    cb->_directUcheDirty = 1u;
+}
+static inline void a830CmdBufDirectClearCcuDirty(A830DirectMetalCommandBuffer *cb) {
+    cb->_directCcuColorDirty = 0u;
+    cb->_directCcuDepthDirty = 0u;
+}
+static inline void a830CmdBufDirectClearUcheDirty(A830DirectMetalCommandBuffer *cb) {
+    cb->_directUcheDirty = 0u;
+}
+static inline bool a830CmdBufDirectCcuColorDirty(A830DirectMetalCommandBuffer *cb) {
+    return cb->_directCcuColorDirty != 0u;
+}
+static inline bool a830CmdBufDirectCcuDepthDirty(A830DirectMetalCommandBuffer *cb) {
+    return cb->_directCcuDepthDirty != 0u;
+}
+static inline bool a830CmdBufDirectUcheDirty(A830DirectMetalCommandBuffer *cb) {
+    return cb->_directUcheDirty != 0u;
+}
+
+// Cross-encoder 1-Pass direct IB1 helpers (defined in A830MetalCommandBuffer.mm).
+A830_INTERNAL BOOL a830CmdBufFlushBatchBeforeDirectIb1(A830DirectMetalCommandBuffer *cb);
+A830_INTERNAL BOOL a830CmdBufEnsureDirectIb1(A830DirectMetalCommandBuffer *cb,
+                                             uint32_t minDwords,
+                                             a830_pm4_stream_t **outStream);
+A830_INTERNAL void a830CmdBufCommitDirectIb1(A830DirectMetalCommandBuffer *cb);
+A830_INTERNAL void a830CmdBufSealDirectIb1(A830DirectMetalCommandBuffer *cb);
 
 // Hot-path per-CB inline helpers (zero indirect call).
 inline void a830RetainResourceFast(A830DirectMetalCommandBuffer *cb, id res) {
