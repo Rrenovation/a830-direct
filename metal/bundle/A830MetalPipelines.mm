@@ -13,29 +13,29 @@
 static inline bool a830BakeInlineSamplerDesc(const NmAirInlineSamplerInfo &is, uint32_t outDesc[16]) {
     auto mapAirAddr = [](uint32_t a) -> uint32_t {
         switch (a) {
-        case 0u: return NM_A830_ADDR_CLAMP_TO_BORDER; // AIR clamp_to_zero
-        case 1u: return NM_A830_ADDR_CLAMP_TO_EDGE;   // AIR clamp_to_edge
-        case 2u: return NM_A830_ADDR_REPEAT;          // AIR repeat
-        case 3u: return NM_A830_ADDR_MIRROR_REPEAT;   // AIR mirrored_repeat
-        case 4u: return NM_A830_ADDR_CLAMP_TO_BORDER; // AIR clamp_to_border
-        case 5u: return NM_A830_ADDR_MIRROR_CLAMP;    // AIR mirrored_clamp_to_edge
-        default: return NM_A830_ADDR_CLAMP_TO_EDGE;
+        case 0u: return A830_DESC_ADDR_CLAMP_TO_BORDER; // AIR clamp_to_zero
+        case 1u: return A830_DESC_ADDR_CLAMP_TO_EDGE;   // AIR clamp_to_edge
+        case 2u: return A830_DESC_ADDR_REPEAT;          // AIR repeat
+        case 3u: return A830_DESC_ADDR_MIRROR_REPEAT;   // AIR mirrored_repeat
+        case 4u: return A830_DESC_ADDR_CLAMP_TO_BORDER; // AIR clamp_to_border
+        case 5u: return A830_DESC_ADDR_MIRROR_CLAMP;    // AIR mirrored_clamp_to_edge
+        default: return A830_DESC_ADDR_CLAMP_TO_EDGE;
         }
     };
     auto mapAirCmp = [](uint32_t c) -> uint32_t {
         switch (c) {
-        case 0u: return NM_COMPARE_NEVER;
-        case 1u: return NM_COMPARE_LESS;
-        case 2u: return NM_COMPARE_LESS_EQUAL;
-        case 3u: return NM_COMPARE_GREATER;
-        case 4u: return NM_COMPARE_GREATER_EQUAL;
-        case 5u: return NM_COMPARE_EQUAL;
-        case 6u: return NM_COMPARE_NOT_EQUAL;
-        default: return NM_COMPARE_ALWAYS;
+        case 0u: return A830_CB_COMPARE_NEVER;
+        case 1u: return A830_CB_COMPARE_LESS;
+        case 2u: return A830_CB_COMPARE_LESS_EQUAL;
+        case 3u: return A830_CB_COMPARE_GREATER;
+        case 4u: return A830_CB_COMPARE_GREATER_EQUAL;
+        case 5u: return A830_CB_COMPARE_EQUAL;
+        case 6u: return A830_CB_COMPARE_NOT_EQUAL;
+        default: return A830_CB_COMPARE_ALWAYS;
         }
     };
     const bool anyZeroBorder = (is.address_s == 0u || is.address_t == 0u || is.address_r == 0u);
-    NmA830SamplerDescParams sp{};
+    A830SamplerDescParams sp{};
     sp.min_filter          = is.min_filter;
     sp.mag_filter          = is.mag_filter;
     sp.mip_filter          = is.mip_filter;
@@ -46,11 +46,11 @@ static inline bool a830BakeInlineSamplerDesc(const NmAirInlineSamplerInfo &is, u
     sp.compare_enable      = (is.compare_func < 8u) ? 1u : 0u;
     sp.compare_func        = mapAirCmp(is.compare_func);
     sp.unnormalized_coords = is.unnormalized_coords;
-    sp.border_color        = anyZeroBorder ? NM_A830_BORDER_TRANSPARENT_BLACK : is.border_color;
+    sp.border_color        = anyZeroBorder ? A830_BORDER_TRANSPARENT_BLACK : is.border_color;
     sp.lod_min_clamp       = is.lod_min;
     sp.lod_max_clamp       = is.lod_max;
-    const NmEmitStatus pst = nm_a830_pack_sampler_descriptor(&sp, outDesc);
-    if (pst != NM_EMIT_OK) {
+    const A830EmitStatus pst = a830_pack_sampler_descriptor(&sp, outDesc);
+    if (pst != A830_EMIT_OK) {
         a830LogDiagOnce("[A830DirectMetal] inline sampler pack FAIL-FAST slot=%u set=%u min=%u mag=%u mip=%u st=%d",
                         is.desc_slot, is.desc_set, is.min_filter, is.mag_filter, is.mip_filter,
                         static_cast<int>(pst));
@@ -1215,7 +1215,7 @@ static NSArray *a830BuildReflectionBindings(const NmAirReflection &r) {
                     MTLVertexAttributeDescriptor *ad = vd.attributes[inSlot.location];
                     if (!ad || ad.format == MTLVertexFormatInvalid || ad.bufferIndex >= 31u) continue;
                     const uint32_t nmFmt = a830::pm4::mtlVertexFormatToNm(static_cast<uint32_t>(ad.format));
-                    if (nmFmt == NM_VTX_FMT_NONE) continue;
+                    if (nmFmt == A830_VTX_FMT_NONE) continue;
                     const uint32_t mb = static_cast<uint32_t>(ad.bufferIndex);
                     if (metalToBinding[mb] < 0) {
                         if (pso->_vfdBindings.size() >= 16u) continue;
@@ -1292,7 +1292,7 @@ static NSArray *a830BuildReflectionBindings(const NmAirReflection &r) {
         }
 
         if (hasVs && pso->_vsBo.iova != 0ULL) {
-            NmRenderPipelineMrtState mrts[8]{};
+            A830RenderPipelineMrtState mrts[8]{};
             uint32_t mrtCount = 0u;
             for (NSUInteger i = 0; i < 8; ++i) {
                 MTLRenderPipelineColorAttachmentDescriptor *ca = desc.colorAttachments[i];
@@ -1309,7 +1309,7 @@ static NSArray *a830BuildReflectionBindings(const NmAirReflection &r) {
                 mrtCount = static_cast<uint32_t>(i + 1u);
             }
             if (mrtCount == 0u) {
-                mrts[0].pixel_format = NM_FMT_BGRA8_UNORM;
+                mrts[0].pixel_format = A830_CB_FMT_BGRA8_UNORM;
                 mrts[0].color_write_mask = 0xFu;
                 mrtCount = 1u;
             }
@@ -1320,13 +1320,13 @@ static NSArray *a830BuildReflectionBindings(const NmAirReflection &r) {
                 static_cast<uint32_t>(desc.rasterSampleCount ? desc.rasterSampleCount : 1),
                 mrtCount, mrts);
             if (desc.alphaToCoverageEnabled) {
-                pso->_pipeBundle.ext2.ext2_flags |= NM_EXT2_FLAG_ALPHA_TO_COVERAGE;
+                pso->_pipeBundle.ext2.ext2_flags |= A830_EXT2_FLAG_ALPHA_TO_COVERAGE;
             }
             if (desc.alphaToOneEnabled) {
-                pso->_pipeBundle.ext2.ext2_flags |= NM_EXT2_FLAG_ALPHA_TO_ONE;
+                pso->_pipeBundle.ext2.ext2_flags |= A830_EXT2_FLAG_ALPHA_TO_ONE;
             }
             if (!desc.rasterizationEnabled) {
-                pso->_pipeBundle.ext2.ext2_flags |= NM_EXT2_FLAG_RASTER_DISCARD;
+                pso->_pipeBundle.ext2.ext2_flags |= A830_EXT2_FLAG_RASTER_DISCARD;
             }
             // Allocate 6-SP private scratch memory BOs if VS or FS spills registers (pvtmem_size_bytes > 0).
             // SP_*_PVT_MEM_SIZE is PER-SP stride; Adreno 830 has 6 SPs (matches nmv2_pm4_encoder.c:5399).
@@ -1351,7 +1351,7 @@ static NSArray *a830BuildReflectionBindings(const NmAirReflection &r) {
                               pso->_pipeBundle.ext2.vs_pvtmem_size_per_item,
                               pso->_pipeBundle.ext2.vs_pvtmem_total_size);
                 if (pw && pso->_pipeBundle.ext2.vs_pvtmem_va) {
-                    pso->_pipeBundle.ext2.ext2_flags |= NM_EXT2_FLAG_VS_PVT_PER_WAVE;
+                    pso->_pipeBundle.ext2.ext2_flags |= A830_EXT2_FLAG_VS_PVT_PER_WAVE;
                 }
             }
             if (hasFs && fsShader.reflection.pvtmem_size_bytes > 0u) {
@@ -1361,7 +1361,7 @@ static NSArray *a830BuildReflectionBindings(const NmAirReflection &r) {
                               pso->_pipeBundle.ext2.fs_pvtmem_size_per_item,
                               pso->_pipeBundle.ext2.fs_pvtmem_total_size);
                 if (pw && pso->_pipeBundle.ext2.fs_pvtmem_va) {
-                    pso->_pipeBundle.ext2.ext2_flags |= NM_EXT2_FLAG_FS_PVT_PER_WAVE;
+                    pso->_pipeBundle.ext2.ext2_flags |= A830_EXT2_FLAG_FS_PVT_PER_WAVE;
                 }
             }
             pso->_hasRealShaders = YES;
@@ -1395,13 +1395,13 @@ static NSArray *a830BuildReflectionBindings(const NmAirReflection &r) {
         if (a830AllocBo(_boConn, _boCtxHandle, 4096ULL, A830_BO_CPU_MAP | A830_BO_IB1, pso->_pm4Bo)) {
             uint32_t sdsWords = 0u;
             if (pso->_hasRealShaders &&
-                nm_pm4_a830_compile_pso_draw_state(&pso->_pipeBundle.pl,
+                a830_pm4_compile_pso_draw_state(&pso->_pipeBundle.pl,
                                                    &pso->_pipeBundle.mrt,
                                                    &pso->_pipeBundle.link,
                                                    &pso->_pipeBundle.ext2,
                                                    reinterpret_cast<uint32_t *>(pso->_pm4Bo.cpuPtr),
                                                    1024u,
-                                                   &sdsWords) == NM_EMIT_OK &&
+                                                   &sdsWords) == A830_EMIT_OK &&
                 sdsWords > 0u) {
                 pso->_sdsIova               = pso->_pm4Bo.iova;
                 pso->_sdsDwords             = sdsWords;

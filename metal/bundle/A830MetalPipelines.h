@@ -64,7 +64,7 @@
     uint64_t                      _sdsIova;
     uint32_t                      _sdsDwords;
     a830::pm4::PrebakedPsoHeader  _psoHeader;
-    a830::pm4::NmRenderPipelineBundle _pipeBundle;
+    a830::pm4::A830RenderPipelineBundle _pipeBundle;
     NmAirVsFsLinkage              _linkage;
     std::vector<NmAirBinding>     _vsBindings;
     std::vector<NmAirBinding>     _fsBindings;

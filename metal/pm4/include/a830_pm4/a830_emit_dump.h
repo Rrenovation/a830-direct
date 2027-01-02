@@ -21,7 +21,7 @@ extern "C" {
 #define A830_EMIT_DUMP_MAGIC_TX01 "A830TX01"
 
 /* Legacy CB dump header (matches existing A830MetalSupport.mm writer):
- * followed by NmPm4EmitConfig + cmdCount * NmCommandRecord + payloadBytes. */
+ * followed by A830Pm4EmitConfig + cmdCount * A830CommandRecord + payloadBytes. */
 typedef struct A830EmitDumpCb01Header {
     char     magic[8];
     int32_t  status;
@@ -31,7 +31,7 @@ typedef struct A830EmitDumpCb01Header {
 A830_DUMP_STATIC_ASSERT(sizeof(A830EmitDumpCb01Header) == 20, "CB01 header must be 20 bytes");
 
 /* Self-describing CB dump header:
- * followed immediately by recordsBytes (NmCommandRecord[]) + payloadBytes. */
+ * followed immediately by recordsBytes (A830CommandRecord[]) + payloadBytes. */
 typedef struct A830EmitDumpCb02Header {
     char     magic[8];
     int32_t  emitStatus;
@@ -51,7 +51,7 @@ A830_DUMP_STATIC_ASSERT(sizeof(A830EmitDumpCb02Header) == 56, "CB02 header must 
 /* Fixed-size texture descriptor dump record (swizzle = r | (g<<8) | (b<<16) | (a<<24)). */
 typedef struct A830EmitDumpTx01 {
     char                    magic[8];
-    NmA830TextureDescParams params;
+    A830TextureDescParams params;
     uint32_t                mtlFmt;
     uint32_t                swizzle;
     int32_t                 status;

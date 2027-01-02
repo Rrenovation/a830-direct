@@ -4,8 +4,8 @@
  * - Uncompressed TILE6_3 macrotiled for GpuPrivate=4 RTs/D/S
  * - UBWC 4.0 explicitly disabled (ubwc = false) for Stages A-B
  */
-#ifndef NATIVE_METAL_LAYOUT_A830_H
-#define NATIVE_METAL_LAYOUT_A830_H
+#ifndef A830_PM4_LAYOUT_A830_H
+#define A830_PM4_LAYOUT_A830_H
 
 #include <stdint.h>
 
@@ -16,18 +16,18 @@
 extern "C" {
 #endif
 
-#define NM_A830_SURFACE_BASE_ALIGN       UINT32_C(4096)
+#define A830_SURFACE_BASE_ALIGN       UINT32_C(4096)
 
-#define NM_A830_UBWC_MIN_WIDTH           UINT32_C(16)
-#define NM_A830_UBWC_BASE_ALIGN          UINT32_C(4096)
-#define NM_A830_UBWC_FLAG_PITCH_ALIGN    UINT32_C(64)
-#define NM_A830_UBWC_FLAG_HEIGHT_ALIGN   UINT32_C(16)
-#define NM_A830_UBWC_FLAG_MIP_H_ALIGN    UINT32_C(64)
-#define NM_A830_UBWC_FLAG_PLANE_ALIGN    UINT32_C(4096)
-#define NM_A830_UBWC_UNCOMPRESSED_BYTE   UINT8_C(0x1F)
-#define NM_A830_UBWC_UNCOMPRESSED_U32    UINT32_C(0x1F1F1F1F)
+#define A830_UBWC_MIN_WIDTH           UINT32_C(16)
+#define A830_UBWC_BASE_ALIGN          UINT32_C(4096)
+#define A830_UBWC_FLAG_PITCH_ALIGN    UINT32_C(64)
+#define A830_UBWC_FLAG_HEIGHT_ALIGN   UINT32_C(16)
+#define A830_UBWC_FLAG_MIP_H_ALIGN    UINT32_C(64)
+#define A830_UBWC_FLAG_PLANE_ALIGN    UINT32_C(4096)
+#define A830_UBWC_UNCOMPRESSED_BYTE   UINT8_C(0x1F)
+#define A830_UBWC_UNCOMPRESSED_U32    UINT32_C(0x1F1F1F1F)
 
-typedef struct NmA830Ubwc4Layout {
+typedef struct A830Ubwc4Layout {
     uint32_t block_width;
     uint32_t block_height;
     uint32_t cpp;
@@ -44,9 +44,9 @@ typedef struct NmA830Ubwc4Layout {
     uint32_t flag_logh;
     uint32_t flag_pitch_reg_val;
     uint64_t total_bo_bytes;
-} NmA830Ubwc4Layout;
+} A830Ubwc4Layout;
 
-typedef struct NmA830Tiled63Layout {
+typedef struct A830Tiled63Layout {
     uint32_t cpp;
     uint32_t pitchalign_rel;
     uint32_t pitch_align_bytes;
@@ -55,33 +55,33 @@ typedef struct NmA830Tiled63Layout {
     uint32_t pixel_height_aligned;
     uint32_t layer_size;
     uint64_t total_bo_bytes;
-} NmA830Tiled63Layout;
+} A830Tiled63Layout;
 
-NmEmitStatus nm_a830_compute_ubwc4_layout(uint32_t width, uint32_t height,
+A830EmitStatus a830_compute_ubwc4_layout(uint32_t width, uint32_t height,
                                           uint16_t pixel_format, uint32_t sample_count,
                                           uint32_t mip_levels, uint32_t layers,
-                                          NmA830Ubwc4Layout *out_layout);
-NmEmitStatus nm_a830_validate_ubwc4_surface(uint64_t bo_va, uint64_t size_bytes,
+                                          A830Ubwc4Layout *out_layout);
+A830EmitStatus a830_validate_ubwc4_surface(uint64_t bo_va, uint64_t size_bytes,
                                             uint32_t check_size, uint32_t width,
                                             uint32_t height, uint32_t stride_bytes,
                                             uint16_t pixel_format, uint32_t sample_count,
                                             uint32_t mip_levels, uint32_t layers,
-                                            NmA830Ubwc4Layout *out_layout);
-NmEmitStatus nm_a830_compute_tiled63_layout(uint32_t width, uint32_t height,
+                                            A830Ubwc4Layout *out_layout);
+A830EmitStatus a830_compute_tiled63_layout(uint32_t width, uint32_t height,
                                             uint16_t pixel_format, uint32_t sample_count,
-                                            uint32_t layers, NmA830Tiled63Layout *out_layout);
-NmEmitStatus nm_a830_validate_tiled63_surface(uint64_t bo_va, uint64_t size_bytes,
+                                            uint32_t layers, A830Tiled63Layout *out_layout);
+A830EmitStatus a830_validate_tiled63_surface(uint64_t bo_va, uint64_t size_bytes,
                                               uint32_t check_size, uint32_t width,
                                               uint32_t height, uint32_t stride_bytes,
                                               uint16_t pixel_format, uint32_t sample_count,
-                                              uint32_t layers, NmA830Tiled63Layout *out_layout);
-NmEmitStatus nm_a830_compute_d32s8_stencil_plane(uint32_t width, uint32_t height,
+                                              uint32_t layers, A830Tiled63Layout *out_layout);
+A830EmitStatus a830_compute_d32s8_stencil_plane(uint32_t width, uint32_t height,
                                                  uint32_t depth_stride_bytes, uint32_t sample_count,
                                                  uint64_t *out_stencil_offset,
-                                                 NmA830Tiled63Layout *out_stencil_layout);
+                                                 A830Tiled63Layout *out_stencil_layout);
 
 #ifdef __cplusplus
 }
 #endif
 
-#endif /* NATIVE_METAL_LAYOUT_A830_H */
+#endif /* A830_PM4_LAYOUT_A830_H */

@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /* Generated/frozen from schema/command_batch.schema (ABI v1.0). */
-#ifndef NATIVE_METAL_COMMAND_BATCH_H
-#define NATIVE_METAL_COMMAND_BATCH_H
+#ifndef A830_PM4_COMMAND_BATCH_H
+#define A830_PM4_COMMAND_BATCH_H
 
 #include <stddef.h>
 #include <stdint.h>
@@ -14,279 +14,279 @@
 extern "C" {
 #endif
 
-#define NM_COMMAND_BATCH_MAGIC         UINT32_C(0x4e4d4342) /* "NMCB" */
-#define NM_COMMAND_BATCH_ABI_MAJOR     UINT16_C(1)
-#define NM_COMMAND_BATCH_ABI_MINOR     UINT16_C(2)
-#define NM_COMMAND_BATCH_MAX_BYTES     UINT32_C(268435456)  /* 256 MiB */
-#define NM_COMMAND_BATCH_MAX_COMMANDS  UINT32_C(1048576)
-#define NM_COMMAND_BATCH_MAX_RESOURCES UINT32_C(65536)
-#define NM_COMMAND_BATCH_MAX_RELOCS    UINT32_C(1048576)
-#define NM_COMMAND_BATCH_MAX_FENCES    UINT32_C(4096)
-#define NM_MAX_IB_SEGMENTS_PER_SUBMIT  UINT32_C(128)
+#define A830_COMMAND_BATCH_MAGIC         UINT32_C(0x4e4d4342) /* "NMCB" */
+#define A830_COMMAND_BATCH_ABI_MAJOR     UINT16_C(1)
+#define A830_COMMAND_BATCH_ABI_MINOR     UINT16_C(2)
+#define A830_COMMAND_BATCH_MAX_BYTES     UINT32_C(268435456)  /* 256 MiB */
+#define A830_COMMAND_BATCH_MAX_COMMANDS  UINT32_C(1048576)
+#define A830_COMMAND_BATCH_MAX_RESOURCES UINT32_C(65536)
+#define A830_COMMAND_BATCH_MAX_RELOCS    UINT32_C(1048576)
+#define A830_COMMAND_BATCH_MAX_FENCES    UINT32_C(4096)
+#define A830_MAX_IB_SEGMENTS_PER_SUBMIT  UINT32_C(128)
 
-enum NmCommandOpcode {
-    NM_CMD_NOP                        = 0,
-    NM_CMD_BEGIN_PASS                 = 1,
-    NM_CMD_END_PASS                   = 2,
-    NM_CMD_BIND_COMPUTE_PIPELINE      = 10,
-    NM_CMD_DISPATCH_COMPUTE           = 11,
-    NM_CMD_DISPATCH_COMPUTE_INDIRECT  = 12,
-    NM_CMD_SET_COMPUTE_BINDLESS       = 13,
-    NM_CMD_BLIT_FILL_BUFFER           = 20,
-    NM_CMD_BLIT_COPY_BUFFER           = 21,
-    NM_CMD_BLIT_COPY_BUFFER_TO_TEXTURE = 22,
-    NM_CMD_BLIT_COPY_TEXTURE_TO_BUFFER = 23,
-    NM_CMD_BLIT_COPY_TEXTURE          = 24,
-    NM_CMD_BLIT_CLEAR_TEXTURE         = 25,
-    NM_CMD_BLIT_GENERATE_MIPMAPS      = 26,
-    NM_CMD_BARRIER                    = 30,
-    NM_CMD_WRITE_TIMESTAMP            = 31,
-    NM_CMD_WAIT_FENCE                 = 32,
-    NM_CMD_SIGNAL_FENCE               = 33,
-    NM_CMD_DRAW_PRIMITIVES            = 40,
-    NM_CMD_DRAW_INDEXED_PRIMITIVES    = 41,
-    NM_CMD_BIND_RENDER_PIPELINE       = 42,
-    NM_CMD_SET_VIEWPORT_SCISSOR       = 43,
-    NM_CMD_SET_VERTEX_BUFFERS         = 44,
-    NM_CMD_SET_DEPTH_STENCIL_STATE    = 45,
-    NM_CMD_SET_BLEND_COLOR            = 46,
-    NM_CMD_SET_GRAPHICS_CONSTANTS     = 47,
-    NM_CMD_SET_GRAPHICS_BINDLESS      = 48,
-    NM_CMD_SET_SHADER_UBO             = 49,
-    NM_CMD_PRESENT_SCANOUT            = 50,
-    NM_CMD_SET_FS_PREFETCH            = 51,
-    NM_CMD_DRAW_PRIMITIVES_INDIRECT   = 52,
-    NM_CMD_DRAW_INDEXED_PRIMITIVES_INDIRECT = 53,
-    NM_CMD_SET_DEPTH_BIAS             = 54,
-    NM_CMD_SET_VISIBILITY_RESULT      = 55,
+enum A830CommandOpcode {
+    A830_CMD_NOP                        = 0,
+    A830_CMD_BEGIN_PASS                 = 1,
+    A830_CMD_END_PASS                   = 2,
+    A830_CMD_BIND_COMPUTE_PIPELINE      = 10,
+    A830_CMD_DISPATCH_COMPUTE           = 11,
+    A830_CMD_DISPATCH_COMPUTE_INDIRECT  = 12,
+    A830_CMD_SET_COMPUTE_BINDLESS       = 13,
+    A830_CMD_BLIT_FILL_BUFFER           = 20,
+    A830_CMD_BLIT_COPY_BUFFER           = 21,
+    A830_CMD_BLIT_COPY_BUFFER_TO_TEXTURE = 22,
+    A830_CMD_BLIT_COPY_TEXTURE_TO_BUFFER = 23,
+    A830_CMD_BLIT_COPY_TEXTURE          = 24,
+    A830_CMD_BLIT_CLEAR_TEXTURE         = 25,
+    A830_CMD_BLIT_GENERATE_MIPMAPS      = 26,
+    A830_CMD_BARRIER                    = 30,
+    A830_CMD_WRITE_TIMESTAMP            = 31,
+    A830_CMD_WAIT_FENCE                 = 32,
+    A830_CMD_SIGNAL_FENCE               = 33,
+    A830_CMD_DRAW_PRIMITIVES            = 40,
+    A830_CMD_DRAW_INDEXED_PRIMITIVES    = 41,
+    A830_CMD_BIND_RENDER_PIPELINE       = 42,
+    A830_CMD_SET_VIEWPORT_SCISSOR       = 43,
+    A830_CMD_SET_VERTEX_BUFFERS         = 44,
+    A830_CMD_SET_DEPTH_STENCIL_STATE    = 45,
+    A830_CMD_SET_BLEND_COLOR            = 46,
+    A830_CMD_SET_GRAPHICS_CONSTANTS     = 47,
+    A830_CMD_SET_GRAPHICS_BINDLESS      = 48,
+    A830_CMD_SET_SHADER_UBO             = 49,
+    A830_CMD_PRESENT_SCANOUT            = 50,
+    A830_CMD_SET_FS_PREFETCH            = 51,
+    A830_CMD_DRAW_PRIMITIVES_INDIRECT   = 52,
+    A830_CMD_DRAW_INDEXED_PRIMITIVES_INDIRECT = 53,
+    A830_CMD_SET_DEPTH_BIAS             = 54,
+    A830_CMD_SET_VISIBILITY_RESULT      = 55,
 };
 
-enum NmVisibilityResultMode {
-    NM_VISIBILITY_RESULT_DISABLED = 0,
-    NM_VISIBILITY_RESULT_BOOLEAN  = 1,
-    NM_VISIBILITY_RESULT_COUNTING = 2,
+enum A830VisibilityResultMode {
+    A830_VISIBILITY_RESULT_DISABLED = 0,
+    A830_VISIBILITY_RESULT_BOOLEAN  = 1,
+    A830_VISIBILITY_RESULT_COUNTING = 2,
 };
 
-enum NmVisibilityResultType {
-    NM_VISIBILITY_RESULT_TYPE_RESET      = 0,
-    NM_VISIBILITY_RESULT_TYPE_ACCUMULATE = 1,
+enum A830VisibilityResultType {
+    A830_VISIBILITY_RESULT_TYPE_RESET      = 0,
+    A830_VISIBILITY_RESULT_TYPE_ACCUMULATE = 1,
 };
 
-/* Inline flag bits for NM_CMD_BEGIN_PASS (`inline_args[2]`). */
-#define NM_BEGIN_PASS_FLAG_RASTER_ORDER_FEEDBACK (UINT64_C(1) << 0)
-#define NM_BEGIN_PASS_FLAG_VISIBILITY_ACCUMULATE (UINT64_C(1) << 1)
-#define NM_BEGIN_PASS_FLAG_PREPASS_RB_TO_TPL1       (UINT64_C(1) << 2)
-#define NM_BEGIN_PASS_FLAG_PREPASS_RB_TO_TPL1_DEPTH (UINT64_C(1) << 3)
+/* Inline flag bits for A830_CMD_BEGIN_PASS (`inline_args[2]`). */
+#define A830_BEGIN_PASS_FLAG_RASTER_ORDER_FEEDBACK (UINT64_C(1) << 0)
+#define A830_BEGIN_PASS_FLAG_VISIBILITY_ACCUMULATE (UINT64_C(1) << 1)
+#define A830_BEGIN_PASS_FLAG_PREPASS_RB_TO_TPL1       (UINT64_C(1) << 2)
+#define A830_BEGIN_PASS_FLAG_PREPASS_RB_TO_TPL1_DEPTH (UINT64_C(1) << 3)
 
 /* Phase 3 3D Graphics enums (ABI v1.1) */
-enum NmLoadAction {
-    NM_LOAD_ACTION_DONT_CARE = 0,
-    NM_LOAD_ACTION_LOAD      = 1,
-    NM_LOAD_ACTION_CLEAR     = 2,
+enum A830LoadAction {
+    A830_LOAD_ACTION_DONT_CARE = 0,
+    A830_LOAD_ACTION_LOAD      = 1,
+    A830_LOAD_ACTION_CLEAR     = 2,
 };
 
-enum NmStoreAction {
-    NM_STORE_ACTION_DONT_CARE                    = 0,
-    NM_STORE_ACTION_STORE                        = 1,
-    NM_STORE_ACTION_MULTISAMPLE_RESOLVE          = 2,
-    NM_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE = 3,
+enum A830StoreAction {
+    A830_STORE_ACTION_DONT_CARE                    = 0,
+    A830_STORE_ACTION_STORE                        = 1,
+    A830_STORE_ACTION_MULTISAMPLE_RESOLVE          = 2,
+    A830_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE = 3,
 };
 
-enum NmRenderMode {
-    NM_RENDER_MODE_SYSMEM = 0,
-    NM_RENDER_MODE_GMEM   = 1,
+enum A830RenderMode {
+    A830_RENDER_MODE_SYSMEM = 0,
+    A830_RENDER_MODE_GMEM   = 1,
 };
 
-enum NmPrimitiveType {
-    NM_PRIM_POINT_LIST     = 0,
-    NM_PRIM_LINE_LIST      = 1,
-    NM_PRIM_LINE_STRIP     = 2,
-    NM_PRIM_TRIANGLE_LIST  = 3,
-    NM_PRIM_TRIANGLE_STRIP = 4,
-    NM_PRIM_LINE_LOOP      = 5,
-    NM_PRIM_TRIANGLE_FAN   = 6,
+enum A830PrimitiveType {
+    A830_CB_PRIM_POINT_LIST     = 0,
+    A830_CB_PRIM_LINE_LIST      = 1,
+    A830_CB_PRIM_LINE_STRIP     = 2,
+    A830_CB_PRIM_TRIANGLE_LIST  = 3,
+    A830_CB_PRIM_TRIANGLE_STRIP = 4,
+    A830_CB_PRIM_LINE_LOOP      = 5,
+    A830_CB_PRIM_TRIANGLE_FAN   = 6,
 };
 
-enum NmCullMode {
-    NM_CULL_NONE  = 0,
-    NM_CULL_FRONT = 1,
-    NM_CULL_BACK  = 2,
+enum A830CullMode {
+    A830_CB_CULL_NONE  = 0,
+    A830_CB_CULL_FRONT = 1,
+    A830_CB_CULL_BACK  = 2,
 };
 
-enum NmCompareFunc {
-    NM_COMPARE_NEVER         = 0,
-    NM_COMPARE_LESS          = 1,
-    NM_COMPARE_EQUAL         = 2,
-    NM_COMPARE_LESS_EQUAL    = 3,
-    NM_COMPARE_GREATER       = 4,
-    NM_COMPARE_NOT_EQUAL     = 5,
-    NM_COMPARE_GREATER_EQUAL = 6,
-    NM_COMPARE_ALWAYS        = 7,
+enum A830CompareFunc {
+    A830_CB_COMPARE_NEVER         = 0,
+    A830_CB_COMPARE_LESS          = 1,
+    A830_CB_COMPARE_EQUAL         = 2,
+    A830_CB_COMPARE_LESS_EQUAL    = 3,
+    A830_CB_COMPARE_GREATER       = 4,
+    A830_CB_COMPARE_NOT_EQUAL     = 5,
+    A830_CB_COMPARE_GREATER_EQUAL = 6,
+    A830_CB_COMPARE_ALWAYS        = 7,
 };
 
-enum NmIndexType {
-    NM_INDEX_TYPE_UINT16 = 0,
-    NM_INDEX_TYPE_UINT32 = 1,
+enum A830IndexType {
+    A830_INDEX_TYPE_UINT16 = 0,
+    A830_INDEX_TYPE_UINT32 = 1,
 };
 
-enum NmVertexFormat {
-    NM_VTX_FMT_NONE              = 0,
-    NM_VTX_FMT_FLOAT             = 1,
-    NM_VTX_FMT_FLOAT2            = 2,
-    NM_VTX_FMT_FLOAT3            = 3,
-    NM_VTX_FMT_FLOAT4            = 4,
-    NM_VTX_FMT_UCHAR4_NORM       = 5,
-    NM_VTX_FMT_HALF2             = 6,
-    NM_VTX_FMT_HALF4             = 7,
-    NM_VTX_FMT_UINT              = 8,
-    NM_VTX_FMT_UINT4             = 9,
-    NM_VTX_FMT_UCHAR             = 10,
-    NM_VTX_FMT_UCHAR_NORM        = 11,
-    NM_VTX_FMT_UCHAR2            = 12,
-    NM_VTX_FMT_UCHAR2_NORM       = 13,
-    NM_VTX_FMT_UCHAR3            = 14,
-    NM_VTX_FMT_UCHAR3_NORM       = 15,
-    NM_VTX_FMT_UCHAR4            = 16,
-    NM_VTX_FMT_CHAR              = 17,
-    NM_VTX_FMT_CHAR_NORM         = 18,
-    NM_VTX_FMT_CHAR2             = 19,
-    NM_VTX_FMT_CHAR2_NORM        = 20,
-    NM_VTX_FMT_CHAR3             = 21,
-    NM_VTX_FMT_CHAR3_NORM        = 22,
-    NM_VTX_FMT_CHAR4             = 23,
-    NM_VTX_FMT_CHAR4_NORM        = 24,
-    NM_VTX_FMT_USHORT            = 25,
-    NM_VTX_FMT_USHORT_NORM       = 26,
-    NM_VTX_FMT_USHORT2           = 27,
-    NM_VTX_FMT_USHORT2_NORM      = 28,
-    NM_VTX_FMT_USHORT3           = 29,
-    NM_VTX_FMT_USHORT3_NORM      = 30,
-    NM_VTX_FMT_USHORT4           = 31,
-    NM_VTX_FMT_USHORT4_NORM      = 32,
-    NM_VTX_FMT_SHORT             = 33,
-    NM_VTX_FMT_SHORT_NORM        = 34,
-    NM_VTX_FMT_SHORT2            = 35,
-    NM_VTX_FMT_SHORT2_NORM       = 36,
-    NM_VTX_FMT_SHORT3            = 37,
-    NM_VTX_FMT_SHORT3_NORM       = 38,
-    NM_VTX_FMT_SHORT4            = 39,
-    NM_VTX_FMT_SHORT4_NORM       = 40,
-    NM_VTX_FMT_HALF              = 41,
-    NM_VTX_FMT_HALF3             = 42,
-    NM_VTX_FMT_INT               = 43,
-    NM_VTX_FMT_INT2              = 44,
-    NM_VTX_FMT_INT3              = 45,
-    NM_VTX_FMT_INT4              = 46,
-    NM_VTX_FMT_UINT2             = 47,
-    NM_VTX_FMT_UINT3             = 48,
-    NM_VTX_FMT_UCHAR4_NORM_BGRA  = 49,
-    NM_VTX_FMT_UINT1010102_NORM  = 50,
-    NM_VTX_FMT_INT1010102_NORM   = 51,
+enum A830VertexFormat {
+    A830_VTX_FMT_NONE              = 0,
+    A830_VTX_FMT_FLOAT             = 1,
+    A830_VTX_FMT_FLOAT2            = 2,
+    A830_VTX_FMT_FLOAT3            = 3,
+    A830_VTX_FMT_FLOAT4            = 4,
+    A830_VTX_FMT_UCHAR4_NORM       = 5,
+    A830_VTX_FMT_HALF2             = 6,
+    A830_VTX_FMT_HALF4             = 7,
+    A830_VTX_FMT_UINT              = 8,
+    A830_VTX_FMT_UINT4             = 9,
+    A830_VTX_FMT_UCHAR             = 10,
+    A830_VTX_FMT_UCHAR_NORM        = 11,
+    A830_VTX_FMT_UCHAR2            = 12,
+    A830_VTX_FMT_UCHAR2_NORM       = 13,
+    A830_VTX_FMT_UCHAR3            = 14,
+    A830_VTX_FMT_UCHAR3_NORM       = 15,
+    A830_VTX_FMT_UCHAR4            = 16,
+    A830_VTX_FMT_CHAR              = 17,
+    A830_VTX_FMT_CHAR_NORM         = 18,
+    A830_VTX_FMT_CHAR2             = 19,
+    A830_VTX_FMT_CHAR2_NORM        = 20,
+    A830_VTX_FMT_CHAR3             = 21,
+    A830_VTX_FMT_CHAR3_NORM        = 22,
+    A830_VTX_FMT_CHAR4             = 23,
+    A830_VTX_FMT_CHAR4_NORM        = 24,
+    A830_VTX_FMT_USHORT            = 25,
+    A830_VTX_FMT_USHORT_NORM       = 26,
+    A830_VTX_FMT_USHORT2           = 27,
+    A830_VTX_FMT_USHORT2_NORM      = 28,
+    A830_VTX_FMT_USHORT3           = 29,
+    A830_VTX_FMT_USHORT3_NORM      = 30,
+    A830_VTX_FMT_USHORT4           = 31,
+    A830_VTX_FMT_USHORT4_NORM      = 32,
+    A830_VTX_FMT_SHORT             = 33,
+    A830_VTX_FMT_SHORT_NORM        = 34,
+    A830_VTX_FMT_SHORT2            = 35,
+    A830_VTX_FMT_SHORT2_NORM       = 36,
+    A830_VTX_FMT_SHORT3            = 37,
+    A830_VTX_FMT_SHORT3_NORM       = 38,
+    A830_VTX_FMT_SHORT4            = 39,
+    A830_VTX_FMT_SHORT4_NORM       = 40,
+    A830_VTX_FMT_HALF              = 41,
+    A830_VTX_FMT_HALF3             = 42,
+    A830_VTX_FMT_INT               = 43,
+    A830_VTX_FMT_INT2              = 44,
+    A830_VTX_FMT_INT3              = 45,
+    A830_VTX_FMT_INT4              = 46,
+    A830_VTX_FMT_UINT2             = 47,
+    A830_VTX_FMT_UINT3             = 48,
+    A830_VTX_FMT_UCHAR4_NORM_BGRA  = 49,
+    A830_VTX_FMT_UINT1010102_NORM  = 50,
+    A830_VTX_FMT_INT1010102_NORM   = 51,
 };
 
-enum NmBlendFactor {
-    NM_BLEND_ZERO                  = 0,
-    NM_BLEND_ONE                   = 1,
-    NM_BLEND_SRC_COLOR             = 2,
-    NM_BLEND_ONE_MINUS_SRC_COLOR   = 3,
-    NM_BLEND_SRC_ALPHA             = 4,
-    NM_BLEND_ONE_MINUS_SRC_ALPHA   = 5,
-    NM_BLEND_DST_COLOR             = 6,
-    NM_BLEND_ONE_MINUS_DST_COLOR   = 7,
-    NM_BLEND_DST_ALPHA             = 8,
-    NM_BLEND_ONE_MINUS_DST_ALPHA   = 9,
-    NM_BLEND_SRC_ALPHA_SATURATED   = 10,
-    NM_BLEND_BLEND_COLOR           = 11,
-    NM_BLEND_ONE_MINUS_BLEND_COLOR = 12,
-    NM_BLEND_BLEND_ALPHA           = 13,
-    NM_BLEND_ONE_MINUS_BLEND_ALPHA = 14,
-    NM_BLEND_SRC1_COLOR            = 15,
-    NM_BLEND_ONE_MINUS_SRC1_COLOR  = 16,
-    NM_BLEND_SRC1_ALPHA            = 17,
-    NM_BLEND_ONE_MINUS_SRC1_ALPHA  = 18,
+enum A830BlendFactor {
+    A830_CB_BLEND_ZERO                  = 0,
+    A830_CB_BLEND_ONE                   = 1,
+    A830_CB_BLEND_SRC_COLOR             = 2,
+    A830_CB_BLEND_ONE_MINUS_SRC_COLOR   = 3,
+    A830_CB_BLEND_SRC_ALPHA             = 4,
+    A830_CB_BLEND_ONE_MINUS_SRC_ALPHA   = 5,
+    A830_CB_BLEND_DST_COLOR             = 6,
+    A830_CB_BLEND_ONE_MINUS_DST_COLOR   = 7,
+    A830_CB_BLEND_DST_ALPHA             = 8,
+    A830_CB_BLEND_ONE_MINUS_DST_ALPHA   = 9,
+    A830_CB_BLEND_SRC_ALPHA_SATURATED   = 10,
+    A830_CB_BLEND_BLEND_COLOR           = 11,
+    A830_CB_BLEND_ONE_MINUS_BLEND_COLOR = 12,
+    A830_CB_BLEND_BLEND_ALPHA           = 13,
+    A830_CB_BLEND_ONE_MINUS_BLEND_ALPHA = 14,
+    A830_CB_BLEND_SRC1_COLOR            = 15,
+    A830_CB_BLEND_ONE_MINUS_SRC1_COLOR  = 16,
+    A830_CB_BLEND_SRC1_ALPHA            = 17,
+    A830_CB_BLEND_ONE_MINUS_SRC1_ALPHA  = 18,
 };
 
-enum NmBlendOp {
-    NM_BLEND_OP_ADD              = 0,
-    NM_BLEND_OP_SUBTRACT         = 1,
-    NM_BLEND_OP_REVERSE_SUBTRACT = 2,
-    NM_BLEND_OP_MIN              = 3,
-    NM_BLEND_OP_MAX              = 4,
+enum A830BlendOp {
+    A830_CB_BLEND_OP_ADD              = 0,
+    A830_CB_BLEND_OP_SUBTRACT         = 1,
+    A830_CB_BLEND_OP_REVERSE_SUBTRACT = 2,
+    A830_CB_BLEND_OP_MIN              = 3,
+    A830_CB_BLEND_OP_MAX              = 4,
 };
 
-enum NmCommandFlags {
-    NM_CMD_FLAG_IN_UNSPLITTABLE_PASS      = 1u << 0,
-    NM_CMD_FLAG_SAFE_SPLIT_POINT          = 1u << 1,
-    NM_CMD_FLAG_REQUIRES_CACHE_FLUSH      = 1u << 2,
-    NM_CMD_FLAG_REQUIRES_CACHE_INVALIDATE = 1u << 3,
+enum A830CommandFlags {
+    A830_CMD_FLAG_IN_UNSPLITTABLE_PASS      = 1u << 0,
+    A830_CMD_FLAG_SAFE_SPLIT_POINT          = 1u << 1,
+    A830_CMD_FLAG_REQUIRES_CACHE_FLUSH      = 1u << 2,
+    A830_CMD_FLAG_REQUIRES_CACHE_INVALIDATE = 1u << 3,
 };
 
-enum NmBatchFlags {
-    NM_BATCH_FLAG_RELEASE_NO_SAMPLING = 1u << 0,
-    NM_BATCH_FLAG_DIAG_TRACE_ENABLED  = 1u << 1,
-    NM_BATCH_FLAG_ALLOW_GMEM_BINNING  = 1u << 2,
-    NM_BATCH_FLAG_ALLOW_UBWC          = 1u << 3,
+enum A830BatchFlags {
+    A830_BATCH_FLAG_RELEASE_NO_SAMPLING = 1u << 0,
+    A830_BATCH_FLAG_DIAG_TRACE_ENABLED  = 1u << 1,
+    A830_BATCH_FLAG_ALLOW_GMEM_BINNING  = 1u << 2,
+    A830_BATCH_FLAG_ALLOW_UBWC          = 1u << 3,
 };
 
-enum NmIbSegmentFlags {
-    NM_IB_SEG_REQUIRES_STATE_RESTORE = 1u << 0,
-    NM_IB_SEG_HAS_PRE_BARRIER        = 1u << 1,
-    NM_IB_SEG_HAS_POST_BARRIER       = 1u << 2,
-    NM_IB_SEG_CONTAINS_COMPUTE       = 1u << 3,
-    NM_IB_SEG_CONTAINS_BLIT          = 1u << 4,
-    NM_IB_SEG_CONTAINS_RENDER_PASS   = 1u << 5,
+enum A830IbSegmentFlags {
+    A830_IB_SEG_REQUIRES_STATE_RESTORE = 1u << 0,
+    A830_IB_SEG_HAS_PRE_BARRIER        = 1u << 1,
+    A830_IB_SEG_HAS_POST_BARRIER       = 1u << 2,
+    A830_IB_SEG_CONTAINS_COMPUTE       = 1u << 3,
+    A830_IB_SEG_CONTAINS_BLIT          = 1u << 4,
+    A830_IB_SEG_CONTAINS_RENDER_PASS   = 1u << 5,
 };
 
-/* NmRenderPassAttachmentDesc.flags bits for combined DEPTH32_FLOAT_STENCIL8 stencil actions
+/* A830RenderPassAttachmentDesc.flags bits for combined DEPTH32_FLOAT_STENCIL8 stencil actions
  * and Phase 3 Layer 5 MSAA trailing resolve target attachment (zero ABI struct change). */
-#define NM_ATT_FLAG_STENCIL_LOAD_SHIFT   0u
-#define NM_ATT_FLAG_STENCIL_LOAD_MASK    0x3u
-#define NM_ATT_FLAG_STENCIL_STORE_SHIFT  2u
-#define NM_ATT_FLAG_STENCIL_STORE_MASK   0x3u
-#define NM_ATT_FLAG_HAS_STENCIL_ACTIONS  (1u << 4)
-#define NM_ATT_FLAG_HAS_RESOLVE_TARGET   (1u << 5)
-#define NM_ATT_FLAG_HAS_SEPARATE_STENCIL (1u << 6)
-#define NM_ATT_FLAG_MEMORYLESS           (1u << 7)
-#define NM_ATT_FLAG_HAS_LRZ              (1u << 8)
+#define A830_ATT_FLAG_STENCIL_LOAD_SHIFT   0u
+#define A830_ATT_FLAG_STENCIL_LOAD_MASK    0x3u
+#define A830_ATT_FLAG_STENCIL_STORE_SHIFT  2u
+#define A830_ATT_FLAG_STENCIL_STORE_MASK   0x3u
+#define A830_ATT_FLAG_HAS_STENCIL_ACTIONS  (1u << 4)
+#define A830_ATT_FLAG_HAS_RESOLVE_TARGET   (1u << 5)
+#define A830_ATT_FLAG_HAS_SEPARATE_STENCIL (1u << 6)
+#define A830_ATT_FLAG_MEMORYLESS           (1u << 7)
+#define A830_ATT_FLAG_HAS_LRZ              (1u << 8)
 
-/* Optional 8-byte payload flags for NM_CMD_DRAW_INDEXED_PRIMITIVES[_INDIRECT].
- * Declared as an unscoped enum (matching NM_IB_SEG_* above) so C and global C++
+/* Optional 8-byte payload flags for A830_CMD_DRAW_INDEXED_PRIMITIVES[_INDIRECT].
+ * Declared as an unscoped enum (matching A830_IB_SEG_* above) so C and global C++
  * callers (pm4-a830) get compile-time constants without macro-expanding
- * `namespace nm::pm4 { constexpr uint32_t NM_PRIM_RESTART_FLAG_* }` in pm4-a740. */
-#ifndef NM_PRIM_RESTART_FLAG_DISABLE
+ * `namespace nm::pm4 { constexpr uint32_t A830_CB_PRIM_RESTART_FLAG_* }` in pm4-a740. */
+#ifndef A830_CB_PRIM_RESTART_FLAG_DISABLE
 enum {
-    NM_PRIM_RESTART_FLAG_DISABLE      = 1u << 0,
-    NM_PRIM_RESTART_FLAG_CUSTOM_INDEX = 1u << 1,
+    A830_CB_PRIM_RESTART_FLAG_DISABLE      = 1u << 0,
+    A830_CB_PRIM_RESTART_FLAG_CUSTOM_INDEX = 1u << 1,
 };
 #endif
 
-/* Inline flag bits for NM_CMD_SET_DEPTH_BIAS (inline_args[2]). */
-#define NM_DEPTH_BIAS_FLAG_POLY_OFFSET_EN  (1u << 0)
-#define NM_DEPTH_BIAS_FLAG_APPLY_CLIP_MODE (1u << 1)
-#define NM_DEPTH_BIAS_FLAG_HAS_CULL_STATE       (1u << 2)
-#define NM_DEPTH_BIAS_CULL_SHIFT                3u
-#define NM_DEPTH_BIAS_CULL_MASK                 0x3u
-#define NM_DEPTH_BIAS_FLAG_FRONT_CW             (1u << 5)
-#define NM_DEPTH_BIAS_FLAG_DEPTH_CLIP_NEG1_TO_1 (1u << 6)
-#define NM_DEPTH_BIAS_FLAG_VP_XFORM_DISABLE     (1u << 7)
+/* Inline flag bits for A830_CMD_SET_DEPTH_BIAS (inline_args[2]). */
+#define A830_DEPTH_BIAS_FLAG_POLY_OFFSET_EN  (1u << 0)
+#define A830_DEPTH_BIAS_FLAG_APPLY_CLIP_MODE (1u << 1)
+#define A830_DEPTH_BIAS_FLAG_HAS_CULL_STATE       (1u << 2)
+#define A830_DEPTH_BIAS_CULL_SHIFT                3u
+#define A830_DEPTH_BIAS_CULL_MASK                 0x3u
+#define A830_DEPTH_BIAS_FLAG_FRONT_CW             (1u << 5)
+#define A830_DEPTH_BIAS_FLAG_DEPTH_CLIP_NEG1_TO_1 (1u << 6)
+#define A830_DEPTH_BIAS_FLAG_VP_XFORM_DISABLE     (1u << 7)
 
-typedef enum NmEmitStatus {
-    NM_EMIT_OK                                = 0,
-    NM_EMIT_ERR_INVALID_ARGUMENT              = -1,
-    NM_EMIT_ERR_INVALID_MAGIC                 = -2,
-    NM_EMIT_ERR_UNSUPPORTED_ABI_VERSION       = -3,
-    NM_EMIT_ERR_BOUNDS_OVERFLOW               = -4,
-    NM_EMIT_ERR_CHECKSUM_MISMATCH             = -5,
-    NM_EMIT_ERR_ADDRESS_SPACE_GEN_MISMATCH    = -6,
-    NM_EMIT_ERR_UNSPLITTABLE_PASS             = -7,
-    NM_EMIT_ERR_SEGMENT_LIMIT_EXCEEDED        = -8,
-    NM_EMIT_ERR_INVALID_COMMAND_OPCODE        = -9,
-    NM_EMIT_ERR_INVALID_ALIGNMENT             = -10,
-    NM_EMIT_ERR_OUT_OF_CAPACITY               = -11,
-    NM_EMIT_ERR_UNSUPPORTED_FEATURE           = -12,
-} NmEmitStatus;
+typedef enum A830EmitStatus {
+    A830_EMIT_OK                                = 0,
+    A830_EMIT_ERR_INVALID_ARGUMENT              = -1,
+    A830_EMIT_ERR_INVALID_MAGIC                 = -2,
+    A830_EMIT_ERR_UNSUPPORTED_ABI_VERSION       = -3,
+    A830_EMIT_ERR_BOUNDS_OVERFLOW               = -4,
+    A830_EMIT_ERR_CHECKSUM_MISMATCH             = -5,
+    A830_EMIT_ERR_ADDRESS_SPACE_GEN_MISMATCH    = -6,
+    A830_EMIT_ERR_UNSPLITTABLE_PASS             = -7,
+    A830_EMIT_ERR_SEGMENT_LIMIT_EXCEEDED        = -8,
+    A830_EMIT_ERR_INVALID_COMMAND_OPCODE        = -9,
+    A830_EMIT_ERR_INVALID_ALIGNMENT             = -10,
+    A830_EMIT_ERR_OUT_OF_CAPACITY               = -11,
+    A830_EMIT_ERR_UNSUPPORTED_FEATURE           = -12,
+} A830EmitStatus;
 
-typedef struct NmCommandBatchHeader {
+typedef struct A830CommandBatchHeader {
     uint32_t magic;
     uint16_t abi_major;
     uint16_t abi_minor;
@@ -313,9 +313,9 @@ typedef struct NmCommandBatchHeader {
     uint32_t payload_bytes;
     uint32_t checksum;
     uint32_t reserved;
-} NmCommandBatchHeader;
+} A830CommandBatchHeader;
 
-typedef struct NmCommandRecord {
+typedef struct A830CommandRecord {
     uint16_t opcode;
     uint16_t flags;
     uint32_t pass_id;
@@ -324,18 +324,18 @@ typedef struct NmCommandRecord {
     uint32_t payload_offset;
     uint32_t payload_bytes;
     uint64_t inline_args[5];
-} NmCommandRecord;
+} A830CommandRecord;
 
-typedef struct NmRelocEntry {
+typedef struct A830RelocEntry {
     uint32_t command_index;
     uint32_t resource_index;
     uint64_t offset_in_resource;
     uint64_t expected_va;
     uint32_t access_flags;
     uint32_t reserved;
-} NmRelocEntry;
+} A830RelocEntry;
 
-typedef struct NmIbSegmentDesc {
+typedef struct A830IbSegmentDesc {
     uint32_t ib_index;
     uint32_t word_offset;
     uint32_t word_count;
@@ -344,10 +344,10 @@ typedef struct NmIbSegmentDesc {
     uint32_t reloc_start;
     uint32_t reloc_count;
     uint32_t flags;
-} NmIbSegmentDesc;
+} A830IbSegmentDesc;
 
 /* Phase 3 Layer 1 zero-padding 3D command payload structs (ABI v1.1). */
-typedef struct NmRenderPassAttachmentDesc {
+typedef struct A830RenderPassAttachmentDesc {
     uint64_t va;
     uint64_t size_bytes;
     uint32_t width;
@@ -361,9 +361,9 @@ typedef struct NmRenderPassAttachmentDesc {
     uint32_t clear_value[4];
     uint32_t sample_count;
     uint32_t flags;
-} NmRenderPassAttachmentDesc;
+} A830RenderPassAttachmentDesc;
 
-typedef struct NmRenderPassBeginPayload {
+typedef struct A830RenderPassBeginPayload {
     uint32_t color_count;
     uint32_t has_depth_stencil;
     uint32_t render_width;
@@ -372,11 +372,11 @@ typedef struct NmRenderPassBeginPayload {
     uint32_t render_mode;
     uint32_t stencil_clear_value;
     uint32_t reserved;
-    NmRenderPassAttachmentDesc colors[8];
-    NmRenderPassAttachmentDesc depth_stencil;
-} NmRenderPassBeginPayload;
+    A830RenderPassAttachmentDesc colors[8];
+    A830RenderPassAttachmentDesc depth_stencil;
+} A830RenderPassBeginPayload;
 
-typedef struct NmRenderPipelinePayload {
+typedef struct A830RenderPipelinePayload {
     uint64_t vs_va;
     uint32_t vs_constlen_vec4s;
     uint32_t vs_instrlen;
@@ -417,12 +417,12 @@ typedef struct NmRenderPipelinePayload {
     uint32_t ps_output_regid;
     uint32_t ps_sysval_regs;
     uint32_t reserved;
-} NmRenderPipelinePayload;
+} A830RenderPipelinePayload;
 
-/* NmViewportScissorPayload.flags bits. */
-#define NM_VIEWPORT_FLAG_DEPTH_CLIP_NEG1_TO_1   (1u << 0)
+/* A830ViewportScissorPayload.flags bits. */
+#define A830_VIEWPORT_FLAG_DEPTH_CLIP_NEG1_TO_1   (1u << 0)
 
-typedef struct NmViewportScissorPayload {
+typedef struct A830ViewportScissorPayload {
     float origin_x;
     float origin_y;
     float width;
@@ -439,32 +439,32 @@ typedef struct NmViewportScissorPayload {
     uint32_t guardband_vert;
     uint32_t flags;
     uint32_t reserved;
-} NmViewportScissorPayload;
+} A830ViewportScissorPayload;
 
-typedef struct NmVertexBufferBinding {
+typedef struct A830VertexBufferBinding {
     uint64_t va;
     uint64_t size_bytes;
     uint32_t stride;
     uint32_t step_function;
-} NmVertexBufferBinding;
+} A830VertexBufferBinding;
 
-typedef struct NmVertexAttributeDesc {
+typedef struct A830VertexAttributeDesc {
     uint32_t buffer_index;
     uint32_t offset;
     uint32_t vertex_format;
     uint32_t dst_regid;
-} NmVertexAttributeDesc;
+} A830VertexAttributeDesc;
 
-typedef struct NmVertexInputPayload {
+typedef struct A830VertexInputPayload {
     uint32_t binding_count;
     uint32_t attr_count;
     uint32_t reserved0;
     uint32_t reserved1;
-    NmVertexBufferBinding bindings[16];
-    NmVertexAttributeDesc attrs[16];
-} NmVertexInputPayload;
+    A830VertexBufferBinding bindings[16];
+    A830VertexAttributeDesc attrs[16];
+} A830VertexInputPayload;
 
-typedef struct NmDepthStencilPayload {
+typedef struct A830DepthStencilPayload {
     uint32_t depth_test_enable;
     uint32_t depth_write_enable;
     uint32_t depth_compare_func;
@@ -473,9 +473,9 @@ typedef struct NmDepthStencilPayload {
     uint32_t stencil_back_word;
     uint32_t stencil_read_write_mask;
     uint32_t stencil_ref;
-} NmDepthStencilPayload;
+} A830DepthStencilPayload;
 
-typedef struct NmFsPrefetchCmd {
+typedef struct A830FsPrefetchCmd {
     uint16_t samp_bindless_id;
     uint16_t tex_bindless_id;
     uint8_t src;
@@ -487,19 +487,19 @@ typedef struct NmFsPrefetchCmd {
     uint8_t bindless;
     uint8_t cmd;
     uint32_t reserved;
-} NmFsPrefetchCmd;
+} A830FsPrefetchCmd;
 
-typedef struct NmFsPrefetchPayload {
+typedef struct A830FsPrefetchPayload {
     uint32_t count;
     uint32_t ij_write_disable;
     uint32_t end_of_quad;
     uint32_t reserved;
-    NmFsPrefetchCmd cmds[4];
-} NmFsPrefetchPayload;
+    A830FsPrefetchCmd cmds[4];
+} A830FsPrefetchPayload;
 
 /* Phase 3 Layer 7: Optional trailing Multi-MRT (1..8) extension payload appended after
- * NmRenderPipelinePayload in NM_CMD_BIND_RENDER_PIPELINE (zero breaking ABI change). */
-typedef struct NmRenderPipelineMrtState {
+ * A830RenderPipelinePayload in A830_CMD_BIND_RENDER_PIPELINE (zero breaking ABI change). */
+typedef struct A830RenderPipelineMrtState {
     uint16_t pixel_format;
     uint8_t color_write_mask;
     uint8_t blend_enable;
@@ -512,45 +512,45 @@ typedef struct NmRenderPipelineMrtState {
     uint8_t ps_output_regid;
     uint8_t ps_output_half;
     uint32_t reserved;
-} NmRenderPipelineMrtState;
+} A830RenderPipelineMrtState;
 
-/* NmRenderPipelineLinkageExtPayload.flags bits (P0-1 full 3D linkage & FS sysvals). */
-#define NM_LINK_FLAG_HAS_VARMASK         (1u << 0)
-#define NM_LINK_FLAG_FRAG_FACE           (1u << 1)
-#define NM_LINK_FLAG_SAMPLE_SHADING      (1u << 2)
-#define NM_LINK_FLAG_POST_DEPTH_COVERAGE (1u << 3)
-#define NM_LINK_FLAG_NEED_PIXLOD         (1u << 4)
-#define NM_LINK_FLAG_NEED_FULL_QUAD      (1u << 5)
-#define NM_LINK_FLAG_DUAL_SRC_BLEND      (1u << 6)
-#define NM_LINK_FLAG_FORCE_LATE_Z        (1u << 7)
-#define NM_LINK_FLAG_PREFETCH_END_OF_QUAD (1u << 8)
-#define NM_LINK_FLAG_FS_HAS_KILL         (1u << 9)
+/* A830RenderPipelineLinkageExtPayload.flags bits (P0-1 full 3D linkage & FS sysvals). */
+#define A830_LINK_FLAG_HAS_VARMASK         (1u << 0)
+#define A830_LINK_FLAG_FRAG_FACE           (1u << 1)
+#define A830_LINK_FLAG_SAMPLE_SHADING      (1u << 2)
+#define A830_LINK_FLAG_POST_DEPTH_COVERAGE (1u << 3)
+#define A830_LINK_FLAG_NEED_PIXLOD         (1u << 4)
+#define A830_LINK_FLAG_NEED_FULL_QUAD      (1u << 5)
+#define A830_LINK_FLAG_DUAL_SRC_BLEND      (1u << 6)
+#define A830_LINK_FLAG_FORCE_LATE_Z        (1u << 7)
+#define A830_LINK_FLAG_PREFETCH_END_OF_QUAD (1u << 8)
+#define A830_LINK_FLAG_FS_HAS_KILL         (1u << 9)
 
-/* NmRenderPipelineExt2Payload.ext2_flags bits (VS/FS private scratch, clip/cull, VS driver params). */
-#define NM_EXT2_FLAG_VS_PVT_PER_WAVE     (1u << 0)
-#define NM_EXT2_FLAG_FS_PVT_PER_WAVE     (1u << 1)
-#define NM_EXT2_FLAG_HAS_PSIZE           (1u << 2)
-#define NM_EXT2_FLAG_ALPHA_TO_COVERAGE   (1u << 3)
-#define NM_EXT2_FLAG_ALPHA_TO_ONE        (1u << 4)
-#define NM_EXT2_FLAG_RASTER_DISCARD        (1u << 5)
-#define NM_EXT2_FLAG_LOGIC_OP_ENABLE       (1u << 6)
-#define NM_EXT2_FLAG_DEPTH_CLIP_NEG1_TO_1  (1u << 7)
-#define NM_EXT2_FLAG_LOGIC_OP_SHIFT        8u
-#define NM_EXT2_FLAG_LOGIC_OP_MASK       (0xFu << NM_EXT2_FLAG_LOGIC_OP_SHIFT)
+/* A830RenderPipelineExt2Payload.ext2_flags bits (VS/FS private scratch, clip/cull, VS driver params). */
+#define A830_EXT2_FLAG_VS_PVT_PER_WAVE     (1u << 0)
+#define A830_EXT2_FLAG_FS_PVT_PER_WAVE     (1u << 1)
+#define A830_EXT2_FLAG_HAS_PSIZE           (1u << 2)
+#define A830_EXT2_FLAG_ALPHA_TO_COVERAGE   (1u << 3)
+#define A830_EXT2_FLAG_ALPHA_TO_ONE        (1u << 4)
+#define A830_EXT2_FLAG_RASTER_DISCARD        (1u << 5)
+#define A830_EXT2_FLAG_LOGIC_OP_ENABLE       (1u << 6)
+#define A830_EXT2_FLAG_DEPTH_CLIP_NEG1_TO_1  (1u << 7)
+#define A830_EXT2_FLAG_LOGIC_OP_SHIFT        8u
+#define A830_EXT2_FLAG_LOGIC_OP_MASK       (0xFu << A830_EXT2_FLAG_LOGIC_OP_SHIFT)
 
-typedef struct NmRenderPipelineMrtExtPayload {
+typedef struct A830RenderPipelineMrtExtPayload {
     uint32_t mrt_count;
     uint32_t fs_depth_regid;
     uint32_t fs_smask_regid;
     uint32_t flags;
-    NmRenderPipelineMrtState mrts[8];
-} NmRenderPipelineMrtExtPayload;
+    A830RenderPipelineMrtState mrts[8];
+} A830RenderPipelineMrtExtPayload;
 
 /* Optional trailing Full 3D Linkage & FS Sysval extension payload appended after
- * NmRenderPipelineMrtExtPayload in NM_CMD_BIND_RENDER_PIPELINE (192 + 144 + 264 = 600B).
+ * A830RenderPipelineMrtExtPayload in A830_CMD_BIND_RENDER_PIPELINE (192 + 144 + 264 = 600B).
  * Covers all 16 SP_VS_OUTPUT_REG / 8 SP_VS_VPC_DEST_REG (up to 32 VS outputs), VPC interp/replace
  * modes, exact varmask, SIV locs, and all A740 FS sysval / barycentric registers. */
-typedef struct NmRenderPipelineLinkageExtPayload {
+typedef struct A830RenderPipelineLinkageExtPayload {
     uint32_t flags;
     uint32_t sp_out_reg_count;
     uint32_t sp_vpc_dst_count;
@@ -572,13 +572,13 @@ typedef struct NmRenderPipelineLinkageExtPayload {
     uint32_t vpc_interp_mode[8];
     uint32_t vpc_ps_repl_mode[8];
     uint32_t varmask[4];
-} NmRenderPipelineLinkageExtPayload;
+} A830RenderPipelineLinkageExtPayload;
 
-/* Optional trailing Extended 3D Pipeline payload appended after NmRenderPipelineLinkageExtPayload
- * in NM_CMD_BIND_RENDER_PIPELINE (192 + 144 + 264 + 64 = 664B, zero breaking ABI change).
+/* Optional trailing Extended 3D Pipeline payload appended after A830RenderPipelineLinkageExtPayload
+ * in A830_CMD_BIND_RENDER_PIPELINE (192 + 144 + 264 + 64 = 664B, zero breaking ABI change).
  * Carries VS/FS private scratch memory BOs, VS draw driver-param const offset, clip distance
  * linkage, and alpha-to-coverage/alpha-to-one/raster-discard flags. */
-typedef struct NmRenderPipelineExt2Payload {
+typedef struct A830RenderPipelineExt2Payload {
     uint64_t vs_pvtmem_va;
     uint64_t fs_pvtmem_va;
     uint32_t vs_pvtmem_size_per_item;
@@ -593,10 +593,10 @@ typedef struct NmRenderPipelineExt2Payload {
     uint32_t ext2_flags;
     uint32_t reserved0;
     uint32_t reserved1;
-} NmRenderPipelineExt2Payload;
+} A830RenderPipelineExt2Payload;
 
-/* Phase 3 Layer 6: Hardware A2D linear mipmap generation payload for NM_CMD_BLIT_GENERATE_MIPMAPS. */
-typedef struct NmMipmapGenPayload {
+/* Phase 3 Layer 6: Hardware A2D linear mipmap generation payload for A830_CMD_BLIT_GENERATE_MIPMAPS. */
+typedef struct A830MipmapGenPayload {
     uint64_t base_va;
     uint64_t total_size_bytes;
     uint32_t width0;
@@ -609,11 +609,11 @@ typedef struct NmMipmapGenPayload {
     uint16_t array_layers;
     uint32_t pitchalign_shift;
     uint32_t flags;
-} NmMipmapGenPayload;
+} A830MipmapGenPayload;
 
 /* Phase 3 Layer 8A: Hardware A2D Buffer <-> Texture region copy payload for
- * NM_CMD_BLIT_COPY_BUFFER_TO_TEXTURE (22) and NM_CMD_BLIT_COPY_TEXTURE_TO_BUFFER (23). */
-typedef struct NmBufferTextureCopyPayload {
+ * A830_CMD_BLIT_COPY_BUFFER_TO_TEXTURE (22) and A830_CMD_BLIT_COPY_TEXTURE_TO_BUFFER (23). */
+typedef struct A830BufferTextureCopyPayload {
     uint64_t buf_va;
     uint64_t tex_va;
     uint64_t tex_size_bytes;
@@ -628,93 +628,93 @@ typedef struct NmBufferTextureCopyPayload {
     uint16_t pixel_format;
     uint16_t tex_layout;
     uint32_t flags;
-} NmBufferTextureCopyPayload;
+} A830BufferTextureCopyPayload;
 
-NM_STATIC_ASSERT(sizeof(NmRenderPassAttachmentDesc) == 64, "NmRenderPassAttachmentDesc must be 64 bytes");
-NM_STATIC_ASSERT(sizeof(NmRenderPassBeginPayload) == 608, "NmRenderPassBeginPayload must be 608 bytes");
-NM_STATIC_ASSERT(sizeof(NmRenderPipelinePayload) == 192, "NmRenderPipelinePayload must be 192 bytes");
-NM_STATIC_ASSERT(sizeof(NmViewportScissorPayload) == 64, "NmViewportScissorPayload must be 64 bytes");
-NM_STATIC_ASSERT(sizeof(NmVertexBufferBinding) == 24, "NmVertexBufferBinding must be 24 bytes");
-NM_STATIC_ASSERT(sizeof(NmVertexAttributeDesc) == 16, "NmVertexAttributeDesc must be 16 bytes");
-NM_STATIC_ASSERT(sizeof(NmVertexInputPayload) == 656, "NmVertexInputPayload must be 656 bytes");
-NM_STATIC_ASSERT(sizeof(NmDepthStencilPayload) == 32, "NmDepthStencilPayload must be 32 bytes");
-NM_STATIC_ASSERT(sizeof(NmFsPrefetchCmd) == 16, "NmFsPrefetchCmd must be 16 bytes");
-NM_STATIC_ASSERT(sizeof(NmFsPrefetchPayload) == 80, "NmFsPrefetchPayload must be 80 bytes");
-NM_STATIC_ASSERT(sizeof(NmRenderPipelineMrtState) == 16, "NmRenderPipelineMrtState must be 16 bytes");
-NM_STATIC_ASSERT(sizeof(NmRenderPipelineMrtExtPayload) == 144, "NmRenderPipelineMrtExtPayload must be 144 bytes");
-NM_STATIC_ASSERT(sizeof(NmRenderPipelineLinkageExtPayload) == 264, "NmRenderPipelineLinkageExtPayload must be 264 bytes");
-NM_STATIC_ASSERT(offsetof(NmRenderPipelineLinkageExtPayload, fs_ij_regid) == 56, "link.fs_ij_regid");
-NM_STATIC_ASSERT(offsetof(NmRenderPipelineLinkageExtPayload, vs_out_reg) == 88, "link.vs_out_reg");
-NM_STATIC_ASSERT(offsetof(NmRenderPipelineLinkageExtPayload, vs_vpc_dst) == 152, "link.vs_vpc_dst");
-NM_STATIC_ASSERT(offsetof(NmRenderPipelineLinkageExtPayload, vpc_interp_mode) == 184, "link.vpc_interp_mode");
-NM_STATIC_ASSERT(offsetof(NmRenderPipelineLinkageExtPayload, vpc_ps_repl_mode) == 216, "link.vpc_ps_repl_mode");
-NM_STATIC_ASSERT(offsetof(NmRenderPipelineLinkageExtPayload, varmask) == 248, "link.varmask");
-NM_STATIC_ASSERT(sizeof(NmRenderPipelineExt2Payload) == 64, "NmRenderPipelineExt2Payload must be 64 bytes");
-NM_STATIC_ASSERT(offsetof(NmRenderPipelineExt2Payload, vs_pvtmem_size_per_item) == 16, "ext2.vs_pvtmem_size_per_item");
-NM_STATIC_ASSERT(offsetof(NmRenderPipelineExt2Payload, vs_driver_param_offset_vec4) == 32, "ext2.vs_driver_param_offset_vec4");
-NM_STATIC_ASSERT(offsetof(NmRenderPipelineExt2Payload, clip_mask) == 40, "ext2.clip_mask");
-NM_STATIC_ASSERT(offsetof(NmRenderPipelineExt2Payload, ext2_flags) == 52, "ext2.ext2_flags");
-NM_STATIC_ASSERT(sizeof(NmMipmapGenPayload) == 48, "NmMipmapGenPayload must be 48 bytes");
-NM_STATIC_ASSERT(sizeof(NmBufferTextureCopyPayload) == 64, "NmBufferTextureCopyPayload must be 64 bytes");
+A830_CB_STATIC_ASSERT(sizeof(A830RenderPassAttachmentDesc) == 64, "NmRenderPassAttachmentDesc must be 64 bytes");
+A830_CB_STATIC_ASSERT(sizeof(A830RenderPassBeginPayload) == 608, "NmRenderPassBeginPayload must be 608 bytes");
+A830_CB_STATIC_ASSERT(sizeof(A830RenderPipelinePayload) == 192, "NmRenderPipelinePayload must be 192 bytes");
+A830_CB_STATIC_ASSERT(sizeof(A830ViewportScissorPayload) == 64, "NmViewportScissorPayload must be 64 bytes");
+A830_CB_STATIC_ASSERT(sizeof(A830VertexBufferBinding) == 24, "NmVertexBufferBinding must be 24 bytes");
+A830_CB_STATIC_ASSERT(sizeof(A830VertexAttributeDesc) == 16, "NmVertexAttributeDesc must be 16 bytes");
+A830_CB_STATIC_ASSERT(sizeof(A830VertexInputPayload) == 656, "NmVertexInputPayload must be 656 bytes");
+A830_CB_STATIC_ASSERT(sizeof(A830DepthStencilPayload) == 32, "NmDepthStencilPayload must be 32 bytes");
+A830_CB_STATIC_ASSERT(sizeof(A830FsPrefetchCmd) == 16, "NmFsPrefetchCmd must be 16 bytes");
+A830_CB_STATIC_ASSERT(sizeof(A830FsPrefetchPayload) == 80, "NmFsPrefetchPayload must be 80 bytes");
+A830_CB_STATIC_ASSERT(sizeof(A830RenderPipelineMrtState) == 16, "NmRenderPipelineMrtState must be 16 bytes");
+A830_CB_STATIC_ASSERT(sizeof(A830RenderPipelineMrtExtPayload) == 144, "NmRenderPipelineMrtExtPayload must be 144 bytes");
+A830_CB_STATIC_ASSERT(sizeof(A830RenderPipelineLinkageExtPayload) == 264, "NmRenderPipelineLinkageExtPayload must be 264 bytes");
+A830_CB_STATIC_ASSERT(offsetof(A830RenderPipelineLinkageExtPayload, fs_ij_regid) == 56, "link.fs_ij_regid");
+A830_CB_STATIC_ASSERT(offsetof(A830RenderPipelineLinkageExtPayload, vs_out_reg) == 88, "link.vs_out_reg");
+A830_CB_STATIC_ASSERT(offsetof(A830RenderPipelineLinkageExtPayload, vs_vpc_dst) == 152, "link.vs_vpc_dst");
+A830_CB_STATIC_ASSERT(offsetof(A830RenderPipelineLinkageExtPayload, vpc_interp_mode) == 184, "link.vpc_interp_mode");
+A830_CB_STATIC_ASSERT(offsetof(A830RenderPipelineLinkageExtPayload, vpc_ps_repl_mode) == 216, "link.vpc_ps_repl_mode");
+A830_CB_STATIC_ASSERT(offsetof(A830RenderPipelineLinkageExtPayload, varmask) == 248, "link.varmask");
+A830_CB_STATIC_ASSERT(sizeof(A830RenderPipelineExt2Payload) == 64, "NmRenderPipelineExt2Payload must be 64 bytes");
+A830_CB_STATIC_ASSERT(offsetof(A830RenderPipelineExt2Payload, vs_pvtmem_size_per_item) == 16, "ext2.vs_pvtmem_size_per_item");
+A830_CB_STATIC_ASSERT(offsetof(A830RenderPipelineExt2Payload, vs_driver_param_offset_vec4) == 32, "ext2.vs_driver_param_offset_vec4");
+A830_CB_STATIC_ASSERT(offsetof(A830RenderPipelineExt2Payload, clip_mask) == 40, "ext2.clip_mask");
+A830_CB_STATIC_ASSERT(offsetof(A830RenderPipelineExt2Payload, ext2_flags) == 52, "ext2.ext2_flags");
+A830_CB_STATIC_ASSERT(sizeof(A830MipmapGenPayload) == 48, "NmMipmapGenPayload must be 48 bytes");
+A830_CB_STATIC_ASSERT(sizeof(A830BufferTextureCopyPayload) == 64, "NmBufferTextureCopyPayload must be 64 bytes");
 
-NM_STATIC_ASSERT(sizeof(NmCommandBatchHeader) == 112, "NmCommandBatchHeader must be 112 bytes");
-NM_STATIC_ASSERT(offsetof(NmCommandBatchHeader, magic) == 0, "hdr.magic");
-NM_STATIC_ASSERT(offsetof(NmCommandBatchHeader, abi_major) == 4, "hdr.abi_major");
-NM_STATIC_ASSERT(offsetof(NmCommandBatchHeader, abi_minor) == 6, "hdr.abi_minor");
-NM_STATIC_ASSERT(offsetof(NmCommandBatchHeader, total_bytes) == 8, "hdr.total_bytes");
-NM_STATIC_ASSERT(offsetof(NmCommandBatchHeader, header_bytes) == 12, "hdr.header_bytes");
-NM_STATIC_ASSERT(offsetof(NmCommandBatchHeader, feature_bits) == 16, "hdr.feature_bits");
-NM_STATIC_ASSERT(offsetof(NmCommandBatchHeader, backend_kind) == 24, "hdr.backend_kind");
-NM_STATIC_ASSERT(offsetof(NmCommandBatchHeader, flags) == 28, "hdr.flags");
-NM_STATIC_ASSERT(offsetof(NmCommandBatchHeader, address_space_generation) == 32, "hdr.as_gen");
-NM_STATIC_ASSERT(offsetof(NmCommandBatchHeader, batch_id) == 40, "hdr.batch_id");
-NM_STATIC_ASSERT(offsetof(NmCommandBatchHeader, command_count) == 48, "hdr.command_count");
-NM_STATIC_ASSERT(offsetof(NmCommandBatchHeader, resource_count) == 52, "hdr.resource_count");
-NM_STATIC_ASSERT(offsetof(NmCommandBatchHeader, reloc_count) == 56, "hdr.reloc_count");
-NM_STATIC_ASSERT(offsetof(NmCommandBatchHeader, fence_count) == 60, "hdr.fence_count");
-NM_STATIC_ASSERT(offsetof(NmCommandBatchHeader, commands_offset) == 64, "hdr.commands_offset");
-NM_STATIC_ASSERT(offsetof(NmCommandBatchHeader, commands_bytes) == 68, "hdr.commands_bytes");
-NM_STATIC_ASSERT(offsetof(NmCommandBatchHeader, resources_offset) == 72, "hdr.resources_offset");
-NM_STATIC_ASSERT(offsetof(NmCommandBatchHeader, resources_bytes) == 76, "hdr.resources_bytes");
-NM_STATIC_ASSERT(offsetof(NmCommandBatchHeader, relocs_offset) == 80, "hdr.relocs_offset");
-NM_STATIC_ASSERT(offsetof(NmCommandBatchHeader, relocs_bytes) == 84, "hdr.relocs_bytes");
-NM_STATIC_ASSERT(offsetof(NmCommandBatchHeader, fences_offset) == 88, "hdr.fences_offset");
-NM_STATIC_ASSERT(offsetof(NmCommandBatchHeader, fences_bytes) == 92, "hdr.fences_bytes");
-NM_STATIC_ASSERT(offsetof(NmCommandBatchHeader, payload_offset) == 96, "hdr.payload_offset");
-NM_STATIC_ASSERT(offsetof(NmCommandBatchHeader, payload_bytes) == 100, "hdr.payload_bytes");
-NM_STATIC_ASSERT(offsetof(NmCommandBatchHeader, checksum) == 104, "hdr.checksum");
-NM_STATIC_ASSERT(offsetof(NmCommandBatchHeader, reserved) == 108, "hdr.reserved");
+A830_CB_STATIC_ASSERT(sizeof(A830CommandBatchHeader) == 112, "NmCommandBatchHeader must be 112 bytes");
+A830_CB_STATIC_ASSERT(offsetof(A830CommandBatchHeader, magic) == 0, "hdr.magic");
+A830_CB_STATIC_ASSERT(offsetof(A830CommandBatchHeader, abi_major) == 4, "hdr.abi_major");
+A830_CB_STATIC_ASSERT(offsetof(A830CommandBatchHeader, abi_minor) == 6, "hdr.abi_minor");
+A830_CB_STATIC_ASSERT(offsetof(A830CommandBatchHeader, total_bytes) == 8, "hdr.total_bytes");
+A830_CB_STATIC_ASSERT(offsetof(A830CommandBatchHeader, header_bytes) == 12, "hdr.header_bytes");
+A830_CB_STATIC_ASSERT(offsetof(A830CommandBatchHeader, feature_bits) == 16, "hdr.feature_bits");
+A830_CB_STATIC_ASSERT(offsetof(A830CommandBatchHeader, backend_kind) == 24, "hdr.backend_kind");
+A830_CB_STATIC_ASSERT(offsetof(A830CommandBatchHeader, flags) == 28, "hdr.flags");
+A830_CB_STATIC_ASSERT(offsetof(A830CommandBatchHeader, address_space_generation) == 32, "hdr.as_gen");
+A830_CB_STATIC_ASSERT(offsetof(A830CommandBatchHeader, batch_id) == 40, "hdr.batch_id");
+A830_CB_STATIC_ASSERT(offsetof(A830CommandBatchHeader, command_count) == 48, "hdr.command_count");
+A830_CB_STATIC_ASSERT(offsetof(A830CommandBatchHeader, resource_count) == 52, "hdr.resource_count");
+A830_CB_STATIC_ASSERT(offsetof(A830CommandBatchHeader, reloc_count) == 56, "hdr.reloc_count");
+A830_CB_STATIC_ASSERT(offsetof(A830CommandBatchHeader, fence_count) == 60, "hdr.fence_count");
+A830_CB_STATIC_ASSERT(offsetof(A830CommandBatchHeader, commands_offset) == 64, "hdr.commands_offset");
+A830_CB_STATIC_ASSERT(offsetof(A830CommandBatchHeader, commands_bytes) == 68, "hdr.commands_bytes");
+A830_CB_STATIC_ASSERT(offsetof(A830CommandBatchHeader, resources_offset) == 72, "hdr.resources_offset");
+A830_CB_STATIC_ASSERT(offsetof(A830CommandBatchHeader, resources_bytes) == 76, "hdr.resources_bytes");
+A830_CB_STATIC_ASSERT(offsetof(A830CommandBatchHeader, relocs_offset) == 80, "hdr.relocs_offset");
+A830_CB_STATIC_ASSERT(offsetof(A830CommandBatchHeader, relocs_bytes) == 84, "hdr.relocs_bytes");
+A830_CB_STATIC_ASSERT(offsetof(A830CommandBatchHeader, fences_offset) == 88, "hdr.fences_offset");
+A830_CB_STATIC_ASSERT(offsetof(A830CommandBatchHeader, fences_bytes) == 92, "hdr.fences_bytes");
+A830_CB_STATIC_ASSERT(offsetof(A830CommandBatchHeader, payload_offset) == 96, "hdr.payload_offset");
+A830_CB_STATIC_ASSERT(offsetof(A830CommandBatchHeader, payload_bytes) == 100, "hdr.payload_bytes");
+A830_CB_STATIC_ASSERT(offsetof(A830CommandBatchHeader, checksum) == 104, "hdr.checksum");
+A830_CB_STATIC_ASSERT(offsetof(A830CommandBatchHeader, reserved) == 108, "hdr.reserved");
 
-NM_STATIC_ASSERT(sizeof(NmCommandRecord) == 64, "NmCommandRecord must be 64 bytes");
-NM_STATIC_ASSERT(offsetof(NmCommandRecord, opcode) == 0, "cmd.opcode");
-NM_STATIC_ASSERT(offsetof(NmCommandRecord, flags) == 2, "cmd.flags");
-NM_STATIC_ASSERT(offsetof(NmCommandRecord, pass_id) == 4, "cmd.pass_id");
-NM_STATIC_ASSERT(offsetof(NmCommandRecord, resource_start) == 8, "cmd.resource_start");
-NM_STATIC_ASSERT(offsetof(NmCommandRecord, resource_count) == 12, "cmd.resource_count");
-NM_STATIC_ASSERT(offsetof(NmCommandRecord, payload_offset) == 16, "cmd.payload_offset");
-NM_STATIC_ASSERT(offsetof(NmCommandRecord, payload_bytes) == 20, "cmd.payload_bytes");
-NM_STATIC_ASSERT(offsetof(NmCommandRecord, inline_args) == 24, "cmd.inline_args");
+A830_CB_STATIC_ASSERT(sizeof(A830CommandRecord) == 64, "NmCommandRecord must be 64 bytes");
+A830_CB_STATIC_ASSERT(offsetof(A830CommandRecord, opcode) == 0, "cmd.opcode");
+A830_CB_STATIC_ASSERT(offsetof(A830CommandRecord, flags) == 2, "cmd.flags");
+A830_CB_STATIC_ASSERT(offsetof(A830CommandRecord, pass_id) == 4, "cmd.pass_id");
+A830_CB_STATIC_ASSERT(offsetof(A830CommandRecord, resource_start) == 8, "cmd.resource_start");
+A830_CB_STATIC_ASSERT(offsetof(A830CommandRecord, resource_count) == 12, "cmd.resource_count");
+A830_CB_STATIC_ASSERT(offsetof(A830CommandRecord, payload_offset) == 16, "cmd.payload_offset");
+A830_CB_STATIC_ASSERT(offsetof(A830CommandRecord, payload_bytes) == 20, "cmd.payload_bytes");
+A830_CB_STATIC_ASSERT(offsetof(A830CommandRecord, inline_args) == 24, "cmd.inline_args");
 
-NM_STATIC_ASSERT(sizeof(NmRelocEntry) == 32, "NmRelocEntry must be 32 bytes");
-NM_STATIC_ASSERT(offsetof(NmRelocEntry, command_index) == 0, "reloc.command_index");
-NM_STATIC_ASSERT(offsetof(NmRelocEntry, resource_index) == 4, "reloc.resource_index");
-NM_STATIC_ASSERT(offsetof(NmRelocEntry, offset_in_resource) == 8, "reloc.offset_in_resource");
-NM_STATIC_ASSERT(offsetof(NmRelocEntry, expected_va) == 16, "reloc.expected_va");
-NM_STATIC_ASSERT(offsetof(NmRelocEntry, access_flags) == 24, "reloc.access_flags");
-NM_STATIC_ASSERT(offsetof(NmRelocEntry, reserved) == 28, "reloc.reserved");
+A830_CB_STATIC_ASSERT(sizeof(A830RelocEntry) == 32, "NmRelocEntry must be 32 bytes");
+A830_CB_STATIC_ASSERT(offsetof(A830RelocEntry, command_index) == 0, "reloc.command_index");
+A830_CB_STATIC_ASSERT(offsetof(A830RelocEntry, resource_index) == 4, "reloc.resource_index");
+A830_CB_STATIC_ASSERT(offsetof(A830RelocEntry, offset_in_resource) == 8, "reloc.offset_in_resource");
+A830_CB_STATIC_ASSERT(offsetof(A830RelocEntry, expected_va) == 16, "reloc.expected_va");
+A830_CB_STATIC_ASSERT(offsetof(A830RelocEntry, access_flags) == 24, "reloc.access_flags");
+A830_CB_STATIC_ASSERT(offsetof(A830RelocEntry, reserved) == 28, "reloc.reserved");
 
-NM_STATIC_ASSERT(sizeof(NmIbSegmentDesc) == 32, "NmIbSegmentDesc must be 32 bytes");
-NM_STATIC_ASSERT(offsetof(NmIbSegmentDesc, ib_index) == 0, "seg.ib_index");
-NM_STATIC_ASSERT(offsetof(NmIbSegmentDesc, word_offset) == 4, "seg.word_offset");
-NM_STATIC_ASSERT(offsetof(NmIbSegmentDesc, word_count) == 8, "seg.word_count");
-NM_STATIC_ASSERT(offsetof(NmIbSegmentDesc, bo_ref_start) == 12, "seg.bo_ref_start");
-NM_STATIC_ASSERT(offsetof(NmIbSegmentDesc, bo_ref_count) == 16, "seg.bo_ref_count");
-NM_STATIC_ASSERT(offsetof(NmIbSegmentDesc, reloc_start) == 20, "seg.reloc_start");
-NM_STATIC_ASSERT(offsetof(NmIbSegmentDesc, reloc_count) == 24, "seg.reloc_count");
-NM_STATIC_ASSERT(offsetof(NmIbSegmentDesc, flags) == 28, "seg.flags");
+A830_CB_STATIC_ASSERT(sizeof(A830IbSegmentDesc) == 32, "NmIbSegmentDesc must be 32 bytes");
+A830_CB_STATIC_ASSERT(offsetof(A830IbSegmentDesc, ib_index) == 0, "seg.ib_index");
+A830_CB_STATIC_ASSERT(offsetof(A830IbSegmentDesc, word_offset) == 4, "seg.word_offset");
+A830_CB_STATIC_ASSERT(offsetof(A830IbSegmentDesc, word_count) == 8, "seg.word_count");
+A830_CB_STATIC_ASSERT(offsetof(A830IbSegmentDesc, bo_ref_start) == 12, "seg.bo_ref_start");
+A830_CB_STATIC_ASSERT(offsetof(A830IbSegmentDesc, bo_ref_count) == 16, "seg.bo_ref_count");
+A830_CB_STATIC_ASSERT(offsetof(A830IbSegmentDesc, reloc_start) == 20, "seg.reloc_start");
+A830_CB_STATIC_ASSERT(offsetof(A830IbSegmentDesc, reloc_count) == 24, "seg.reloc_count");
+A830_CB_STATIC_ASSERT(offsetof(A830IbSegmentDesc, flags) == 28, "seg.flags");
 
 /* IEEE 802.3 CRC32 (reflected polynomial 0xEDB88320), 256-entry compile-time lookup table. */
-static inline uint32_t nm_crc32_update(uint32_t crc, const uint8_t *data, size_t len) {
+static inline uint32_t a830_crc32_update(uint32_t crc, const uint8_t *data, size_t len) {
     static const uint32_t kNmCrc32Table[256] = {
         UINT32_C(0x00000000), UINT32_C(0x77073096), UINT32_C(0xEE0E612C), UINT32_C(0x990951BA),
         UINT32_C(0x076DC419), UINT32_C(0x706AF48F), UINT32_C(0xE963A535), UINT32_C(0x9E6495A3),
@@ -788,20 +788,20 @@ static inline uint32_t nm_crc32_update(uint32_t crc, const uint8_t *data, size_t
     return ~c;
 }
 
-static inline uint32_t nm_command_batch_compute_checksum(const uint8_t *batch_bytes, size_t len) {
-    if (!batch_bytes || len < sizeof(NmCommandBatchHeader)) {
+static inline uint32_t a830_command_batch_compute_checksum(const uint8_t *batch_bytes, size_t len) {
+    if (!batch_bytes || len < sizeof(A830CommandBatchHeader)) {
         return 0;
     }
-    const size_t csum_off = offsetof(NmCommandBatchHeader, checksum);
+    const size_t csum_off = offsetof(A830CommandBatchHeader, checksum);
     const uint8_t zeros[4] = {0, 0, 0, 0};
     uint32_t crc = 0;
-    crc = nm_crc32_update(crc, batch_bytes, csum_off);
-    crc = nm_crc32_update(crc, zeros, sizeof(zeros));
-    crc = nm_crc32_update(crc, batch_bytes + csum_off + 4, len - (csum_off + 4));
+    crc = a830_crc32_update(crc, batch_bytes, csum_off);
+    crc = a830_crc32_update(crc, zeros, sizeof(zeros));
+    crc = a830_crc32_update(crc, batch_bytes + csum_off + 4, len - (csum_off + 4));
     return crc;
 }
 
-static inline int nm_range_valid(uint32_t offset, uint32_t bytes, uint32_t header_bytes,
+static inline int a830_range_valid(uint32_t offset, uint32_t bytes, uint32_t header_bytes,
                                  uint32_t total_bytes, uint32_t align) {
     if (bytes == 0) {
         return (offset <= total_bytes) ? 1 : 0;
@@ -819,56 +819,56 @@ static inline int nm_range_valid(uint32_t offset, uint32_t bytes, uint32_t heade
 /* Overflow-safe validation of an immutable CommandBatch byte slice.
  * All structural, ABI, bounds, overlap, generation, resource, command, reloc, and fence checks
  * always run. Only CRC32 re-computation is gated by `verify_checksum != 0`. */
-static inline NmEmitStatus nm_command_batch_validate_opts(const uint8_t *batch_bytes, size_t len,
+static inline A830EmitStatus a830_command_batch_validate_opts(const uint8_t *batch_bytes, size_t len,
                                                           uint64_t expected_as_generation,
                                                           int verify_checksum) {
-    if (!batch_bytes || len < sizeof(NmCommandBatchHeader)) {
-        return NM_EMIT_ERR_BOUNDS_OVERFLOW;
+    if (!batch_bytes || len < sizeof(A830CommandBatchHeader)) {
+        return A830_EMIT_ERR_BOUNDS_OVERFLOW;
     }
-    NmCommandBatchHeader hdr;
+    A830CommandBatchHeader hdr;
     memcpy(&hdr, batch_bytes, sizeof(hdr));
 
-    if (hdr.magic != NM_COMMAND_BATCH_MAGIC) {
-        return NM_EMIT_ERR_INVALID_MAGIC;
+    if (hdr.magic != A830_COMMAND_BATCH_MAGIC) {
+        return A830_EMIT_ERR_INVALID_MAGIC;
     }
-    if (hdr.abi_major != NM_COMMAND_BATCH_ABI_MAJOR || hdr.abi_minor > NM_COMMAND_BATCH_ABI_MINOR) {
-        return NM_EMIT_ERR_UNSUPPORTED_ABI_VERSION;
+    if (hdr.abi_major != A830_COMMAND_BATCH_ABI_MAJOR || hdr.abi_minor > A830_COMMAND_BATCH_ABI_MINOR) {
+        return A830_EMIT_ERR_UNSUPPORTED_ABI_VERSION;
     }
-    if (hdr.header_bytes != sizeof(NmCommandBatchHeader) ||
+    if (hdr.header_bytes != sizeof(A830CommandBatchHeader) ||
         hdr.total_bytes < hdr.header_bytes ||
-        hdr.total_bytes > NM_COMMAND_BATCH_MAX_BYTES ||
+        hdr.total_bytes > A830_COMMAND_BATCH_MAX_BYTES ||
         (size_t)hdr.total_bytes != len) {
-        return NM_EMIT_ERR_BOUNDS_OVERFLOW;
+        return A830_EMIT_ERR_BOUNDS_OVERFLOW;
     }
     if (hdr.reserved != 0) {
-        return NM_EMIT_ERR_INVALID_ARGUMENT;
+        return A830_EMIT_ERR_INVALID_ARGUMENT;
     }
-    if (hdr.backend_kind != NM_BACKEND_LINUX_MSM && hdr.backend_kind != NM_BACKEND_XNU_ADRENO) {
-        return NM_EMIT_ERR_INVALID_ARGUMENT;
+    if (hdr.backend_kind != A830_BACKEND_LINUX_MSM && hdr.backend_kind != A830_BACKEND_XNU_ADRENO) {
+        return A830_EMIT_ERR_INVALID_ARGUMENT;
     }
     if (expected_as_generation != 0 && hdr.address_space_generation != expected_as_generation) {
-        return NM_EMIT_ERR_ADDRESS_SPACE_GEN_MISMATCH;
+        return A830_EMIT_ERR_ADDRESS_SPACE_GEN_MISMATCH;
     }
-    if (hdr.command_count > NM_COMMAND_BATCH_MAX_COMMANDS ||
-        hdr.resource_count > NM_COMMAND_BATCH_MAX_RESOURCES ||
-        hdr.reloc_count > NM_COMMAND_BATCH_MAX_RELOCS ||
-        hdr.fence_count > NM_COMMAND_BATCH_MAX_FENCES) {
-        return NM_EMIT_ERR_BOUNDS_OVERFLOW;
-    }
-
-    if ((uint64_t)hdr.command_count * sizeof(NmCommandRecord) != (uint64_t)hdr.commands_bytes ||
-        (uint64_t)hdr.resource_count * sizeof(NmResourceDescriptor) != (uint64_t)hdr.resources_bytes ||
-        (uint64_t)hdr.reloc_count * sizeof(NmRelocEntry) != (uint64_t)hdr.relocs_bytes ||
-        (uint64_t)hdr.fence_count * sizeof(NmFenceDependency) != (uint64_t)hdr.fences_bytes) {
-        return NM_EMIT_ERR_BOUNDS_OVERFLOW;
+    if (hdr.command_count > A830_COMMAND_BATCH_MAX_COMMANDS ||
+        hdr.resource_count > A830_COMMAND_BATCH_MAX_RESOURCES ||
+        hdr.reloc_count > A830_COMMAND_BATCH_MAX_RELOCS ||
+        hdr.fence_count > A830_COMMAND_BATCH_MAX_FENCES) {
+        return A830_EMIT_ERR_BOUNDS_OVERFLOW;
     }
 
-    if (!nm_range_valid(hdr.commands_offset, hdr.commands_bytes, hdr.header_bytes, hdr.total_bytes, 8) ||
-        !nm_range_valid(hdr.resources_offset, hdr.resources_bytes, hdr.header_bytes, hdr.total_bytes, 8) ||
-        !nm_range_valid(hdr.relocs_offset, hdr.relocs_bytes, hdr.header_bytes, hdr.total_bytes, 8) ||
-        !nm_range_valid(hdr.fences_offset, hdr.fences_bytes, hdr.header_bytes, hdr.total_bytes, 8) ||
-        !nm_range_valid(hdr.payload_offset, hdr.payload_bytes, hdr.header_bytes, hdr.total_bytes, 4)) {
-        return NM_EMIT_ERR_BOUNDS_OVERFLOW;
+    if ((uint64_t)hdr.command_count * sizeof(A830CommandRecord) != (uint64_t)hdr.commands_bytes ||
+        (uint64_t)hdr.resource_count * sizeof(A830ResourceDescriptor) != (uint64_t)hdr.resources_bytes ||
+        (uint64_t)hdr.reloc_count * sizeof(A830RelocEntry) != (uint64_t)hdr.relocs_bytes ||
+        (uint64_t)hdr.fence_count * sizeof(A830FenceDependency) != (uint64_t)hdr.fences_bytes) {
+        return A830_EMIT_ERR_BOUNDS_OVERFLOW;
+    }
+
+    if (!a830_range_valid(hdr.commands_offset, hdr.commands_bytes, hdr.header_bytes, hdr.total_bytes, 8) ||
+        !a830_range_valid(hdr.resources_offset, hdr.resources_bytes, hdr.header_bytes, hdr.total_bytes, 8) ||
+        !a830_range_valid(hdr.relocs_offset, hdr.relocs_bytes, hdr.header_bytes, hdr.total_bytes, 8) ||
+        !a830_range_valid(hdr.fences_offset, hdr.fences_bytes, hdr.header_bytes, hdr.total_bytes, 8) ||
+        !a830_range_valid(hdr.payload_offset, hdr.payload_bytes, hdr.header_bytes, hdr.total_bytes, 4)) {
+        return A830_EMIT_ERR_BOUNDS_OVERFLOW;
     }
 
     /* Reject overlapping non-empty table ranges. */
@@ -884,90 +884,90 @@ static inline NmEmitStatus nm_command_batch_validate_opts(const uint8_t *batch_b
         for (int j = i + 1; j < 5; ++j) {
             if (spans[j][0] == spans[j][1]) continue;
             if (spans[i][0] < spans[j][1] && spans[j][0] < spans[i][1]) {
-                return NM_EMIT_ERR_BOUNDS_OVERFLOW;
+                return A830_EMIT_ERR_BOUNDS_OVERFLOW;
             }
         }
     }
 
     if (verify_checksum != 0) {
-        uint32_t expected_crc = nm_command_batch_compute_checksum(batch_bytes, len);
+        uint32_t expected_crc = a830_command_batch_compute_checksum(batch_bytes, len);
         if (expected_crc != hdr.checksum) {
-            return NM_EMIT_ERR_CHECKSUM_MISMATCH;
+            return A830_EMIT_ERR_CHECKSUM_MISMATCH;
         }
     }
 
     /* Validate every resource's address_space_generation and VA bounds. */
     for (uint32_t i = 0; i < hdr.resource_count; ++i) {
-        NmResourceDescriptor desc;
+        A830ResourceDescriptor desc;
         memcpy(&desc, batch_bytes + hdr.resources_offset + (size_t)i * sizeof(desc), sizeof(desc));
         if (desc.token.id == 0) {
-            return NM_EMIT_ERR_INVALID_ARGUMENT;
+            return A830_EMIT_ERR_INVALID_ARGUMENT;
         }
         if (desc.gpu_addr.va > UINT64_MAX - desc.gpu_addr.size_bytes) {
-            return NM_EMIT_ERR_BOUNDS_OVERFLOW;
+            return A830_EMIT_ERR_BOUNDS_OVERFLOW;
         }
         if (desc.gpu_addr.address_space_generation != hdr.address_space_generation) {
-            return NM_EMIT_ERR_ADDRESS_SPACE_GEN_MISMATCH;
+            return A830_EMIT_ERR_ADDRESS_SPACE_GEN_MISMATCH;
         }
     }
 
     /* Validate command resource slices and payload ranges. */
     for (uint32_t i = 0; i < hdr.command_count; ++i) {
-        NmCommandRecord cmd;
+        A830CommandRecord cmd;
         memcpy(&cmd, batch_bytes + hdr.commands_offset + (size_t)i * sizeof(cmd), sizeof(cmd));
         uint64_t res_end = (uint64_t)cmd.resource_start + (uint64_t)cmd.resource_count;
         if (res_end > (uint64_t)hdr.resource_count) {
-            return NM_EMIT_ERR_BOUNDS_OVERFLOW;
+            return A830_EMIT_ERR_BOUNDS_OVERFLOW;
         }
         uint64_t pay_end = (uint64_t)cmd.payload_offset + (uint64_t)cmd.payload_bytes;
         if (pay_end > (uint64_t)hdr.payload_bytes) {
-            return NM_EMIT_ERR_BOUNDS_OVERFLOW;
+            return A830_EMIT_ERR_BOUNDS_OVERFLOW;
         }
     }
 
     /* Validate reloc indices, overflow-safe VA arithmetic, and offsets. */
     for (uint32_t i = 0; i < hdr.reloc_count; ++i) {
-        NmRelocEntry reloc;
+        A830RelocEntry reloc;
         memcpy(&reloc, batch_bytes + hdr.relocs_offset + (size_t)i * sizeof(reloc), sizeof(reloc));
         if (reloc.command_index >= hdr.command_count || reloc.resource_index >= hdr.resource_count) {
-            return NM_EMIT_ERR_BOUNDS_OVERFLOW;
+            return A830_EMIT_ERR_BOUNDS_OVERFLOW;
         }
-        NmResourceDescriptor desc;
+        A830ResourceDescriptor desc;
         memcpy(&desc, batch_bytes + hdr.resources_offset + (size_t)reloc.resource_index * sizeof(desc), sizeof(desc));
         if (reloc.offset_in_resource > desc.gpu_addr.size_bytes) {
-            return NM_EMIT_ERR_BOUNDS_OVERFLOW;
+            return A830_EMIT_ERR_BOUNDS_OVERFLOW;
         }
         if (reloc.offset_in_resource > UINT64_MAX - desc.gpu_addr.va) {
-            return NM_EMIT_ERR_BOUNDS_OVERFLOW;
+            return A830_EMIT_ERR_BOUNDS_OVERFLOW;
         }
         if (desc.gpu_addr.va + reloc.offset_in_resource != reloc.expected_va) {
-            return NM_EMIT_ERR_INVALID_ARGUMENT;
+            return A830_EMIT_ERR_INVALID_ARGUMENT;
         }
     }
 
     /* Validate fence entries belong to the batch backend domain and valid op_kind. */
     for (uint32_t i = 0; i < hdr.fence_count; ++i) {
-        NmFenceDependency fence;
+        A830FenceDependency fence;
         memcpy(&fence, batch_bytes + hdr.fences_offset + (size_t)i * sizeof(fence), sizeof(fence));
         if (fence.token.backend_kind != hdr.backend_kind) {
-            return NM_EMIT_ERR_INVALID_ARGUMENT;
+            return A830_EMIT_ERR_INVALID_ARGUMENT;
         }
-        if (fence.op_kind < NM_FENCE_OP_WAIT || fence.op_kind > NM_FENCE_OP_EVENT_WAIT) {
-            return NM_EMIT_ERR_INVALID_ARGUMENT;
+        if (fence.op_kind < A830_FENCE_OP_WAIT || fence.op_kind > A830_FENCE_OP_EVENT_WAIT) {
+            return A830_EMIT_ERR_INVALID_ARGUMENT;
         }
     }
 
-    return NM_EMIT_OK;
+    return A830_EMIT_OK;
 }
 
 /* Overflow-safe strict validation of an immutable CommandBatch byte slice (including CRC32). */
-static inline NmEmitStatus nm_command_batch_validate(const uint8_t *batch_bytes, size_t len,
+static inline A830EmitStatus a830_command_batch_validate(const uint8_t *batch_bytes, size_t len,
                                                      uint64_t expected_as_generation) {
-    return nm_command_batch_validate_opts(batch_bytes, len, expected_as_generation, 1);
+    return a830_command_batch_validate_opts(batch_bytes, len, expected_as_generation, 1);
 }
 
 #ifdef __cplusplus
 }
 #endif
 
-#endif /* NATIVE_METAL_COMMAND_BATCH_H */
+#endif /* A830_PM4_COMMAND_BATCH_H */

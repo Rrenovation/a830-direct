@@ -42,7 +42,7 @@ A830_INTERNAL void a830NoteErrorOnce(const char *domain, NSInteger code, const c
 
 // Upgraded self-describing offline replay dumps (A830CB02 & A830TX01).
 A830_INTERNAL void a830DebugDumpEmitFail(int status,
-                                         const NmPm4EmitConfig *cfg,
+                                         const A830Pm4EmitConfig *cfg,
                                          uint32_t batchFlags,
                                          uint64_t batchId,
                                          const void *cmds,
@@ -51,7 +51,7 @@ A830_INTERNAL void a830DebugDumpEmitFail(int status,
                                          uint32_t payloadBytes,
                                          const A830StatPage *st);
 
-A830_INTERNAL void a830DebugDumpPackTexFail(const NmA830TextureDescParams *params,
+A830_INTERNAL void a830DebugDumpPackTexFail(const A830TextureDescParams *params,
                                             uint32_t mtlFmt,
                                             uint32_t swizzle,
                                             int32_t status,

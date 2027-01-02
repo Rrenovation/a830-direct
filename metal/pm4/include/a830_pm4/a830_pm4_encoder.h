@@ -208,7 +208,7 @@ typedef struct a830_pm4_cabi_draw_state {
     uint8_t  has_cabi_mrt;
     uint8_t  has_cabi_vfd;
     uint8_t  has_cabi_pvtmem;
-    /* VS -> VPC -> PS linkage (pre-packed per NmRenderPipelinePayload + LinkageExt + Ext2) */
+    /* VS -> VPC -> PS linkage (pre-packed per A830RenderPipelinePayload + LinkageExt + Ext2) */
     uint32_t vs_out_count;
     uint32_t sp_out_reg_count;
     uint32_t sp_vpc_dst_count;
@@ -243,7 +243,7 @@ typedef struct a830_pm4_cabi_draw_state {
     uint8_t  has_psize;
     uint8_t  raster_discard;
     uint8_t  depth_clip_neg1_to_1;
-    /* MAPS-B5: dynamic GL clip state (NM_CMD_SET_DEPTH_BIAS APPLY_CLIP_MODE / viewport
+    /* MAPS-B5: dynamic GL clip state (A830_CMD_SET_DEPTH_BIAS APPLY_CLIP_MODE / viewport
      * flags), OR-ed over the PSO template per draw; a6xx_gras_cl_cntl bit positions. */
     uint8_t  vp_xform_disable;     /* GRAS_CL_CNTL.VP_XFORM_DISABLE (bit 8) */
     uint8_t  znear_clip_disable;   /* GRAS_CL_CNTL.ZNEAR_CLIP_DISABLE (bit 1) */
@@ -277,7 +277,7 @@ typedef struct a830_pm4_cabi_draw_state {
     uint32_t vfd_fetch_instr[16];
     uint32_t vfd_fetch_step_rate[16];
     uint32_t vfd_dest_cntl[16];
-    /* VS/FS PVT_MEM scratch BOs from NmRenderPipelineExt2Payload */
+    /* VS/FS PVT_MEM scratch BOs from A830RenderPipelineExt2Payload */
     uint64_t vs_pvtmem_va;
     uint32_t vs_pvtmem_size_per_item;
     uint32_t vs_pvtmem_total_size;
@@ -470,10 +470,10 @@ bool a830_pm4_barrier_pass_begin_satisfied(const a830_pm4_stream_t *stream,
 uint32_t a830_pm4_ws_gmem_mode(void);
 
 /* fix15a 变更1 (B2): post-blit `CP_WAIT_FOR_IDLE` switch - default OFF (fix13 parity),
- * `NM_V2_POST_BLIT_WFI=1` restores the fix14 per-blit fence. The pure table is public so the host
+ * `A830_V2_POST_BLIT_WFI=1` restores the fix14 per-blit fence. The pure table is public so the host
  * suite can pin it; reset/query entry points exist only in host-test builds. */
 bool a830_pm4_post_blit_wfi_from_env(const char *value);
-#if defined(NM_V2_HOST_TEST)
+#if defined(A830_PM4_HOST_TEST)
 void a830_pm4_test_reset_env_caches(void);
 bool a830_pm4_test_post_blit_wfi_enabled(void);
 #endif

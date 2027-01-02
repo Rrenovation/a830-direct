@@ -7,8 +7,8 @@
 @implementation A830TextureBacking
 
 - (uint16_t)effectiveNmLayout {
-    if (_layout.ubwc) return NM_LAYOUT_UBWC_4;
-    return (_layout.tile_mode == A830_TILE_6_3) ? NM_LAYOUT_TILED_6_3 : NM_LAYOUT_LINEAR;
+    if (_layout.ubwc) return A830_LAYOUT_UBWC_4;
+    return (_layout.tile_mode == A830_TILE_6_3) ? A830_LAYOUT_TILED_6_3 : A830_LAYOUT_LINEAR;
 }
 
 - (uint64_t)offsetForLevel:(NSUInteger)level slice:(NSUInteger)slice outPitch:(uint32_t *)outPitch {
@@ -305,7 +305,7 @@
         static_cast<uint32_t>(_width), static_cast<uint32_t>(_height),
         static_cast<uint32_t>(_physBytesPerRow), static_cast<uint32_t>(_bytesPerRow),
         _nmPixelFormat, _nmPixelFormat,
-        NM_LAYOUT_LINEAR, NM_LAYOUT_LINEAR,
+        A830_LAYOUT_LINEAR, A830_LAYOUT_LINEAR,
         invRot);
     cb->_batch.barrierRbToTpl1(false);
     [cb retainResourceIfNeeded:self];
@@ -322,7 +322,7 @@
         static_cast<uint32_t>(_physWidth), static_cast<uint32_t>(_physHeight),
         static_cast<uint32_t>(_bytesPerRow), static_cast<uint32_t>(_physBytesPerRow),
         _nmPixelFormat, _nmPixelFormat,
-        NM_LAYOUT_LINEAR, NM_LAYOUT_LINEAR,
+        A830_LAYOUT_LINEAR, A830_LAYOUT_LINEAR,
         static_cast<uint32_t>(_rotation));
     [cb markDirtyRtIova:_physBo.iova isDepth:NO];
     [cb retainResourceIfNeeded:self];
@@ -472,9 +472,9 @@
     _ubwcNeedsInit = NO;
     if (!fullOverwrite && cb && _bo.iova != 0ULL && _layout.valid) {
         static const float kZeroRgba[4] = { 0.0f, 0.0f, 0.0f, 0.0f };
-        const uint16_t nmFmt = (_nmPixelFormat != NM_FMT_NONE) ? _nmPixelFormat : NM_FMT_BGRA8_UNORM;
+        const uint16_t nmFmt = (_nmPixelFormat != A830_CB_FMT_NONE) ? _nmPixelFormat : A830_CB_FMT_BGRA8_UNORM;
         cb->_batch.blitClearTexture(_bo.iova, _layout.width, _layout.height,
-                                    _layout.pitch, nmFmt, NM_LAYOUT_UBWC_4, kZeroRgba);
+                                    _layout.pitch, nmFmt, A830_LAYOUT_UBWC_4, kZeroRgba);
     }
 }
 

@@ -148,7 +148,7 @@ typedef enum a830_pixel_format {
     A830_FMT_BGR10_XR         = 554,
     A830_FMT_BGR10_XR_SRGB    = 555,
     /* fix14 §1A.2: Adreno 830 TPL1 native ASTC 2D (LDR / sRGB / HDR), all 14 standard block
-     * sizes. Values keep exact `MTLPixelFormat` / `NM_FMT_ASTC_*` parity (186..200 sRGB,
+     * sizes. Values keep exact `MTLPixelFormat` / `A830_CB_FMT_ASTC_*` parity (186..200 sRGB,
      * 204..218 LDR, 222..236 HDR) so the same numeric format id flows through ObjC -> Rust ->
      * pm4-a830 without a second translation table. Every ASTC block is 16 bytes. */
     A830_FMT_ASTC_4X4_SRGB    = 186,
@@ -333,7 +333,7 @@ typedef enum a830_blend_factor {
     A830_BLEND_ONE_MINUS_CONST_COLOR   = 12,
     A830_BLEND_CONSTANT_ALPHA          = 13,
     A830_BLEND_ONE_MINUS_CONST_ALPHA   = 14,
-    /* fix16: SRC1 (dual-source) factors — parity with NmBlendFactor 15..18
+    /* fix16: SRC1 (dual-source) factors — parity with A830BlendFactor 15..18
      * (schema command_batch.h) and A830's A830_FACTOR_SRC1_* (20..23). The
      * Metal layer and pm4_a830 cabi already pass these through; the encoder
      * used to reject them, failing whole batches (QQ/ANGLE, MyGo Music). */

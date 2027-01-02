@@ -32,7 +32,7 @@ static inline uint32_t a830RenderModeEnvOverride() {
     self = [super initWithCommandBuffer:reinterpret_cast<id<MTLCommandBuffer>>(cmdBuf)];
     if (!self) return nil;
     _cmdBuf = cmdBuf;
-    _cullMode = NM_CULL_NONE;
+    _cullMode = A830_CB_CULL_NONE;
     _frontCw = NO;
     _depthBias = 0.0f;
     _depthSlopeScale = 0.0f;
@@ -42,7 +42,7 @@ static inline uint32_t a830RenderModeEnvOverride() {
     _primitiveRestartMode = 0u;
     _primitiveRestartHasCustomIndex = NO;
     _primitiveRestartCustomIndex = 0u;
-    _dsPayload = NmDepthStencilPayload{};
+    _dsPayload = A830DepthStencilPayload{};
     _hasDsState = NO;
     _stencilRefFront = 0u;
     _stencilRefBack = 0u;
@@ -81,9 +81,9 @@ static inline uint32_t a830RenderModeEnvOverride() {
         if (_rotStoreCount < 16u) _rotStoreBackings[_rotStoreCount++] = bk;
     };
 
-    NmRenderPassBeginPayload rp{};
-    NmRenderPassAttachmentDesc resolveDescs[8]{};
-    NmRenderPassAttachmentDesc sepStencilDesc{};
+    A830RenderPassBeginPayload rp{};
+    A830RenderPassAttachmentDesc resolveDescs[8]{};
+    A830RenderPassAttachmentDesc sepStencilDesc{};
     BOOL hasSepStencil = NO;
     uint32_t resolveCount = 0u;
     uint32_t colorCount = 0u;
@@ -151,9 +151,9 @@ static inline uint32_t a830RenderModeEnvOverride() {
         dst.stride_bytes = pitch;
         dst.pixel_format = t->_nmPixelFormat;
         dst.layout       = [t a830EffectiveLayout];
-        dst.load_action  = (ca.loadAction == MTLLoadActionClear) ? NM_LOAD_ACTION_CLEAR :
-                           (ca.loadAction == MTLLoadActionLoad)  ? NM_LOAD_ACTION_LOAD :
-                                                                   NM_LOAD_ACTION_DONT_CARE;
+        dst.load_action  = (ca.loadAction == MTLLoadActionClear) ? A830_LOAD_ACTION_CLEAR :
+                           (ca.loadAction == MTLLoadActionLoad)  ? A830_LOAD_ACTION_LOAD :
+                                                                   A830_LOAD_ACTION_DONT_CARE;
         const BOOL hasResTex = (ca.resolveTexture != nil) &&
                                (ca.storeAction == MTLStoreActionMultisampleResolve ||
                                 ca.storeAction == MTLStoreActionStoreAndMultisampleResolve);
@@ -186,22 +186,22 @@ static inline uint32_t a830RenderModeEnvOverride() {
             rd.pixel_format = rt->_nmPixelFormat;
             rd.layout       = [rt a830EffectiveLayout];
             rd.sample_count = 1u;
-            dst.flags      |= NM_ATT_FLAG_HAS_RESOLVE_TARGET;
+            dst.flags      |= A830_ATT_FLAG_HAS_RESOLVE_TARGET;
             dst.store_action = (ca.storeAction == MTLStoreActionStoreAndMultisampleResolve && !tMemless)
-                                   ? NM_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE
-                                   : NM_STORE_ACTION_MULTISAMPLE_RESOLVE;
+                                   ? A830_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE
+                                   : A830_STORE_ACTION_MULTISAMPLE_RESOLVE;
             [rt a830NoteGpuWriteOnCommandBuffer:_cmdBuf];
             recordRotatedStore(rt);
             [_cmdBuf retainResourceIfNeeded:rt];
         } else {
-            dst.store_action = (ca.storeAction == MTLStoreActionDontCare) ? NM_STORE_ACTION_DONT_CARE :
-                                                                            NM_STORE_ACTION_STORE;
+            dst.store_action = (ca.storeAction == MTLStoreActionDontCare) ? A830_STORE_ACTION_DONT_CARE :
+                                                                            A830_STORE_ACTION_STORE;
         }
         dst.sample_count = tbk->_sampleCount ? static_cast<uint32_t>(tbk->_sampleCount) : sampleCount;
         if (tMemless) {
-            dst.flags |= NM_ATT_FLAG_MEMORYLESS;
-            if (dst.load_action == NM_LOAD_ACTION_LOAD) dst.load_action = NM_LOAD_ACTION_DONT_CARE;
-            if (!hasResTex) dst.store_action = NM_STORE_ACTION_DONT_CARE;
+            dst.flags |= A830_ATT_FLAG_MEMORYLESS;
+            if (dst.load_action == A830_LOAD_ACTION_LOAD) dst.load_action = A830_LOAD_ACTION_DONT_CARE;
+            if (!hasResTex) dst.store_action = A830_STORE_ACTION_DONT_CARE;
         }
         float cc[4] = {
             static_cast<float>(ca.clearColor.red),
@@ -239,17 +239,17 @@ static inline uint32_t a830RenderModeEnvOverride() {
         rp.depth_stencil.height       = attH;
         rp.depth_stencil.stride_bytes = pitch;
         rp.depth_stencil.pixel_format = dt->_nmPixelFormat;
-        rp.depth_stencil.layout       = (dbk->_layout.tile_mode == A830_TILE_6_3) ? NM_LAYOUT_TILED_6_3 : NM_LAYOUT_LINEAR;
-        rp.depth_stencil.load_action  = (desc.depthAttachment.loadAction == MTLLoadActionClear) ? NM_LOAD_ACTION_CLEAR :
-                                        (desc.depthAttachment.loadAction == MTLLoadActionLoad)  ? NM_LOAD_ACTION_LOAD :
-                                                                                                  NM_LOAD_ACTION_DONT_CARE;
-        rp.depth_stencil.store_action = (desc.depthAttachment.storeAction == MTLStoreActionDontCare) ? NM_STORE_ACTION_DONT_CARE :
-                                                                                                       NM_STORE_ACTION_STORE;
+        rp.depth_stencil.layout       = (dbk->_layout.tile_mode == A830_TILE_6_3) ? A830_LAYOUT_TILED_6_3 : A830_LAYOUT_LINEAR;
+        rp.depth_stencil.load_action  = (desc.depthAttachment.loadAction == MTLLoadActionClear) ? A830_LOAD_ACTION_CLEAR :
+                                        (desc.depthAttachment.loadAction == MTLLoadActionLoad)  ? A830_LOAD_ACTION_LOAD :
+                                                                                                  A830_LOAD_ACTION_DONT_CARE;
+        rp.depth_stencil.store_action = (desc.depthAttachment.storeAction == MTLStoreActionDontCare) ? A830_STORE_ACTION_DONT_CARE :
+                                                                                                       A830_STORE_ACTION_STORE;
         rp.depth_stencil.sample_count = dbk->_sampleCount ? static_cast<uint32_t>(dbk->_sampleCount) : sampleCount;
         if (dMemless) {
-            rp.depth_stencil.flags |= NM_ATT_FLAG_MEMORYLESS;
-            if (rp.depth_stencil.load_action == NM_LOAD_ACTION_LOAD) rp.depth_stencil.load_action = NM_LOAD_ACTION_DONT_CARE;
-            rp.depth_stencil.store_action = NM_STORE_ACTION_DONT_CARE;
+            rp.depth_stencil.flags |= A830_ATT_FLAG_MEMORYLESS;
+            if (rp.depth_stencil.load_action == A830_LOAD_ACTION_LOAD) rp.depth_stencil.load_action = A830_LOAD_ACTION_DONT_CARE;
+            rp.depth_stencil.store_action = A830_STORE_ACTION_DONT_CARE;
         }
         if (desc.stencilAttachment && desc.stencilAttachment.texture) {
             A830DirectMetalTexture *st = reinterpret_cast<A830DirectMetalTexture *>(desc.stencilAttachment.texture);
@@ -257,30 +257,30 @@ static inline uint32_t a830RenderModeEnvOverride() {
             const BOOL sMemless = (sbk->_bo.iova == 0ULL);
             const NSUInteger slvl = desc.stencilAttachment.level;
             const NSUInteger sslc = desc.stencilAttachment.slice;
-            uint32_t sLoad = (desc.stencilAttachment.loadAction == MTLLoadActionClear) ? NM_LOAD_ACTION_CLEAR :
-                             (desc.stencilAttachment.loadAction == MTLLoadActionLoad)  ? NM_LOAD_ACTION_LOAD :
-                                                                                         NM_LOAD_ACTION_DONT_CARE;
-            if (sMemless && sLoad == NM_LOAD_ACTION_LOAD) sLoad = NM_LOAD_ACTION_DONT_CARE;
+            uint32_t sLoad = (desc.stencilAttachment.loadAction == MTLLoadActionClear) ? A830_LOAD_ACTION_CLEAR :
+                             (desc.stencilAttachment.loadAction == MTLLoadActionLoad)  ? A830_LOAD_ACTION_LOAD :
+                                                                                         A830_LOAD_ACTION_DONT_CARE;
+            if (sMemless && sLoad == A830_LOAD_ACTION_LOAD) sLoad = A830_LOAD_ACTION_DONT_CARE;
             const uint32_t sStore = (desc.stencilAttachment.storeAction == MTLStoreActionDontCare || sMemless)
-                                        ? NM_STORE_ACTION_DONT_CARE : NM_STORE_ACTION_STORE;
-            rp.depth_stencil.flags |= NM_ATT_FLAG_HAS_STENCIL_ACTIONS |
-                                      NM_ATT_FLAG_HAS_SEPARATE_STENCIL |
-                                      ((sLoad & NM_ATT_FLAG_STENCIL_LOAD_MASK) << NM_ATT_FLAG_STENCIL_LOAD_SHIFT) |
-                                      ((sStore & NM_ATT_FLAG_STENCIL_STORE_MASK) << NM_ATT_FLAG_STENCIL_STORE_SHIFT);
+                                        ? A830_STORE_ACTION_DONT_CARE : A830_STORE_ACTION_STORE;
+            rp.depth_stencil.flags |= A830_ATT_FLAG_HAS_STENCIL_ACTIONS |
+                                      A830_ATT_FLAG_HAS_SEPARATE_STENCIL |
+                                      ((sLoad & A830_ATT_FLAG_STENCIL_LOAD_MASK) << A830_ATT_FLAG_STENCIL_LOAD_SHIFT) |
+                                      ((sStore & A830_ATT_FLAG_STENCIL_STORE_MASK) << A830_ATT_FLAG_STENCIL_STORE_SHIFT);
             rp.stencil_clear_value = desc.stencilAttachment.clearStencil & 0xFFu;
 
             const uint32_t stW = (st->_width >> slvl) ? static_cast<uint32_t>(st->_width >> slvl) : 1u;
             const uint32_t stH = (st->_height >> slvl) ? static_cast<uint32_t>(st->_height >> slvl) : 1u;
-            sepStencilDesc = NmRenderPassAttachmentDesc{};
+            sepStencilDesc = A830RenderPassAttachmentDesc{};
             sepStencilDesc.width        = stW;
             sepStencilDesc.height       = stH;
-            sepStencilDesc.pixel_format = NM_FMT_STENCIL8;
-            sepStencilDesc.layout       = (sbk->_layout.tile_mode == A830_TILE_6_3) ? NM_LAYOUT_TILED_6_3 : NM_LAYOUT_LINEAR;
+            sepStencilDesc.pixel_format = A830_CB_FMT_STENCIL8;
+            sepStencilDesc.layout       = (sbk->_layout.tile_mode == A830_TILE_6_3) ? A830_LAYOUT_TILED_6_3 : A830_LAYOUT_LINEAR;
             sepStencilDesc.load_action  = sLoad;
             sepStencilDesc.store_action = sStore;
             sepStencilDesc.sample_count = sbk->_sampleCount ? static_cast<uint32_t>(sbk->_sampleCount) : sampleCount;
             if (sMemless) {
-                sepStencilDesc.flags |= NM_ATT_FLAG_MEMORYLESS;
+                sepStencilDesc.flags |= A830_ATT_FLAG_MEMORYLESS;
             } else if (sbk == dbk && sbk->_plane1Offset != 0ULL) {
                 const uint32_t sPitch = sbk->_plane1BytesPerRow ? sbk->_plane1BytesPerRow : ((stW + 63u) & ~63u);
                 const uint64_t sSliceStride = sbk->_layout.layer_size ? sbk->_layout.layer_size
@@ -304,8 +304,8 @@ static inline uint32_t a830RenderModeEnvOverride() {
         float cd = static_cast<float>(desc.depthAttachment.clearDepth);
         std::memcpy(&rp.depth_stencil.clear_value[0], &cd, sizeof(cd));
         if (!hasSepStencil && dbk->_lrzBo.iova != 0ULL && lvl == 0 && slc == 0 &&
-            rp.depth_stencil.load_action == NM_LOAD_ACTION_CLEAR) {
-            rp.depth_stencil.flags |= NM_ATT_FLAG_HAS_LRZ;
+            rp.depth_stencil.load_action == A830_LOAD_ACTION_CLEAR) {
+            rp.depth_stencil.flags |= A830_ATT_FLAG_HAS_LRZ;
             rp.depth_stencil.clear_value[2] = static_cast<uint32_t>(dbk->_lrzBo.iova & 0xFFFFFFFFULL);
             rp.depth_stencil.clear_value[3] = static_cast<uint32_t>(dbk->_lrzBo.iova >> 32);
         }
@@ -334,18 +334,18 @@ static inline uint32_t a830RenderModeEnvOverride() {
         rp.depth_stencil.width        = attW;
         rp.depth_stencil.height       = attH;
         rp.depth_stencil.stride_bytes = pitch;
-        rp.depth_stencil.pixel_format = NM_FMT_STENCIL8;
-        rp.depth_stencil.layout       = (sbk->_layout.tile_mode == A830_TILE_6_3) ? NM_LAYOUT_TILED_6_3 : NM_LAYOUT_LINEAR;
-        rp.depth_stencil.load_action  = (desc.stencilAttachment.loadAction == MTLLoadActionClear) ? NM_LOAD_ACTION_CLEAR :
-                                        (desc.stencilAttachment.loadAction == MTLLoadActionLoad)  ? NM_LOAD_ACTION_LOAD :
-                                                                                                    NM_LOAD_ACTION_DONT_CARE;
-        rp.depth_stencil.store_action = (desc.stencilAttachment.storeAction == MTLStoreActionDontCare) ? NM_STORE_ACTION_DONT_CARE :
-                                                                                                         NM_STORE_ACTION_STORE;
+        rp.depth_stencil.pixel_format = A830_CB_FMT_STENCIL8;
+        rp.depth_stencil.layout       = (sbk->_layout.tile_mode == A830_TILE_6_3) ? A830_LAYOUT_TILED_6_3 : A830_LAYOUT_LINEAR;
+        rp.depth_stencil.load_action  = (desc.stencilAttachment.loadAction == MTLLoadActionClear) ? A830_LOAD_ACTION_CLEAR :
+                                        (desc.stencilAttachment.loadAction == MTLLoadActionLoad)  ? A830_LOAD_ACTION_LOAD :
+                                                                                                    A830_LOAD_ACTION_DONT_CARE;
+        rp.depth_stencil.store_action = (desc.stencilAttachment.storeAction == MTLStoreActionDontCare) ? A830_STORE_ACTION_DONT_CARE :
+                                                                                                         A830_STORE_ACTION_STORE;
         rp.depth_stencil.sample_count = sbk->_sampleCount ? static_cast<uint32_t>(sbk->_sampleCount) : sampleCount;
         if (sMemless) {
-            rp.depth_stencil.flags |= NM_ATT_FLAG_MEMORYLESS;
-            if (rp.depth_stencil.load_action == NM_LOAD_ACTION_LOAD) rp.depth_stencil.load_action = NM_LOAD_ACTION_DONT_CARE;
-            rp.depth_stencil.store_action = NM_STORE_ACTION_DONT_CARE;
+            rp.depth_stencil.flags |= A830_ATT_FLAG_MEMORYLESS;
+            if (rp.depth_stencil.load_action == A830_LOAD_ACTION_LOAD) rp.depth_stencil.load_action = A830_LOAD_ACTION_DONT_CARE;
+            rp.depth_stencil.store_action = A830_STORE_ACTION_DONT_CARE;
         }
         rp.stencil_clear_value = desc.stencilAttachment.clearStencil & 0xFFu;
         [_cmdBuf retainResourceIfNeeded:st];
@@ -362,17 +362,17 @@ static inline uint32_t a830RenderModeEnvOverride() {
     const uint32_t ctrl = a830RuntimeCtrlFlags(_cmdBuf->_queue->_stat);
     const bool forceSysmem = (ctrl & A830_CTRL_FORCE_SYSMEM) != 0u;
     const bool forceGmem   = (envMode == 2u);
-    rp.render_mode = (resolveCount > 0u || sampleCount > 1u) ? NM_RENDER_MODE_GMEM :
-                     forceSysmem ? NM_RENDER_MODE_SYSMEM :
-                     forceGmem   ? NM_RENDER_MODE_GMEM :
-                     ((_rtWidth >= 64u && _rtHeight >= 64u) ? NM_RENDER_MODE_GMEM : NM_RENDER_MODE_SYSMEM);
+    rp.render_mode = (resolveCount > 0u || sampleCount > 1u) ? A830_RENDER_MODE_GMEM :
+                     forceSysmem ? A830_RENDER_MODE_SYSMEM :
+                     forceGmem   ? A830_RENDER_MODE_GMEM :
+                     ((_rtWidth >= 64u && _rtHeight >= 64u) ? A830_RENDER_MODE_GMEM : A830_RENDER_MODE_SYSMEM);
 
     _rp = rp;
     _sepStencil = sepStencilDesc;
     _hasSepStencil = hasSepStencil;
     _hasRenderPass = (colorCount > 0u || rp.has_depth_stencil) ? YES : NO;
 
-    _vpScissor = NmViewportScissorPayload{};
+    _vpScissor = A830ViewportScissorPayload{};
     _vpScissor.width          = static_cast<float>(_rtWidth);
     _vpScissor.height         = static_cast<float>(_rtHeight);
     _vpScissor.znear          = 0.0f;
@@ -464,8 +464,8 @@ static inline uint32_t a830RenderModeEnvOverride() {
 
 - (void)setCullMode:(MTLCullMode)cullMode {
     if (_ended) return;
-    const uint32_t m = (cullMode == MTLCullModeFront) ? NM_CULL_FRONT :
-                       (cullMode == MTLCullModeBack)  ? NM_CULL_BACK : NM_CULL_NONE;
+    const uint32_t m = (cullMode == MTLCullModeFront) ? A830_CB_CULL_FRONT :
+                       (cullMode == MTLCullModeBack)  ? A830_CB_CULL_BACK : A830_CB_CULL_NONE;
     if (m == _cullMode) return;
     _cullMode = m;
     [self emitCullBiasClipState:NO];
@@ -527,23 +527,23 @@ static inline uint32_t a830RenderModeEnvOverride() {
 - (void)setVisibilityResultMode:(MTLVisibilityResultMode)mode offset:(NSUInteger)offset { (void)mode; (void)offset; }
 - (void)setColorStoreAction:(MTLStoreAction)storeAction atIndex:(NSUInteger)colorAttachmentIndex {
     if (_ended || colorAttachmentIndex >= 8) return;
-    if ((_rp.colors[colorAttachmentIndex].flags & NM_ATT_FLAG_MEMORYLESS) != 0u) return;
+    if ((_rp.colors[colorAttachmentIndex].flags & A830_ATT_FLAG_MEMORYLESS) != 0u) return;
     _rp.colors[colorAttachmentIndex].store_action =
-        (storeAction == MTLStoreActionDontCare) ? NM_STORE_ACTION_DONT_CARE : NM_STORE_ACTION_STORE;
+        (storeAction == MTLStoreActionDontCare) ? A830_STORE_ACTION_DONT_CARE : A830_STORE_ACTION_STORE;
 }
 - (void)setDepthStoreAction:(MTLStoreAction)storeAction {
     if (_ended || !_rp.has_depth_stencil) return;
-    if ((_rp.depth_stencil.flags & NM_ATT_FLAG_MEMORYLESS) != 0u) return;
+    if ((_rp.depth_stencil.flags & A830_ATT_FLAG_MEMORYLESS) != 0u) return;
     _rp.depth_stencil.store_action =
-        (storeAction == MTLStoreActionDontCare) ? NM_STORE_ACTION_DONT_CARE : NM_STORE_ACTION_STORE;
+        (storeAction == MTLStoreActionDontCare) ? A830_STORE_ACTION_DONT_CARE : A830_STORE_ACTION_STORE;
 }
 - (void)setStencilStoreAction:(MTLStoreAction)storeAction {
     if (_ended || !_rp.has_depth_stencil) return;
-    if ((_rp.depth_stencil.flags & NM_ATT_FLAG_MEMORYLESS) != 0u) return;
-    const uint32_t sStore = (storeAction == MTLStoreActionDontCare) ? NM_STORE_ACTION_DONT_CARE : NM_STORE_ACTION_STORE;
-    _rp.depth_stencil.flags &= ~(NM_ATT_FLAG_STENCIL_STORE_MASK << NM_ATT_FLAG_STENCIL_STORE_SHIFT);
-    _rp.depth_stencil.flags |= NM_ATT_FLAG_HAS_STENCIL_ACTIONS | (sStore << NM_ATT_FLAG_STENCIL_STORE_SHIFT);
-    if (_hasSepStencil && (_sepStencil.flags & NM_ATT_FLAG_MEMORYLESS) == 0u) {
+    if ((_rp.depth_stencil.flags & A830_ATT_FLAG_MEMORYLESS) != 0u) return;
+    const uint32_t sStore = (storeAction == MTLStoreActionDontCare) ? A830_STORE_ACTION_DONT_CARE : A830_STORE_ACTION_STORE;
+    _rp.depth_stencil.flags &= ~(A830_ATT_FLAG_STENCIL_STORE_MASK << A830_ATT_FLAG_STENCIL_STORE_SHIFT);
+    _rp.depth_stencil.flags |= A830_ATT_FLAG_HAS_STENCIL_ACTIONS | (sStore << A830_ATT_FLAG_STENCIL_STORE_SHIFT);
+    if (_hasSepStencil && (_sepStencil.flags & A830_ATT_FLAG_MEMORYLESS) == 0u) {
         _sepStencil.store_action = sStore;
     }
 }
@@ -607,16 +607,16 @@ static inline void a830MapRenderBarrier(MTLBarrierScope scope,
     if (hints == 0u) hints = 7u;
 
     uint64_t src = 0ULL;
-    if (after & MTLRenderStageVertex)   src |= NM_STAGE_VERTEX;
-    if (after & MTLRenderStageFragment) src |= NM_STAGE_FRAGMENT;
-    if (hints & 2u)                     src |= NM_STAGE_COLOR_OUTPUT | NM_STAGE_DEPTH_STENCIL;
-    if (src == 0ULL)                    src = NM_STAGE_VERTEX | NM_STAGE_FRAGMENT | NM_STAGE_COLOR_OUTPUT;
+    if (after & MTLRenderStageVertex)   src |= A830_CB_STAGE_VERTEX;
+    if (after & MTLRenderStageFragment) src |= A830_CB_STAGE_FRAGMENT;
+    if (hints & 2u)                     src |= A830_CB_STAGE_COLOR_OUTPUT | A830_CB_STAGE_DEPTH_STENCIL;
+    if (src == 0ULL)                    src = A830_CB_STAGE_VERTEX | A830_CB_STAGE_FRAGMENT | A830_CB_STAGE_COLOR_OUTPUT;
 
     uint64_t dst = 0ULL;
-    if (before & MTLRenderStageVertex)   dst |= NM_STAGE_VERTEX;
-    if (before & MTLRenderStageFragment) dst |= NM_STAGE_FRAGMENT;
-    if (hints & 2u)                      dst |= NM_STAGE_COLOR_OUTPUT | NM_STAGE_DEPTH_STENCIL;
-    if (dst == 0ULL)                     dst = NM_STAGE_VERTEX | NM_STAGE_FRAGMENT;
+    if (before & MTLRenderStageVertex)   dst |= A830_CB_STAGE_VERTEX;
+    if (before & MTLRenderStageFragment) dst |= A830_CB_STAGE_FRAGMENT;
+    if (hints & 2u)                      dst |= A830_CB_STAGE_COLOR_OUTPUT | A830_CB_STAGE_DEPTH_STENCIL;
+    if (dst == 0ULL)                     dst = A830_CB_STAGE_VERTEX | A830_CB_STAGE_FRAGMENT;
 
     outSrc = src;
     outDst = dst;
@@ -726,7 +726,7 @@ static inline void a830MapRenderBarrier(MTLBarrierScope scope,
 - (void)setDepthStencilState:(id<MTLDepthStencilState>)state {
     if (_ended || !state) return;
     A830DirectMetalDepthStencilState *ds = reinterpret_cast<A830DirectMetalDepthStencilState *>(state);
-    NmDepthStencilPayload next = ds->_payload;
+    A830DepthStencilPayload next = ds->_payload;
     next.stencil_ref = (_stencilRefFront & 0xFFu) | ((_stencilRefBack & 0xFFu) << 8u);
     if (_hasDsState && std::memcmp(&next, &_dsPayload, sizeof(next)) == 0) return;
     _dsPayload = next;
@@ -907,26 +907,26 @@ static inline void a830MapRenderBarrier(MTLBarrierScope scope,
     if (!_hasRenderPass || _ended) return NO;
     // Never split a pass containing memoryless attachments (GMEM contents cannot survive cross-pass LOAD).
     for (uint32_t i = 0u; i < 8u; ++i) {
-        if ((_rp.colors[i].flags & NM_ATT_FLAG_MEMORYLESS) != 0u) return NO;
+        if ((_rp.colors[i].flags & A830_ATT_FLAG_MEMORYLESS) != 0u) return NO;
     }
-    if (_rp.has_depth_stencil && (_rp.depth_stencil.flags & NM_ATT_FLAG_MEMORYLESS) != 0u) return NO;
-    if (_hasSepStencil && (_sepStencil.flags & NM_ATT_FLAG_MEMORYLESS) != 0u) return NO;
+    if (_rp.has_depth_stencil && (_rp.depth_stencil.flags & A830_ATT_FLAG_MEMORYLESS) != 0u) return NO;
+    if (_hasSepStencil && (_sepStencil.flags & A830_ATT_FLAG_MEMORYLESS) != 0u) return NO;
 
     // Close Part-1 temporarily forcing STORE on non-memoryless planes so sysmem backing is up to date.
     _savedSplitRp = _rp;
     _savedSplitSepStencil = _sepStencil;
     for (uint32_t i = 0; i < 8; ++i) {
-        if (_rp.colors[i].pixel_format != NM_FMT_NONE &&
-            _rp.colors[i].store_action == NM_STORE_ACTION_DONT_CARE) {
-            _rp.colors[i].store_action = NM_STORE_ACTION_STORE;
+        if (_rp.colors[i].pixel_format != A830_CB_FMT_NONE &&
+            _rp.colors[i].store_action == A830_STORE_ACTION_DONT_CARE) {
+            _rp.colors[i].store_action = A830_STORE_ACTION_STORE;
         }
     }
-    if (_rp.has_depth_stencil && _rp.depth_stencil.pixel_format != NM_FMT_NONE &&
-        _rp.depth_stencil.store_action == NM_STORE_ACTION_DONT_CARE) {
-        _rp.depth_stencil.store_action = NM_STORE_ACTION_STORE;
+    if (_rp.has_depth_stencil && _rp.depth_stencil.pixel_format != A830_CB_FMT_NONE &&
+        _rp.depth_stencil.store_action == A830_STORE_ACTION_DONT_CARE) {
+        _rp.depth_stencil.store_action = A830_STORE_ACTION_STORE;
     }
-    if (_hasSepStencil && _sepStencil.store_action == NM_STORE_ACTION_DONT_CARE) {
-        _sepStencil.store_action = NM_STORE_ACTION_STORE;
+    if (_hasSepStencil && _sepStencil.store_action == A830_STORE_ACTION_DONT_CARE) {
+        _sepStencil.store_action = A830_STORE_ACTION_STORE;
     }
     _cmdBuf->_batch.updateRenderPassBegin(_rp);
     _cmdBuf->_batch.updateRenderPassSepStencil(_sepStencil);
@@ -949,17 +949,17 @@ static inline void a830MapRenderBarrier(MTLBarrierScope scope,
 - (void)finishSplitPassForExternalComputeIb {
     // Re-open Part-2 as a LOAD continuation AFTER the YUV compute IB has been appended to _ibs.
     for (uint32_t i = 0; i < 8; ++i) {
-        if (_rp.colors[i].pixel_format != NM_FMT_NONE) {
-            _rp.colors[i].load_action = NM_LOAD_ACTION_LOAD;
+        if (_rp.colors[i].pixel_format != A830_CB_FMT_NONE) {
+            _rp.colors[i].load_action = A830_LOAD_ACTION_LOAD;
         }
     }
-    if (_rp.has_depth_stencil && _rp.depth_stencil.pixel_format != NM_FMT_NONE) {
-        _rp.depth_stencil.load_action = NM_LOAD_ACTION_LOAD;
-        _rp.depth_stencil.flags &= ~static_cast<uint32_t>(NM_ATT_FLAG_STENCIL_LOAD_MASK << NM_ATT_FLAG_STENCIL_LOAD_SHIFT);
-        _rp.depth_stencil.flags |= ((NM_LOAD_ACTION_LOAD & NM_ATT_FLAG_STENCIL_LOAD_MASK) << NM_ATT_FLAG_STENCIL_LOAD_SHIFT);
+    if (_rp.has_depth_stencil && _rp.depth_stencil.pixel_format != A830_CB_FMT_NONE) {
+        _rp.depth_stencil.load_action = A830_LOAD_ACTION_LOAD;
+        _rp.depth_stencil.flags &= ~static_cast<uint32_t>(A830_ATT_FLAG_STENCIL_LOAD_MASK << A830_ATT_FLAG_STENCIL_LOAD_SHIFT);
+        _rp.depth_stencil.flags |= ((A830_LOAD_ACTION_LOAD & A830_ATT_FLAG_STENCIL_LOAD_MASK) << A830_ATT_FLAG_STENCIL_LOAD_SHIFT);
     }
     if (_hasSepStencil) {
-        _sepStencil.load_action = NM_LOAD_ACTION_LOAD;
+        _sepStencil.load_action = A830_LOAD_ACTION_LOAD;
     }
     _cmdBuf->_batch.beginRenderPass(_rp, _rpResolveDescs, _rpResolveCount,
                                    _hasSepStencil ? &_sepStencil : nullptr);
@@ -1181,8 +1181,8 @@ static inline void a830MapRenderBarrier(MTLBarrierScope scope,
                             sz = copyLen;
                         }
                     }
-                    const NmEmitStatus pst = nm_a830_pack_ubo_descriptor(va, sz, dstDw);
-                    if (pst != NM_EMIT_OK) {
+                    const A830EmitStatus pst = a830_pack_ubo_descriptor(va, sz, dstDw);
+                    if (pst != A830_EMIT_OK) {
                         a830LogDiagOnce("[A830DirectMetal] GFX FAIL-FAST: UBO pack failed set=%u slot=%u va=0x%llx sz=%llu st=%d",
                                     descSet, b.metal_index, (unsigned long long)va, (unsigned long long)sz, (int)pst);
                         packOk = NO;
@@ -1196,8 +1196,8 @@ static inline void a830MapRenderBarrier(MTLBarrierScope scope,
                 uint64_t sz = bufSizes[b.metal_index];
                 if (va) {
                     if (sz == 0ULL) sz = b.buffer_size ? b.buffer_size : 16ULL;
-                    const NmEmitStatus pst = nm_a830_pack_buffer_descriptor(va, sz, dstDw);
-                    if (pst != NM_EMIT_OK) {
+                    const A830EmitStatus pst = a830_pack_buffer_descriptor(va, sz, dstDw);
+                    if (pst != A830_EMIT_OK) {
                         a830LogDiagOnce("[A830DirectMetal] GFX FAIL-FAST: SSBO pack failed set=%u slot=%u va=0x%llx sz=%llu st=%d",
                                     descSet, b.metal_index, (unsigned long long)va, (unsigned long long)sz, (int)pst);
                         packOk = NO;
@@ -1295,7 +1295,7 @@ static inline void a830MapRenderBarrier(MTLBarrierScope scope,
 
     // Emit VFD vertex buffers + attribute fetch descriptors only when PSO or VS buffers changed.
     if (_vfdDirty && !_pipeline->_vfdAttrs.empty() && !_pipeline->_vfdBindings.empty()) {
-        NmVertexInputPayload vi{};
+        A830VertexInputPayload vi{};
         const uint32_t bc = static_cast<uint32_t>(std::min<size_t>(_pipeline->_vfdBindings.size(), 16u));
         const uint32_t ac = static_cast<uint32_t>(std::min<size_t>(_pipeline->_vfdAttrs.size(), 16u));
         bool allBound = true;
@@ -1419,12 +1419,12 @@ static inline void a830MapRenderBarrier(MTLBarrierScope scope,
                                   outIndex:(uint32_t *)outIdx {
     uint32_t prFlags = 0u, prIdx = 0u;
     if (_primitiveRestartMode == 1u) {
-        prFlags = NM_PRIM_RESTART_FLAG_DISABLE;
+        prFlags = A830_CB_PRIM_RESTART_FLAG_DISABLE;
     } else if (_primitiveRestartMode == 2u) {
-        prFlags = NM_PRIM_RESTART_FLAG_CUSTOM_INDEX;
+        prFlags = A830_CB_PRIM_RESTART_FLAG_CUSTOM_INDEX;
         prIdx = _primitiveRestartHasCustomIndex
             ? _primitiveRestartCustomIndex
-            : ((nmIdxType == NM_INDEX_TYPE_UINT32) ? 0xFFFFFFFFu : 0xFFFFu);
+            : ((nmIdxType == A830_INDEX_TYPE_UINT32) ? 0xFFFFFFFFu : 0xFFFFu);
     }
     if (outFlags) *outFlags = prFlags;
     if (outIdx) *outIdx = prIdx;
@@ -1442,8 +1442,8 @@ static inline void a830MapRenderBarrier(MTLBarrierScope scope,
     const uint64_t idxVa = [ib a830Iova] + indexBufferOffset;
     const uint64_t idxSz = (ib->_length > indexBufferOffset) ? (ib->_length - indexBufferOffset) : 0ULL;
     const uint64_t indVa = [indb a830Iova] + indirectBufferOffset;
-    const uint32_t nmIdxType = (indexType == MTLIndexTypeUInt32) ? NM_INDEX_TYPE_UINT32 : NM_INDEX_TYPE_UINT16;
-    const uint64_t elemBytes = (nmIdxType == NM_INDEX_TYPE_UINT32) ? 4ULL : 2ULL;
+    const uint32_t nmIdxType = (indexType == MTLIndexTypeUInt32) ? A830_INDEX_TYPE_UINT32 : A830_INDEX_TYPE_UINT16;
+    const uint64_t elemBytes = (nmIdxType == A830_INDEX_TYPE_UINT32) ? 4ULL : 2ULL;
     if (idxVa == 0ULL || indVa == 0ULL || (indVa & 3ULL) != 0ULL || idxSz < elemBytes) return;
     [_cmdBuf retainResourceIfNeeded:ib];
     [_cmdBuf retainResourceIfNeeded:indb];
@@ -1470,7 +1470,7 @@ static inline void a830MapRenderBarrier(MTLBarrierScope scope,
     if (![self prepareDrawState]) return;
     const uint64_t va = [ib a830Iova] + indexBufferOffset;
     const uint64_t sz = (ib->_length > indexBufferOffset) ? (ib->_length - indexBufferOffset) : 0ULL;
-    const uint32_t nmIdxType = (indexType == MTLIndexTypeUInt32) ? NM_INDEX_TYPE_UINT32 : NM_INDEX_TYPE_UINT16;
+    const uint32_t nmIdxType = (indexType == MTLIndexTypeUInt32) ? A830_INDEX_TYPE_UINT32 : A830_INDEX_TYPE_UINT16;
     uint32_t prFlags = 0u, prIdx = 0u;
     [self a830ResolvePrimRestartForIndexType:nmIdxType outFlags:&prFlags outIndex:&prIdx];
     _cmdBuf->_batch.drawIndexedPrimitives(va, sz,
@@ -1496,16 +1496,16 @@ static inline void a830MapRenderBarrier(MTLBarrierScope scope,
         if (__builtin_expect(gA830TraceFilter.active ||
                                ((a830RuntimeCtrlFlags(_cmdBuf->_queue->_stat) & A830_CTRL_LOG_PASS) != 0u), 0)) {
             const uint32_t dsSid = _dbgDsSid;
-            const BOOL hasColor0 = (_rp.color_count > 0u && _rp.colors[0].pixel_format != NM_FMT_NONE);
-            const NmRenderPassAttachmentDesc &att = hasColor0 ? _rp.colors[0] : _rp.depth_stencil;
+            const BOOL hasColor0 = (_rp.color_count > 0u && _rp.colors[0].pixel_format != A830_CB_FMT_NONE);
+            const A830RenderPassAttachmentDesc &att = hasColor0 ? _rp.colors[0] : _rp.depth_stencil;
             const uint32_t attSid = hasColor0 ? _dbgRt0Sid : dsSid;
             if (a830DbgMatchFilter(att.width, att.height, attSid) || a830DbgMatchFilter(_rp.depth_stencil.width, _rp.depth_stencil.height, dsSid)) {
                 uint32_t draws = 0u;
-                const NmCommandRecord *cs = _cmdBuf->_batch.commandsData();
+                const A830CommandRecord *cs = _cmdBuf->_batch.commandsData();
                 for (size_t ci = _beginPassCmdIdx + 1u; ci < _cmdBuf->_batch.commandCount(); ++ci) {
                     const uint32_t op = cs[ci].opcode;
-                    if (op == NM_CMD_DRAW_PRIMITIVES || op == NM_CMD_DRAW_INDEXED_PRIMITIVES ||
-                        op == NM_CMD_DRAW_PRIMITIVES_INDIRECT || op == NM_CMD_DRAW_INDEXED_PRIMITIVES_INDIRECT) ++draws;
+                    if (op == A830_CMD_DRAW_PRIMITIVES || op == A830_CMD_DRAW_INDEXED_PRIMITIVES ||
+                        op == A830_CMD_DRAW_PRIMITIVES_INDIRECT || op == A830_CMD_DRAW_INDEXED_PRIMITIVES_INDIRECT) ++draws;
                 }
                 char texBuf[768];
                 size_t texOff = 0u;
@@ -1527,12 +1527,12 @@ static inline void a830MapRenderBarrier(MTLBarrierScope scope,
                     }
                 }
                 auto loadCh = [](uint32_t a) -> char {
-                    return (a == NM_LOAD_ACTION_LOAD) ? 'L' : (a == NM_LOAD_ACTION_CLEAR) ? 'C' : 'D';
+                    return (a == A830_LOAD_ACTION_LOAD) ? 'L' : (a == A830_LOAD_ACTION_CLEAR) ? 'C' : 'D';
                 };
                 auto storeCh = [](uint32_t a) -> char {
-                    return (a == NM_STORE_ACTION_STORE) ? 'S' :
-                           (a == NM_STORE_ACTION_MULTISAMPLE_RESOLVE) ? 'R' :
-                           (a == NM_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE) ? 'B' : 'D';
+                    return (a == A830_STORE_ACTION_STORE) ? 'S' :
+                           (a == A830_STORE_ACTION_MULTISAMPLE_RESOLVE) ? 'R' :
+                           (a == A830_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE) ? 'B' : 'D';
                 };
                 const char c0l = hasColor0 ? loadCh(_rp.colors[0].load_action) : '-';
                 const char c0s = hasColor0 ? storeCh(_rp.colors[0].store_action) : '-';
@@ -1541,7 +1541,7 @@ static inline void a830MapRenderBarrier(MTLBarrierScope scope,
                 const uint16_t lay = att.layout;
                 a830LogDiag("[A830-RP] pid=%d rt=%ux%u fmt=%u tile=%u ubwc=%u pitch=%u sid=%u plannedMode=%u c0ls=%c/%c dsls=%c/%c vp=(%.0f,%.0f,%.0f,%.0f) sc=(%u,%u,%u,%u) vs=%s fs=%s draws=%u%s prog=%s",
                     static_cast<int>(getpid()), att.width, att.height, att.pixel_format,
-                    lay == NM_LAYOUT_TILED_6_3 ? 1u : 0u, lay == NM_LAYOUT_UBWC_4 ? 1u : 0u, att.stride_bytes,
+                    lay == A830_LAYOUT_TILED_6_3 ? 1u : 0u, lay == A830_LAYOUT_UBWC_4 ? 1u : 0u, att.stride_bytes,
                     attSid, static_cast<unsigned>(_rp.render_mode), c0l, c0s, dsl, dss,
                     _vpScissor.origin_x, _vpScissor.origin_y, _vpScissor.width, _vpScissor.height,
                     static_cast<unsigned>(_vpScissor.scissor_x), static_cast<unsigned>(_vpScissor.scissor_y),
@@ -1564,7 +1564,7 @@ static inline void a830MapRenderBarrier(MTLBarrierScope scope,
             [_cmdBuf markDirtyRtIova:_stibWriteIovas[i] isDepth:NO];
         }
         if (_rp.has_depth_stencil && _depthRtRootIova != 0ULL &&
-            _rp.depth_stencil.store_action != NM_STORE_ACTION_DONT_CARE) {
+            _rp.depth_stencil.store_action != A830_STORE_ACTION_DONT_CARE) {
             [_cmdBuf markDirtyRtIova:_depthRtRootIova isDepth:YES];
         }
         for (uint32_t i = 0u; i < _rotStoreCount; ++i) {

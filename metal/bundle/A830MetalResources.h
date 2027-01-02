@@ -177,7 +177,7 @@ struct A830SharedEventWaiter {
     NSUInteger                    _arrayLength;
     NSUInteger                    _bytesPerRow;
     BOOL                          _hasMipLayout;
-    NmA830LinearMipLayout         _mipLayout;
+    A830LinearMipLayout         _mipLayout;
     // CpuLinearStride (1-plane or 2-plane) / CpuRgb2p adapter state:
     NSUInteger                    _rawIosurfaceBpr;
     NSUInteger                    _rawPlane1Bpr;
@@ -280,7 +280,7 @@ struct A830SharedEventWaiter {
                              loadAction:(MTLLoadAction)loadAction;
 - (void)a830NoteGpuWriteOnCommandBuffer:(A830DirectMetalCommandBuffer *)cb;
 - (uint16_t)a830EffectiveLayout;
-- (NmEmitStatus)a830BakeTextureDescriptor;
+- (A830EmitStatus)a830BakeTextureDescriptor;
 - (BOOL)a830PackTextureDescriptor:(uint32_t[16])outDwords;
 - (BOOL)a830PackStorageDescriptorForMipLevel:(NSUInteger)level outDwords:(uint32_t[16])outDwords;
 - (id<MTLDevice>)device;
@@ -366,7 +366,7 @@ struct A830SharedEventWaiter {
 @interface A830DirectMetalSampler : _MTLSamplerState {
 @public
     __weak A830DirectMetalDevice *_device;
-    NmA830SamplerDescParams       _params;
+    A830SamplerDescParams       _params;
     uint32_t                      _hwDesc[16];
 }
 - (id<MTLDevice>)device;
@@ -379,7 +379,7 @@ struct A830SharedEventWaiter {
     BOOL                          _writesDepth;
     BOOL                          _readsStencil;
     BOOL                          _writesStencil;
-    NmDepthStencilPayload         _payload;
+    A830DepthStencilPayload         _payload;
 }
 - (id<MTLDevice>)device;
 - (BOOL)readsDepth;

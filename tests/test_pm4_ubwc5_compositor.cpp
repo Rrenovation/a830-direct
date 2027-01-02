@@ -235,7 +235,7 @@ static Pm4ScanStats scanPm4Stream(const uint32_t *words, uint32_t count) {
     return st;
 }
 
-static a830::pm4::NmRenderPipelineBundle makeDummyPipe() {
+static a830::pm4::A830RenderPipelineBundle makeDummyPipe() {
     NmAirReflection vs{}, fs{};
     vs.instrlen_blocks = 1u; vs.constlen_vec4s = 4u; vs.full_reg_footprint = 4u; vs.branchstack = 2u;
     vs.vs_vertex_id_regid = 0u; vs.vs_instance_id_regid = NM_AIR_INVALID_REGID; vs.vs_pos_regid = 0u;
@@ -260,8 +260,8 @@ static a830::pm4::NmRenderPipelineBundle makeDummyPipe() {
 
 static void test_ubwc5_layout_and_tpl1_descriptors() {
     // 1. K90 1206x2622 BGRA8 UBWC 5.0 (matches Stage 4 silicon-verified geometry byte-for-byte!)
-    NmA830Ubwc4Layout k90{};
-    CHECK(nm_a830_compute_ubwc4_layout(1206u, 2622u, NM_FMT_BGRA8_UNORM, 1u, 1u, 1u, &k90) == NM_EMIT_OK);
+    A830Ubwc4Layout k90{};
+    CHECK(a830_compute_ubwc4_layout(1206u, 2622u, A830_CB_FMT_BGRA8_UNORM, 1u, 1u, 1u, &k90) == A830_EMIT_OK);
     CHECK(k90.block_width == 16u && k90.block_height == 4u && k90.cpp == 4u);
     CHECK(k90.pitchalign_rel == 2u); /* 256B */
     CHECK(k90.pixel_pitch == 4864u); /* align_up(1206 * 4 = 4824, 256) = 4864 */
@@ -273,8 +273,8 @@ static void test_ubwc5_layout_and_tpl1_descriptors() {
     CHECK(k90.total_bo_bytes == 0x15000ULL + 4864ULL * 2624ULL);
 
     // 2. K90 1206x980 RGBA16F (8Bpp HDR App Library blur buffer -> 512B pitch align!)
-    NmA830Ubwc4Layout hdr{};
-    CHECK(nm_a830_compute_ubwc4_layout(1206u, 980u, NM_FMT_RGBA16_FLOAT, 1u, 1u, 1u, &hdr) == NM_EMIT_OK);
+    A830Ubwc4Layout hdr{};
+    CHECK(a830_compute_ubwc4_layout(1206u, 980u, A830_CB_FMT_RGBA16_FLOAT, 1u, 1u, 1u, &hdr) == A830_EMIT_OK);
     CHECK(hdr.block_width == 8u && hdr.block_height == 4u && hdr.cpp == 8u);
     CHECK(hdr.pitchalign_rel == 3u); /* 512B */
     CHECK(hdr.pixel_pitch == 9728u);
@@ -285,22 +285,22 @@ static void test_ubwc5_layout_and_tpl1_descriptors() {
     CHECK(hdr.pixel_offset == 0xC000ULL);
 
     // 3. 256x256 RGBA32F (16Bpp -> 1024B pitch align, 4x4 UBWC block!)
-    NmA830Ubwc4Layout f32{};
-    CHECK(nm_a830_compute_ubwc4_layout(256u, 256u, NM_FMT_RGBA32_FLOAT, 1u, 1u, 1u, &f32) == NM_EMIT_OK);
+    A830Ubwc4Layout f32{};
+    CHECK(a830_compute_ubwc4_layout(256u, 256u, A830_CB_FMT_RGBA32_FLOAT, 1u, 1u, 1u, &f32) == A830_EMIT_OK);
     CHECK(f32.block_width == 4u && f32.block_height == 4u && f32.cpp == 16u);
     CHECK(f32.pitchalign_rel == 4u); /* 1024B */
     CHECK(f32.pixel_pitch == 4096u);
 
     // 4. Negative tests: depth, narrow (<16), MSAA, mip>1 must be rejected cleanly
-    NmA830Ubwc4Layout neg{};
-    CHECK(nm_a830_compute_ubwc4_layout(256u, 256u, NM_FMT_DEPTH32_FLOAT, 1u, 1u, 1u, &neg) == NM_EMIT_ERR_UNSUPPORTED_FEATURE);
-    CHECK(nm_a830_compute_ubwc4_layout(8u, 64u, NM_FMT_BGRA8_UNORM, 1u, 1u, 1u, &neg) == NM_EMIT_ERR_INVALID_ARGUMENT);
-    CHECK(nm_a830_compute_ubwc4_layout(256u, 256u, NM_FMT_BGRA8_UNORM, 4u, 1u, 1u, &neg) == NM_EMIT_ERR_UNSUPPORTED_FEATURE);
-    CHECK(nm_a830_compute_ubwc4_layout(256u, 256u, NM_FMT_BGRA8_UNORM, 1u, 2u, 1u, &neg) == NM_EMIT_ERR_UNSUPPORTED_FEATURE);
+    A830Ubwc4Layout neg{};
+    CHECK(a830_compute_ubwc4_layout(256u, 256u, A830_CB_FMT_DEPTH32_FLOAT, 1u, 1u, 1u, &neg) == A830_EMIT_ERR_UNSUPPORTED_FEATURE);
+    CHECK(a830_compute_ubwc4_layout(8u, 64u, A830_CB_FMT_BGRA8_UNORM, 1u, 1u, 1u, &neg) == A830_EMIT_ERR_INVALID_ARGUMENT);
+    CHECK(a830_compute_ubwc4_layout(256u, 256u, A830_CB_FMT_BGRA8_UNORM, 4u, 1u, 1u, &neg) == A830_EMIT_ERR_UNSUPPORTED_FEATURE);
+    CHECK(a830_compute_ubwc4_layout(256u, 256u, A830_CB_FMT_BGRA8_UNORM, 1u, 2u, 1u, &neg) == A830_EMIT_ERR_UNSUPPORTED_FEATURE);
 
     // 5. TPL1 A8XX_TEX_MEMOBJ bit-exact verification (BGRA8 sRGB + RGBA16F)
     const uint64_t boVa = 0x0000000182000000ULL;
-    NmA830TextureDescParams tp{};
+    A830TextureDescParams tp{};
     tp.gpu_va          = boVa;
     tp.width           = 1206u;
     tp.height          = 2622u;
@@ -308,11 +308,11 @@ static void test_ubwc5_layout_and_tpl1_descriptors() {
     tp.stride_bytes    = k90.pixel_pitch;
     tp.mip_levels      = 1u;
     tp.sample_count    = 1u;
-    tp.pixel_format    = NM_FMT_BGRA8_UNORM_SRGB;
-    tp.layout          = NM_LAYOUT_UBWC_4;
-    tp.tex_type        = NM_A830_TEX_2D;
+    tp.pixel_format    = A830_CB_FMT_BGRA8_UNORM_SRGB;
+    tp.layout          = A830_LAYOUT_UBWC_4;
+    tp.tex_type        = A830_DESC_TEX_2D;
     uint32_t dw[16]{};
-    CHECK(nm_a830_pack_texture_descriptor(&tp, dw) == NM_EMIT_OK);
+    CHECK(a830_pack_texture_descriptor(&tp, dw) == A830_EMIT_OK);
     const uint64_t expPixVa = boVa + k90.pixel_offset;
     CHECK((dw[0] & 0xFFFFFFC0u) == static_cast<uint32_t>(expPixVa & 0xFFFFFFC0ULL));
     CHECK((dw[1] & 0x1FFFFu) == static_cast<uint32_t>((expPixVa >> 32u) & 0x1FFFFULL));
@@ -332,10 +332,10 @@ static void test_ubwc5_layout_and_tpl1_descriptors() {
 }
 
 static void test_pm4_ubwc5_all_four_engines() {
-    NmA830Ubwc4Layout laySys{};
-    CHECK(nm_a830_compute_ubwc4_layout(256u, 256u, NM_FMT_BGRA8_UNORM, 1u, 1u, 1u, &laySys) == NM_EMIT_OK);
-    NmA830Ubwc4Layout layGmem{};
-    CHECK(nm_a830_compute_ubwc4_layout(1024u, 640u, NM_FMT_RGBA16_FLOAT, 1u, 1u, 1u, &layGmem) == NM_EMIT_OK);
+    A830Ubwc4Layout laySys{};
+    CHECK(a830_compute_ubwc4_layout(256u, 256u, A830_CB_FMT_BGRA8_UNORM, 1u, 1u, 1u, &laySys) == A830_EMIT_OK);
+    A830Ubwc4Layout layGmem{};
+    CHECK(a830_compute_ubwc4_layout(1024u, 640u, A830_CB_FMT_RGBA16_FLOAT, 1u, 1u, 1u, &layGmem) == A830_EMIT_OK);
 
     const uint64_t vaSys  = 0x0000000183000000ULL;
     const uint64_t vaGmem = 0x0000000184000000ULL;
@@ -347,34 +347,34 @@ static void test_pm4_ubwc5_all_four_engines() {
         a830::pm4::A830Pm4BatchBuilder b;
         b.reset(1ULL, 500ULL, true);
 
-        NmRenderPassBeginPayload rp{};
+        A830RenderPassBeginPayload rp{};
         rp.color_count            = 1u;
         rp.render_width           = 256u;
         rp.render_height          = 256u;
         rp.sample_count           = 1u;
-        rp.render_mode            = NM_RENDER_MODE_SYSMEM;
+        rp.render_mode            = A830_RENDER_MODE_SYSMEM;
         rp.colors[0].va           = vaSys;
         rp.colors[0].size_bytes   = laySys.total_bo_bytes;
         rp.colors[0].width        = 256u;
         rp.colors[0].height       = 256u;
         rp.colors[0].stride_bytes = laySys.pixel_pitch;
-        rp.colors[0].pixel_format = NM_FMT_BGRA8_UNORM;
-        rp.colors[0].layout       = NM_LAYOUT_UBWC_4;
-        rp.colors[0].load_action  = NM_LOAD_ACTION_CLEAR;
-        rp.colors[0].store_action = NM_STORE_ACTION_STORE;
+        rp.colors[0].pixel_format = A830_CB_FMT_BGRA8_UNORM;
+        rp.colors[0].layout       = A830_LAYOUT_UBWC_4;
+        rp.colors[0].load_action  = A830_LOAD_ACTION_CLEAR;
+        rp.colors[0].store_action = A830_STORE_ACTION_STORE;
         rp.colors[0].sample_count = 1u;
 
         b.beginRenderPass(rp);
         b.bindRenderPipeline(pipe);
-        b.drawPrimitives(NM_PRIM_TRIANGLE_LIST, 0u, 3u, 1u, 0u);
+        b.drawPrimitives(A830_CB_PRIM_TRIANGLE_LIST, 0u, 3u, 1u, 0u);
         b.endRenderPass();
 
         b.barrierRbToTpl1(false);
         b.blitCopyTexture(vaSys, vaLin, 256u, 256u, laySys.pixel_pitch, 1024u,
-                          NM_FMT_BGRA8_UNORM, NM_FMT_BGRA8_UNORM,
-                          NM_LAYOUT_UBWC_4, NM_LAYOUT_LINEAR);
+                          A830_CB_FMT_BGRA8_UNORM, A830_CB_FMT_BGRA8_UNORM,
+                          A830_LAYOUT_UBWC_4, A830_LAYOUT_LINEAR);
 
-        NmBufferTextureCopyPayload b2t{};
+        A830BufferTextureCopyPayload b2t{};
         b2t.buf_va            = vaLin;
         b2t.tex_va            = vaSys;
         b2t.tex_size_bytes    = laySys.total_bo_bytes;
@@ -384,22 +384,22 @@ static void test_pm4_ubwc5_all_four_engines() {
         b2t.tex_height        = 256u;
         b2t.copy_width        = 256u;
         b2t.copy_height       = 256u;
-        b2t.pixel_format      = NM_FMT_BGRA8_UNORM;
-        b2t.tex_layout        = NM_LAYOUT_UBWC_4;
+        b2t.pixel_format      = A830_CB_FMT_BGRA8_UNORM;
+        b2t.tex_layout        = A830_LAYOUT_UBWC_4;
         b.blitCopyBufferToTexture(b2t);
 
 
-        NmPm4EmitConfig cfg{};
+        A830Pm4EmitConfig cfg{};
         cfg.max_dwords_per_ib = 65536u; cfg.max_bo_refs_per_ib = 512u;
         cfg.max_relocs_per_ib = 512u;   cfg.max_segments = 16u;
-        cfg.chip_id = NM_ADRENO830_CHIP_ID;
-        cfg.flags = NM_PM4_EMIT_FLAG_GMEM_IB2 | NM_PM4_EMIT_FLAG_NO_RELOC_TABLES;
+        cfg.chip_id = A830_ADRENO830_CHIP_ID;
+        cfg.flags = A830_PM4_EMIT_FLAG_GMEM_IB2 | A830_PM4_EMIT_FLAG_NO_RELOC_TABLES;
 
-        NmPm4SegmentedResult res{};
-        CHECK(nm_pm4_a830_emit_records_inprocess_borrowed(
+        A830Pm4SegmentedResult res{};
+        CHECK(a830_pm4_emit_records_inprocess_borrowed(
             b.commandsData(), static_cast<uint32_t>(b.commandCount()),
             b.payloadData(), b.payloadBytes(),
-            b.batchFlags(), b.asGen(), b.batchId(), &cfg, &res) == NM_EMIT_OK);
+            b.batchFlags(), b.asGen(), b.batchId(), &cfg, &res) == A830_EMIT_OK);
         const Pm4ScanStats sc = scanPm4Stream(res.words, res.word_count);
         CHECK(sc.sawMrt0Ubwc);
         CHECK(sc.rbMrt0Base == vaSys + laySys.pixel_offset);
@@ -413,58 +413,58 @@ static void test_pm4_ubwc5_all_four_engines() {
         CHECK(sc.a2dDstBase == vaSys + laySys.pixel_offset);
         CHECK(sc.a2dDstFlagBase == vaSys);
         CHECK(sc.a2dDstFlagPitch == laySys.flag_pitch_reg_val);
-        nm_pm4_a830_release_borrowed();
+        a830_pm4_release_borrowed();
     }
 
     // B) GMEM Resolve (LOAD + STORE) into 1024x640 RGBA16F UBWC 5.0
     {
-        nm_pm4_a830_reset_pass_emit_stats();
+        a830_pm4_reset_pass_emit_stats();
         a830::pm4::A830Pm4BatchBuilder b;
         b.reset(1ULL, 501ULL, true);
 
-        NmRenderPassBeginPayload rp{};
+        A830RenderPassBeginPayload rp{};
         rp.color_count            = 1u;
         rp.render_width           = 1024u;
         rp.render_height          = 640u;
         rp.sample_count           = 1u;
-        rp.render_mode            = NM_RENDER_MODE_GMEM;
+        rp.render_mode            = A830_RENDER_MODE_GMEM;
         rp.colors[0].va           = vaGmem;
         rp.colors[0].size_bytes   = layGmem.total_bo_bytes;
         rp.colors[0].width        = 1024u;
         rp.colors[0].height       = 640u;
         rp.colors[0].stride_bytes = layGmem.pixel_pitch;
-        rp.colors[0].pixel_format = NM_FMT_RGBA16_FLOAT;
-        rp.colors[0].layout       = NM_LAYOUT_UBWC_4;
-        rp.colors[0].load_action  = NM_LOAD_ACTION_CLEAR;
-        rp.colors[0].store_action = NM_STORE_ACTION_STORE;
+        rp.colors[0].pixel_format = A830_CB_FMT_RGBA16_FLOAT;
+        rp.colors[0].layout       = A830_LAYOUT_UBWC_4;
+        rp.colors[0].load_action  = A830_LOAD_ACTION_CLEAR;
+        rp.colors[0].store_action = A830_STORE_ACTION_STORE;
         rp.colors[0].sample_count = 1u;
 
         b.beginRenderPass(rp);
         b.bindRenderPipeline(pipe);
-        b.drawPrimitives(NM_PRIM_TRIANGLE_LIST, 0u, 3u, 1u, 0u);
-        b.drawPrimitives(NM_PRIM_TRIANGLE_LIST, 0u, 3u, 1u, 0u);
+        b.drawPrimitives(A830_CB_PRIM_TRIANGLE_LIST, 0u, 3u, 1u, 0u);
+        b.drawPrimitives(A830_CB_PRIM_TRIANGLE_LIST, 0u, 3u, 1u, 0u);
         b.endRenderPass();
 
-        NmPm4EmitConfig cfg{};
+        A830Pm4EmitConfig cfg{};
         cfg.max_dwords_per_ib = 65536u; cfg.max_bo_refs_per_ib = 512u;
         cfg.max_relocs_per_ib = 512u;   cfg.max_segments = 16u;
-        cfg.chip_id = NM_ADRENO830_CHIP_ID;
-        cfg.flags = NM_PM4_EMIT_FLAG_GMEM_IB2 | NM_PM4_EMIT_FLAG_NO_RELOC_TABLES;
+        cfg.chip_id = A830_ADRENO830_CHIP_ID;
+        cfg.flags = A830_PM4_EMIT_FLAG_GMEM_IB2 | A830_PM4_EMIT_FLAG_NO_RELOC_TABLES;
 
-        NmPm4SegmentedResult res{};
-        CHECK(nm_pm4_a830_emit_records_inprocess_borrowed(
+        A830Pm4SegmentedResult res{};
+        CHECK(a830_pm4_emit_records_inprocess_borrowed(
             b.commandsData(), static_cast<uint32_t>(b.commandCount()),
             b.payloadData(), b.payloadBytes(),
-            b.batchFlags(), b.asGen(), b.batchId(), &cfg, &res) == NM_EMIT_OK);
-        NmPm4FlexStats flex{};
-        nm_pm4_a830_get_flex_stats(&flex);
+            b.batchFlags(), b.asGen(), b.batchId(), &cfg, &res) == A830_EMIT_OK);
+        A830Pm4FlexStats flex{};
+        a830_pm4_get_flex_stats(&flex);
         CHECK(flex.gmem >= 1u);
         const Pm4ScanStats sc = scanPm4Stream(res.words, res.word_count);
         CHECK(sc.sawResolveUbwc);
         CHECK(sc.rbResSysBase == vaGmem + layGmem.pixel_offset);
         CHECK(sc.rbResSysFlagBase == vaGmem);
         CHECK(sc.rbResSysFlagPitch == layGmem.flag_pitch_reg_val);
-        nm_pm4_a830_release_borrowed();
+        a830_pm4_release_borrowed();
     }
 
     std::printf("  [PASS] test_pm4_ubwc5_all_four_engines (3D RB MRT, GMEM Resolve, A2D Clear, A2D Src+Dst Blit)\n");
@@ -475,11 +475,11 @@ static void test_47pass_app_library_compositor_sysmem_turbo() {
     //   - 30 independent SYSMEM LOAD_CLEAR offscreen UBWC5 RTs (no inter-pass barrier)
     //   - 12 dependent RTT blur passes (with explicit RB->TPL1 hot-CCU barrier)
     //   - 5 full-screen 1206x2622 LOAD_LOAD + STORE passes (>= 4 MiB -> routed to SYSMEM!)
-    nm_pm4_a830_reset_pass_emit_stats();
-    NmA830Ubwc4Layout laySmall{};
-    CHECK(nm_a830_compute_ubwc4_layout(320u, 320u, NM_FMT_BGRA8_UNORM, 1u, 1u, 1u, &laySmall) == NM_EMIT_OK);
-    NmA830Ubwc4Layout layBlur{};
-    CHECK(nm_a830_compute_ubwc4_layout(604u, 1312u, NM_FMT_RGBA16_FLOAT, 1u, 1u, 1u, &layBlur) == NM_EMIT_OK);
+    a830_pm4_reset_pass_emit_stats();
+    A830Ubwc4Layout laySmall{};
+    CHECK(a830_compute_ubwc4_layout(320u, 320u, A830_CB_FMT_BGRA8_UNORM, 1u, 1u, 1u, &laySmall) == A830_EMIT_OK);
+    A830Ubwc4Layout layBlur{};
+    CHECK(a830_compute_ubwc4_layout(604u, 1312u, A830_CB_FMT_RGBA16_FLOAT, 1u, 1u, 1u, &layBlur) == A830_EMIT_OK);
 
     const auto pipe = makeDummyPipe();
     a830::pm4::A830Pm4BatchBuilder b;
@@ -491,12 +491,12 @@ static void test_47pass_app_library_compositor_sysmem_turbo() {
         if (needBarrierBefore) {
             b.barrierRbToTpl1(false);
         }
-        NmRenderPassBeginPayload rp{};
+        A830RenderPassBeginPayload rp{};
         rp.color_count            = 1u;
         rp.render_width           = w;
         rp.render_height          = h;
         rp.sample_count           = 1u;
-        rp.render_mode            = NM_RENDER_MODE_GMEM; // let Flex GMEM planner decide!
+        rp.render_mode            = A830_RENDER_MODE_GMEM; // let Flex GMEM planner decide!
         rp.colors[0].va           = va;
         rp.colors[0].size_bytes   = sz;
         rp.colors[0].width        = w;
@@ -505,12 +505,12 @@ static void test_47pass_app_library_compositor_sysmem_turbo() {
         rp.colors[0].pixel_format = fmt;
         rp.colors[0].layout       = layout;
         rp.colors[0].load_action  = loadAct;
-        rp.colors[0].store_action = NM_STORE_ACTION_STORE;
+        rp.colors[0].store_action = A830_STORE_ACTION_STORE;
         rp.colors[0].sample_count = 1u;
         b.beginRenderPass(rp);
         b.bindRenderPipeline(pipe);
         for (uint32_t d = 0u; d < numDraws; ++d) {
-            b.drawPrimitives(NM_PRIM_TRIANGLE_LIST, 0u, 6u, 1u, 0u);
+            b.drawPrimitives(A830_CB_PRIM_TRIANGLE_LIST, 0u, 6u, 1u, 0u);
         }
         b.endRenderPass();
     };
@@ -519,36 +519,36 @@ static void test_47pass_app_library_compositor_sysmem_turbo() {
     for (uint32_t p = 0u; p < 30u; ++p) {
         addPass(0x190000000ULL + static_cast<uint64_t>(p) * 0x100000ULL,
                 laySmall.total_bo_bytes, 320u, 320u, laySmall.pixel_pitch,
-                NM_FMT_BGRA8_UNORM, NM_LAYOUT_UBWC_4, NM_LOAD_ACTION_CLEAR, 1u, false);
+                A830_CB_FMT_BGRA8_UNORM, A830_LAYOUT_UBWC_4, A830_LOAD_ACTION_CLEAR, 1u, false);
     }
     // 12 dependent 1-draw blur pyramid passes (RGBA16F UBWC 5.0 -> SYSMEM, 12 RB->TPL1 barriers)
     for (uint32_t p = 0u; p < 12u; ++p) {
         addPass(0x194000000ULL + static_cast<uint64_t>(p & 1u) * 0x800000ULL,
                 layBlur.total_bo_bytes, 604u, 1312u, layBlur.pixel_pitch,
-                NM_FMT_RGBA16_FLOAT, NM_LAYOUT_UBWC_4, NM_LOAD_ACTION_CLEAR, 1u, true);
+                A830_CB_FMT_RGBA16_FLOAT, A830_LAYOUT_UBWC_4, A830_LOAD_ACTION_CLEAR, 1u, true);
     }
     // 5 full-screen 1206x2622 LOAD_LOAD + STORE scanout composite passes (linear >= 4 MiB -> SYSMEM!)
     for (uint32_t p = 0u; p < 5u; ++p) {
         addPass(0x198000000ULL, 5120ULL * 2624ULL, 1206u, 2622u, 5120u,
-                NM_FMT_BGRA8_UNORM, NM_LAYOUT_LINEAR, NM_LOAD_ACTION_LOAD, 2u, (p == 0u));
+                A830_CB_FMT_BGRA8_UNORM, A830_LAYOUT_LINEAR, A830_LOAD_ACTION_LOAD, 2u, (p == 0u));
     }
 
 
-    NmPm4EmitConfig cfg{};
+    A830Pm4EmitConfig cfg{};
     cfg.max_dwords_per_ib = 262144u; cfg.max_bo_refs_per_ib = 1024u;
     cfg.max_relocs_per_ib = 1024u;   cfg.max_segments = 16u;
-    cfg.chip_id = NM_ADRENO830_CHIP_ID;
-    cfg.flags = NM_PM4_EMIT_FLAG_GMEM_IB2 | NM_PM4_EMIT_FLAG_NO_RELOC_TABLES;
+    cfg.chip_id = A830_ADRENO830_CHIP_ID;
+    cfg.flags = A830_PM4_EMIT_FLAG_GMEM_IB2 | A830_PM4_EMIT_FLAG_NO_RELOC_TABLES;
 
-    NmPm4SegmentedResult res{};
-    CHECK(nm_pm4_a830_emit_records_inprocess_borrowed(
+    A830Pm4SegmentedResult res{};
+    CHECK(a830_pm4_emit_records_inprocess_borrowed(
         b.commandsData(), static_cast<uint32_t>(b.commandCount()),
         b.payloadData(), b.payloadBytes(),
-        b.batchFlags(), b.asGen(), b.batchId(), &cfg, &res) == NM_EMIT_OK);
+        b.batchFlags(), b.asGen(), b.batchId(), &cfg, &res) == A830_EMIT_OK);
     CHECK(res.segment_count == 1u);
 
-    NmPm4FlexStats flex{};
-    nm_pm4_a830_get_flex_stats(&flex);
+    A830Pm4FlexStats flex{};
+    a830_pm4_get_flex_stats(&flex);
     CHECK(flex.sysmem == 47u);
     CHECK(flex.gmem == 0u);
 
@@ -568,7 +568,7 @@ static void test_47pass_app_library_compositor_sysmem_turbo() {
     CHECK(sc.evCacheInv7 == 14u);       // was 15 (segment-end UCHE_INV removed)
     CHECK(sc.evCacheClean == 1u);       // was 2 (segment-end pure-render UCHE_CLEAN removed)
     CHECK(res.word_count <= 25901u);
-    nm_pm4_a830_release_borrowed();
+    a830_pm4_release_borrowed();
 
     std::printf("  [PASS] test_47pass_app_library_compositor_sysmem_turbo (47 SYSMEM / 0 GMEM, 1 CCU setup, %u WFIs, %u UCHE clean, %u UCHE inv)\n",
                 sc.wfiCount, sc.evCacheClean, sc.evCacheInv7);
@@ -616,34 +616,34 @@ static void test_phase8_async_surface_fence_and_lrz() {
         a830::pm4::A830Pm4BatchBuilder b;
         b.reset();
         const auto pipe = makeDummyPipe();
-        NmRenderPassBeginPayload rp{};
+        A830RenderPassBeginPayload rp{};
         rp.color_count              = 1u;
         rp.has_depth_stencil        = 1u;
         rp.render_width             = 256u;
         rp.render_height            = 256u;
         rp.sample_count             = 1u;
-        rp.render_mode              = NM_RENDER_MODE_SYSMEM;
+        rp.render_mode              = A830_RENDER_MODE_SYSMEM;
         rp.colors[0].va             = 0x1A0000000ULL;
         rp.colors[0].size_bytes     = 256ULL * 256ULL * 4ULL;
         rp.colors[0].width          = 256u;
         rp.colors[0].height         = 256u;
         rp.colors[0].stride_bytes   = 256u * 4u;
-        rp.colors[0].pixel_format   = NM_FMT_BGRA8_UNORM;
-        rp.colors[0].layout         = NM_LAYOUT_LINEAR;
-        rp.colors[0].load_action    = NM_LOAD_ACTION_CLEAR;
-        rp.colors[0].store_action   = NM_STORE_ACTION_STORE;
+        rp.colors[0].pixel_format   = A830_CB_FMT_BGRA8_UNORM;
+        rp.colors[0].layout         = A830_LAYOUT_LINEAR;
+        rp.colors[0].load_action    = A830_LOAD_ACTION_CLEAR;
+        rp.colors[0].store_action   = A830_STORE_ACTION_STORE;
         rp.colors[0].sample_count   = 1u;
         rp.depth_stencil.va           = 0x1A4000000ULL;
         rp.depth_stencil.size_bytes   = 256ULL * 256ULL * 4ULL;
         rp.depth_stencil.width        = 256u;
         rp.depth_stencil.height       = 256u;
         rp.depth_stencil.stride_bytes = 256u * 4u;
-        rp.depth_stencil.pixel_format = NM_FMT_DEPTH32_FLOAT;
-        rp.depth_stencil.layout       = NM_LAYOUT_TILED_6_3;
-        rp.depth_stencil.load_action  = NM_LOAD_ACTION_CLEAR;
-        rp.depth_stencil.store_action = NM_STORE_ACTION_STORE;
+        rp.depth_stencil.pixel_format = A830_CB_FMT_DEPTH32_FLOAT;
+        rp.depth_stencil.layout       = A830_LAYOUT_TILED_6_3;
+        rp.depth_stencil.load_action  = A830_LOAD_ACTION_CLEAR;
+        rp.depth_stencil.store_action = A830_STORE_ACTION_STORE;
         rp.depth_stencil.sample_count = 1u;
-        rp.depth_stencil.flags        = NM_ATT_FLAG_HAS_LRZ;
+        rp.depth_stencil.flags        = A830_ATT_FLAG_HAS_LRZ;
         float cd = 1.0f;
         std::memcpy(&rp.depth_stencil.clear_value[0], &cd, sizeof(cd));
         rp.depth_stencil.clear_value[2] = static_cast<uint32_t>(kLrzVa & 0xFFFFFFFFULL);
@@ -651,34 +651,34 @@ static void test_phase8_async_surface_fence_and_lrz() {
 
         b.beginRenderPass(rp);
         b.bindRenderPipeline(pipe);
-        NmDepthStencilPayload dsLess{};
+        A830DepthStencilPayload dsLess{};
         dsLess.depth_test_enable  = 1u;
         dsLess.depth_write_enable = 1u;
         dsLess.depth_compare_func = 1u; // A830_COMPARE_LESS
         b.setDepthStencilState(dsLess);
-        b.drawPrimitives(NM_PRIM_TRIANGLE_LIST, 0u, 6u, 1u, 0u);
+        b.drawPrimitives(A830_CB_PRIM_TRIANGLE_LIST, 0u, 6u, 1u, 0u);
         if (flipDirection) {
-            NmDepthStencilPayload dsGreater{};
+            A830DepthStencilPayload dsGreater{};
             dsGreater.depth_test_enable  = 1u;
             dsGreater.depth_write_enable = 1u;
             dsGreater.depth_compare_func = 4u; // A830_COMPARE_GREATER (direction flip!)
             b.setDepthStencilState(dsGreater);
         }
-        b.drawPrimitives(NM_PRIM_TRIANGLE_LIST, 0u, 6u, 1u, 0u);
+        b.drawPrimitives(A830_CB_PRIM_TRIANGLE_LIST, 0u, 6u, 1u, 0u);
         b.endRenderPass();
 
-        NmPm4EmitConfig cfg{};
+        A830Pm4EmitConfig cfg{};
         cfg.max_dwords_per_ib = 65536u; cfg.max_bo_refs_per_ib = 256u;
         cfg.max_relocs_per_ib = 256u;   cfg.max_segments = 4u;
-        cfg.chip_id = NM_ADRENO830_CHIP_ID;
-        cfg.flags = NM_PM4_EMIT_FLAG_NO_RELOC_TABLES;
-        NmPm4SegmentedResult res{};
-        CHECK(nm_pm4_a830_emit_records_inprocess_borrowed(
+        cfg.chip_id = A830_ADRENO830_CHIP_ID;
+        cfg.flags = A830_PM4_EMIT_FLAG_NO_RELOC_TABLES;
+        A830Pm4SegmentedResult res{};
+        CHECK(a830_pm4_emit_records_inprocess_borrowed(
             b.commandsData(), static_cast<uint32_t>(b.commandCount()),
             b.payloadData(), b.payloadBytes(),
-            b.batchFlags(), b.asGen(), b.batchId(), &cfg, &res) == NM_EMIT_OK);
+            b.batchFlags(), b.asGen(), b.batchId(), &cfg, &res) == A830_EMIT_OK);
         Pm4ScanStats sc = scanPm4Stream(res.words, res.word_count);
-        nm_pm4_a830_release_borrowed();
+        a830_pm4_release_borrowed();
         return sc;
     };
 
@@ -715,10 +715,10 @@ static void test_phase9_pso_sds_and_zero_copy_records() {
     uint32_t sdsWordsA[256]{};
     uint32_t sdsWordsB[256]{};
     uint32_t sdsCntA = 0u, sdsCntB = 0u;
-    CHECK(nm_pm4_a830_compile_pso_draw_state(&pipeA.pl, &pipeA.mrt, &pipeA.link, &pipeA.ext2,
-                                             sdsWordsA, 256u, &sdsCntA) == NM_EMIT_OK);
-    CHECK(nm_pm4_a830_compile_pso_draw_state(&pipeB.pl, &pipeB.mrt, &pipeB.link, &pipeB.ext2,
-                                             sdsWordsB, 256u, &sdsCntB) == NM_EMIT_OK);
+    CHECK(a830_pm4_compile_pso_draw_state(&pipeA.pl, &pipeA.mrt, &pipeA.link, &pipeA.ext2,
+                                             sdsWordsA, 256u, &sdsCntA) == A830_EMIT_OK);
+    CHECK(a830_pm4_compile_pso_draw_state(&pipeB.pl, &pipeB.mrt, &pipeB.link, &pipeB.ext2,
+                                             sdsWordsB, 256u, &sdsCntB) == A830_EMIT_OK);
     CHECK(sdsCntA >= 64u && sdsCntA < 256u);
     CHECK(sdsCntB >= 64u && sdsCntB < 256u);
     const Pm4ScanStats sdsScan = scanPm4Stream(sdsWordsA, sdsCntA);
@@ -726,27 +726,27 @@ static void test_phase9_pso_sds_and_zero_copy_records() {
     CHECK(sdsScan.spConstConfigCount == 0u);
 
     // 2. Build a 47-pass alternating-PSO App Library frame WITHOUT SDS and verify bit-exact
-    //    bit-exact repeatability of zero-copy nm_pm4_a830_emit_records_inprocess_borrowed().
+    //    bit-exact repeatability of zero-copy a830_pm4_emit_records_inprocess_borrowed().
     auto buildAlternatingFrame = [&](a830::pm4::A830Pm4BatchBuilder &b, bool withSds) {
-        NmA830Ubwc4Layout laySmall{};
-        CHECK(nm_a830_compute_ubwc4_layout(320u, 320u, NM_FMT_BGRA8_UNORM, 1u, 1u, 1u, &laySmall) == NM_EMIT_OK);
+        A830Ubwc4Layout laySmall{};
+        CHECK(a830_compute_ubwc4_layout(320u, 320u, A830_CB_FMT_BGRA8_UNORM, 1u, 1u, 1u, &laySmall) == A830_EMIT_OK);
         b.reset(1ULL, 901ULL, true);
         for (uint32_t p = 0u; p < 47u; ++p) {
-            NmRenderPassBeginPayload rp{};
+            A830RenderPassBeginPayload rp{};
             rp.color_count            = 1u;
             rp.render_width           = 320u;
             rp.render_height          = 320u;
             rp.sample_count           = 1u;
-            rp.render_mode            = NM_RENDER_MODE_SYSMEM;
+            rp.render_mode            = A830_RENDER_MODE_SYSMEM;
             rp.colors[0].va           = 0x190000000ULL + static_cast<uint64_t>(p) * 0x100000ULL;
             rp.colors[0].size_bytes   = laySmall.total_bo_bytes;
             rp.colors[0].width        = 320u;
             rp.colors[0].height       = 320u;
             rp.colors[0].stride_bytes = laySmall.pixel_pitch;
-            rp.colors[0].pixel_format = NM_FMT_BGRA8_UNORM;
-            rp.colors[0].layout       = NM_LAYOUT_UBWC_4;
-            rp.colors[0].load_action  = NM_LOAD_ACTION_CLEAR;
-            rp.colors[0].store_action = NM_STORE_ACTION_STORE;
+            rp.colors[0].pixel_format = A830_CB_FMT_BGRA8_UNORM;
+            rp.colors[0].layout       = A830_LAYOUT_UBWC_4;
+            rp.colors[0].load_action  = A830_LOAD_ACTION_CLEAR;
+            rp.colors[0].store_action = A830_STORE_ACTION_STORE;
             rp.colors[0].sample_count = 1u;
             b.beginRenderPass(rp);
             for (uint32_t d = 0u; d < 4u; ++d) {
@@ -754,54 +754,54 @@ static void test_phase9_pso_sds_and_zero_copy_records() {
                 b.bindRenderPipeline(useA ? pipeA : pipeB,
                                      withSds ? (useA ? 0x1B0000000ULL : 0x1B0001000ULL) : 0ULL,
                                      withSds ? (useA ? sdsCntA : sdsCntB) : 0u);
-                b.drawPrimitives(NM_PRIM_TRIANGLE_LIST, 0u, 6u, 1u, 0u);
+                b.drawPrimitives(A830_CB_PRIM_TRIANGLE_LIST, 0u, 6u, 1u, 0u);
             }
             b.endRenderPass();
         }
     };
 
-    NmPm4EmitConfig cfg{};
+    A830Pm4EmitConfig cfg{};
     cfg.max_dwords_per_ib = 262144u; cfg.max_bo_refs_per_ib = 1024u;
     cfg.max_relocs_per_ib = 1024u;   cfg.max_segments = 16u;
-    cfg.chip_id = NM_ADRENO830_CHIP_ID;
-    cfg.flags = NM_PM4_EMIT_FLAG_GMEM_IB2 | NM_PM4_EMIT_FLAG_NO_RELOC_TABLES;
+    cfg.chip_id = A830_ADRENO830_CHIP_ID;
+    cfg.flags = A830_PM4_EMIT_FLAG_GMEM_IB2 | A830_PM4_EMIT_FLAG_NO_RELOC_TABLES;
 
     a830::pm4::A830Pm4BatchBuilder bNoSds;
     buildAlternatingFrame(bNoSds, false);
-    NmPm4SegmentedResult resFlat{};
-    CHECK(nm_pm4_a830_emit_records_inprocess_borrowed(
+    A830Pm4SegmentedResult resFlat{};
+    CHECK(a830_pm4_emit_records_inprocess_borrowed(
               bNoSds.commandsData(), static_cast<uint32_t>(bNoSds.commandCount()),
               bNoSds.payloadData(), bNoSds.payloadBytes(),
-              bNoSds.batchFlags(), bNoSds.asGen(), bNoSds.batchId(), &cfg, &resFlat) == NM_EMIT_OK);
+              bNoSds.batchFlags(), bNoSds.asGen(), bNoSds.batchId(), &cfg, &resFlat) == A830_EMIT_OK);
     const std::vector<uint32_t> flatWords(resFlat.words, resFlat.words + resFlat.word_count);
-    nm_pm4_a830_release_borrowed();
+    a830_pm4_release_borrowed();
 
-    NmPm4SegmentedResult resZc{};
-    CHECK(nm_pm4_a830_emit_records_inprocess_borrowed(
+    A830Pm4SegmentedResult resZc{};
+    CHECK(a830_pm4_emit_records_inprocess_borrowed(
               bNoSds.commandsData(), static_cast<uint32_t>(bNoSds.commandCount()),
               bNoSds.payloadData(), bNoSds.payloadBytes(),
               bNoSds.batchFlags(), bNoSds.asGen(), bNoSds.batchId(),
-              &cfg, &resZc) == NM_EMIT_OK);
+              &cfg, &resZc) == A830_EMIT_OK);
     CHECK(resZc.word_count == flatWords.size());
     CHECK(std::memcmp(resZc.words, flatWords.data(), flatWords.size() * sizeof(uint32_t)) == 0);
-    nm_pm4_a830_release_borrowed();
+    a830_pm4_release_borrowed();
 
     // 3. Emit the exact same 47-pass x 4 alternating-PSO frame WITH pre-baked SDS -> must emit
     //    CP_SET_DRAW_STATE packets and slash total IB1 dwords by >40%!
     a830::pm4::A830Pm4BatchBuilder bSds;
     buildAlternatingFrame(bSds, true);
-    NmPm4SegmentedResult resSds{};
-    CHECK(nm_pm4_a830_emit_records_inprocess_borrowed(
+    A830Pm4SegmentedResult resSds{};
+    CHECK(a830_pm4_emit_records_inprocess_borrowed(
               bSds.commandsData(), static_cast<uint32_t>(bSds.commandCount()),
               bSds.payloadData(), bSds.payloadBytes(),
               bSds.batchFlags(), bSds.asGen(), bSds.batchId(),
-              &cfg, &resSds) == NM_EMIT_OK);
+              &cfg, &resSds) == A830_EMIT_OK);
     const Pm4ScanStats scSds = scanPm4Stream(resSds.words, resSds.word_count);
     CHECK(scSds.sdsPktCount >= 47u * 4u);
     CHECK(resSds.word_count * 100u < flatWords.size() * 65u); // >35% full-frame IB1 reduction (incl. 47 RP headers)
     CHECK(flatWords.size() - resSds.word_count >= 47u * 4u * 135u); // >=135 dwords saved per PSO switch!
     const uint32_t sdsIb1Words = resSds.word_count;
-    nm_pm4_a830_release_borrowed();
+    a830_pm4_release_borrowed();
 
     std::printf("  [PASS] test_phase9_pso_sds_and_zero_copy_records (sds=%u dw, zero-copy bit-exact, 47x4-PSO IB1 %zu -> %u dw, -%.1f%%, sdsPkts=%u)\n",
                 sdsCntA, flatWords.size(), sdsIb1Words,
@@ -891,10 +891,10 @@ static void test_phase11_gmem_sds_subpass_slice_fence_and_12mb_tiling() {
         link.vs_out_reg[0] = (0u) | (0xFu << 8);
         link.vs_vpc_dst[0] = 0u;
 
-        NmRenderPipelineMrtState mrts[3]{};
-        const NmPixelFormat fmts[3] = { NM_FMT_RGBA16_FLOAT, NM_FMT_RGBA8_UNORM, NM_FMT_BGRA8_UNORM };
+        A830RenderPipelineMrtState mrts[3]{};
+        const A830PixelFormat fmts[3] = { A830_CB_FMT_RGBA16_FLOAT, A830_CB_FMT_RGBA8_UNORM, A830_CB_FMT_BGRA8_UNORM };
         for (uint32_t i = 0u; i < colorCnt; ++i) {
-            mrts[i].pixel_format = (colorCnt == 1u) ? NM_FMT_BGRA8_UNORM : fmts[i];
+            mrts[i].pixel_format = (colorCnt == 1u) ? A830_CB_FMT_BGRA8_UNORM : fmts[i];
             mrts[i].color_write_mask = 0xFu;
         }
         return a830::pm4::buildNmRenderPipelineBundle(vsVa, vs, fsVa, &fs, &link, 1u, colorCnt, mrts);
@@ -905,21 +905,21 @@ static void test_phase11_gmem_sds_subpass_slice_fence_and_12mb_tiling() {
         const auto pipeB = makeFbPipe(0x85002000ULL, 0x85003000ULL, colorCnt);
         uint32_t sdsA[256]{}, sdsB[256]{};
         uint32_t sdsCntA = 0u, sdsCntB = 0u;
-        CHECK(nm_pm4_a830_compile_pso_draw_state(&pipeA.pl, &pipeA.mrt, &pipeA.link, &pipeA.ext2,
-                                                 sdsA, 256u, &sdsCntA) == NM_EMIT_OK);
-        CHECK(nm_pm4_a830_compile_pso_draw_state(&pipeB.pl, &pipeB.mrt, &pipeB.link, &pipeB.ext2,
-                                                 sdsB, 256u, &sdsCntB) == NM_EMIT_OK);
+        CHECK(a830_pm4_compile_pso_draw_state(&pipeA.pl, &pipeA.mrt, &pipeA.link, &pipeA.ext2,
+                                                 sdsA, 256u, &sdsCntA) == A830_EMIT_OK);
+        CHECK(a830_pm4_compile_pso_draw_state(&pipeB.pl, &pipeB.mrt, &pipeB.link, &pipeB.ext2,
+                                                 sdsB, 256u, &sdsCntB) == A830_EMIT_OK);
 
         a830::pm4::A830Pm4BatchBuilder b;
         b.reset(1ULL, 950ULL + colorCnt, true);
-        NmRenderPassBeginPayload rp{};
+        A830RenderPassBeginPayload rp{};
         rp.color_count            = colorCnt;
         rp.has_depth_stencil      = withDs ? 1u : 0u;
         rp.render_width           = w;
         rp.render_height          = h;
         rp.sample_count           = 1u;
-        rp.render_mode            = NM_RENDER_MODE_GMEM;
-        const NmPixelFormat fmts[3] = { NM_FMT_RGBA16_FLOAT, NM_FMT_RGBA8_UNORM, NM_FMT_BGRA8_UNORM };
+        rp.render_mode            = A830_RENDER_MODE_GMEM;
+        const A830PixelFormat fmts[3] = { A830_CB_FMT_RGBA16_FLOAT, A830_CB_FMT_RGBA8_UNORM, A830_CB_FMT_BGRA8_UNORM };
         const uint32_t bpps[3]      = { 8u, 4u, 4u };
         for (uint32_t i = 0u; i < colorCnt; ++i) {
             const uint32_t bpp = (colorCnt == 1u) ? 4u : bpps[i];
@@ -929,10 +929,10 @@ static void test_phase11_gmem_sds_subpass_slice_fence_and_12mb_tiling() {
                                         static_cast<uint64_t>((h + 15u) & ~15u);
             rp.colors[i].width        = w;
             rp.colors[i].height       = h;
-            rp.colors[i].pixel_format = (colorCnt == 1u) ? NM_FMT_BGRA8_UNORM : fmts[i];
-            rp.colors[i].layout       = NM_LAYOUT_TILED_6_3;
-            rp.colors[i].load_action  = NM_LOAD_ACTION_CLEAR;
-            rp.colors[i].store_action = NM_STORE_ACTION_STORE;
+            rp.colors[i].pixel_format = (colorCnt == 1u) ? A830_CB_FMT_BGRA8_UNORM : fmts[i];
+            rp.colors[i].layout       = A830_LAYOUT_TILED_6_3;
+            rp.colors[i].load_action  = A830_LOAD_ACTION_CLEAR;
+            rp.colors[i].store_action = A830_STORE_ACTION_STORE;
             rp.colors[i].sample_count = 1u;
         }
         if (withDs) {
@@ -942,31 +942,31 @@ static void test_phase11_gmem_sds_subpass_slice_fence_and_12mb_tiling() {
                                             static_cast<uint64_t>((h + 15u) & ~15u);
             rp.depth_stencil.width        = w;
             rp.depth_stencil.height       = h;
-            rp.depth_stencil.pixel_format = NM_FMT_DEPTH32_FLOAT;
-            rp.depth_stencil.layout       = NM_LAYOUT_TILED_6_3;
-            rp.depth_stencil.load_action  = NM_LOAD_ACTION_CLEAR;
-            rp.depth_stencil.store_action = NM_STORE_ACTION_DONT_CARE;
+            rp.depth_stencil.pixel_format = A830_CB_FMT_DEPTH32_FLOAT;
+            rp.depth_stencil.layout       = A830_LAYOUT_TILED_6_3;
+            rp.depth_stencil.load_action  = A830_LOAD_ACTION_CLEAR;
+            rp.depth_stencil.store_action = A830_STORE_ACTION_DONT_CARE;
             rp.depth_stencil.sample_count = 1u;
         }
         b.beginRenderPass(rp);
         b.bindRenderPipeline(pipeA, 0x1B1000000ULL, sdsCntA);
-        b.drawPrimitives(NM_PRIM_TRIANGLE_LIST, 0u, 3u, 1u, 0u);
+        b.drawPrimitives(A830_CB_PRIM_TRIANGLE_LIST, 0u, 3u, 1u, 0u);
         b.bindRenderPipeline(pipeB, 0x1B1001000ULL, sdsCntB);
-        b.drawPrimitives(NM_PRIM_TRIANGLE_LIST, 0u, 3u, 1u, 0u);
+        b.drawPrimitives(A830_CB_PRIM_TRIANGLE_LIST, 0u, 3u, 1u, 0u);
         b.endRenderPass();
 
-        NmPm4EmitConfig cfg{};
+        A830Pm4EmitConfig cfg{};
         cfg.max_dwords_per_ib = 262144u; cfg.max_bo_refs_per_ib = 1024u;
         cfg.max_relocs_per_ib = 1024u;   cfg.max_segments = 16u;
-        cfg.chip_id = NM_ADRENO830_CHIP_ID;
-        cfg.flags = NM_PM4_EMIT_FLAG_GMEM_IB2 | NM_PM4_EMIT_FLAG_NO_RELOC_TABLES;
+        cfg.chip_id = A830_ADRENO830_CHIP_ID;
+        cfg.flags = A830_PM4_EMIT_FLAG_GMEM_IB2 | A830_PM4_EMIT_FLAG_NO_RELOC_TABLES;
 
-        NmPm4SegmentedResult res{};
-        CHECK(nm_pm4_a830_emit_records_inprocess_borrowed(
+        A830Pm4SegmentedResult res{};
+        CHECK(a830_pm4_emit_records_inprocess_borrowed(
                   b.commandsData(), static_cast<uint32_t>(b.commandCount()),
                   b.payloadData(), b.payloadBytes(),
                   b.batchFlags(), b.asGen(), b.batchId(),
-                  &cfg, &res) == NM_EMIT_OK);
+                  &cfg, &res) == A830_EMIT_OK);
 
         // Locate the GMEM IB2 draw-body slice (when num_tiles >= 2) or scan IB1 directly (1x1 tile).
         uint32_t ib2Off = UINT32_MAX, ib2Cnt = 0u, ib2Calls = 0u;
@@ -1023,7 +1023,7 @@ static void test_phase11_gmem_sds_subpass_slice_fence_and_12mb_tiling() {
             CHECK(sliceFenceCnt == 1u);
             CHECK(dbgLabelCnt == 2u);
             CHECK(firstSdsPos < sliceFencePos && sliceFencePos < secondSdsPos && secondSdsPos < disableAllPos);
-            nm_pm4_a830_release_borrowed();
+            a830_pm4_release_borrowed();
             return;
         }
         CHECK(ib2Off != UINT32_MAX && ib2Cnt > 0u);
@@ -1096,7 +1096,7 @@ static void test_phase11_gmem_sds_subpass_slice_fence_and_12mb_tiling() {
         }
         CHECK(ib1DisableAllCnt == 1u);
         CHECK(ib1DisableAllPos > ib1LastIb2Pos);
-        nm_pm4_a830_release_borrowed();
+        a830_pm4_release_borrowed();
     };
 
     verifyGmemSdsFbPass(192u, 192u, 3u, true, 0u);   // exact iconservicesagent 192x192 3-MRT+DS -> 1x1 inline tile!
@@ -1119,9 +1119,9 @@ static void test_phase11_gmem_sds_subpass_slice_fence_and_12mb_tiling() {
         CHECK(vsOnlyPipe.link.vs_out_reg[0] == (6u | (0xFu << 8u)));
         uint32_t sdsVsOnly[256]{};
         uint32_t sdsVsCnt = 0u;
-        CHECK(nm_pm4_a830_compile_pso_draw_state(&vsOnlyPipe.pl, &vsOnlyPipe.mrt,
+        CHECK(a830_pm4_compile_pso_draw_state(&vsOnlyPipe.pl, &vsOnlyPipe.mrt,
                                                  &vsOnlyPipe.link, &vsOnlyPipe.ext2,
-                                                 sdsVsOnly, 256u, &sdsVsCnt) == NM_EMIT_OK);
+                                                 sdsVsOnly, 256u, &sdsVsCnt) == A830_EMIT_OK);
         uint32_t gotOutReg = 0u, gotVpcVsCntl = 0u;
         for (uint32_t i = 0u; i < sdsVsCnt; ) {
             const uint32_t hdr = sdsVsOnly[i];
@@ -1148,28 +1148,28 @@ static void test_a2d_hardware_rotation_transposed() {
     // plus rejection of out-of-range rotation enums.
     auto checkRot = [](uint32_t sw, uint32_t sh, uint32_t sStr,
                        uint32_t dw, uint32_t dh, uint32_t dStr,
-                       uint32_t rot, NmEmitStatus expectSt) {
+                       uint32_t rot, A830EmitStatus expectSt) {
         a830::pm4::A830Pm4BatchBuilder b;
         b.reset(1ULL, 900ULL, false);
         b.blitCopyTextureRotated(0x10000000ULL, 0x20000000ULL,
                                  0u, 0u, sw, sh, sw, sh,
                                  0u, 0u, dw, dh, dw, dh,
                                  sStr, dStr,
-                                 NM_FMT_BGRA8_UNORM, NM_FMT_BGRA8_UNORM,
-                                 NM_LAYOUT_LINEAR, NM_LAYOUT_LINEAR,
+                                 A830_CB_FMT_BGRA8_UNORM, A830_CB_FMT_BGRA8_UNORM,
+                                 A830_LAYOUT_LINEAR, A830_LAYOUT_LINEAR,
                                  rot);
-        NmPm4EmitConfig cfg{};
+        A830Pm4EmitConfig cfg{};
         cfg.max_dwords_per_ib = 65536u; cfg.max_bo_refs_per_ib = 512u;
         cfg.max_relocs_per_ib = 512u;   cfg.max_segments = 16u;
-        cfg.chip_id = NM_ADRENO830_CHIP_ID;
-        cfg.flags = NM_PM4_EMIT_FLAG_GMEM_IB2 | NM_PM4_EMIT_FLAG_NO_RELOC_TABLES;
-        NmPm4SegmentedResult res{};
-        const NmEmitStatus st = nm_pm4_a830_emit_records_inprocess_borrowed(
+        cfg.chip_id = A830_ADRENO830_CHIP_ID;
+        cfg.flags = A830_PM4_EMIT_FLAG_GMEM_IB2 | A830_PM4_EMIT_FLAG_NO_RELOC_TABLES;
+        A830Pm4SegmentedResult res{};
+        const A830EmitStatus st = a830_pm4_emit_records_inprocess_borrowed(
             b.commandsData(), static_cast<uint32_t>(b.commandCount()),
             b.payloadData(), b.payloadBytes(),
             b.batchFlags(), b.asGen(), b.batchId(), &cfg, &res);
         CHECK(st == expectSt);
-        if (expectSt == NM_EMIT_OK) {
+        if (expectSt == A830_EMIT_OK) {
             uint32_t gotRbBlt = 0xFFFFFFFFu, gotGrasBlt = 0xFFFFFFFFu;
             uint32_t gotSrcXmax = 0u, gotSrcYmax = 0u, gotDstBr = 0u;
             for (uint32_t i = 0u; i < res.word_count; ) {
@@ -1201,16 +1201,16 @@ static void test_a2d_hardware_rotation_transposed() {
             CHECK((gotDstBr & 0x3FFFu) == dw - 1u);
             CHECK(((gotDstBr >> 16u) & 0x3FFFu) == dh - 1u);
         }
-        nm_pm4_a830_release_borrowed();
+        a830_pm4_release_borrowed();
     };
     // Landscape logical 2622x1206 -> physical portrait 1206x2622 (rotation=3 -> ROTATE_270)
-    checkRot(2622u, 1206u, 10496u, 1206u, 2622u, 4864u, 3u, NM_EMIT_OK);
+    checkRot(2622u, 1206u, 10496u, 1206u, 2622u, 4864u, 3u, A830_EMIT_OK);
     // Physical portrait 1206x2622 -> landscape logical 2622x1206 (inverse -> ROTATE_90)
-    checkRot(1206u, 2622u, 4864u, 2622u, 1206u, 10496u, 1u, NM_EMIT_OK);
+    checkRot(1206u, 2622u, 4864u, 2622u, 1206u, 10496u, 1u, A830_EMIT_OK);
     // 180-deg rotation (same dimensions)
-    checkRot(1206u, 2622u, 4864u, 1206u, 2622u, 4864u, 2u, NM_EMIT_OK);
+    checkRot(1206u, 2622u, 4864u, 1206u, 2622u, 4864u, 2u, A830_EMIT_OK);
     // Invalid rotation enum must fail cleanly
-    checkRot(128u, 128u, 512u, 128u, 128u, 512u, 7u, NM_EMIT_ERR_INVALID_ARGUMENT);
+    checkRot(128u, 128u, 512u, 128u, 128u, 512u, 7u, A830_EMIT_ERR_INVALID_ARGUMENT);
     std::printf("  [PASS] test_a2d_hardware_rotation_transposed (ROTATE_270/90/180 + invalid reject)\n");
 }
 
@@ -1219,7 +1219,7 @@ static void test_format_table_and_backing_planner() {
 
     // 1. Verify compile-time format capability table accuracy
     const A830FormatDesc bgra8 = lookupA830Format(80u);
-    CHECK(bgra8.known && bgra8.nmFormat == NM_FMT_BGRA8_UNORM && bgra8.bpp == 4u);
+    CHECK(bgra8.known && bgra8.nmFormat == A830_CB_FMT_BGRA8_UNORM && bgra8.bpp == 4u);
     CHECK(bgra8.linearRowAlign == 64u && bgra8.iboRowAlign == 64u);
     CHECK((bgra8.caps & A830_FMT_CAP_SCANOUT_UBWC5) != 0u);
 
@@ -1231,7 +1231,7 @@ static void test_format_table_and_backing_planner() {
     CHECK(rgba32f.known && rgba32f.bpp == 16u && rgba32f.iboRowAlign == 256u);
 
     const A830FormatDesc d32s8 = lookupA830Format(260u);
-    CHECK(d32s8.known && d32s8.nmFormat == NM_FMT_DEPTH32_FLOAT_STENCIL8);
+    CHECK(d32s8.known && d32s8.nmFormat == A830_CB_FMT_DEPTH32_FLOAT_STENCIL8);
     CHECK((d32s8.caps & A830_FMT_CAP_TILED63) != 0u && (d32s8.caps & A830_FMT_CAP_UBWC5) == 0u);
 
     const A830FormatDesc astc8x6 = lookupA830Format(211u);
@@ -1340,7 +1340,7 @@ static void test_format_table_and_backing_planner() {
         in.mtlFormat = 543u; in.width = 100u; in.height = 100u;
         in.hasIOSurface = true; in.planeCount = 2u; in.plane = 0u;
         const auto r = a830PlanTextureBacking(in);
-        CHECK(r.adapter == A830PlannedAdapter::CpuRgb2p && r.effectiveNmFormat == NM_FMT_RGBA16_UNORM && r.reqRowAlign == 128u);
+        CHECK(r.adapter == A830PlannedAdapter::CpuRgb2p && r.effectiveNmFormat == A830_CB_FMT_RGBA16_UNORM && r.reqRowAlign == 128u);
     }
 
     // 8. Private RT -> TILE6_3+UBWC (only when deviceUbwc5Capable), Private MSAA RT -> TILE6_3,
@@ -1420,19 +1420,19 @@ static void test_format_table_and_backing_planner() {
         in.plane1Offset       = 848ULL * 1835ULL;
         const auto r = a830PlanTextureBacking(in);
         CHECK(r.isCombinedYuv && r.adapter == A830PlannedAdapter::GpuYuvToRgb);
-        CHECK(r.effectiveNmFormat == NM_FMT_BGRA8_UNORM && r.outBpp == 4u);
+        CHECK(r.effectiveNmFormat == A830_CB_FMT_BGRA8_UNORM && r.outBpp == 4u);
         CHECK(r.plannedBpr == 3392u && (r.plannedBpr & 63u) == 0u);
 
         // Verify hardware TPL1 accepts planned 64B-aligned RGB output texture
         uint32_t td[16]{};
-        NmA830TextureDescParams rgbTp{};
+        A830TextureDescParams rgbTp{};
         rgbTp.gpu_va = 0x120000000ULL;
         rgbTp.width = in.width; rgbTp.height = in.height; rgbTp.depth_or_layers = 1u;
         rgbTp.stride_bytes = r.plannedBpr;
         rgbTp.mip_levels = 1u; rgbTp.sample_count = 1u;
         rgbTp.pixel_format = r.effectiveNmFormat;
-        rgbTp.layout = NM_LAYOUT_LINEAR; rgbTp.tex_type = NM_A830_TEX_2D;
-        CHECK(nm_a830_pack_texture_descriptor(&rgbTp, td) == NM_EMIT_OK);
+        rgbTp.layout = A830_LAYOUT_LINEAR; rgbTp.tex_type = A830_DESC_TEX_2D;
+        CHECK(a830_pack_texture_descriptor(&rgbTp, td) == A830_EMIT_OK);
 
         // 64B-aligned 420f and 10-bit P010 ('xf20') also route to GpuYuvToRgb (RGBA16 for 10-bit)
         A830TexturePlanInput fIn = in;
@@ -1443,14 +1443,14 @@ static void test_format_table_and_backing_planner() {
         fIn.plane1Offset       = 2076672ULL;
         const auto fR = a830PlanTextureBacking(fIn);
         CHECK(fR.isCombinedYuv && fR.adapter == A830PlannedAdapter::GpuYuvToRgb);
-        CHECK(fR.effectiveNmFormat == NM_FMT_BGRA8_UNORM && fR.plannedBpr == 7680u);
+        CHECK(fR.effectiveNmFormat == A830_CB_FMT_BGRA8_UNORM && fR.plannedBpr == 7680u);
 
         A830TexturePlanInput p10In = fIn;
         p10In.mtlFormat = 505u;
         p10In.fourcc = 0x78663230u; /* 'xf20' */
         const auto p10R = a830PlanTextureBacking(p10In);
         CHECK(p10R.isCombinedYuv && p10R.adapter == A830PlannedAdapter::GpuYuvToRgb);
-        CHECK(p10R.effectiveNmFormat == NM_FMT_RGBA16_UNORM && p10R.outBpp == 8u && (p10R.plannedBpr & 127u) == 0u);
+        CHECK(p10R.effectiveNmFormat == A830_CB_FMT_RGBA16_UNORM && p10R.outBpp == 8u && (p10R.plannedBpr & 127u) == 0u);
 
         // Verify BT.601 video-range white (Y=235, Cb=128, Cr=128) -> RGB=(1, 1, 1) & black (Y=16) -> (0, 0, 0)
         float c3[4]{}, c4[4]{};
@@ -1491,22 +1491,22 @@ static void test_format_table_and_backing_planner() {
     // 11. Mixed non-indexed (vertexStart=42) -> indexed draw FIRST_INDX=0 + Graphics Indirect + VFD stepRate
     {
         A830Pm4BatchBuilder bb;
-        bb.reset(1ULL, 99ULL, NM_BATCH_FLAG_ALLOW_GMEM_BINNING);
-        NmRenderPassBeginPayload rp{};
+        bb.reset(1ULL, 99ULL, A830_BATCH_FLAG_ALLOW_GMEM_BINNING);
+        A830RenderPassBeginPayload rp{};
         rp.color_count   = 1u;
         rp.render_width  = 256u;
         rp.render_height = 256u;
         rp.sample_count  = 1u;
-        rp.render_mode   = NM_RENDER_MODE_SYSMEM;
+        rp.render_mode   = A830_RENDER_MODE_SYSMEM;
         rp.colors[0].va           = 0x180000000ULL;
         rp.colors[0].size_bytes   = 256u * 256u * 4u;
         rp.colors[0].width        = 256u;
         rp.colors[0].height       = 256u;
         rp.colors[0].stride_bytes = 1024u;
-        rp.colors[0].pixel_format = NM_FMT_BGRA8_UNORM;
-        rp.colors[0].layout       = NM_LAYOUT_LINEAR;
-        rp.colors[0].load_action  = NM_LOAD_ACTION_CLEAR;
-        rp.colors[0].store_action = NM_STORE_ACTION_STORE;
+        rp.colors[0].pixel_format = A830_CB_FMT_BGRA8_UNORM;
+        rp.colors[0].layout       = A830_LAYOUT_LINEAR;
+        rp.colors[0].load_action  = A830_LOAD_ACTION_CLEAR;
+        rp.colors[0].store_action = A830_STORE_ACTION_STORE;
         rp.colors[0].sample_count = 1u;
         bb.beginRenderPass(rp);
 
@@ -1527,14 +1527,14 @@ static void test_format_table_and_backing_planner() {
         link.vs_out_count = link.sp_out_reg_count = link.sp_vpc_dst_count = 1u;
         link.vs_out_reg[0] = (0u) | (0xFu << 8);
         link.vs_vpc_dst[0] = 0u;
-        NmRenderPipelineMrtState mrt0{};
-        mrt0.pixel_format = NM_FMT_BGRA8_UNORM;
+        A830RenderPipelineMrtState mrt0{};
+        mrt0.pixel_format = A830_CB_FMT_BGRA8_UNORM;
         mrt0.color_write_mask = 0xFu;
         const auto pb = a830::pm4::buildNmRenderPipelineBundle(
             0x190000000ULL, vs, 0x190001000ULL, &fs, &link, 1u, 1u, &mrt0);
         bb.bindRenderPipeline(pb);
 
-        NmVertexInputPayload vi{};
+        A830VertexInputPayload vi{};
         vi.binding_count = 1u;
         vi.attr_count = 1u;
         vi.bindings[0].va = 0x1A0000000ULL;
@@ -1543,37 +1543,37 @@ static void test_format_table_and_backing_planner() {
         vi.bindings[0].step_function = 1u | (4u << 16u); // PerInstance, stepRate=4
         vi.attrs[0].buffer_index = 0u;
         vi.attrs[0].offset = 0u;
-        vi.attrs[0].vertex_format = NM_VTX_FMT_FLOAT4;
+        vi.attrs[0].vertex_format = A830_VTX_FMT_FLOAT4;
         // Pack shader compmask=0x3 (xy only) in bits [11:8] over FLOAT4 format -> VFD_DEST_CNTL.WRITEMASK MUST be 0x3, not 0xF!
         vi.attrs[0].dst_regid = 4u | (0x3u << 8u);
         bb.setVertexBuffers(vi);
 
         // First draw: non-indexed with non-zero vertexStart=42
-        bb.drawPrimitives(NM_PRIM_TRIANGLE_LIST, 42u, 6u, 1u, 0u);
+        bb.drawPrimitives(A830_CB_PRIM_TRIANGLE_LIST, 42u, 6u, 1u, 0u);
         // Second draw: indexed strip with explicit PRIMITIVE RESTART DISABLED -> FIRST_INDX == 0 and PC_CNTL == 0
-        bb.drawIndexedPrimitives(0x1A0010000ULL, 1024ULL, NM_PRIM_TRIANGLE_STRIP, NM_INDEX_TYPE_UINT16, 18u, 1u, 0, 0u,
-                                 NM_PRIM_RESTART_FLAG_DISABLE, 0u);
+        bb.drawIndexedPrimitives(0x1A0010000ULL, 1024ULL, A830_CB_PRIM_TRIANGLE_STRIP, A830_INDEX_TYPE_UINT16, 18u, 1u, 0, 0u,
+                                 A830_CB_PRIM_RESTART_FLAG_DISABLE, 0u);
         // Third draw: indexed strip with custom restart index 0xBEEF -> PC_CNTL == 1 and PC_RESTART_INDEX == 0xBEEF
-        bb.drawIndexedPrimitives(0x1A0010000ULL, 1024ULL, NM_PRIM_TRIANGLE_STRIP, NM_INDEX_TYPE_UINT16, 18u, 1u, 0, 0u,
-                                 NM_PRIM_RESTART_FLAG_CUSTOM_INDEX, 0xBEEFu);
+        bb.drawIndexedPrimitives(0x1A0010000ULL, 1024ULL, A830_CB_PRIM_TRIANGLE_STRIP, A830_INDEX_TYPE_UINT16, 18u, 1u, 0, 0u,
+                                 A830_CB_PRIM_RESTART_FLAG_CUSTOM_INDEX, 0xBEEFu);
         // Fourth & fifth draws: indirect non-indexed & indexed
-        bb.drawPrimitivesIndirect(0x1A0020000ULL, NM_PRIM_TRIANGLE_LIST, 1u, 16u);
-        bb.drawIndexedPrimitivesIndirect(0x1A0010000ULL, 1024ULL, 0x1A0020100ULL, NM_PRIM_TRIANGLE_LIST, NM_INDEX_TYPE_UINT16, 1u, 20u);
+        bb.drawPrimitivesIndirect(0x1A0020000ULL, A830_CB_PRIM_TRIANGLE_LIST, 1u, 16u);
+        bb.drawIndexedPrimitivesIndirect(0x1A0010000ULL, 1024ULL, 0x1A0020100ULL, A830_CB_PRIM_TRIANGLE_LIST, A830_INDEX_TYPE_UINT16, 1u, 20u);
         bb.endRenderPass();
 
-        NmPm4EmitConfig cfg{};
+        A830Pm4EmitConfig cfg{};
         cfg.max_dwords_per_ib  = 65536u;
         cfg.max_bo_refs_per_ib = 1024u;
         cfg.max_relocs_per_ib  = 1024u;
         cfg.max_segments       = 8u;
-        cfg.chip_id            = NM_ADRENO830_CHIP_ID;
-        cfg.flags              = NM_PM4_EMIT_FLAG_NO_RELOC_TABLES;
-        NmPm4SegmentedResult res{};
-        const NmEmitStatus st = nm_pm4_a830_emit_records_inprocess_borrowed(
+        cfg.chip_id            = A830_ADRENO830_CHIP_ID;
+        cfg.flags              = A830_PM4_EMIT_FLAG_NO_RELOC_TABLES;
+        A830Pm4SegmentedResult res{};
+        const A830EmitStatus st = a830_pm4_emit_records_inprocess_borrowed(
             bb.commandsData(), static_cast<uint32_t>(bb.commandCount()),
             bb.payloadData(), bb.payloadBytes(),
             bb.batchFlags(), bb.asGen(), bb.batchId(), &cfg, &res);
-        CHECK(st == NM_EMIT_OK && res.segment_count >= 1u);
+        CHECK(st == A830_EMIT_OK && res.segment_count >= 1u);
 
         bool foundIndexedFirstZero = false;
         bool foundStepRate4 = false;
@@ -1642,41 +1642,41 @@ static void test_p1_p2_sysmem_wfi_ubwc_b2t_and_lrz_state_machine() {
     // 1. P1: SYSMEM UBWC5 A2D Clear MUST emit CCU_CLEAN_COLOR + CCU_INVALIDATE_COLOR + CP_WAIT_FOR_IDLE
     //    (Mesa tu_clear_blit.cc:5391-5401) even on b6_mode >= 8 so UBWC5 fast-clear flags retire before draws.
     {
-        NmA830Ubwc4Layout uLay{};
-        CHECK(nm_a830_compute_ubwc4_layout(480u, 512u, NM_FMT_BGRA8_UNORM, 1u, 1u, 1u, &uLay) == NM_EMIT_OK);
+        A830Ubwc4Layout uLay{};
+        CHECK(a830_compute_ubwc4_layout(480u, 512u, A830_CB_FMT_BGRA8_UNORM, 1u, 1u, 1u, &uLay) == A830_EMIT_OK);
         a830::pm4::A830Pm4BatchBuilder b;
         b.reset(1ULL, 1201ULL, true);
-        NmRenderPassBeginPayload rp{};
+        A830RenderPassBeginPayload rp{};
         rp.color_count            = 1u;
         rp.render_width           = 480u;
         rp.render_height          = 512u;
         rp.sample_count           = 1u;
-        rp.render_mode            = NM_RENDER_MODE_SYSMEM;
+        rp.render_mode            = A830_RENDER_MODE_SYSMEM;
         rp.colors[0].va           = 0x1A0000000ULL;
         rp.colors[0].size_bytes   = uLay.total_bo_bytes;
         rp.colors[0].width        = 480u;
         rp.colors[0].height       = 512u;
         rp.colors[0].stride_bytes = uLay.pixel_pitch;
-        rp.colors[0].pixel_format = NM_FMT_BGRA8_UNORM;
-        rp.colors[0].layout       = NM_LAYOUT_UBWC_4;
-        rp.colors[0].load_action  = NM_LOAD_ACTION_CLEAR;
-        rp.colors[0].store_action = NM_STORE_ACTION_STORE;
+        rp.colors[0].pixel_format = A830_CB_FMT_BGRA8_UNORM;
+        rp.colors[0].layout       = A830_LAYOUT_UBWC_4;
+        rp.colors[0].load_action  = A830_LOAD_ACTION_CLEAR;
+        rp.colors[0].store_action = A830_STORE_ACTION_STORE;
         rp.colors[0].sample_count = 1u;
         b.beginRenderPass(rp);
         b.bindRenderPipeline(pipe);
-        b.drawPrimitives(NM_PRIM_TRIANGLE_LIST, 0u, 3u, 1u, 0u);
+        b.drawPrimitives(A830_CB_PRIM_TRIANGLE_LIST, 0u, 3u, 1u, 0u);
         b.endRenderPass();
 
-        NmPm4EmitConfig cfg{};
+        A830Pm4EmitConfig cfg{};
         cfg.max_dwords_per_ib = 65536u; cfg.max_bo_refs_per_ib = 256u;
         cfg.max_relocs_per_ib = 256u;   cfg.max_segments = 4u;
-        cfg.chip_id = NM_ADRENO830_CHIP_ID;
-        cfg.flags = NM_PM4_EMIT_FLAG_NO_RELOC_TABLES;
-        NmPm4SegmentedResult res{};
-        CHECK(nm_pm4_a830_emit_records_inprocess_borrowed(
+        cfg.chip_id = A830_ADRENO830_CHIP_ID;
+        cfg.flags = A830_PM4_EMIT_FLAG_NO_RELOC_TABLES;
+        A830Pm4SegmentedResult res{};
+        CHECK(a830_pm4_emit_records_inprocess_borrowed(
             b.commandsData(), static_cast<uint32_t>(b.commandCount()),
             b.payloadData(), b.payloadBytes(),
-            b.batchFlags(), b.asGen(), b.batchId(), &cfg, &res) == NM_EMIT_OK);
+            b.batchFlags(), b.asGen(), b.batchId(), &cfg, &res) == A830_EMIT_OK);
 
         // Locate CP_BLIT (A2D clear) and assert CCU_CLEAN_COLOR -> CCU_INVALIDATE_COLOR -> CP_WAIT_FOR_IDLE follows!
         bool sawA2dClear = false;
@@ -1709,7 +1709,7 @@ static void test_p1_p2_sysmem_wfi_ubwc_b2t_and_lrz_state_machine() {
                 ++i;
             }
         }
-        nm_pm4_a830_release_borrowed();
+        a830_pm4_release_borrowed();
         CHECK(sawA2dClear);
         CHECK(sawCleanAfterClear);
         CHECK(sawInvAfterClear);
@@ -1719,11 +1719,11 @@ static void test_p1_p2_sysmem_wfi_ubwc_b2t_and_lrz_state_machine() {
     // 2. P1: Unaligned Buffer->Texture into UBWC5 MUST emit per-row WFI synchronization
     //    so rows 0..3 inside the same 16x4 macroblock never race in CCU.
     {
-        NmA830Ubwc4Layout uLay{};
-        CHECK(nm_a830_compute_ubwc4_layout(128u, 128u, NM_FMT_BGRA8_UNORM, 1u, 1u, 1u, &uLay) == NM_EMIT_OK);
+        A830Ubwc4Layout uLay{};
+        CHECK(a830_compute_ubwc4_layout(128u, 128u, A830_CB_FMT_BGRA8_UNORM, 1u, 1u, 1u, &uLay) == A830_EMIT_OK);
         a830::pm4::A830Pm4BatchBuilder b;
         b.reset(1ULL, 1202ULL, true);
-        NmBufferTextureCopyPayload cp{};
+        A830BufferTextureCopyPayload cp{};
         cp.buf_va            = 0x1A1000004ULL; // intentionally unaligned (not 64B)
         cp.tex_va            = 0x1A2000000ULL;
         cp.tex_size_bytes    = uLay.total_bo_bytes;
@@ -1735,20 +1735,20 @@ static void test_p1_p2_sysmem_wfi_ubwc_b2t_and_lrz_state_machine() {
         cp.origin_y          = 0u;
         cp.copy_width        = 9u;
         cp.copy_height       = 4u;
-        cp.pixel_format      = NM_FMT_BGRA8_UNORM;
-        cp.tex_layout        = NM_LAYOUT_UBWC_4;
+        cp.pixel_format      = A830_CB_FMT_BGRA8_UNORM;
+        cp.tex_layout        = A830_LAYOUT_UBWC_4;
         b.blitCopyBufferToTexture(cp);
 
-        NmPm4EmitConfig cfg{};
+        A830Pm4EmitConfig cfg{};
         cfg.max_dwords_per_ib = 65536u; cfg.max_bo_refs_per_ib = 256u;
         cfg.max_relocs_per_ib = 256u;   cfg.max_segments = 4u;
-        cfg.chip_id = NM_ADRENO830_CHIP_ID;
-        cfg.flags = NM_PM4_EMIT_FLAG_NO_RELOC_TABLES;
-        NmPm4SegmentedResult res{};
-        CHECK(nm_pm4_a830_emit_records_inprocess_borrowed(
+        cfg.chip_id = A830_ADRENO830_CHIP_ID;
+        cfg.flags = A830_PM4_EMIT_FLAG_NO_RELOC_TABLES;
+        A830Pm4SegmentedResult res{};
+        CHECK(a830_pm4_emit_records_inprocess_borrowed(
             b.commandsData(), static_cast<uint32_t>(b.commandCount()),
             b.payloadData(), b.payloadBytes(),
-            b.batchFlags(), b.asGen(), b.batchId(), &cfg, &res) == NM_EMIT_OK);
+            b.batchFlags(), b.asGen(), b.batchId(), &cfg, &res) == A830_EMIT_OK);
         uint32_t blits = 0u, wfis = 0u;
         uint32_t i = 0u;
         while (i < res.word_count) {
@@ -1766,7 +1766,7 @@ static void test_p1_p2_sysmem_wfi_ubwc_b2t_and_lrz_state_machine() {
                 ++i;
             }
         }
-        nm_pm4_a830_release_borrowed();
+        a830_pm4_release_borrowed();
         CHECK(blits == 4u);
         CHECK(wfis >= 4u);
     }
@@ -1776,39 +1776,39 @@ static void test_p1_p2_sysmem_wfi_ubwc_b2t_and_lrz_state_machine() {
     {
         a830_lrz_layout_t lrzLay{};
         CHECK(a830_compute_lrz_layout(256u, 256u, 1u, &lrzLay));
-        NmA830Tiled63Layout dLay{};
-        CHECK(nm_a830_compute_tiled63_layout(256u, 256u, NM_FMT_DEPTH32_FLOAT, 1u, 1u, &dLay) == NM_EMIT_OK);
+        A830Tiled63Layout dLay{};
+        CHECK(a830_compute_tiled63_layout(256u, 256u, A830_CB_FMT_DEPTH32_FLOAT, 1u, 1u, &dLay) == A830_EMIT_OK);
 
         a830::pm4::A830Pm4BatchBuilder b;
         b.reset(1ULL, 1203ULL, true);
-        NmRenderPassBeginPayload rp{};
+        A830RenderPassBeginPayload rp{};
         rp.color_count                = 1u;
         rp.has_depth_stencil          = 1u;
         rp.render_width               = 256u;
         rp.render_height              = 256u;
         rp.sample_count               = 1u;
-        rp.render_mode                = NM_RENDER_MODE_SYSMEM;
+        rp.render_mode                = A830_RENDER_MODE_SYSMEM;
         rp.colors[0].va               = 0x1A3000000ULL;
         rp.colors[0].size_bytes       = 256ULL * 256ULL * 4ULL;
         rp.colors[0].width            = 256u;
         rp.colors[0].height           = 256u;
         rp.colors[0].stride_bytes     = 1024u;
-        rp.colors[0].pixel_format     = NM_FMT_BGRA8_UNORM;
-        rp.colors[0].layout           = NM_LAYOUT_LINEAR;
-        rp.colors[0].load_action      = NM_LOAD_ACTION_CLEAR;
-        rp.colors[0].store_action     = NM_STORE_ACTION_STORE;
+        rp.colors[0].pixel_format     = A830_CB_FMT_BGRA8_UNORM;
+        rp.colors[0].layout           = A830_LAYOUT_LINEAR;
+        rp.colors[0].load_action      = A830_LOAD_ACTION_CLEAR;
+        rp.colors[0].store_action     = A830_STORE_ACTION_STORE;
         rp.colors[0].sample_count     = 1u;
         rp.depth_stencil.va           = 0x1A4000000ULL;
         rp.depth_stencil.size_bytes   = dLay.total_bo_bytes;
         rp.depth_stencil.width        = 256u;
         rp.depth_stencil.height       = 256u;
         rp.depth_stencil.stride_bytes = dLay.pixel_pitch;
-        rp.depth_stencil.pixel_format = NM_FMT_DEPTH32_FLOAT;
-        rp.depth_stencil.layout       = NM_LAYOUT_TILED_6_3;
-        rp.depth_stencil.load_action  = NM_LOAD_ACTION_CLEAR;
-        rp.depth_stencil.store_action = NM_STORE_ACTION_STORE;
+        rp.depth_stencil.pixel_format = A830_CB_FMT_DEPTH32_FLOAT;
+        rp.depth_stencil.layout       = A830_LAYOUT_TILED_6_3;
+        rp.depth_stencil.load_action  = A830_LOAD_ACTION_CLEAR;
+        rp.depth_stencil.store_action = A830_STORE_ACTION_STORE;
         rp.depth_stencil.sample_count = 1u;
-        rp.depth_stencil.flags        = NM_ATT_FLAG_HAS_LRZ;
+        rp.depth_stencil.flags        = A830_ATT_FLAG_HAS_LRZ;
         const float cd = 1.0f;
         std::memcpy(&rp.depth_stencil.clear_value[0], &cd, sizeof(cd));
         const uint64_t kLrzVa = 0x1A5000000ULL;
@@ -1818,36 +1818,36 @@ static void test_p1_p2_sysmem_wfi_ubwc_b2t_and_lrz_state_machine() {
         b.bindRenderPipeline(pipe);
 
         // Draw 1: LESS + write -> LRZ enabled with DIR=LRZ_DIR_LE (1 << 6), CNTL2 = FC_ENABLE (1 << 1) only
-        NmDepthStencilPayload dsLess{};
+        A830DepthStencilPayload dsLess{};
         dsLess.depth_test_enable  = 1u;
         dsLess.depth_write_enable = 1u;
-        dsLess.depth_compare_func = static_cast<uint32_t>(NM_COMPARE_LESS);
+        dsLess.depth_compare_func = static_cast<uint32_t>(A830_CB_COMPARE_LESS);
         b.setDepthStencilState(dsLess);
-        b.drawPrimitives(NM_PRIM_TRIANGLE_LIST, 0u, 3u, 1u, 0u);
+        b.drawPrimitives(A830_CB_PRIM_TRIANGLE_LIST, 0u, 3u, 1u, 0u);
 
         // Draw 2: EQUAL -> MUST temporarily disable LRZ (GRAS_LRZ_CNTL == 0) per Mesa tu_lrz.cc:1422
-        NmDepthStencilPayload dsEq{};
+        A830DepthStencilPayload dsEq{};
         dsEq.depth_test_enable  = 1u;
         dsEq.depth_write_enable = 0u;
-        dsEq.depth_compare_func = static_cast<uint32_t>(NM_COMPARE_EQUAL);
+        dsEq.depth_compare_func = static_cast<uint32_t>(A830_CB_COMPARE_EQUAL);
         b.setDepthStencilState(dsEq);
-        b.drawPrimitives(NM_PRIM_TRIANGLE_LIST, 0u, 3u, 1u, 0u);
+        b.drawPrimitives(A830_CB_PRIM_TRIANGLE_LIST, 0u, 3u, 1u, 0u);
 
         // Draw 3: LESS + write again -> LRZ MUST still be valid & re-enabled!
         b.setDepthStencilState(dsLess);
-        b.drawPrimitives(NM_PRIM_TRIANGLE_LIST, 0u, 3u, 1u, 0u);
+        b.drawPrimitives(A830_CB_PRIM_TRIANGLE_LIST, 0u, 3u, 1u, 0u);
         b.endRenderPass();
 
-        NmPm4EmitConfig cfg{};
+        A830Pm4EmitConfig cfg{};
         cfg.max_dwords_per_ib = 65536u; cfg.max_bo_refs_per_ib = 256u;
         cfg.max_relocs_per_ib = 256u;   cfg.max_segments = 4u;
-        cfg.chip_id = NM_ADRENO830_CHIP_ID;
-        cfg.flags = NM_PM4_EMIT_FLAG_NO_RELOC_TABLES;
-        NmPm4SegmentedResult res{};
-        CHECK(nm_pm4_a830_emit_records_inprocess_borrowed(
+        cfg.chip_id = A830_ADRENO830_CHIP_ID;
+        cfg.flags = A830_PM4_EMIT_FLAG_NO_RELOC_TABLES;
+        A830Pm4SegmentedResult res{};
+        CHECK(a830_pm4_emit_records_inprocess_borrowed(
             b.commandsData(), static_cast<uint32_t>(b.commandCount()),
             b.payloadData(), b.payloadBytes(),
-            b.batchFlags(), b.asGen(), b.batchId(), &cfg, &res) == NM_EMIT_OK);
+            b.batchFlags(), b.asGen(), b.batchId(), &cfg, &res) == A830_EMIT_OK);
 
         std::vector<uint32_t> drawLrzCntl;
         std::vector<uint32_t> drawLrzCntl2;
@@ -1880,7 +1880,7 @@ static void test_p1_p2_sysmem_wfi_ubwc_b2t_and_lrz_state_machine() {
                 ++i;
             }
         }
-        nm_pm4_a830_release_borrowed();
+        a830_pm4_release_borrowed();
         CHECK(!sawWrongDirBit);
         CHECK(drawLrzCntl.size() == 3u);
         // Draw 1 (LESS): ENABLE=1, LRZ_WRITE=1, DIR=1 (LE), CNTL2=FC_ENABLE(2)
@@ -1901,7 +1901,7 @@ static void test_p1_p2_sysmem_wfi_ubwc_b2t_and_lrz_state_machine() {
 
 static void test_ubwc5_single_source_per_sid_mask_and_gmem_edge_resolve() {
     // 1. Single-source UBWC5 layout header parity across C11 core, C++17 kernel pm4_a830.hpp,
-    //    and userspace nm_a830_compute_ubwc4_layout (descriptors_a830.cpp).
+    //    and userspace a830_compute_ubwc4_layout (descriptors_a830.cpp).
     struct DimCase { uint32_t w; uint32_t h; };
     const DimCase dims[] = {
         { 64u, 64u }, { 100u, 77u }, { 130u, 70u }, { 390u, 844u },
@@ -1910,10 +1910,10 @@ static void test_ubwc5_single_source_per_sid_mask_and_gmem_edge_resolve() {
     };
     struct FmtCase { uint32_t cpp; bool hasKernelEnum; a830::pm4::Ubwc5Format kfmt; uint32_t nmfmt; };
     const FmtCase fmts[] = {
-        { 4u,  true,  a830::pm4::Ubwc5Format::Bgra8Unorm,  NM_FMT_BGRA8_UNORM },
-        { 4u,  true,  a830::pm4::Ubwc5Format::Rgba10A2,    NM_FMT_RGB10A2_UNORM },
-        { 8u,  true,  a830::pm4::Ubwc5Format::Rgba16Float, NM_FMT_RGBA16_FLOAT },
-        { 16u, false, a830::pm4::Ubwc5Format::Bgra8Unorm,  NM_FMT_RGBA32_FLOAT },
+        { 4u,  true,  a830::pm4::Ubwc5Format::Bgra8Unorm,  A830_CB_FMT_BGRA8_UNORM },
+        { 4u,  true,  a830::pm4::Ubwc5Format::Rgba10A2,    A830_CB_FMT_RGB10A2_UNORM },
+        { 8u,  true,  a830::pm4::Ubwc5Format::Rgba16Float, A830_CB_FMT_RGBA16_FLOAT },
+        { 16u, false, a830::pm4::Ubwc5Format::Bgra8Unorm,  A830_CB_FMT_RGBA32_FLOAT },
     };
     for (const auto &d : dims) {
         for (const auto &f : fmts) {
@@ -1931,8 +1931,8 @@ static void test_ubwc5_single_source_per_sid_mask_and_gmem_edge_resolve() {
                 CHECK(klay.layer_size      == core.layer_size);
                 CHECK(klay.total_size      == core.total_size);
             }
-            NmA830Ubwc4Layout nmlay{};
-            CHECK(nm_a830_compute_ubwc4_layout(d.w, d.h, f.nmfmt, 1u, 1u, 1u, &nmlay) == NM_EMIT_OK);
+            A830Ubwc4Layout nmlay{};
+            CHECK(a830_compute_ubwc4_layout(d.w, d.h, f.nmfmt, 1u, 1u, 1u, &nmlay) == A830_EMIT_OK);
 
             CHECK(nmlay.flag_pitch           == core.ubwc_pitch);
             CHECK(nmlay.flag_layer_size      == core.ubwc_layer_size);
@@ -1989,9 +1989,9 @@ static void test_ubwc5_single_source_per_sid_mask_and_gmem_edge_resolve() {
     //    Meanwhile, unaligned LINEAR GMEM fallback via emit_gmem_store_cp_blit_a830 must emit
     //    CCU_CLEAN_COLOR + CCU_INVALIDATE_COLOR + WFI.
     auto runGmemCase = [&](uint32_t w, uint32_t h, bool ubwc, bool msaaResolve) {
-        NmA830Ubwc4Layout uLay{};
+        A830Ubwc4Layout uLay{};
         if (ubwc) {
-            CHECK(nm_a830_compute_ubwc4_layout(w, h, NM_FMT_BGRA8_UNORM, 1u, 1u, 1u, &uLay) == NM_EMIT_OK);
+            CHECK(a830_compute_ubwc4_layout(w, h, A830_CB_FMT_BGRA8_UNORM, 1u, 1u, 1u, &uLay) == A830_EMIT_OK);
         }
         const uint32_t linPitch = ((w * 4u) + 63u) & ~63u;
         auto pipe = makeDummyPipe();
@@ -1999,32 +1999,32 @@ static void test_ubwc5_single_source_per_sid_mask_and_gmem_edge_resolve() {
 
         a830::pm4::A830Pm4BatchBuilder b;
         b.reset(1ULL, 1300ULL, true);
-        NmRenderPassBeginPayload rp{};
+        A830RenderPassBeginPayload rp{};
         rp.color_count        = 1u;
         rp.render_width       = w;
         rp.render_height      = h;
         rp.sample_count       = msaaResolve ? 4u : 1u;
-        rp.render_mode        = NM_RENDER_MODE_GMEM;
+        rp.render_mode        = A830_RENDER_MODE_GMEM;
         if (msaaResolve) {
             rp.colors[0].va           = 0ULL; // memoryless MSAA color in GMEM
             rp.colors[0].size_bytes   = 0ULL;
             rp.colors[0].width        = w;
             rp.colors[0].height       = h;
             rp.colors[0].stride_bytes = linPitch;
-            rp.colors[0].pixel_format = NM_FMT_BGRA8_UNORM;
-            rp.colors[0].layout       = NM_LAYOUT_LINEAR;
-            rp.colors[0].load_action  = NM_LOAD_ACTION_CLEAR;
-            rp.colors[0].store_action = NM_STORE_ACTION_MULTISAMPLE_RESOLVE;
+            rp.colors[0].pixel_format = A830_CB_FMT_BGRA8_UNORM;
+            rp.colors[0].layout       = A830_LAYOUT_LINEAR;
+            rp.colors[0].load_action  = A830_LOAD_ACTION_CLEAR;
+            rp.colors[0].store_action = A830_STORE_ACTION_MULTISAMPLE_RESOLVE;
             rp.colors[0].sample_count = 4u;
-            rp.colors[0].flags        = NM_ATT_FLAG_HAS_RESOLVE_TARGET | NM_ATT_FLAG_MEMORYLESS;
-            NmRenderPassAttachmentDesc resolveAtt{};
+            rp.colors[0].flags        = A830_ATT_FLAG_HAS_RESOLVE_TARGET | A830_ATT_FLAG_MEMORYLESS;
+            A830RenderPassAttachmentDesc resolveAtt{};
             resolveAtt.va           = 0x1B0000000ULL;
             resolveAtt.size_bytes   = ubwc ? uLay.total_bo_bytes : static_cast<uint64_t>(linPitch) * h;
             resolveAtt.width        = w;
             resolveAtt.height       = h;
             resolveAtt.stride_bytes = ubwc ? uLay.pixel_pitch : linPitch;
-            resolveAtt.pixel_format = NM_FMT_BGRA8_UNORM;
-            resolveAtt.layout       = ubwc ? NM_LAYOUT_UBWC_4 : NM_LAYOUT_LINEAR;
+            resolveAtt.pixel_format = A830_CB_FMT_BGRA8_UNORM;
+            resolveAtt.layout       = ubwc ? A830_LAYOUT_UBWC_4 : A830_LAYOUT_LINEAR;
             resolveAtt.sample_count = 1u;
             b.beginRenderPass(rp, &resolveAtt, 1u);
         } else {
@@ -2033,28 +2033,28 @@ static void test_ubwc5_single_source_per_sid_mask_and_gmem_edge_resolve() {
             rp.colors[0].width        = w;
             rp.colors[0].height       = h;
             rp.colors[0].stride_bytes = ubwc ? uLay.pixel_pitch : linPitch;
-            rp.colors[0].pixel_format = NM_FMT_BGRA8_UNORM;
-            rp.colors[0].layout       = ubwc ? NM_LAYOUT_UBWC_4 : NM_LAYOUT_LINEAR;
-            rp.colors[0].load_action  = NM_LOAD_ACTION_CLEAR;
-            rp.colors[0].store_action = NM_STORE_ACTION_STORE;
+            rp.colors[0].pixel_format = A830_CB_FMT_BGRA8_UNORM;
+            rp.colors[0].layout       = ubwc ? A830_LAYOUT_UBWC_4 : A830_LAYOUT_LINEAR;
+            rp.colors[0].load_action  = A830_LOAD_ACTION_CLEAR;
+            rp.colors[0].store_action = A830_STORE_ACTION_STORE;
             rp.colors[0].sample_count = 1u;
             b.beginRenderPass(rp);
         }
         b.bindRenderPipeline(pipe);
-        b.drawPrimitives(NM_PRIM_TRIANGLE_LIST, 0u, 3u, 1u, 0u);
-        b.drawPrimitives(NM_PRIM_TRIANGLE_LIST, 0u, 3u, 1u, 0u);
+        b.drawPrimitives(A830_CB_PRIM_TRIANGLE_LIST, 0u, 3u, 1u, 0u);
+        b.drawPrimitives(A830_CB_PRIM_TRIANGLE_LIST, 0u, 3u, 1u, 0u);
         b.endRenderPass();
 
-        NmPm4EmitConfig cfg{};
+        A830Pm4EmitConfig cfg{};
         cfg.max_dwords_per_ib = 65536u; cfg.max_bo_refs_per_ib = 256u;
         cfg.max_relocs_per_ib = 256u;   cfg.max_segments = 4u;
-        cfg.chip_id = NM_ADRENO830_CHIP_ID;
-        cfg.flags = NM_PM4_EMIT_FLAG_NO_RELOC_TABLES;
-        NmPm4SegmentedResult res{};
-        CHECK(nm_pm4_a830_emit_records_inprocess_borrowed(
+        cfg.chip_id = A830_ADRENO830_CHIP_ID;
+        cfg.flags = A830_PM4_EMIT_FLAG_NO_RELOC_TABLES;
+        A830Pm4SegmentedResult res{};
+        CHECK(a830_pm4_emit_records_inprocess_borrowed(
             b.commandsData(), static_cast<uint32_t>(b.commandCount()),
             b.payloadData(), b.payloadBytes(),
-            b.batchFlags(), b.asGen(), b.batchId(), &cfg, &res) == NM_EMIT_OK);
+            b.batchFlags(), b.asGen(), b.batchId(), &cfg, &res) == A830_EMIT_OK);
 
         uint32_t cpBlitCnt = 0u, rbResolveStoreCnt = 0u;
         uint32_t ccuCleanColorAfterBlit = 0u, ccuInvColorAfterBlit = 0u;
@@ -2085,7 +2085,7 @@ static void test_ubwc5_single_source_per_sid_mask_and_gmem_edge_resolve() {
                 ++i;
             }
         }
-        nm_pm4_a830_release_borrowed();
+        a830_pm4_release_borrowed();
 
         if (ubwc) {
             CHECK(cpBlitCnt == 0u);
@@ -2107,23 +2107,23 @@ static void test_ubwc5_single_source_per_sid_mask_and_gmem_edge_resolve() {
 
 
 static void test_p1_o1_prepass_rb_to_tpl1_barrier_equivalence() {
-    NmPm4EmitConfig cfg{};
+    A830Pm4EmitConfig cfg{};
     cfg.max_dwords_per_ib = 65536u; cfg.max_bo_refs_per_ib = 256u;
     cfg.max_relocs_per_ib = 256u;   cfg.max_segments = 8u;
-    cfg.chip_id = NM_ADRENO830_CHIP_ID;
-    cfg.flags = NM_PM4_EMIT_FLAG_NO_RELOC_TABLES;
+    cfg.chip_id = A830_ADRENO830_CHIP_ID;
+    cfg.flags = A830_PM4_EMIT_FLAG_NO_RELOC_TABLES;
 
     auto buildBaseFrame = [](a830::pm4::A830Pm4BatchBuilder &b) -> size_t {
         b.reset(1ULL, 1500ULL, false);
-        NmRenderPassBeginPayload rp{};
+        A830RenderPassBeginPayload rp{};
         rp.color_count = 1u; rp.render_width = 64u; rp.render_height = 64u;
-        rp.sample_count = 1u; rp.render_mode = NM_RENDER_MODE_SYSMEM;
+        rp.sample_count = 1u; rp.render_mode = A830_RENDER_MODE_SYSMEM;
         rp.colors[0].va = 0x1A0000000ULL; rp.colors[0].size_bytes = 65536u;
         rp.colors[0].width = 64u; rp.colors[0].height = 64u;
-        rp.colors[0].stride_bytes = 256u; rp.colors[0].pixel_format = NM_FMT_BGRA8_UNORM;
-        rp.colors[0].layout = NM_LAYOUT_LINEAR;
-        rp.colors[0].load_action = NM_LOAD_ACTION_CLEAR;
-        rp.colors[0].store_action = NM_STORE_ACTION_STORE;
+        rp.colors[0].stride_bytes = 256u; rp.colors[0].pixel_format = A830_CB_FMT_BGRA8_UNORM;
+        rp.colors[0].layout = A830_LAYOUT_LINEAR;
+        rp.colors[0].load_action = A830_LOAD_ACTION_CLEAR;
+        rp.colors[0].store_action = A830_STORE_ACTION_STORE;
         rp.colors[0].sample_count = 1u;
         b.beginRenderPass(rp);
         b.endRenderPass();
@@ -2140,12 +2140,12 @@ static void test_p1_o1_prepass_rb_to_tpl1_barrier_equivalence() {
         a830::pm4::A830Pm4BatchBuilder b;
         const size_t pass2Idx = buildBaseFrame(b);
         const size_t cntBefore = b.commandCount();
-        CHECK(b.commandsData()[pass2Idx].opcode == NM_CMD_BEGIN_PASS);
+        CHECK(b.commandsData()[pass2Idx].opcode == A830_CMD_BEGIN_PASS);
         CHECK(b.commandsData()[pass2Idx].inline_args[2] == 0ULL);
         b.insertPrePassRbToTpl1Barrier(pass2Idx, true);
         CHECK(b.commandCount() == cntBefore); // O(1): zero vector insert/memmove
-        CHECK((b.commandsData()[pass2Idx].inline_args[2] & NM_BEGIN_PASS_FLAG_PREPASS_RB_TO_TPL1) != 0ULL);
-        CHECK((b.commandsData()[pass2Idx].inline_args[2] & NM_BEGIN_PASS_FLAG_PREPASS_RB_TO_TPL1_DEPTH) != 0ULL);
+        CHECK((b.commandsData()[pass2Idx].inline_args[2] & A830_BEGIN_PASS_FLAG_PREPASS_RB_TO_TPL1) != 0ULL);
+        CHECK((b.commandsData()[pass2Idx].inline_args[2] & A830_BEGIN_PASS_FLAG_PREPASS_RB_TO_TPL1_DEPTH) != 0ULL);
         const size_t nonPassIdx = cntBefore - 1u;
         const uint64_t nonPassArg2Before = b.commandsData()[nonPassIdx].inline_args[2];
         b.insertPrePassRbToTpl1Barrier(nonPassIdx, false);
@@ -2153,49 +2153,49 @@ static void test_p1_o1_prepass_rb_to_tpl1_barrier_equivalence() {
         CHECK(b.commandsData()[nonPassIdx].inline_args[2] == nonPassArg2Before);
     }
 
-    // 2. Bit-exact equivalence: O(1) flag vs legacy explicit NM_CMD_BARRIER record before pass
+    // 2. Bit-exact equivalence: O(1) flag vs legacy explicit A830_CMD_BARRIER record before pass
     for (uint32_t withDepth = 0u; withDepth < 2u; ++withDepth) {
         a830::pm4::A830Pm4BatchBuilder bFlag, bExplicit;
         const size_t pass2IdxF = buildBaseFrame(bFlag);
         buildBaseFrame(bExplicit);
         bFlag.insertPrePassRbToTpl1Barrier(pass2IdxF, withDepth != 0u);
 
-        // Construct explicit legacy NM_CMD_BARRIER record before pass2 in bExplicit by index math:
+        // Construct explicit legacy A830_CMD_BARRIER record before pass2 in bExplicit by index math:
         // Build a fresh frame inserting pass2 at shifted index via direct record comparison:
         // Compare bFlag (2 passes + waitFence) against reference that emits barrier inside flag path.
         // To verify exact PM4 equivalence with a standalone barrier, build a third frame that
         // places a synthetic explicit barrier command using a tiny helper subclass/record copy:
-        NmPm4SegmentedResult resFlag{};
-        CHECK(nm_pm4_a830_emit_records_inprocess_borrowed(
+        A830Pm4SegmentedResult resFlag{};
+        CHECK(a830_pm4_emit_records_inprocess_borrowed(
             bFlag.commandsData(), static_cast<uint32_t>(bFlag.commandCount()),
             bFlag.payloadData(), bFlag.payloadBytes(),
-            bFlag.batchFlags(), bFlag.asGen(), bFlag.batchId(), &cfg, &resFlag) == NM_EMIT_OK);
+            bFlag.batchFlags(), bFlag.asGen(), bFlag.batchId(), &cfg, &resFlag) == A830_EMIT_OK);
         const std::vector<uint32_t> flagWords(resFlag.words, resFlag.words + resFlag.word_count);
-        nm_pm4_a830_release_borrowed();
+        a830_pm4_release_borrowed();
 
-        // Emit same records except force flag bit off via a manual NmCommandRecord array with explicit barrier
-        std::vector<NmCommandRecord> recs(bExplicit.commandsData(), bExplicit.commandsData() + bExplicit.commandCount());
-        CHECK(pass2IdxF < recs.size() && recs[pass2IdxF].opcode == NM_CMD_BEGIN_PASS);
-        NmCommandRecord bar{};
-        bar.opcode         = NM_CMD_BARRIER;
-        bar.flags          = NM_CMD_FLAG_SAFE_SPLIT_POINT |
-                             NM_CMD_FLAG_REQUIRES_CACHE_FLUSH |
-                             NM_CMD_FLAG_REQUIRES_CACHE_INVALIDATE;
+        // Emit same records except force flag bit off via a manual A830CommandRecord array with explicit barrier
+        std::vector<A830CommandRecord> recs(bExplicit.commandsData(), bExplicit.commandsData() + bExplicit.commandCount());
+        CHECK(pass2IdxF < recs.size() && recs[pass2IdxF].opcode == A830_CMD_BEGIN_PASS);
+        A830CommandRecord bar{};
+        bar.opcode         = A830_CMD_BARRIER;
+        bar.flags          = A830_CMD_FLAG_SAFE_SPLIT_POINT |
+                             A830_CMD_FLAG_REQUIRES_CACHE_FLUSH |
+                             A830_CMD_FLAG_REQUIRES_CACHE_INVALIDATE;
         bar.pass_id        = 0u;
-        bar.inline_args[0] = static_cast<uint64_t>(NM_STAGE_COLOR_OUTPUT) |
-                             (withDepth ? static_cast<uint64_t>(NM_STAGE_DEPTH_STENCIL) : 0ULL);
-        bar.inline_args[1] = static_cast<uint64_t>(NM_STAGE_FRAGMENT | NM_STAGE_VERTEX | NM_STAGE_COMPUTE);
+        bar.inline_args[0] = static_cast<uint64_t>(A830_CB_STAGE_COLOR_OUTPUT) |
+                             (withDepth ? static_cast<uint64_t>(A830_CB_STAGE_DEPTH_STENCIL) : 0ULL);
+        bar.inline_args[1] = static_cast<uint64_t>(A830_CB_STAGE_FRAGMENT | A830_CB_STAGE_VERTEX | A830_CB_STAGE_COMPUTE);
         bar.inline_args[2] = 1u;
         recs.insert(recs.begin() + static_cast<std::ptrdiff_t>(pass2IdxF), bar);
 
-        NmPm4SegmentedResult resExplicit{};
-        CHECK(nm_pm4_a830_emit_records_inprocess_borrowed(
+        A830Pm4SegmentedResult resExplicit{};
+        CHECK(a830_pm4_emit_records_inprocess_borrowed(
             recs.data(), static_cast<uint32_t>(recs.size()),
             bExplicit.payloadData(), bExplicit.payloadBytes(),
-            bExplicit.batchFlags(), bExplicit.asGen(), bExplicit.batchId(), &cfg, &resExplicit) == NM_EMIT_OK);
+            bExplicit.batchFlags(), bExplicit.asGen(), bExplicit.batchId(), &cfg, &resExplicit) == A830_EMIT_OK);
         CHECK(resExplicit.word_count == flagWords.size());
         CHECK(std::memcmp(resExplicit.words, flagWords.data(), flagWords.size() * sizeof(uint32_t)) == 0);
-        nm_pm4_a830_release_borrowed();
+        a830_pm4_release_borrowed();
     }
 
     std::printf("  [PASS] test_p1_o1_prepass_rb_to_tpl1_barrier_equivalence (O(1) in-place flag, zero insert memmove)\n");
@@ -2208,16 +2208,16 @@ static void test_p1_shared_event_gpu_wait_reg_mem_and_mem_write() {
     b.waitFence(kEvIova, 7ULL);
     b.signalFence(kEvIova, 8ULL);
 
-    NmPm4EmitConfig cfg{};
+    A830Pm4EmitConfig cfg{};
     cfg.max_dwords_per_ib = 65536u; cfg.max_bo_refs_per_ib = 256u;
     cfg.max_relocs_per_ib = 256u;   cfg.max_segments = 4u;
-    cfg.chip_id = NM_ADRENO830_CHIP_ID;
-    cfg.flags = NM_PM4_EMIT_FLAG_NO_RELOC_TABLES;
-    NmPm4SegmentedResult res{};
-    CHECK(nm_pm4_a830_emit_records_inprocess_borrowed(
+    cfg.chip_id = A830_ADRENO830_CHIP_ID;
+    cfg.flags = A830_PM4_EMIT_FLAG_NO_RELOC_TABLES;
+    A830Pm4SegmentedResult res{};
+    CHECK(a830_pm4_emit_records_inprocess_borrowed(
         b.commandsData(), static_cast<uint32_t>(b.commandCount()),
         b.payloadData(), b.payloadBytes(),
-        b.batchFlags(), b.asGen(), b.batchId(), &cfg, &res) == NM_EMIT_OK);
+        b.batchFlags(), b.asGen(), b.batchId(), &cfg, &res) == A830_EMIT_OK);
 
     bool sawWait = false, sawSig = false, sawWmwAfterSig = false;
     uint32_t waitPos = 0u, sigPos = 0u;
@@ -2257,19 +2257,19 @@ static void test_p1_shared_event_gpu_wait_reg_mem_and_mem_write() {
             ++i;
         }
     }
-    nm_pm4_a830_release_borrowed();
+    a830_pm4_release_borrowed();
     CHECK(sawWait && sawSig && sawWmwAfterSig);
     CHECK(waitPos < sigPos);
 
-    auto emitRecords = [&](const a830::pm4::A830Pm4BatchBuilder &bb, NmPm4SegmentedResult &outRes) -> NmEmitStatus {
-        outRes = NmPm4SegmentedResult{};
-        return nm_pm4_a830_emit_records_inprocess_borrowed(
+    auto emitRecords = [&](const a830::pm4::A830Pm4BatchBuilder &bb, A830Pm4SegmentedResult &outRes) -> A830EmitStatus {
+        outRes = A830Pm4SegmentedResult{};
+        return a830_pm4_emit_records_inprocess_borrowed(
             bb.commandsData(), static_cast<uint32_t>(bb.commandCount()),
             bb.payloadData(), bb.payloadBytes(),
             bb.batchFlags(), bb.asGen(), bb.batchId(), &cfg, &outRes);
     };
 
-    auto countOp = [](const NmPm4SegmentedResult &r, uint32_t targetOp) -> uint32_t {
+    auto countOp = [](const A830Pm4SegmentedResult &r, uint32_t targetOp) -> uint32_t {
         uint32_t cnt = 0u, k = 0u;
         while (k < r.word_count) {
             const uint32_t hdr = r.words[k];
@@ -2288,9 +2288,9 @@ static void test_p1_shared_event_gpu_wait_reg_mem_and_mem_write() {
         a830::pm4::A830Pm4BatchBuilder b64;
         b64.reset(1ULL, 1401ULL, false);
         b64.waitFence(kEvIova, (1ULL << 32));
-        NmPm4SegmentedResult r64{};
-        CHECK(emitRecords(b64, r64) == NM_EMIT_ERR_UNSUPPORTED_FEATURE);
-        nm_pm4_a830_release_borrowed();
+        A830Pm4SegmentedResult r64{};
+        CHECK(emitRecords(b64, r64) == A830_EMIT_ERR_UNSUPPORTED_FEATURE);
+        a830_pm4_release_borrowed();
     }
 
     // Edge 2: 64-bit signalFence encodes full lo32 + hi32 in CP_MEM_WRITE followed by WMW
@@ -2298,8 +2298,8 @@ static void test_p1_shared_event_gpu_wait_reg_mem_and_mem_write() {
         a830::pm4::A830Pm4BatchBuilder bs64;
         bs64.reset(1ULL, 1402ULL, false);
         bs64.signalFence(kEvIova, 0x0000000512345678ULL);
-        NmPm4SegmentedResult rs{};
-        CHECK(emitRecords(bs64, rs) == NM_EMIT_OK);
+        A830Pm4SegmentedResult rs{};
+        CHECK(emitRecords(bs64, rs) == A830_EMIT_OK);
         bool foundMw64 = false, foundWmwAfterMw64 = false;
         uint32_t k = 0u;
         while (k < rs.word_count) {
@@ -2322,7 +2322,7 @@ static void test_p1_shared_event_gpu_wait_reg_mem_and_mem_write() {
                 k += 1u + len;
             } else { ++k; }
         }
-        nm_pm4_a830_release_borrowed();
+        a830_pm4_release_borrowed();
         CHECK(foundMw64 && foundWmwAfterMw64);
     }
 
@@ -2331,11 +2331,11 @@ static void test_p1_shared_event_gpu_wait_reg_mem_and_mem_write() {
         a830::pm4::A830Pm4BatchBuilder bz;
         bz.reset(1ULL, 1403ULL, false);
         bz.waitFence(0ULL, 0ULL);
-        NmPm4SegmentedResult rz{};
-        CHECK(emitRecords(bz, rz) == NM_EMIT_OK);
+        A830Pm4SegmentedResult rz{};
+        CHECK(emitRecords(bz, rz) == A830_EMIT_OK);
         CHECK(countOp(rz, A830_CP_WAIT_REG_MEM) == 0u);
         CHECK(rz.word_count > 0u);
-        nm_pm4_a830_release_borrowed();
+        a830_pm4_release_borrowed();
     }
 
     std::printf("  [PASS] test_p1_shared_event_gpu_wait_reg_mem_and_mem_write (CP_WAIT_REG_MEM WRITE_GE|POLL_MEMORY + CP_MEM_WRITE 64b + WMW + 64b-wait Fail-Fast + zero-VA pure barrier)\n");
@@ -2557,17 +2557,17 @@ static void test_batch3_pm4_mesa_26_3_alignment() {
         a830::pm4::A830Pm4BatchBuilder b;
         b.reset(1ULL, 9001ULL, true);
         b.blitCopyTexture(0x183000000ULL, 0x183010000ULL, 64u, 64u, 64u, 64u,
-                          NM_FMT_R8_SNORM, NM_FMT_R8_SNORM);
+                          A830_CB_FMT_R8_SNORM, A830_CB_FMT_R8_SNORM);
         b.blitCopyTexture(0x183020000ULL, 0x183030000ULL, 64u, 64u, 256u, 512u,
-                          NM_FMT_RGBA8_SNORM, NM_FMT_RGBA16_SNORM);
-        NmPm4EmitConfig cfg{};
+                          A830_CB_FMT_RGBA8_SNORM, A830_CB_FMT_RGBA16_SNORM);
+        A830Pm4EmitConfig cfg{};
         cfg.max_dwords_per_ib = 65536u; cfg.max_bo_refs_per_ib = 1024u;
-        cfg.max_relocs_per_ib = 1024u; cfg.max_segments = 8u; cfg.chip_id = NM_ADRENO830_CHIP_ID;
-        cfg.flags = NM_PM4_EMIT_FLAG_NO_RELOC_TABLES;
-        NmPm4SegmentedResult r{};
-        CHECK(nm_pm4_a830_emit_records_inprocess_borrowed(
+        cfg.max_relocs_per_ib = 1024u; cfg.max_segments = 8u; cfg.chip_id = A830_ADRENO830_CHIP_ID;
+        cfg.flags = A830_PM4_EMIT_FLAG_NO_RELOC_TABLES;
+        A830Pm4SegmentedResult r{};
+        CHECK(a830_pm4_emit_records_inprocess_borrowed(
                   b.commandsData(), static_cast<uint32_t>(b.commandCount()),
-                  b.payloadData(), b.payloadBytes(), b.batchFlags(), b.asGen(), b.batchId(), &cfg, &r) == NM_EMIT_OK);
+                  b.payloadData(), b.payloadBytes(), b.batchFlags(), b.asGen(), b.batchId(), &cfg, &r) == A830_EMIT_OK);
         uint32_t sawUnorm8 = 0u, sawUnorm16x4 = 0u;
         for (uint32_t s = 0u; s < r.segment_count; ++s) {
             const uint32_t *w = r.words + r.segments[s].word_offset;
@@ -2596,18 +2596,18 @@ static void test_batch3_pm4_mesa_26_3_alignment() {
                       ((ps.lastSpA2d >> 3u) & 0xFFu) != 0x61u);
             }
         }
-        nm_pm4_a830_release_borrowed();
+        a830_pm4_release_borrowed();
         CHECK(sawUnorm8 >= 1u && sawUnorm16x4 >= 1u);
 
         // Also check source texture fmt via TPL1_A2D_SRC_TEXTURE_INFO (SNORM 0x04/0x32 must be 0x03/0x30).
         a830::pm4::A830Pm4BatchBuilder b2;
         b2.reset(1ULL, 9002ULL, true);
         b2.blitCopyTexture(0x183000000ULL, 0x183010000ULL, 64u, 64u, 64u, 256u,
-                          NM_FMT_R8_SNORM, NM_FMT_RGBA8_SNORM);
-        NmPm4SegmentedResult r2{};
-        CHECK(nm_pm4_a830_emit_records_inprocess_borrowed(
+                          A830_CB_FMT_R8_SNORM, A830_CB_FMT_RGBA8_SNORM);
+        A830Pm4SegmentedResult r2{};
+        CHECK(a830_pm4_emit_records_inprocess_borrowed(
                   b2.commandsData(), static_cast<uint32_t>(b2.commandCount()),
-                  b2.payloadData(), b2.payloadBytes(), b2.batchFlags(), b2.asGen(), b2.batchId(), &cfg, &r2) == NM_EMIT_OK);
+                  b2.payloadData(), b2.payloadBytes(), b2.batchFlags(), b2.asGen(), b2.batchId(), &cfg, &r2) == A830_EMIT_OK);
         bool sawSniff = false;
         for (uint32_t s = 0u; s < r2.segment_count; ++s) {
             const uint32_t *w = r2.words + r2.segments[s].word_offset;
@@ -2631,22 +2631,22 @@ static void test_batch3_pm4_mesa_26_3_alignment() {
                 }
             }
         }
-        nm_pm4_a830_release_borrowed();
+        a830_pm4_release_borrowed();
         CHECK(sawSniff);
 
         // b2t raw SNORM copy also aliases to UNORM.
         a830::pm4::A830Pm4BatchBuilder b3;
         b3.reset(1ULL, 9003ULL, true);
-        NmBufferTextureCopyPayload cp{};
+        A830BufferTextureCopyPayload cp{};
         cp.buf_va = 0x184000000ULL; cp.tex_va = 0x184100000ULL; cp.tex_size_bytes = 4096ULL;
         cp.buf_bytes_per_row = 64u; cp.tex_bytes_per_row = 64u;
         cp.tex_width = 64u; cp.tex_height = 64u; cp.copy_width = 64u; cp.copy_height = 4u;
-        cp.pixel_format = NM_FMT_R8_SNORM; cp.tex_layout = NM_LAYOUT_LINEAR;
+        cp.pixel_format = A830_CB_FMT_R8_SNORM; cp.tex_layout = A830_LAYOUT_LINEAR;
         b3.blitCopyBufferToTexture(cp);
-        NmPm4SegmentedResult r3{};
-        CHECK(nm_pm4_a830_emit_records_inprocess_borrowed(
+        A830Pm4SegmentedResult r3{};
+        CHECK(a830_pm4_emit_records_inprocess_borrowed(
                   b3.commandsData(), static_cast<uint32_t>(b3.commandCount()),
-                  b3.payloadData(), b3.payloadBytes(), b3.batchFlags(), b3.asGen(), b3.batchId(), &cfg, &r3) == NM_EMIT_OK);
+                  b3.payloadData(), b3.payloadBytes(), b3.batchFlags(), b3.asGen(), b3.batchId(), &cfg, &r3) == A830_EMIT_OK);
         bool foundB2t = false;
         for (uint32_t s = 0u; s < r3.segment_count; ++s) {
             const uint32_t *w = r3.words + r3.segments[s].word_offset;
@@ -2665,7 +2665,7 @@ static void test_batch3_pm4_mesa_26_3_alignment() {
                 else { ++i; }
             }
         }
-        nm_pm4_a830_release_borrowed();
+        a830_pm4_release_borrowed();
         CHECK(foundB2t);
     }
 
@@ -2688,26 +2688,26 @@ static void test_batch3_pm4_mesa_26_3_alignment() {
         // B2T buffer offset x shift -> segment width bounded by 16384 - x.
         a830::pm4::A830Pm4BatchBuilder b;
         b.reset(1ULL, 9010ULL, true);
-        NmBufferTextureCopyPayload cp{};
+        A830BufferTextureCopyPayload cp{};
         cp.buf_va = 0x187000000ULL; cp.tex_va = 0x188000000ULL; cp.tex_size_bytes = 2097152ULL;
         cp.buf_bytes_per_row = 68400u; // 17100 px * 4B + 64B row pad
         cp.tex_bytes_per_row = 68416u; // 17104 px * 4B (64B aligned)
         cp.tex_width = 17104u; cp.tex_height = 4u;
         cp.origin_x = 0u; cp.origin_y = 0u;
         cp.copy_width = 17000u; cp.copy_height = 2u;
-        cp.pixel_format = NM_FMT_RGBA8_UNORM; cp.tex_layout = NM_LAYOUT_TILED_6_3;
+        cp.pixel_format = A830_CB_FMT_RGBA8_UNORM; cp.tex_layout = A830_LAYOUT_TILED_6_3;
         // Make tex tiled pitch valid for P2 #3 (cpp=4 -> pitch_align=256)
         cp.tex_bytes_per_row = (17104u * 4u + 255u) & ~255u;
         b.blitCopyTextureToBuffer(cp);
 
-        NmPm4EmitConfig cfg{};
+        A830Pm4EmitConfig cfg{};
         cfg.max_dwords_per_ib = 65536u; cfg.max_bo_refs_per_ib = 1024u;
-        cfg.max_relocs_per_ib = 1024u; cfg.max_segments = 8u; cfg.chip_id = NM_ADRENO830_CHIP_ID;
-        cfg.flags = NM_PM4_EMIT_FLAG_NO_RELOC_TABLES;
-        NmPm4SegmentedResult r{};
-        CHECK(nm_pm4_a830_emit_records_inprocess_borrowed(
+        cfg.max_relocs_per_ib = 1024u; cfg.max_segments = 8u; cfg.chip_id = A830_ADRENO830_CHIP_ID;
+        cfg.flags = A830_PM4_EMIT_FLAG_NO_RELOC_TABLES;
+        A830Pm4SegmentedResult r{};
+        CHECK(a830_pm4_emit_records_inprocess_borrowed(
                   b.commandsData(), static_cast<uint32_t>(b.commandCount()),
-                  b.payloadData(), b.payloadBytes(), b.batchFlags(), b.asGen(), b.batchId(), &cfg, &r) == NM_EMIT_OK);
+                  b.payloadData(), b.payloadBytes(), b.batchFlags(), b.asGen(), b.batchId(), &cfg, &r) == A830_EMIT_OK);
         uint32_t blitCount = 0u;
         bool allWithin14 = true;
         for (uint32_t s = 0u; s < r.segment_count; ++s) {
@@ -2736,7 +2736,7 @@ static void test_batch3_pm4_mesa_26_3_alignment() {
                 } else { ++i; }
             }
         }
-        nm_pm4_a830_release_borrowed();
+        a830_pm4_release_borrowed();
         CHECK(blitCount >= 4u && allWithin14);
 
         // Also test B2T (buffer unaligned -> x>0 in buffer src -> segment capped by 16384-x).
@@ -2749,10 +2749,10 @@ static void test_batch3_pm4_mesa_26_3_alignment() {
         cp.tex_bytes_per_row = 65792u; // align256(16400*4)
         cp.tex_width = 16400u;
         b2.blitCopyBufferToTexture(cp);
-        NmPm4SegmentedResult r2{};
-        CHECK(nm_pm4_a830_emit_records_inprocess_borrowed(
+        A830Pm4SegmentedResult r2{};
+        CHECK(a830_pm4_emit_records_inprocess_borrowed(
                   b2.commandsData(), static_cast<uint32_t>(b2.commandCount()),
-                  b2.payloadData(), b2.payloadBytes(), b2.batchFlags(), b2.asGen(), b2.batchId(), &cfg, &r2) == NM_EMIT_OK);
+                  b2.payloadData(), b2.payloadBytes(), b2.batchFlags(), b2.asGen(), b2.batchId(), &cfg, &r2) == A830_EMIT_OK);
         uint32_t blits2 = 0u;
         for (uint32_t s = 0u; s < r2.segment_count; ++s) {
             const uint32_t *w = r2.words + r2.segments[s].word_offset;
@@ -2767,17 +2767,17 @@ static void test_batch3_pm4_mesa_26_3_alignment() {
                 } else { ++i; }
             }
         }
-        nm_pm4_a830_release_borrowed();
+        a830_pm4_release_borrowed();
         CHECK(blits2 >= 2u);
 
         // a2d_aligned == true wide splits:
-        //  - T2B TILED_6_3: NM_EMIT_OK, 2 CP_BLIT (17-bit texture src, 14-bit buffer dst).
-        //  - B2T LINEAR: NM_EMIT_OK, 2 CP_BLIT; 2nd segment base = tex_base + 16384*cpp, TL.x=0, BR.x=615.
+        //  - T2B TILED_6_3: A830_EMIT_OK, 2 CP_BLIT (17-bit texture src, 14-bit buffer dst).
+        //  - B2T LINEAR: A830_EMIT_OK, 2 CP_BLIT; 2nd segment base = tex_base + 16384*cpp, TL.x=0, BR.x=615.
         //  - B2T TILED_6_3: fail-fast (cannot linear-offset fold tiled X >= 16384).
         for (int mode = 0; mode < 3; ++mode) {
             a830::pm4::A830Pm4BatchBuilder ba;
             ba.reset(1ULL, 9015ULL + (uint64_t)mode, true);
-            NmBufferTextureCopyPayload ap{};
+            A830BufferTextureCopyPayload ap{};
             ap.buf_va = 0x18F000000ULL;
             ap.tex_va = 0x190000000ULL;
             ap.tex_size_bytes = 2097152ULL;
@@ -2789,29 +2789,29 @@ static void test_batch3_pm4_mesa_26_3_alignment() {
             ap.origin_y = 0u;
             ap.copy_width = 17000u;
             ap.copy_height = 2u;
-            ap.pixel_format = NM_FMT_RGBA8_UNORM;
+            ap.pixel_format = A830_CB_FMT_RGBA8_UNORM;
             if (mode == 0) {
-                ap.tex_layout = NM_LAYOUT_TILED_6_3;
+                ap.tex_layout = A830_LAYOUT_TILED_6_3;
                 ba.blitCopyTextureToBuffer(ap);
             } else if (mode == 1) {
-                ap.tex_layout = NM_LAYOUT_LINEAR;
+                ap.tex_layout = A830_LAYOUT_LINEAR;
                 ap.tex_bytes_per_row = 68032u; // 64B-aligned linear row pitch (17000*4 rounded up to 64)
                 ba.blitCopyBufferToTexture(ap);
             } else {
-                ap.tex_layout = NM_LAYOUT_TILED_6_3;
+                ap.tex_layout = A830_LAYOUT_TILED_6_3;
                 ba.blitCopyBufferToTexture(ap);
             }
 
-            NmPm4SegmentedResult ra{};
-            const NmEmitStatus est = nm_pm4_a830_emit_records_inprocess_borrowed(
+            A830Pm4SegmentedResult ra{};
+            const A830EmitStatus est = a830_pm4_emit_records_inprocess_borrowed(
                       ba.commandsData(), static_cast<uint32_t>(ba.commandCount()),
                       ba.payloadData(), ba.payloadBytes(), ba.batchFlags(), ba.asGen(), ba.batchId(), &cfg, &ra);
             if (mode == 2) {
-                CHECK(est == NM_EMIT_ERR_UNSUPPORTED_FEATURE);
-                nm_pm4_a830_release_borrowed();
+                CHECK(est == A830_EMIT_ERR_UNSUPPORTED_FEATURE);
+                a830_pm4_release_borrowed();
                 continue;
             }
-            CHECK(est == NM_EMIT_OK);
+            CHECK(est == A830_EMIT_OK);
 
             struct SegInfo { uint64_t dstBase; uint32_t tlX; uint32_t brX; };
             std::vector<SegInfo> blitsInfo;
@@ -2844,7 +2844,7 @@ static void test_batch3_pm4_mesa_26_3_alignment() {
                     } else { ++i; }
                 }
             }
-            nm_pm4_a830_release_borrowed();
+            a830_pm4_release_borrowed();
             CHECK(blitsInfo.size() == 2u);
             for (const auto &bi : blitsInfo) CHECK(bi.brX + 1u <= 16384u);
             if (mode == 1) {
@@ -2910,35 +2910,35 @@ static void test_batch3_pm4_mesa_26_3_alignment() {
         // 4b: Full cabi path (SYSMEM depth store deferred -> SYSMEM pass with depth clear).
         a830::pm4::A830Pm4BatchBuilder b;
         b.reset(1ULL, 9020ULL, true);
-        NmRenderPassBeginPayload p1{};
+        A830RenderPassBeginPayload p1{};
         p1.color_count = 1u; p1.render_width = 128u; p1.render_height = 64u; p1.sample_count = 1u;
-        p1.render_mode = NM_RENDER_MODE_SYSMEM; p1.has_depth_stencil = 1u;
+        p1.render_mode = A830_RENDER_MODE_SYSMEM; p1.has_depth_stencil = 1u;
         p1.colors[0].va = 0x18A000000ULL; p1.colors[0].size_bytes = 128ULL * 64ULL * 4ULL;
         p1.colors[0].width = 128u; p1.colors[0].height = 64u; p1.colors[0].stride_bytes = 512u;
-        p1.colors[0].pixel_format = NM_FMT_BGRA8_UNORM; p1.colors[0].layout = NM_LAYOUT_LINEAR;
-        p1.colors[0].load_action = NM_LOAD_ACTION_CLEAR; p1.colors[0].store_action = NM_STORE_ACTION_STORE;
+        p1.colors[0].pixel_format = A830_CB_FMT_BGRA8_UNORM; p1.colors[0].layout = A830_LAYOUT_LINEAR;
+        p1.colors[0].load_action = A830_LOAD_ACTION_CLEAR; p1.colors[0].store_action = A830_STORE_ACTION_STORE;
         p1.colors[0].sample_count = 1u;
         p1.depth_stencil = p1.colors[0];
         p1.depth_stencil.va = 0x18A010000ULL; p1.depth_stencil.stride_bytes = 512u;
-        p1.depth_stencil.size_bytes = 65536ULL; p1.depth_stencil.pixel_format = NM_FMT_DEPTH32_FLOAT;
-        p1.depth_stencil.layout = NM_LAYOUT_TILED_6_3; p1.depth_stencil.load_action = NM_LOAD_ACTION_CLEAR;
+        p1.depth_stencil.size_bytes = 65536ULL; p1.depth_stencil.pixel_format = A830_CB_FMT_DEPTH32_FLOAT;
+        p1.depth_stencil.layout = A830_LAYOUT_TILED_6_3; p1.depth_stencil.load_action = A830_LOAD_ACTION_CLEAR;
         b.beginRenderPass(p1);
         b.endRenderPass();
 
-        NmRenderPassBeginPayload p2 = p1;
-        p2.colors[0].load_action = NM_LOAD_ACTION_CLEAR;
-        p2.depth_stencil.load_action = NM_LOAD_ACTION_CLEAR;
+        A830RenderPassBeginPayload p2 = p1;
+        p2.colors[0].load_action = A830_LOAD_ACTION_CLEAR;
+        p2.depth_stencil.load_action = A830_LOAD_ACTION_CLEAR;
         b.beginRenderPass(p2);
         b.endRenderPass();
 
-        NmPm4EmitConfig cfg{};
+        A830Pm4EmitConfig cfg{};
         cfg.max_dwords_per_ib = 65536u; cfg.max_bo_refs_per_ib = 1024u;
-        cfg.max_relocs_per_ib = 1024u; cfg.max_segments = 8u; cfg.chip_id = NM_ADRENO830_CHIP_ID;
-        cfg.flags = NM_PM4_EMIT_FLAG_NO_RELOC_TABLES;
-        NmPm4SegmentedResult r{};
-        CHECK(nm_pm4_a830_emit_records_inprocess_borrowed(
+        cfg.max_relocs_per_ib = 1024u; cfg.max_segments = 8u; cfg.chip_id = A830_ADRENO830_CHIP_ID;
+        cfg.flags = A830_PM4_EMIT_FLAG_NO_RELOC_TABLES;
+        A830Pm4SegmentedResult r{};
+        CHECK(a830_pm4_emit_records_inprocess_borrowed(
                   b.commandsData(), static_cast<uint32_t>(b.commandCount()),
-                  b.payloadData(), b.payloadBytes(), b.batchFlags(), b.asGen(), b.batchId(), &cfg, &r) == NM_EMIT_OK);
+                  b.payloadData(), b.payloadBytes(), b.batchFlags(), b.asGen(), b.batchId(), &cfg, &r) == A830_EMIT_OK);
         bool foundPreClear = false;
         for (uint32_t s = 0u; s < r.segment_count; ++s) {
             const uint32_t *w = r.words + r.segments[s].word_offset;
@@ -2953,7 +2953,7 @@ static void test_batch3_pm4_mesa_26_3_alignment() {
             }
             if (pc >= 0 && pi > pc && pw > pi && pb > pw) foundPreClear = true;
         }
-        nm_pm4_a830_release_borrowed();
+        a830_pm4_release_borrowed();
         CHECK(foundPreClear);
     }
 
@@ -2982,8 +2982,8 @@ static void test_batch3_pm4_mesa_26_3_alignment() {
         CHECK(((dw[3] >> 19u) & 0x7u) == A830_GEN8_SWIZ_ONE);
 
         // UBWC5 descriptor fields (DW4 FLAG/TILE_ALL, DW5 flag pitch, DW8 flag array pitch & logw/logh).
-        NmA830Ubwc4Layout ul{};
-        CHECK(nm_a830_compute_ubwc4_layout(1206u, 2622u, NM_FMT_BGRA8_UNORM, 1u, 1u, 1u, &ul) == NM_EMIT_OK);
+        A830Ubwc4Layout ul{};
+        CHECK(a830_compute_ubwc4_layout(1206u, 2622u, A830_CB_FMT_BGRA8_UNORM, 1u, 1u, 1u, &ul) == A830_EMIT_OK);
         a830_bo_t ubo{};
         ubo.handle = 1ULL; ubo.iova = 0x18C000000ULL; ubo.size = ul.total_bo_bytes;
         a830_surface_desc_t us{};
@@ -3049,31 +3049,31 @@ static void test_batch3_pm4_mesa_26_3_alignment() {
     {
         a830::pm4::A830Pm4BatchBuilder b;
         b.reset(1ULL, 9030ULL, true);
-        NmRenderPassBeginPayload rp{};
+        A830RenderPassBeginPayload rp{};
         rp.color_count = 1u; rp.render_width = 64u; rp.render_height = 64u; rp.sample_count = 1u;
-        rp.render_mode = NM_RENDER_MODE_SYSMEM;
+        rp.render_mode = A830_RENDER_MODE_SYSMEM;
         rp.colors[0].va = 0x18E000000ULL; rp.colors[0].size_bytes = 65536ULL;
         rp.colors[0].width = 64u; rp.colors[0].height = 64u;
-        NmA830Tiled63Layout t63{};
-        CHECK(nm_a830_compute_tiled63_layout(64u, 64u, NM_FMT_BGRA8_UNORM, 1u, 1u, &t63) == NM_EMIT_OK);
+        A830Tiled63Layout t63{};
+        CHECK(a830_compute_tiled63_layout(64u, 64u, A830_CB_FMT_BGRA8_UNORM, 1u, 1u, &t63) == A830_EMIT_OK);
         rp.colors[0].stride_bytes = t63.pixel_pitch;
         rp.colors[0].size_bytes = t63.total_bo_bytes;
-        rp.colors[0].pixel_format = NM_FMT_BGRA8_UNORM;
-        rp.colors[0].layout = NM_LAYOUT_TILED_6_3;
-        rp.colors[0].load_action = NM_LOAD_ACTION_CLEAR;
-        rp.colors[0].store_action = NM_STORE_ACTION_STORE;
+        rp.colors[0].pixel_format = A830_CB_FMT_BGRA8_UNORM;
+        rp.colors[0].layout = A830_LAYOUT_TILED_6_3;
+        rp.colors[0].load_action = A830_LOAD_ACTION_CLEAR;
+        rp.colors[0].store_action = A830_STORE_ACTION_STORE;
         rp.colors[0].sample_count = 1u;
         // Provide a resource descriptor carrying a scanout visibility flag: layout must still win.
         b.beginRenderPass(rp);
         b.endRenderPass();
-        NmPm4EmitConfig cfg{};
+        A830Pm4EmitConfig cfg{};
         cfg.max_dwords_per_ib = 65536u; cfg.max_bo_refs_per_ib = 1024u;
-        cfg.max_relocs_per_ib = 1024u; cfg.max_segments = 8u; cfg.chip_id = NM_ADRENO830_CHIP_ID;
-        cfg.flags = NM_PM4_EMIT_FLAG_NO_RELOC_TABLES;
-        NmPm4SegmentedResult r{};
-        CHECK(nm_pm4_a830_emit_records_inprocess_borrowed(
+        cfg.max_relocs_per_ib = 1024u; cfg.max_segments = 8u; cfg.chip_id = A830_ADRENO830_CHIP_ID;
+        cfg.flags = A830_PM4_EMIT_FLAG_NO_RELOC_TABLES;
+        A830Pm4SegmentedResult r{};
+        CHECK(a830_pm4_emit_records_inprocess_borrowed(
                   b.commandsData(), static_cast<uint32_t>(b.commandCount()),
-                  b.payloadData(), b.payloadBytes(), b.batchFlags(), b.asGen(), b.batchId(), &cfg, &r) == NM_EMIT_OK);
+                  b.payloadData(), b.payloadBytes(), b.batchFlags(), b.asGen(), b.batchId(), &cfg, &r) == A830_EMIT_OK);
         bool sawTile6_3 = false;
         for (uint32_t s = 0u; s < r.segment_count; ++s) {
             const uint32_t *w = r.words + r.segments[s].word_offset;
@@ -3091,7 +3091,7 @@ static void test_batch3_pm4_mesa_26_3_alignment() {
                 else { ++i; }
             }
         }
-        nm_pm4_a830_release_borrowed();
+        a830_pm4_release_borrowed();
         CHECK(sawTile6_3);
     }
 
@@ -3105,21 +3105,21 @@ static void test_p2_batch_b_refined_wfi_ccu_uche_barriers() {
     if (oldModeEnv) std::snprintf(savedMode, sizeof(savedMode), "%s", oldModeEnv);
     setenv("NMV2_WS_GMEM_MODE", "9", 1);
 
-    NmPm4EmitConfig cfg{};
+    A830Pm4EmitConfig cfg{};
     cfg.max_dwords_per_ib = 262144u; cfg.max_bo_refs_per_ib = 1024u;
     cfg.max_relocs_per_ib = 1024u;   cfg.max_segments = 16u;
-    cfg.chip_id = NM_ADRENO830_CHIP_ID;
-    cfg.flags = NM_PM4_EMIT_FLAG_NO_RELOC_TABLES;
+    cfg.chip_id = A830_ADRENO830_CHIP_ID;
+    cfg.flags = A830_PM4_EMIT_FLAG_NO_RELOC_TABLES;
 
-    auto runBatch = [&](a830::pm4::A830Pm4BatchBuilder &b, NmPm4SegmentedResult &out) {
-        const NmEmitStatus rst = nm_pm4_a830_emit_records_inprocess_borrowed(
+    auto runBatch = [&](a830::pm4::A830Pm4BatchBuilder &b, A830Pm4SegmentedResult &out) {
+        const A830EmitStatus rst = a830_pm4_emit_records_inprocess_borrowed(
                   b.commandsData(), static_cast<uint32_t>(b.commandCount()),
                   b.payloadData(), b.payloadBytes(), b.batchFlags(), b.asGen(), b.batchId(),
                   &cfg, &out);
-        if (rst != NM_EMIT_OK) {
-            std::fprintf(stderr, "runBatch fail rst=%d detail=%s\n", (int)rst, nm_pm4_a830_last_error_detail());
+        if (rst != A830_EMIT_OK) {
+            std::fprintf(stderr, "runBatch fail rst=%d detail=%s\n", (int)rst, a830_pm4_last_error_detail());
         }
-        CHECK(rst == NM_EMIT_OK);
+        CHECK(rst == A830_EMIT_OK);
     };
 
     auto collectEvents = [](const uint32_t *w, uint32_t n) -> std::vector<int32_t> {
@@ -3138,15 +3138,15 @@ static void test_p2_batch_b_refined_wfi_ccu_uche_barriers() {
         return out;
     };
 
-    NmA830Ubwc4Layout lay{};
-    CHECK(nm_a830_compute_ubwc4_layout(320u, 320u, NM_FMT_BGRA8_UNORM, 1u, 1u, 1u, &lay) == NM_EMIT_OK);
-    NmRenderPassBeginPayload rp{};
+    A830Ubwc4Layout lay{};
+    CHECK(a830_compute_ubwc4_layout(320u, 320u, A830_CB_FMT_BGRA8_UNORM, 1u, 1u, 1u, &lay) == A830_EMIT_OK);
+    A830RenderPassBeginPayload rp{};
     rp.color_count = 1u; rp.render_width = 320u; rp.render_height = 320u; rp.sample_count = 1u;
-    rp.render_mode = NM_RENDER_MODE_GMEM;
+    rp.render_mode = A830_RENDER_MODE_GMEM;
     rp.colors[0].va = 0x190000000ULL; rp.colors[0].size_bytes = lay.total_bo_bytes;
     rp.colors[0].width = 320u; rp.colors[0].height = 320u; rp.colors[0].stride_bytes = lay.pixel_pitch;
-    rp.colors[0].pixel_format = NM_FMT_BGRA8_UNORM; rp.colors[0].layout = NM_LAYOUT_UBWC_4;
-    rp.colors[0].load_action = NM_LOAD_ACTION_LOAD; rp.colors[0].store_action = NM_STORE_ACTION_STORE;
+    rp.colors[0].pixel_format = A830_CB_FMT_BGRA8_UNORM; rp.colors[0].layout = A830_LAYOUT_UBWC_4;
+    rp.colors[0].load_action = A830_LOAD_ACTION_LOAD; rp.colors[0].store_action = A830_STORE_ACTION_STORE;
     rp.colors[0].sample_count = 1u;
 
     // 1. Pure 3D render segment tail: 0 UCHE clean, 0 UCHE inv after final CCU clean, WFI preserved.
@@ -3155,9 +3155,9 @@ static void test_p2_batch_b_refined_wfi_ccu_uche_barriers() {
         b.reset(1ULL, 8801ULL, true);
         b.beginRenderPass(rp);
         b.bindRenderPipeline(makeDummyPipe());
-        b.drawPrimitives(NM_PRIM_TRIANGLE_LIST, 0u, 6u, 1u, 0u);
+        b.drawPrimitives(A830_CB_PRIM_TRIANGLE_LIST, 0u, 6u, 1u, 0u);
         b.endRenderPass();
-        NmPm4SegmentedResult res{};
+        A830Pm4SegmentedResult res{};
         runBatch(b, res);
         const auto ev = collectEvents(res.words, res.word_count);
         int lastCcuCleanIdx = -1;
@@ -3174,7 +3174,7 @@ static void test_p2_batch_b_refined_wfi_ccu_uche_barriers() {
         CHECK(ucC == 0u);
         CHECK(ucI == 0u);
         CHECK(wf >= 1u);
-        nm_pm4_a830_release_borrowed();
+        a830_pm4_release_borrowed();
     }
 
     // 1b. CP buffer write -> UCHE dirty: segment tail emits UCHE clean and 0 trailing UCHE inv after it.
@@ -3183,7 +3183,7 @@ static void test_p2_batch_b_refined_wfi_ccu_uche_barriers() {
         b.reset(1ULL, 8802ULL + static_cast<uint64_t>(kind), true);
         if (kind == 0) b.blitFillBuffer(0x1A0000000ULL, 256u, 0x5Au);
         else b.blitCopyBuffer(0x1A0000004ULL, 0x1A0001040ULL, 256u);
-        NmPm4SegmentedResult res{};
+        A830Pm4SegmentedResult res{};
         runBatch(b, res);
         const auto ev = collectEvents(res.words, res.word_count);
         int lastUcClean = -1;
@@ -3196,7 +3196,7 @@ static void test_p2_batch_b_refined_wfi_ccu_uche_barriers() {
         }
         CHECK(tailInv == 0u);
         CHECK(tailWfi >= 1u);
-        nm_pm4_a830_release_borrowed();
+        a830_pm4_release_borrowed();
     }
 
     // 2. Back-to-back duplicate barrierRbToTpl1: 2nd/3rd are O(1) skipped (bit-identical IB1).
@@ -3206,36 +3206,36 @@ static void test_p2_batch_b_refined_wfi_ccu_uche_barriers() {
         for (auto *bb : {&b1, &b2}) {
             bb->beginRenderPass(rp);
             bb->bindRenderPipeline(makeDummyPipe());
-            bb->drawPrimitives(NM_PRIM_TRIANGLE_LIST, 0u, 6u, 1u, 0u);
+            bb->drawPrimitives(A830_CB_PRIM_TRIANGLE_LIST, 0u, 6u, 1u, 0u);
             bb->endRenderPass();
         }
         b1.barrierRbToTpl1(false);
         b2.barrierRbToTpl1(false);
         b2.barrierRbToTpl1(false);
         b2.barrierRbToTpl1(false);
-        NmPm4SegmentedResult r1{}, r2{};
+        A830Pm4SegmentedResult r1{}, r2{};
         runBatch(b1, r1);
         std::vector<uint32_t> w1(r1.words, r1.words + r1.word_count);
-        nm_pm4_a830_release_borrowed();
+        a830_pm4_release_borrowed();
         runBatch(b2, r2);
         CHECK(r2.word_count == w1.size());
         if (r2.word_count == w1.size()) {
             CHECK(std::memcmp(r2.words, w1.data(), w1.size() * sizeof(uint32_t)) == 0);
         }
-        nm_pm4_a830_release_borrowed();
+        a830_pm4_release_borrowed();
     }
 
     // 3. Domain separation: color-only RB->TPL1 emits 0 depth CCU clean; depth-inclusive cleans depth when dirty.
     {
-        NmRenderPassBeginPayload rpd = rp;
-        rpd.render_mode = NM_RENDER_MODE_SYSMEM;
+        A830RenderPassBeginPayload rpd = rp;
+        rpd.render_mode = A830_RENDER_MODE_SYSMEM;
         rpd.has_depth_stencil = 1u;
-        NmA830Tiled63Layout dLay{};
-        CHECK(nm_a830_compute_tiled63_layout(320u, 320u, NM_FMT_DEPTH32_FLOAT, 1u, 1u, &dLay) == NM_EMIT_OK);
+        A830Tiled63Layout dLay{};
+        CHECK(a830_compute_tiled63_layout(320u, 320u, A830_CB_FMT_DEPTH32_FLOAT, 1u, 1u, &dLay) == A830_EMIT_OK);
         rpd.depth_stencil.va = 0x191400000ULL; rpd.depth_stencil.size_bytes = dLay.total_bo_bytes;
         rpd.depth_stencil.width = 320u; rpd.depth_stencil.height = 320u; rpd.depth_stencil.stride_bytes = dLay.pixel_pitch;
-        rpd.depth_stencil.pixel_format = NM_FMT_DEPTH32_FLOAT; rpd.depth_stencil.layout = NM_LAYOUT_TILED_6_3;
-        rpd.depth_stencil.load_action = NM_LOAD_ACTION_LOAD; rpd.depth_stencil.store_action = NM_STORE_ACTION_STORE;
+        rpd.depth_stencil.pixel_format = A830_CB_FMT_DEPTH32_FLOAT; rpd.depth_stencil.layout = A830_LAYOUT_TILED_6_3;
+        rpd.depth_stencil.load_action = A830_LOAD_ACTION_LOAD; rpd.depth_stencil.store_action = A830_STORE_ACTION_STORE;
         rpd.depth_stencil.sample_count = 1u;
 
         auto emitPair = [&](bool depthOnly, std::vector<int32_t> &evOut) {
@@ -3243,25 +3243,25 @@ static void test_p2_batch_b_refined_wfi_ccu_uche_barriers() {
             bb.reset(1ULL, 8806ULL, true);
             bb.beginRenderPass(rpd);
             bb.bindRenderPipeline(makeDummyPipe());
-            bb.drawPrimitives(NM_PRIM_TRIANGLE_LIST, 0u, 6u, 1u, 0u);
+            bb.drawPrimitives(A830_CB_PRIM_TRIANGLE_LIST, 0u, 6u, 1u, 0u);
             bb.endRenderPass();
-            std::vector<NmCommandRecord> recs(bb.commandsData(), bb.commandsData() + bb.commandCount());
-            NmCommandRecord bar{};
-            bar.opcode = NM_CMD_BARRIER;
-            bar.flags = NM_CMD_FLAG_SAFE_SPLIT_POINT | NM_CMD_FLAG_REQUIRES_CACHE_FLUSH | NM_CMD_FLAG_REQUIRES_CACHE_INVALIDATE;
+            std::vector<A830CommandRecord> recs(bb.commandsData(), bb.commandsData() + bb.commandCount());
+            A830CommandRecord bar{};
+            bar.opcode = A830_CMD_BARRIER;
+            bar.flags = A830_CMD_FLAG_SAFE_SPLIT_POINT | A830_CMD_FLAG_REQUIRES_CACHE_FLUSH | A830_CMD_FLAG_REQUIRES_CACHE_INVALIDATE;
             bar.pass_id = 0u;
-            bar.inline_args[0] = depthOnly ? static_cast<uint64_t>(NM_STAGE_DEPTH_STENCIL)
-                                           : static_cast<uint64_t>(NM_STAGE_COLOR_OUTPUT);
-            bar.inline_args[1] = static_cast<uint64_t>(NM_STAGE_FRAGMENT | NM_STAGE_VERTEX);
+            bar.inline_args[0] = depthOnly ? static_cast<uint64_t>(A830_CB_STAGE_DEPTH_STENCIL)
+                                           : static_cast<uint64_t>(A830_CB_STAGE_COLOR_OUTPUT);
+            bar.inline_args[1] = static_cast<uint64_t>(A830_CB_STAGE_FRAGMENT | A830_CB_STAGE_VERTEX);
             bar.inline_args[2] = 1u;
             recs.push_back(bar);
-            NmPm4SegmentedResult r{};
-            CHECK(nm_pm4_a830_emit_records_inprocess_borrowed(
+            A830Pm4SegmentedResult r{};
+            CHECK(a830_pm4_emit_records_inprocess_borrowed(
                       recs.data(), static_cast<uint32_t>(recs.size()),
                       bb.payloadData(), bb.payloadBytes(), bb.batchFlags(), bb.asGen(), bb.batchId(),
-                      &cfg, &r) == NM_EMIT_OK);
+                      &cfg, &r) == A830_EMIT_OK);
             evOut = collectEvents(r.words, r.word_count);
-            nm_pm4_a830_release_borrowed();
+            a830_pm4_release_borrowed();
         };
         // Find first WMW-bounded window with CCU_CLEAN but no CCU_INVALIDATE (that's barrierRbToTpl1,
         // distinguishing it from pass-begin clears and segment-end clean+invalidate groups).
@@ -3304,17 +3304,17 @@ static void test_p2_batch_b_refined_wfi_ccu_uche_barriers() {
         bA.barrierRbToTpl1(false);
         bB.barrierRbToTpl1(false);
         bB.barrierRbToTpl1(false); // duplicate -> 0 packets
-        NmPm4SegmentedResult rA{}, rB{};
+        A830Pm4SegmentedResult rA{}, rB{};
         runBatch(bA, rA);
         const std::vector<uint32_t> wA(rA.words, rA.words + rA.word_count);
-        nm_pm4_a830_release_borrowed();
+        a830_pm4_release_borrowed();
         runBatch(bB, rB);
         CHECK(rB.word_count == wA.size());
         if (rB.word_count == wA.size()) {
             CHECK(std::memcmp(rB.words, wA.data(), wA.size() * sizeof(uint32_t)) == 0);
         }
         const auto ev = collectEvents(rB.words, rB.word_count);
-        nm_pm4_a830_release_borrowed();
+        a830_pm4_release_borrowed();
         int lastWmw = -1;
         for (size_t i = 0; i < ev.size(); ++i) if (ev[i] == -2) lastWmw = static_cast<int>(i);
         CHECK(lastWmw >= 0);
@@ -3333,28 +3333,28 @@ static void test_p2_batch_b_refined_wfi_ccu_uche_barriers() {
     //    the subsequent ME write's flush_ccu_before_me_write must NOT emit extra CCU_CLEAN/INVALIDATE_COLOR.
     {
         auto runSeq = [&](int nBarriers) -> Pm4ScanStats {
-            NmRenderPassBeginPayload rpd = rp;
-            rpd.render_mode = NM_RENDER_MODE_SYSMEM;
+            A830RenderPassBeginPayload rpd = rp;
+            rpd.render_mode = A830_RENDER_MODE_SYSMEM;
             rpd.has_depth_stencil = 1u;
-            NmA830Tiled63Layout dLay{};
-            CHECK(nm_a830_compute_tiled63_layout(320u, 320u, NM_FMT_DEPTH32_FLOAT, 1u, 1u, &dLay) == NM_EMIT_OK);
+            A830Tiled63Layout dLay{};
+            CHECK(a830_compute_tiled63_layout(320u, 320u, A830_CB_FMT_DEPTH32_FLOAT, 1u, 1u, &dLay) == A830_EMIT_OK);
             rpd.depth_stencil.va = 0x191400000ULL; rpd.depth_stencil.size_bytes = dLay.total_bo_bytes;
             rpd.depth_stencil.width = 320u; rpd.depth_stencil.height = 320u; rpd.depth_stencil.stride_bytes = dLay.pixel_pitch;
-            rpd.depth_stencil.pixel_format = NM_FMT_DEPTH32_FLOAT; rpd.depth_stencil.layout = NM_LAYOUT_TILED_6_3;
-            rpd.depth_stencil.load_action = NM_LOAD_ACTION_CLEAR; rpd.depth_stencil.store_action = NM_STORE_ACTION_STORE;
+            rpd.depth_stencil.pixel_format = A830_CB_FMT_DEPTH32_FLOAT; rpd.depth_stencil.layout = A830_LAYOUT_TILED_6_3;
+            rpd.depth_stencil.load_action = A830_LOAD_ACTION_CLEAR; rpd.depth_stencil.store_action = A830_STORE_ACTION_STORE;
             rpd.depth_stencil.sample_count = 1u;
             a830::pm4::A830Pm4BatchBuilder b;
             b.reset(1ULL, 8808ULL, true);
             b.beginRenderPass(rpd);
             b.bindRenderPipeline(makeDummyPipe());
-            b.drawPrimitives(NM_PRIM_TRIANGLE_LIST, 0u, 6u, 1u, 0u);
+            b.drawPrimitives(A830_CB_PRIM_TRIANGLE_LIST, 0u, 6u, 1u, 0u);
             b.endRenderPass();
             for (int i = 0; i < nBarriers; ++i) b.barrierRbToTpl1(true);
             b.blitFillBuffer(0x1B0010000ULL, 64u, 0x3Cu);
-            NmPm4SegmentedResult r{};
+            A830Pm4SegmentedResult r{};
             runBatch(b, r);
             const Pm4ScanStats sc = scanPm4Stream(r.words, r.word_count);
-            nm_pm4_a830_release_borrowed();
+            a830_pm4_release_borrowed();
             return sc;
         };
         const Pm4ScanStats s1 = runSeq(1);
@@ -3365,28 +3365,28 @@ static void test_p2_batch_b_refined_wfi_ccu_uche_barriers() {
         // after the barrier's CCU clean, zero extra CCU_CLEAN_COLOR / CCU_INVALIDATE_COLOR are emitted
         // (neither in flush_ccu_before_me_write nor in segment-end flush_segment).
         {
-            NmRenderPassBeginPayload rpd = rp;
-            rpd.render_mode = NM_RENDER_MODE_SYSMEM;
+            A830RenderPassBeginPayload rpd = rp;
+            rpd.render_mode = A830_RENDER_MODE_SYSMEM;
             rpd.has_depth_stencil = 1u;
-            NmA830Tiled63Layout dLay{};
-            CHECK(nm_a830_compute_tiled63_layout(320u, 320u, NM_FMT_DEPTH32_FLOAT, 1u, 1u, &dLay) == NM_EMIT_OK);
+            A830Tiled63Layout dLay{};
+            CHECK(a830_compute_tiled63_layout(320u, 320u, A830_CB_FMT_DEPTH32_FLOAT, 1u, 1u, &dLay) == A830_EMIT_OK);
             rpd.depth_stencil.va = 0x191400000ULL; rpd.depth_stencil.size_bytes = dLay.total_bo_bytes;
             rpd.depth_stencil.width = 320u; rpd.depth_stencil.height = 320u; rpd.depth_stencil.stride_bytes = dLay.pixel_pitch;
-            rpd.depth_stencil.pixel_format = NM_FMT_DEPTH32_FLOAT; rpd.depth_stencil.layout = NM_LAYOUT_TILED_6_3;
-            rpd.depth_stencil.load_action = NM_LOAD_ACTION_CLEAR; rpd.depth_stencil.store_action = NM_STORE_ACTION_STORE;
+            rpd.depth_stencil.pixel_format = A830_CB_FMT_DEPTH32_FLOAT; rpd.depth_stencil.layout = A830_LAYOUT_TILED_6_3;
+            rpd.depth_stencil.load_action = A830_LOAD_ACTION_CLEAR; rpd.depth_stencil.store_action = A830_STORE_ACTION_STORE;
             rpd.depth_stencil.sample_count = 1u;
             a830::pm4::A830Pm4BatchBuilder bb;
             bb.reset(1ULL, 8809ULL, true);
             bb.beginRenderPass(rpd);
             bb.bindRenderPipeline(makeDummyPipe());
-            bb.drawPrimitives(NM_PRIM_TRIANGLE_LIST, 0u, 6u, 1u, 0u);
+            bb.drawPrimitives(A830_CB_PRIM_TRIANGLE_LIST, 0u, 6u, 1u, 0u);
             bb.endRenderPass();
             bb.barrierRbToTpl1(true);
             bb.blitFillBuffer(0x1B0010000ULL, 64u, 0x3Cu);
-            NmPm4SegmentedResult r{};
+            A830Pm4SegmentedResult r{};
             runBatch(bb, r);
             const auto ev = collectEvents(r.words, r.word_count);
-            nm_pm4_a830_release_borrowed();
+            a830_pm4_release_borrowed();
             // Find the explicit barrier's WMW (first WMW after the pass-end RP bar sequence that carries CCU_CLEAN_COLOR without CCU_INV_COLOR)
             int lastBarrierWmw = -1;
             for (size_t i = 0; i < ev.size(); ++i) {

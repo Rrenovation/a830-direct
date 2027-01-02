@@ -9,7 +9,7 @@ A830_INTERNAL const uint32_t *a830NullTextureDesc(void) {
     static uint32_t sNullTexDw[16];
     static dispatch_once_t once = 0;
     dispatch_once(&once, ^{
-        (void)nm_a830_pack_null_texture_descriptor(sNullTexDw);
+        (void)a830_pack_null_texture_descriptor(sNullTexDw);
     });
     return sNullTexDw;
 }
@@ -18,13 +18,13 @@ A830_INTERNAL const uint32_t *a830DefaultSamplerDesc(void) {
     static uint32_t sDefSmpDw[16];
     static dispatch_once_t once = 0;
     dispatch_once(&once, ^{
-        NmA830SamplerDescParams defS{};
+        A830SamplerDescParams defS{};
         defS.min_filter = 1u; defS.mag_filter = 1u; defS.max_anisotropy = 1u;
-        defS.addr_s = NM_A830_ADDR_CLAMP_TO_EDGE;
-        defS.addr_t = NM_A830_ADDR_CLAMP_TO_EDGE;
-        defS.addr_r = NM_A830_ADDR_CLAMP_TO_EDGE;
+        defS.addr_s = A830_DESC_ADDR_CLAMP_TO_EDGE;
+        defS.addr_t = A830_DESC_ADDR_CLAMP_TO_EDGE;
+        defS.addr_r = A830_DESC_ADDR_CLAMP_TO_EDGE;
         defS.lod_max_clamp = 16.0f;
-        (void)nm_a830_pack_sampler_descriptor(&defS, sDefSmpDw);
+        (void)a830_pack_sampler_descriptor(&defS, sDefSmpDw);
     });
     return sDefSmpDw;
 }
@@ -222,8 +222,8 @@ A830_INTERNAL void a830ProfDumpAndReset(const char *tag) {
     const uint64_t sbn = gA830Prof.setBytesNs.exchange(0, std::memory_order_relaxed);
     const uint64_t slk = gA830Prof.scratchLockCalls.exchange(0, std::memory_order_relaxed);
     const uint64_t dpn = gA830Prof.drawPrepNs.exchange(0, std::memory_order_relaxed);
-    NmPm4FlexStats fl{};
-    nm_pm4_a830_get_flex_stats(&fl);
+    A830Pm4FlexStats fl{};
+    a830_pm4_get_flex_stats(&fl);
     const double div = cbs ? static_cast<double>(cbs) : 1.0;
     const char *prog = getprogname() ? getprogname() : "?";
     char profBuf1[240], profBuf2[240];

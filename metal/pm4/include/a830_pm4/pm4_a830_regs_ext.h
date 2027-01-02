@@ -3,8 +3,8 @@
  * Derived strictly from Mesa 85fda3b36405 a8xx_descriptors.xml / a8xx_enums.xml / a6xx.xml
  * and W2 a830_hw_regs.h — ZERO a6xx/a7xx register headers included.
  */
-#ifndef NATIVE_METAL_PM4_A830_REGS_EXT_H
-#define NATIVE_METAL_PM4_A830_REGS_EXT_H
+#ifndef A830_PM4_PM4_A830_REGS_EXT_H
+#define A830_PM4_PM4_A830_REGS_EXT_H
 
 #include <stdint.h>
 
@@ -228,4 +228,4 @@ static inline uint32_t pm4_a830_pack_pvt_mem_stack_offset(uint32_t offset) {
 }
 #endif
 
-#endif /* NATIVE_METAL_PM4_A830_REGS_EXT_H */
+#endif /* A830_PM4_PM4_A830_REGS_EXT_H */

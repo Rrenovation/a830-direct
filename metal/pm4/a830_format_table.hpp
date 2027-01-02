@@ -102,183 +102,183 @@ inline constexpr uint32_t kCapDepthStencilTile =
 constexpr A830FormatDesc lookupA830Format(uint32_t mtlFmt) {
     using namespace detail;
     switch (mtlFmt) {
-    case 0:   return A830FormatDesc{ 0u, NM_FMT_NONE, 4u, 1u, 1u, kA830LinearAlign, kA830LinearAlign, A830_FMT_CAP_NONE, false };
+    case 0:   return A830FormatDesc{ 0u, A830_CB_FMT_NONE, 4u, 1u, 1u, kA830LinearAlign, kA830LinearAlign, A830_FMT_CAP_NONE, false };
 
     // 8-bit single channel
-    case 1:   return makeUncomp(1u,  NM_FMT_A8_UNORM,      1u, kCapColorRt);
-    case 10:  return makeUncomp(10u, NM_FMT_R8_UNORM,      1u, kCapColorRt);
-    case 11:  return makeUncomp(11u, NM_FMT_R8_UNORM_SRGB, 1u, kCapColorRt);
-    case 12:  return makeUncomp(12u, NM_FMT_R8_SNORM,      1u, kCapColorRt);
-    case 13:  return makeUncomp(13u, NM_FMT_R8_UINT,       1u, kCapColorRt);
-    case 14:  return makeUncomp(14u, NM_FMT_R8_SINT,       1u, kCapColorRt);
+    case 1:   return makeUncomp(1u,  A830_CB_FMT_A8_UNORM,      1u, kCapColorRt);
+    case 10:  return makeUncomp(10u, A830_CB_FMT_R8_UNORM,      1u, kCapColorRt);
+    case 11:  return makeUncomp(11u, A830_CB_FMT_R8_UNORM_SRGB, 1u, kCapColorRt);
+    case 12:  return makeUncomp(12u, A830_CB_FMT_R8_SNORM,      1u, kCapColorRt);
+    case 13:  return makeUncomp(13u, A830_CB_FMT_R8_UINT,       1u, kCapColorRt);
+    case 14:  return makeUncomp(14u, A830_CB_FMT_R8_SINT,       1u, kCapColorRt);
 
     // 16-bit
-    case 20:  return makeUncomp(20u, NM_FMT_R16_UNORM,     2u, kCapColorRt);
-    case 22:  return makeUncomp(22u, NM_FMT_R16_SNORM,     2u, kCapColorRt);
-    case 23:  return makeUncomp(23u, NM_FMT_R16_UINT,      2u, kCapColorRt);
-    case 24:  return makeUncomp(24u, NM_FMT_R16_SINT,      2u, kCapColorRt);
-    case 25:  return makeUncomp(25u, NM_FMT_R16_FLOAT,     2u, kCapColorRt);
-    case 30:  return makeUncomp(30u, NM_FMT_RG8_UNORM,     2u, kCapColorRt);
-    case 31:  return makeUncomp(31u, NM_FMT_RG8_UNORM_SRGB,2u, kCapColorRt);
-    case 32:  return makeUncomp(32u, NM_FMT_RG8_SNORM,     2u, kCapColorRt);
-    case 33:  return makeUncomp(33u, NM_FMT_RG8_UINT,      2u, kCapColorRt);
-    case 34:  return makeUncomp(34u, NM_FMT_RG8_SINT,      2u, kCapColorRt);
-    case 40:  return makeUncomp(40u, NM_FMT_B5G6R5_UNORM,  2u, kCapColorRt);
-    case 41:  return makeUncomp(41u, NM_FMT_A1BGR5_UNORM,  2u, kCapColorRt);
-    case 42:  return makeUncomp(42u, NM_FMT_ABGR4_UNORM,   2u, kCapColorRt);
-    case 43:  return makeUncomp(43u, NM_FMT_BGR5A1_UNORM,  2u, kCapColorRt);
+    case 20:  return makeUncomp(20u, A830_CB_FMT_R16_UNORM,     2u, kCapColorRt);
+    case 22:  return makeUncomp(22u, A830_CB_FMT_R16_SNORM,     2u, kCapColorRt);
+    case 23:  return makeUncomp(23u, A830_CB_FMT_R16_UINT,      2u, kCapColorRt);
+    case 24:  return makeUncomp(24u, A830_CB_FMT_R16_SINT,      2u, kCapColorRt);
+    case 25:  return makeUncomp(25u, A830_CB_FMT_R16_FLOAT,     2u, kCapColorRt);
+    case 30:  return makeUncomp(30u, A830_CB_FMT_RG8_UNORM,     2u, kCapColorRt);
+    case 31:  return makeUncomp(31u, A830_CB_FMT_RG8_UNORM_SRGB,2u, kCapColorRt);
+    case 32:  return makeUncomp(32u, A830_CB_FMT_RG8_SNORM,     2u, kCapColorRt);
+    case 33:  return makeUncomp(33u, A830_CB_FMT_RG8_UINT,      2u, kCapColorRt);
+    case 34:  return makeUncomp(34u, A830_CB_FMT_RG8_SINT,      2u, kCapColorRt);
+    case 40:  return makeUncomp(40u, A830_CB_FMT_B5G6R5_UNORM,  2u, kCapColorRt);
+    case 41:  return makeUncomp(41u, A830_CB_FMT_A1BGR5_UNORM,  2u, kCapColorRt);
+    case 42:  return makeUncomp(42u, A830_CB_FMT_ABGR4_UNORM,   2u, kCapColorRt);
+    case 43:  return makeUncomp(43u, A830_CB_FMT_BGR5A1_UNORM,  2u, kCapColorRt);
 
     // 32-bit
-    case 53:  return makeUncomp(53u, NM_FMT_R32_UINT,      4u, kCapColorRt);
-    case 54:  return makeUncomp(54u, NM_FMT_R32_SINT,      4u, kCapColorRt);
-    case 55:  return makeUncomp(55u, NM_FMT_R32_FLOAT,     4u, kCapColorRt);
-    case 60:  return makeUncomp(60u, NM_FMT_RG16_UNORM,    4u, kCapColorRt);
-    case 62:  return makeUncomp(62u, NM_FMT_RG16_SNORM,    4u, kCapColorRt);
-    case 63:  return makeUncomp(63u, NM_FMT_RG16_UINT,     4u, kCapColorRt);
-    case 64:  return makeUncomp(64u, NM_FMT_RG16_SINT,     4u, kCapColorRt);
-    case 65:  return makeUncomp(65u, NM_FMT_RG16_FLOAT,    4u, kCapColorRt);
-    case 70:  return makeUncomp(70u, NM_FMT_RGBA8_UNORM,   4u, kCapColorRt);
-    case 71:  return makeUncomp(71u, NM_FMT_RGBA8_UNORM_SRGB, 4u, kCapColorRt);
-    case 72:  return makeUncomp(72u, NM_FMT_RGBA8_SNORM,   4u, kCapColorRt);
-    case 73:  return makeUncomp(73u, NM_FMT_RGBA8_UINT,    4u, kCapColorRt);
-    case 74:  return makeUncomp(74u, NM_FMT_RGBA8_SINT,    4u, kCapColorRt);
-    case 80:  return makeUncomp(80u, NM_FMT_BGRA8_UNORM,      4u, kCapColorScanout);
-    case 81:  return makeUncomp(81u, NM_FMT_BGRA8_UNORM_SRGB, 4u, kCapColorScanout);
-    case 90:  return makeUncomp(90u, NM_FMT_RGB10A2_UNORM, 4u, kCapColorRt);
-    case 91:  return makeUncomp(91u, NM_FMT_RGB10A2_UINT,  4u, kCapColorRt);
-    case 92:  return makeUncomp(92u, NM_FMT_RG11B10_FLOAT, 4u, kCapColorRt);
-    case 93:  return makeUncomp(93u, NM_FMT_RGB9E5_FLOAT,  4u, kCapColorSampleOnly);
-    case 94:  return makeUncomp(94u, NM_FMT_BGR10A2_UNORM, 4u, kCapColorRt);
+    case 53:  return makeUncomp(53u, A830_CB_FMT_R32_UINT,      4u, kCapColorRt);
+    case 54:  return makeUncomp(54u, A830_CB_FMT_R32_SINT,      4u, kCapColorRt);
+    case 55:  return makeUncomp(55u, A830_CB_FMT_R32_FLOAT,     4u, kCapColorRt);
+    case 60:  return makeUncomp(60u, A830_CB_FMT_RG16_UNORM,    4u, kCapColorRt);
+    case 62:  return makeUncomp(62u, A830_CB_FMT_RG16_SNORM,    4u, kCapColorRt);
+    case 63:  return makeUncomp(63u, A830_CB_FMT_RG16_UINT,     4u, kCapColorRt);
+    case 64:  return makeUncomp(64u, A830_CB_FMT_RG16_SINT,     4u, kCapColorRt);
+    case 65:  return makeUncomp(65u, A830_CB_FMT_RG16_FLOAT,    4u, kCapColorRt);
+    case 70:  return makeUncomp(70u, A830_CB_FMT_RGBA8_UNORM,   4u, kCapColorRt);
+    case 71:  return makeUncomp(71u, A830_CB_FMT_RGBA8_UNORM_SRGB, 4u, kCapColorRt);
+    case 72:  return makeUncomp(72u, A830_CB_FMT_RGBA8_SNORM,   4u, kCapColorRt);
+    case 73:  return makeUncomp(73u, A830_CB_FMT_RGBA8_UINT,    4u, kCapColorRt);
+    case 74:  return makeUncomp(74u, A830_CB_FMT_RGBA8_SINT,    4u, kCapColorRt);
+    case 80:  return makeUncomp(80u, A830_CB_FMT_BGRA8_UNORM,      4u, kCapColorScanout);
+    case 81:  return makeUncomp(81u, A830_CB_FMT_BGRA8_UNORM_SRGB, 4u, kCapColorScanout);
+    case 90:  return makeUncomp(90u, A830_CB_FMT_RGB10A2_UNORM, 4u, kCapColorRt);
+    case 91:  return makeUncomp(91u, A830_CB_FMT_RGB10A2_UINT,  4u, kCapColorRt);
+    case 92:  return makeUncomp(92u, A830_CB_FMT_RG11B10_FLOAT, 4u, kCapColorRt);
+    case 93:  return makeUncomp(93u, A830_CB_FMT_RGB9E5_FLOAT,  4u, kCapColorSampleOnly);
+    case 94:  return makeUncomp(94u, A830_CB_FMT_BGR10A2_UNORM, 4u, kCapColorRt);
 
     // 64-bit
-    case 103: return makeUncomp(103u, NM_FMT_RG32_UINT,    8u, kCapColorRt);
-    case 104: return makeUncomp(104u, NM_FMT_RG32_SINT,    8u, kCapColorRt);
-    case 105: return makeUncomp(105u, NM_FMT_RG32_FLOAT,   8u, kCapColorRt);
-    case 110: return makeUncomp(110u, NM_FMT_RGBA16_UNORM, 8u, kCapColorRt);
-    case 112: return makeUncomp(112u, NM_FMT_RGBA16_SNORM, 8u, kCapColorRt);
-    case 113: return makeUncomp(113u, NM_FMT_RGBA16_UINT,  8u, kCapColorRt);
-    case 114: return makeUncomp(114u, NM_FMT_RGBA16_SINT,  8u, kCapColorRt);
-    case 115: return makeUncomp(115u, NM_FMT_RGBA16_FLOAT, 8u, kCapColorRt);
+    case 103: return makeUncomp(103u, A830_CB_FMT_RG32_UINT,    8u, kCapColorRt);
+    case 104: return makeUncomp(104u, A830_CB_FMT_RG32_SINT,    8u, kCapColorRt);
+    case 105: return makeUncomp(105u, A830_CB_FMT_RG32_FLOAT,   8u, kCapColorRt);
+    case 110: return makeUncomp(110u, A830_CB_FMT_RGBA16_UNORM, 8u, kCapColorRt);
+    case 112: return makeUncomp(112u, A830_CB_FMT_RGBA16_SNORM, 8u, kCapColorRt);
+    case 113: return makeUncomp(113u, A830_CB_FMT_RGBA16_UINT,  8u, kCapColorRt);
+    case 114: return makeUncomp(114u, A830_CB_FMT_RGBA16_SINT,  8u, kCapColorRt);
+    case 115: return makeUncomp(115u, A830_CB_FMT_RGBA16_FLOAT, 8u, kCapColorRt);
 
     // 128-bit
-    case 123: return makeUncomp(123u, NM_FMT_RGBA32_UINT,  16u, kCapColorRt);
-    case 124: return makeUncomp(124u, NM_FMT_RGBA32_SINT,  16u, kCapColorRt);
-    case 125: return makeUncomp(125u, NM_FMT_RGBA32_FLOAT, 16u, kCapColorRt);
+    case 123: return makeUncomp(123u, A830_CB_FMT_RGBA32_UINT,  16u, kCapColorRt);
+    case 124: return makeUncomp(124u, A830_CB_FMT_RGBA32_SINT,  16u, kCapColorRt);
+    case 125: return makeUncomp(125u, A830_CB_FMT_RGBA32_FLOAT, 16u, kCapColorRt);
 
     // BC1..BC7
-    case 130: return makeComp(130u, NM_FMT_BC1_RGBA,        8u,  4u, 4u);
-    case 131: return makeComp(131u, NM_FMT_BC1_RGBA_SRGB,   8u,  4u, 4u);
-    case 132: return makeComp(132u, NM_FMT_BC2_RGBA,        16u, 4u, 4u);
-    case 133: return makeComp(133u, NM_FMT_BC2_RGBA_SRGB,   16u, 4u, 4u);
-    case 134: return makeComp(134u, NM_FMT_BC3_RGBA,        16u, 4u, 4u);
-    case 135: return makeComp(135u, NM_FMT_BC3_RGBA_SRGB,   16u, 4u, 4u);
-    case 140: return makeComp(140u, NM_FMT_BC4_R_UNORM,     8u,  4u, 4u);
-    case 141: return makeComp(141u, NM_FMT_BC4_R_SNORM,     8u,  4u, 4u);
-    case 142: return makeComp(142u, NM_FMT_BC5_RG_UNORM,    16u, 4u, 4u);
-    case 143: return makeComp(143u, NM_FMT_BC5_RG_SNORM,    16u, 4u, 4u);
-    case 150: return makeComp(150u, NM_FMT_BC6H_RGB_FLOAT,  16u, 4u, 4u);
-    case 151: return makeComp(151u, NM_FMT_BC6H_RGB_UFLOAT, 16u, 4u, 4u);
-    case 152: return makeComp(152u, NM_FMT_BC7_RGBA_UNORM,  16u, 4u, 4u);
-    case 153: return makeComp(153u, NM_FMT_BC7_RGBA_UNORM_SRGB, 16u, 4u, 4u);
+    case 130: return makeComp(130u, A830_CB_FMT_BC1_RGBA,        8u,  4u, 4u);
+    case 131: return makeComp(131u, A830_CB_FMT_BC1_RGBA_SRGB,   8u,  4u, 4u);
+    case 132: return makeComp(132u, A830_CB_FMT_BC2_RGBA,        16u, 4u, 4u);
+    case 133: return makeComp(133u, A830_CB_FMT_BC2_RGBA_SRGB,   16u, 4u, 4u);
+    case 134: return makeComp(134u, A830_CB_FMT_BC3_RGBA,        16u, 4u, 4u);
+    case 135: return makeComp(135u, A830_CB_FMT_BC3_RGBA_SRGB,   16u, 4u, 4u);
+    case 140: return makeComp(140u, A830_CB_FMT_BC4_R_UNORM,     8u,  4u, 4u);
+    case 141: return makeComp(141u, A830_CB_FMT_BC4_R_SNORM,     8u,  4u, 4u);
+    case 142: return makeComp(142u, A830_CB_FMT_BC5_RG_UNORM,    16u, 4u, 4u);
+    case 143: return makeComp(143u, A830_CB_FMT_BC5_RG_SNORM,    16u, 4u, 4u);
+    case 150: return makeComp(150u, A830_CB_FMT_BC6H_RGB_FLOAT,  16u, 4u, 4u);
+    case 151: return makeComp(151u, A830_CB_FMT_BC6H_RGB_UFLOAT, 16u, 4u, 4u);
+    case 152: return makeComp(152u, A830_CB_FMT_BC7_RGBA_UNORM,  16u, 4u, 4u);
+    case 153: return makeComp(153u, A830_CB_FMT_BC7_RGBA_UNORM_SRGB, 16u, 4u, 4u);
 
     // EAC / ETC2
-    case 170: return makeComp(170u, NM_FMT_EAC_R11_UNORM,   8u,  4u, 4u);
-    case 172: return makeComp(172u, NM_FMT_EAC_R11_SNORM,   8u,  4u, 4u);
-    case 174: return makeComp(174u, NM_FMT_EAC_RG11_UNORM,  16u, 4u, 4u);
-    case 176: return makeComp(176u, NM_FMT_EAC_RG11_SNORM,  16u, 4u, 4u);
-    case 178: return makeComp(178u, NM_FMT_EAC_RGBA8,       16u, 4u, 4u);
-    case 179: return makeComp(179u, NM_FMT_EAC_RGBA8_SRGB,  16u, 4u, 4u);
-    case 180: return makeComp(180u, NM_FMT_ETC2_RGB8,       8u,  4u, 4u);
-    case 181: return makeComp(181u, NM_FMT_ETC2_RGB8_SRGB,  8u,  4u, 4u);
-    case 182: return makeComp(182u, NM_FMT_ETC2_RGB8A1,     8u,  4u, 4u);
-    case 183: return makeComp(183u, NM_FMT_ETC2_RGB8A1_SRGB,8u,  4u, 4u);
+    case 170: return makeComp(170u, A830_CB_FMT_EAC_R11_UNORM,   8u,  4u, 4u);
+    case 172: return makeComp(172u, A830_CB_FMT_EAC_R11_SNORM,   8u,  4u, 4u);
+    case 174: return makeComp(174u, A830_CB_FMT_EAC_RG11_UNORM,  16u, 4u, 4u);
+    case 176: return makeComp(176u, A830_CB_FMT_EAC_RG11_SNORM,  16u, 4u, 4u);
+    case 178: return makeComp(178u, A830_CB_FMT_EAC_RGBA8,       16u, 4u, 4u);
+    case 179: return makeComp(179u, A830_CB_FMT_EAC_RGBA8_SRGB,  16u, 4u, 4u);
+    case 180: return makeComp(180u, A830_CB_FMT_ETC2_RGB8,       8u,  4u, 4u);
+    case 181: return makeComp(181u, A830_CB_FMT_ETC2_RGB8_SRGB,  8u,  4u, 4u);
+    case 182: return makeComp(182u, A830_CB_FMT_ETC2_RGB8A1,     8u,  4u, 4u);
+    case 183: return makeComp(183u, A830_CB_FMT_ETC2_RGB8A1_SRGB,8u,  4u, 4u);
 
     // ASTC sRGB
-    case 186: return makeComp(186u, NM_FMT_ASTC_4X4_SRGB,   16u, 4u,  4u);
-    case 187: return makeComp(187u, NM_FMT_ASTC_5X4_SRGB,   16u, 5u,  4u);
-    case 188: return makeComp(188u, NM_FMT_ASTC_5X5_SRGB,   16u, 5u,  5u);
-    case 189: return makeComp(189u, NM_FMT_ASTC_6X5_SRGB,   16u, 6u,  5u);
-    case 190: return makeComp(190u, NM_FMT_ASTC_6X6_SRGB,   16u, 6u,  6u);
-    case 192: return makeComp(192u, NM_FMT_ASTC_8X5_SRGB,   16u, 8u,  5u);
-    case 193: return makeComp(193u, NM_FMT_ASTC_8X6_SRGB,   16u, 8u,  6u);
-    case 194: return makeComp(194u, NM_FMT_ASTC_8X8_SRGB,   16u, 8u,  8u);
-    case 195: return makeComp(195u, NM_FMT_ASTC_10X5_SRGB,  16u, 10u, 5u);
-    case 196: return makeComp(196u, NM_FMT_ASTC_10X6_SRGB,  16u, 10u, 6u);
-    case 197: return makeComp(197u, NM_FMT_ASTC_10X8_SRGB,  16u, 10u, 8u);
-    case 198: return makeComp(198u, NM_FMT_ASTC_10X10_SRGB, 16u, 10u, 10u);
-    case 199: return makeComp(199u, NM_FMT_ASTC_12X10_SRGB, 16u, 12u, 10u);
-    case 200: return makeComp(200u, NM_FMT_ASTC_12X12_SRGB, 16u, 12u, 12u);
+    case 186: return makeComp(186u, A830_CB_FMT_ASTC_4X4_SRGB,   16u, 4u,  4u);
+    case 187: return makeComp(187u, A830_CB_FMT_ASTC_5X4_SRGB,   16u, 5u,  4u);
+    case 188: return makeComp(188u, A830_CB_FMT_ASTC_5X5_SRGB,   16u, 5u,  5u);
+    case 189: return makeComp(189u, A830_CB_FMT_ASTC_6X5_SRGB,   16u, 6u,  5u);
+    case 190: return makeComp(190u, A830_CB_FMT_ASTC_6X6_SRGB,   16u, 6u,  6u);
+    case 192: return makeComp(192u, A830_CB_FMT_ASTC_8X5_SRGB,   16u, 8u,  5u);
+    case 193: return makeComp(193u, A830_CB_FMT_ASTC_8X6_SRGB,   16u, 8u,  6u);
+    case 194: return makeComp(194u, A830_CB_FMT_ASTC_8X8_SRGB,   16u, 8u,  8u);
+    case 195: return makeComp(195u, A830_CB_FMT_ASTC_10X5_SRGB,  16u, 10u, 5u);
+    case 196: return makeComp(196u, A830_CB_FMT_ASTC_10X6_SRGB,  16u, 10u, 6u);
+    case 197: return makeComp(197u, A830_CB_FMT_ASTC_10X8_SRGB,  16u, 10u, 8u);
+    case 198: return makeComp(198u, A830_CB_FMT_ASTC_10X10_SRGB, 16u, 10u, 10u);
+    case 199: return makeComp(199u, A830_CB_FMT_ASTC_12X10_SRGB, 16u, 12u, 10u);
+    case 200: return makeComp(200u, A830_CB_FMT_ASTC_12X12_SRGB, 16u, 12u, 12u);
 
     // ASTC LDR
-    case 204: return makeComp(204u, NM_FMT_ASTC_4X4_LDR,    16u, 4u,  4u);
-    case 205: return makeComp(205u, NM_FMT_ASTC_5X4_LDR,    16u, 5u,  4u);
-    case 206: return makeComp(206u, NM_FMT_ASTC_5X5_LDR,    16u, 5u,  5u);
-    case 207: return makeComp(207u, NM_FMT_ASTC_6X5_LDR,    16u, 6u,  5u);
-    case 208: return makeComp(208u, NM_FMT_ASTC_6X6_LDR,    16u, 6u,  6u);
-    case 210: return makeComp(210u, NM_FMT_ASTC_8X5_LDR,    16u, 8u,  5u);
-    case 211: return makeComp(211u, NM_FMT_ASTC_8X6_LDR,    16u, 8u,  6u);
-    case 212: return makeComp(212u, NM_FMT_ASTC_8X8_LDR,    16u, 8u,  8u);
-    case 213: return makeComp(213u, NM_FMT_ASTC_10X5_LDR,   16u, 10u, 5u);
-    case 214: return makeComp(214u, NM_FMT_ASTC_10X6_LDR,   16u, 10u, 6u);
-    case 215: return makeComp(215u, NM_FMT_ASTC_10X8_LDR,   16u, 10u, 8u);
-    case 216: return makeComp(216u, NM_FMT_ASTC_10X10_LDR,  16u, 10u, 10u);
-    case 217: return makeComp(217u, NM_FMT_ASTC_12X10_LDR,  16u, 12u, 10u);
-    case 218: return makeComp(218u, NM_FMT_ASTC_12X12_LDR,  16u, 12u, 12u);
+    case 204: return makeComp(204u, A830_CB_FMT_ASTC_4X4_LDR,    16u, 4u,  4u);
+    case 205: return makeComp(205u, A830_CB_FMT_ASTC_5X4_LDR,    16u, 5u,  4u);
+    case 206: return makeComp(206u, A830_CB_FMT_ASTC_5X5_LDR,    16u, 5u,  5u);
+    case 207: return makeComp(207u, A830_CB_FMT_ASTC_6X5_LDR,    16u, 6u,  5u);
+    case 208: return makeComp(208u, A830_CB_FMT_ASTC_6X6_LDR,    16u, 6u,  6u);
+    case 210: return makeComp(210u, A830_CB_FMT_ASTC_8X5_LDR,    16u, 8u,  5u);
+    case 211: return makeComp(211u, A830_CB_FMT_ASTC_8X6_LDR,    16u, 8u,  6u);
+    case 212: return makeComp(212u, A830_CB_FMT_ASTC_8X8_LDR,    16u, 8u,  8u);
+    case 213: return makeComp(213u, A830_CB_FMT_ASTC_10X5_LDR,   16u, 10u, 5u);
+    case 214: return makeComp(214u, A830_CB_FMT_ASTC_10X6_LDR,   16u, 10u, 6u);
+    case 215: return makeComp(215u, A830_CB_FMT_ASTC_10X8_LDR,   16u, 10u, 8u);
+    case 216: return makeComp(216u, A830_CB_FMT_ASTC_10X10_LDR,  16u, 10u, 10u);
+    case 217: return makeComp(217u, A830_CB_FMT_ASTC_12X10_LDR,  16u, 12u, 10u);
+    case 218: return makeComp(218u, A830_CB_FMT_ASTC_12X12_LDR,  16u, 12u, 12u);
 
     // ASTC HDR
-    case 222: return makeComp(222u, NM_FMT_ASTC_4X4_HDR,    16u, 4u,  4u);
-    case 223: return makeComp(223u, NM_FMT_ASTC_5X4_HDR,    16u, 5u,  4u);
-    case 224: return makeComp(224u, NM_FMT_ASTC_5X5_HDR,    16u, 5u,  5u);
-    case 225: return makeComp(225u, NM_FMT_ASTC_6X5_HDR,    16u, 6u,  5u);
-    case 226: return makeComp(226u, NM_FMT_ASTC_6X6_HDR,    16u, 6u,  6u);
-    case 228: return makeComp(228u, NM_FMT_ASTC_8X5_HDR,    16u, 8u,  5u);
-    case 229: return makeComp(229u, NM_FMT_ASTC_8X6_HDR,    16u, 8u,  6u);
-    case 230: return makeComp(230u, NM_FMT_ASTC_8X8_HDR,    16u, 8u,  8u);
-    case 231: return makeComp(231u, NM_FMT_ASTC_10X5_HDR,   16u, 10u, 5u);
-    case 232: return makeComp(232u, NM_FMT_ASTC_10X6_HDR,   16u, 10u, 6u);
-    case 233: return makeComp(233u, NM_FMT_ASTC_10X8_HDR,   16u, 10u, 8u);
-    case 234: return makeComp(234u, NM_FMT_ASTC_10X10_HDR,  16u, 10u, 10u);
-    case 235: return makeComp(235u, NM_FMT_ASTC_12X10_HDR,  16u, 12u, 10u);
-    case 236: return makeComp(236u, NM_FMT_ASTC_12X12_HDR,  16u, 12u, 12u);
+    case 222: return makeComp(222u, A830_CB_FMT_ASTC_4X4_HDR,    16u, 4u,  4u);
+    case 223: return makeComp(223u, A830_CB_FMT_ASTC_5X4_HDR,    16u, 5u,  4u);
+    case 224: return makeComp(224u, A830_CB_FMT_ASTC_5X5_HDR,    16u, 5u,  5u);
+    case 225: return makeComp(225u, A830_CB_FMT_ASTC_6X5_HDR,    16u, 6u,  5u);
+    case 226: return makeComp(226u, A830_CB_FMT_ASTC_6X6_HDR,    16u, 6u,  6u);
+    case 228: return makeComp(228u, A830_CB_FMT_ASTC_8X5_HDR,    16u, 8u,  5u);
+    case 229: return makeComp(229u, A830_CB_FMT_ASTC_8X6_HDR,    16u, 8u,  6u);
+    case 230: return makeComp(230u, A830_CB_FMT_ASTC_8X8_HDR,    16u, 8u,  8u);
+    case 231: return makeComp(231u, A830_CB_FMT_ASTC_10X5_HDR,   16u, 10u, 5u);
+    case 232: return makeComp(232u, A830_CB_FMT_ASTC_10X6_HDR,   16u, 10u, 6u);
+    case 233: return makeComp(233u, A830_CB_FMT_ASTC_10X8_HDR,   16u, 10u, 8u);
+    case 234: return makeComp(234u, A830_CB_FMT_ASTC_10X10_HDR,  16u, 10u, 10u);
+    case 235: return makeComp(235u, A830_CB_FMT_ASTC_12X10_HDR,  16u, 12u, 10u);
+    case 236: return makeComp(236u, A830_CB_FMT_ASTC_12X12_HDR,  16u, 12u, 12u);
 
     // Packed 422
-    case 240: return makeUncomp(240u, NM_FMT_GBGR422, 4u, kCapColorSampleOnly);
-    case 241: return makeUncomp(241u, NM_FMT_BGRG422, 4u, kCapColorSampleOnly);
+    case 240: return makeUncomp(240u, A830_CB_FMT_GBGR422, 4u, kCapColorSampleOnly);
+    case 241: return makeUncomp(241u, A830_CB_FMT_BGRG422, 4u, kCapColorSampleOnly);
 
     // Depth / Stencil
-    case 250: return makeUncomp(250u, NM_FMT_DEPTH16_UNORM,           2u, kCapDepthOnly);
-    case 252: return makeUncomp(252u, NM_FMT_DEPTH32_FLOAT,           4u, kCapDepthOnly);
-    case 253: return makeUncomp(253u, NM_FMT_STENCIL8,                1u, kCapDepthOnly);
-    case 255: return makeUncomp(255u, NM_FMT_DEPTH32_FLOAT_STENCIL8,  4u, kCapDepthStencilNoTile);
-    case 260: return makeUncomp(260u, NM_FMT_DEPTH32_FLOAT_STENCIL8,  8u, kCapDepthStencilTile);
-    case 261: return makeUncomp(261u, NM_FMT_STENCIL8,                8u, kCapDepthStencilNoTile);
-    case 262: return makeUncomp(262u, NM_FMT_STENCIL8,                4u, kCapDepthStencilNoTile);
+    case 250: return makeUncomp(250u, A830_CB_FMT_DEPTH16_UNORM,           2u, kCapDepthOnly);
+    case 252: return makeUncomp(252u, A830_CB_FMT_DEPTH32_FLOAT,           4u, kCapDepthOnly);
+    case 253: return makeUncomp(253u, A830_CB_FMT_STENCIL8,                1u, kCapDepthOnly);
+    case 255: return makeUncomp(255u, A830_CB_FMT_DEPTH32_FLOAT_STENCIL8,  4u, kCapDepthStencilNoTile);
+    case 260: return makeUncomp(260u, A830_CB_FMT_DEPTH32_FLOAT_STENCIL8,  8u, kCapDepthStencilTile);
+    case 261: return makeUncomp(261u, A830_CB_FMT_STENCIL8,                8u, kCapDepthStencilNoTile);
+    case 262: return makeUncomp(262u, A830_CB_FMT_STENCIL8,                4u, kCapDepthStencilNoTile);
 
     // Apple biplanar YCbCr
-    case 500: return makeUncomp(500u, NM_FMT_YCBCR_420V, 4u, A830_FMT_CAP_SAMPLE | A830_FMT_CAP_YUV_BIPLANAR);
-    case 501: return makeUncomp(501u, NM_FMT_YCBCR_420F, 4u, A830_FMT_CAP_SAMPLE | A830_FMT_CAP_YUV_BIPLANAR);
-    case 502: return makeUncomp(502u, NM_FMT_YCBCR_P010, 4u, A830_FMT_CAP_SAMPLE | A830_FMT_CAP_YUV_BIPLANAR);
-    case 505: return makeUncomp(505u, NM_FMT_YCBCR_P010, 4u, A830_FMT_CAP_SAMPLE | A830_FMT_CAP_YUV_BIPLANAR);
+    case 500: return makeUncomp(500u, A830_CB_FMT_YCBCR_420V, 4u, A830_FMT_CAP_SAMPLE | A830_FMT_CAP_YUV_BIPLANAR);
+    case 501: return makeUncomp(501u, A830_CB_FMT_YCBCR_420F, 4u, A830_FMT_CAP_SAMPLE | A830_FMT_CAP_YUV_BIPLANAR);
+    case 502: return makeUncomp(502u, A830_CB_FMT_YCBCR_P010, 4u, A830_FMT_CAP_SAMPLE | A830_FMT_CAP_YUV_BIPLANAR);
+    case 505: return makeUncomp(505u, A830_CB_FMT_YCBCR_P010, 4u, A830_FMT_CAP_SAMPLE | A830_FMT_CAP_YUV_BIPLANAR);
 
     // Apple private 2-plane RGB+A IOSurface formats
-    case 540: return makeUncomp(540u, NM_FMT_BGRA8_UNORM,  4u, A830_FMT_CAP_SAMPLE | A830_FMT_CAP_RENDER | A830_FMT_CAP_RGB2P_8);
-    case 542: return makeUncomp(542u, NM_FMT_BGRA8_UNORM,  4u, A830_FMT_CAP_SAMPLE | A830_FMT_CAP_RENDER | A830_FMT_CAP_RGB2P_8);
-    case 543: return makeUncomp(543u, NM_FMT_RGBA16_UNORM, 8u, A830_FMT_CAP_SAMPLE | A830_FMT_CAP_RENDER | A830_FMT_CAP_RGB2P_10);
-    case 544: return makeUncomp(544u, NM_FMT_RGBA16_UNORM, 8u, A830_FMT_CAP_SAMPLE | A830_FMT_CAP_RENDER | A830_FMT_CAP_RGB2P_10);
+    case 540: return makeUncomp(540u, A830_CB_FMT_BGRA8_UNORM,  4u, A830_FMT_CAP_SAMPLE | A830_FMT_CAP_RENDER | A830_FMT_CAP_RGB2P_8);
+    case 542: return makeUncomp(542u, A830_CB_FMT_BGRA8_UNORM,  4u, A830_FMT_CAP_SAMPLE | A830_FMT_CAP_RENDER | A830_FMT_CAP_RGB2P_8);
+    case 543: return makeUncomp(543u, A830_CB_FMT_RGBA16_UNORM, 8u, A830_FMT_CAP_SAMPLE | A830_FMT_CAP_RENDER | A830_FMT_CAP_RGB2P_10);
+    case 544: return makeUncomp(544u, A830_CB_FMT_RGBA16_UNORM, 8u, A830_FMT_CAP_SAMPLE | A830_FMT_CAP_RENDER | A830_FMT_CAP_RGB2P_10);
 
     // Apple extended-range (XR) & private linear buffer-backed formats
-    case 550: return makeUncomp(550u, NM_FMT_BGRA8_UNORM,  4u, kCapColorNoUbwc);
-    case 551: return makeUncomp(551u, NM_FMT_BGRA8_UNORM,  4u, kCapColorNoUbwc);
-    case 552: return makeUncomp(552u, NM_FMT_RGBA16_FLOAT, 8u, kCapColorRt);
-    case 553: return makeUncomp(553u, NM_FMT_RGBA16_FLOAT, 8u, kCapColorRt);
-    case 554: return makeUncomp(554u, NM_FMT_BGR10A2_UNORM,4u, kCapColorRt);
-    case 555: return makeUncomp(555u, NM_FMT_BGR10A2_UNORM,4u, kCapColorRt);
-    case 576: return makeUncomp(576u, NM_FMT_RG8_UNORM,    2u, kCapColorNoUbwc);
-    case 578: return makeUncomp(578u, NM_FMT_BGRA8_UNORM,  4u, kCapColorNoUbwc);
+    case 550: return makeUncomp(550u, A830_CB_FMT_BGRA8_UNORM,  4u, kCapColorNoUbwc);
+    case 551: return makeUncomp(551u, A830_CB_FMT_BGRA8_UNORM,  4u, kCapColorNoUbwc);
+    case 552: return makeUncomp(552u, A830_CB_FMT_RGBA16_FLOAT, 8u, kCapColorRt);
+    case 553: return makeUncomp(553u, A830_CB_FMT_RGBA16_FLOAT, 8u, kCapColorRt);
+    case 554: return makeUncomp(554u, A830_CB_FMT_BGR10A2_UNORM,4u, kCapColorRt);
+    case 555: return makeUncomp(555u, A830_CB_FMT_BGR10A2_UNORM,4u, kCapColorRt);
+    case 576: return makeUncomp(576u, A830_CB_FMT_RG8_UNORM,    2u, kCapColorNoUbwc);
+    case 578: return makeUncomp(578u, A830_CB_FMT_BGRA8_UNORM,  4u, kCapColorNoUbwc);
 
     default:
         return A830FormatDesc{
-            mtlFmt, NM_FMT_BGRA8_UNORM, 4u, 1u, 1u,
+            mtlFmt, A830_CB_FMT_BGRA8_UNORM, 4u, 1u, 1u,
             kA830LinearAlign, kA830LinearAlign,
             A830_FMT_CAP_SAMPLE | A830_FMT_CAP_RENDER,
             false
@@ -296,12 +296,12 @@ struct A830YuvFourccDesc {
 
 constexpr A830YuvFourccDesc a830LookupYuvFourcc(uint32_t fourcc) {
     switch (fourcc) {
-    case 0x34323066u: return { NM_FMT_YCBCR_420F, 1u, 2u, false, true  }; /* '420f' */
-    case 0x34323076u: return { NM_FMT_YCBCR_420V, 1u, 2u, false, false }; /* '420v' */
-    case 0x78343230u: return { NM_FMT_YCBCR_P010, 2u, 4u, true,  false }; /* 'x420' */
-    case 0x78663230u: return { NM_FMT_YCBCR_P010, 2u, 4u, true,  true  }; /* 'xf20' */
-    case 0x70303130u: return { NM_FMT_YCBCR_P010, 2u, 4u, true,  false }; /* 'p010' */
-    default:          return { NM_FMT_NONE,       0u, 0u, false, false };
+    case 0x34323066u: return { A830_CB_FMT_YCBCR_420F, 1u, 2u, false, true  }; /* '420f' */
+    case 0x34323076u: return { A830_CB_FMT_YCBCR_420V, 1u, 2u, false, false }; /* '420v' */
+    case 0x78343230u: return { A830_CB_FMT_YCBCR_P010, 2u, 4u, true,  false }; /* 'x420' */
+    case 0x78663230u: return { A830_CB_FMT_YCBCR_P010, 2u, 4u, true,  true  }; /* 'xf20' */
+    case 0x70303130u: return { A830_CB_FMT_YCBCR_P010, 2u, 4u, true,  false }; /* 'p010' */
+    default:          return { A830_CB_FMT_NONE,       0u, 0u, false, false };
     }
 }
 
@@ -435,7 +435,7 @@ struct A830TexturePlanInput {
 };
 
 struct A830TexturePlanResult {
-    uint16_t           effectiveNmFormat    = NM_FMT_NONE;
+    uint16_t           effectiveNmFormat    = A830_CB_FMT_NONE;
     uint32_t           tileMode             = A830_TILE_LINEAR; // enum a830_tile_mode
     bool               ubwc                 = false;
     bool               memoryless           = false;
@@ -490,7 +490,7 @@ constexpr A830TexturePlanResult a830PlanTextureBacking(const A830TexturePlanInpu
             (fmt.caps & (A830_FMT_CAP_RGB2P_8 | A830_FMT_CAP_RGB2P_10)) != 0u) {
             const bool is10Bit = (fmt.caps & A830_FMT_CAP_RGB2P_10) != 0u;
             const uint32_t align = is10Bit ? 128u : 64u;
-            res.effectiveNmFormat   = is10Bit ? NM_FMT_RGBA16_UNORM : NM_FMT_BGRA8_UNORM;
+            res.effectiveNmFormat   = is10Bit ? A830_CB_FMT_RGBA16_UNORM : A830_CB_FMT_BGRA8_UNORM;
             res.outBpp              = is10Bit ? 8u : 4u;
             res.requireLinearImport = true;
             res.adapter             = A830PlannedAdapter::CpuRgb2p;
@@ -502,12 +502,12 @@ constexpr A830TexturePlanResult a830PlanTextureBacking(const A830TexturePlanInpu
         // 2c. Combined biplanar YCbCr (NV12/P010 plane 0 carrying Y+UV).
         const A830YuvFourccDesc yuv = a830LookupYuvFourcc(in.fourcc);
         const bool isYuvCandidate =
-            (in.planeCount == 2u && in.plane == 0u && yuv.nmFormat != NM_FMT_NONE &&
+            (in.planeCount == 2u && in.plane == 0u && yuv.nmFormat != A830_CB_FMT_NONE &&
              (((fmt.caps & A830_FMT_CAP_YUV_BIPLANAR) != 0u) || in.mtlFormat == kMtlFmtBgra8Unorm));
         if (isYuvCandidate) {
             const uint32_t align  = yuv.is10Bit ? 128u : detail::kA830LinearAlign;
             const uint8_t  outBpp = yuv.is10Bit ? 8u : 4u;
-            res.effectiveNmFormat   = yuv.is10Bit ? NM_FMT_RGBA16_UNORM : NM_FMT_BGRA8_UNORM;
+            res.effectiveNmFormat   = yuv.is10Bit ? A830_CB_FMT_RGBA16_UNORM : A830_CB_FMT_BGRA8_UNORM;
             res.outBpp              = outBpp;
             res.isCombinedYuv       = true;
             res.requireLinearImport = true;

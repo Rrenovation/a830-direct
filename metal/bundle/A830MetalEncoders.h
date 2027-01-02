@@ -99,13 +99,13 @@
 @public
     A830DirectMetalCommandBuffer      *_cmdBuf;
     A830DirectMetalRenderPipeline     *_pipeline;
-    NmRenderPassBeginPayload           _rp;
-    NmRenderPassAttachmentDesc         _sepStencil;
+    A830RenderPassBeginPayload           _rp;
+    A830RenderPassAttachmentDesc         _sepStencil;
     BOOL                               _hasSepStencil;
     BOOL                               _hasRenderPass;
     uint32_t                           _rtWidth;
     uint32_t                           _rtHeight;
-    NmViewportScissorPayload           _vpScissor;
+    A830ViewportScissorPayload           _vpScissor;
     BOOL                               _vpDirty;
     BOOL                               _hasSubpassScissor;
     BOOL                               _pipeBound;
@@ -123,7 +123,7 @@
     uint32_t                           _primitiveRestartMode; /* 0=Metal default, 1=explicit OFF, 2=explicit ON */
     BOOL                               _primitiveRestartHasCustomIndex;
     uint32_t                           _primitiveRestartCustomIndex;
-    NmDepthStencilPayload              _dsPayload;
+    A830DepthStencilPayload              _dsPayload;
     BOOL                               _hasDsState;
     uint32_t                           _stencilRefFront;
     uint32_t                           _stencilRefBack;
@@ -156,10 +156,10 @@
     }                                  _stagedUbos[16];
     uint32_t                           _stagedUboCount;
     size_t                             _beginPassCmdIdx;
-    NmRenderPassAttachmentDesc         _rpResolveDescs[8];
+    A830RenderPassAttachmentDesc         _rpResolveDescs[8];
     uint32_t                           _rpResolveCount;
-    NmRenderPassBeginPayload           _savedSplitRp;
-    NmRenderPassAttachmentDesc         _savedSplitSepStencil;
+    A830RenderPassBeginPayload           _savedSplitRp;
+    A830RenderPassAttachmentDesc         _savedSplitSepStencil;
     uint32_t                           _dbgRt0Sid; // Cached color0 IOSurface ID for opt-in A830_DEBUG hook
     uint32_t                           _dbgDsSid;  // Cached depth/stencil IOSurface ID (zero objc boxing)
     BOOL                               _prePassBarrierInserted;

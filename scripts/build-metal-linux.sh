@@ -137,7 +137,7 @@ build_nm_air_archive() {
   ls -lh "$archive"
 }
 
-NM_PM4_DIR="$REPO_ROOT/metal/pm4"
+A830_PM4_DIR="$REPO_ROOT/metal/pm4"
 
 build_nm_pm4_archive() {
   local mode="$1"      # host | ios
@@ -148,7 +148,7 @@ build_nm_pm4_archive() {
   shift 5
   local extra_flags=("$@")
 
-  local archive="$out_dir/liba830_nm_pm4_static.a"
+  local archive="$out_dir/liba830_pm4_static.a"
   mkdir -p "$out_dir"
   local need_rebuild=0
   if [ ! -f "$archive" ]; then
@@ -156,16 +156,16 @@ build_nm_pm4_archive() {
   else
     for src in \
       "$REPO_ROOT/abi/a830_surface_layout.h" \
-      "$NM_PM4_DIR/include/a830_pm4/a830_contract.h" \
-      "$NM_PM4_DIR/include/a830_pm4/a830_hw_regs.h" \
-      "$NM_PM4_DIR/include/a830_pm4/pm4_a830_regs_ext.h" \
-      "$NM_PM4_DIR/include/a830_pm4/pm4_a830_cabi.h" \
-      "$NM_PM4_DIR/include/a830_pm4/a830_emit_dump.h" \
-      "$NM_PM4_DIR/src/a830_pm4_encoder.c" \
-      "$NM_PM4_DIR/include/a830_pm4/layout_a830.h" \
-      "$NM_PM4_DIR/src/descriptors_a830.cpp" \
-      "$NM_PM4_DIR/src/gmem_a830.cpp" \
-      "$NM_PM4_DIR/src/pm4_a830_cabi.cpp"; do
+      "$A830_PM4_DIR/include/a830_pm4/a830_contract.h" \
+      "$A830_PM4_DIR/include/a830_pm4/a830_hw_regs.h" \
+      "$A830_PM4_DIR/include/a830_pm4/pm4_a830_regs_ext.h" \
+      "$A830_PM4_DIR/include/a830_pm4/pm4_a830_cabi.h" \
+      "$A830_PM4_DIR/include/a830_pm4/a830_emit_dump.h" \
+      "$A830_PM4_DIR/src/a830_pm4_encoder.c" \
+      "$A830_PM4_DIR/include/a830_pm4/layout_a830.h" \
+      "$A830_PM4_DIR/src/descriptors_a830.cpp" \
+      "$A830_PM4_DIR/src/gmem_a830.cpp" \
+      "$A830_PM4_DIR/src/pm4_a830_cabi.cpp"; do
       if [ "$src" -nt "$archive" ]; then need_rebuild=1; break; fi
     done
   fi
@@ -177,20 +177,20 @@ build_nm_pm4_archive() {
 
   echo "    Compiling pure C/C++20 Gen8 pm4-a830 (${mode}, ZERO Rust)..."
   local c_flags=("${extra_flags[@]}" -std=c11 -O3 -fPIC -DNDEBUG -Wall -Wextra -Wno-unused-parameter
-    -I"$NM_PM4_DIR/include")
+    -I"$A830_PM4_DIR/include")
   local cxx_flags=("${extra_flags[@]}" -std=c++20 -O3 -fPIC -DNDEBUG -Wall -Wextra -Wno-unused-parameter
-    -I"$REPO_ROOT/abi" -I"$NM_PM4_DIR/include"
-    -I"$NM_PM4_DIR/include")
+    -I"$REPO_ROOT/abi" -I"$A830_PM4_DIR/include"
+    -I"$A830_PM4_DIR/include")
 
   local pids=()
-  "$cc"  "${c_flags[@]}"   -c "$NM_PM4_DIR/src/a830_pm4_encoder.c"   -o "$out_dir/a830_pm4_encoder.o" & pids+=("$!")
-  "$cxx" "${cxx_flags[@]}" -c "$NM_PM4_DIR/src/descriptors_a830.cpp"             -o "$out_dir/descriptors_a830.o" & pids+=("$!")
-  "$cxx" "${cxx_flags[@]}" -c "$NM_PM4_DIR/src/gmem_a830.cpp"                    -o "$out_dir/gmem_a830.o" & pids+=("$!")
-  "$cxx" "${cxx_flags[@]}" -c "$NM_PM4_DIR/src/pm4_a830_cabi.cpp"                -o "$out_dir/pm4_a830_cabi.o" & pids+=("$!")
+  "$cc"  "${c_flags[@]}"   -c "$A830_PM4_DIR/src/a830_pm4_encoder.c"   -o "$out_dir/a830_pm4_encoder.o" & pids+=("$!")
+  "$cxx" "${cxx_flags[@]}" -c "$A830_PM4_DIR/src/descriptors_a830.cpp"             -o "$out_dir/descriptors_a830.o" & pids+=("$!")
+  "$cxx" "${cxx_flags[@]}" -c "$A830_PM4_DIR/src/gmem_a830.cpp"                    -o "$out_dir/gmem_a830.o" & pids+=("$!")
+  "$cxx" "${cxx_flags[@]}" -c "$A830_PM4_DIR/src/pm4_a830_cabi.cpp"                -o "$out_dir/pm4_a830_cabi.o" & pids+=("$!")
 
   local rc=0
   for p in "${pids[@]}"; do wait "$p" || rc=1; done
-  [ "$rc" = 0 ] || { echo "ERROR: nm_pm4 ${mode} compilation failed!" >&2; exit 1; }
+  [ "$rc" = 0 ] || { echo "ERROR: a830_pm4 ${mode} compilation failed!" >&2; exit 1; }
 
   rm -f "$archive"
   "$ar" rcs "$archive" \
@@ -217,7 +217,7 @@ if [ "$SKIP_HOST" = 0 ]; then
     "$REPO_ROOT/build/mesa-ir3-host/mesa_ir3_cflags.txt" \
     "$REPO_ROOT/build/nm-air-host"
   build_nm_pm4_archive host clang clang++ llvm-ar \
-    "$REPO_ROOT/build/nm-pm4-host" -DNM_V2_HOST_TEST
+    "$REPO_ROOT/build/a830-pm4-host" -DA830_PM4_HOST_TEST
 
   HOST_CFLAGS="$(tr '\n' ' ' < "$REPO_ROOT/build/mesa-ir3-host/mesa_ir3_cflags.txt")"
   clang -std=gnu11 -O2 -Wall -Wextra -Wno-unused-parameter -Wno-sign-compare -Wno-missing-field-initializers -Werror \
@@ -231,14 +231,14 @@ if [ "$SKIP_HOST" = 0 ]; then
     -c tests/test_air_compiler_gen8.cpp -o "$OUT_DIR/test_air_compiler_gen8_host.o"
   clang++ -std=c++20 -O2 -Wall -Wextra -Werror \
     -Iabi -Imetal/pm4 -Imetal/bridge -I"$NM_AIR_DIR/include" \
-    -I"$NM_PM4_DIR/include" \
+    -I"$A830_PM4_DIR/include" \
     -c tests/test_pm4_encoder_a830.cpp -o "$OUT_DIR/test_pm4_encoder_a830_host.o"
   clang++ -std=c++20 -O2 -Wall -Wextra -Werror \
     -Iabi -Imetal/pm4 -Imetal/bridge -I"$NM_AIR_DIR/include" \
-    -I"$NM_PM4_DIR/include" \
+    -I"$A830_PM4_DIR/include" \
     -c tests/test_pm4_ubwc5_compositor.cpp -o "$OUT_DIR/test_pm4_ubwc5_compositor_host.o"
   clang++ -std=c++20 -O2 -Wall -Wextra -Werror \
-    -Iabi -Imetal/pm4 -I"$NM_PM4_DIR/include" \
+    -Iabi -Imetal/pm4 -I"$A830_PM4_DIR/include" \
     -c tools/a830-emit-replay/replay_emit_dump.cpp -o "$OUT_DIR/replay_emit_dump_host.o"
 
   clang++ -O2 -fuse-ld=lld \
@@ -255,17 +255,17 @@ if [ "$SKIP_HOST" = 0 ]; then
     -o "$OUT_DIR/test-air-compiler-gen8-host"
   clang++ -O2 -fuse-ld=lld \
     "$OUT_DIR/test_pm4_encoder_a830_host.o" \
-    "$REPO_ROOT/build/nm-pm4-host/liba830_nm_pm4_static.a" \
+    "$REPO_ROOT/build/a830-pm4-host/liba830_pm4_static.a" \
     -lm -lpthread \
     -o "$OUT_DIR/test-pm4-encoder-a830-host"
   clang++ -O2 -fuse-ld=lld \
     "$OUT_DIR/test_pm4_ubwc5_compositor_host.o" \
-    "$REPO_ROOT/build/nm-pm4-host/liba830_nm_pm4_static.a" \
+    "$REPO_ROOT/build/a830-pm4-host/liba830_pm4_static.a" \
     -lm -lpthread \
     -o "$OUT_DIR/test-pm4-ubwc5-compositor-host"
   clang++ -O2 -fuse-ld=lld \
     "$OUT_DIR/replay_emit_dump_host.o" \
-    "$REPO_ROOT/build/nm-pm4-host/liba830_nm_pm4_static.a" \
+    "$REPO_ROOT/build/a830-pm4-host/liba830_pm4_static.a" \
     -lm -lpthread \
     -o "$OUT_DIR/a830-emit-replay-host"
   rm -f "$OUT_DIR"/*_host.o
@@ -288,7 +288,7 @@ build_nm_air_archive ios "$IOS_CXX" llvm-ar \
   "$REPO_ROOT/build/nm-air-ios-arm64e" \
   "${IOS_BASE_FLAGS[@]}"
 build_nm_pm4_archive ios "$IOS_CC" "$IOS_CXX" llvm-ar \
-  "$REPO_ROOT/build/nm-pm4-ios-arm64e" \
+  "$REPO_ROOT/build/a830-pm4-ios-arm64e" \
   "${IOS_BASE_FLAGS[@]}"
 
 "$IOS_CC" "${IOS_BASE_FLAGS[@]}" \
@@ -350,7 +350,7 @@ for SRC_NAME in "${BUNDLE_SOURCES[@]}"; do
     -x objective-c++ -fobjc-arc -std=c++20 -O3 -fPIC -Wall -Wextra -Wno-unused-parameter -Werror \
     -Iabi -Imetal/pm4 -Imetal/bridge -Imetal/runtime -Icompiler/mesa-ir3 \
     -I"$NM_AIR_DIR/include" -I"$NM_AIR_DIR/gen8/include" \
-    -I"$NM_PM4_DIR/include" \
+    -I"$A830_PM4_DIR/include" \
     -c "metal/bundle/$SRC_NAME" -o "$OBJ_PATH" &
   BUNDLE_PIDS+=("$!")
 done
@@ -368,7 +368,7 @@ fi
   "${BUNDLE_OBJS[@]}" \
   "$OUT_DIR/a830_ir3_mesa_bridge_ios.o" \
   "$REPO_ROOT/build/nm-air-ios-arm64e/liba830_nm_air_static.a" \
-  "$REPO_ROOT/build/nm-pm4-ios-arm64e/liba830_nm_pm4_static.a" \
+  "$REPO_ROOT/build/a830-pm4-ios-arm64e/liba830_pm4_static.a" \
   "$REPO_ROOT/build/mesa-ir3-ios-arm64e/lib/liba830_ir3_static.a" \
   -framework Foundation -framework CoreFoundation -framework Metal -framework IOSurface \
   -lz -lm \

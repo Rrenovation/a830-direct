@@ -44,7 +44,7 @@
  * GMEM passes: Maps 173 multi-tile MSAA, Torchlight 3D). The clean+WFI is ALWAYS on now: this
  * function is only reached from `emit_gmem_store_cp_blit_a830` on non-16x4-aligned edge tiles
  * (full-screen 3200x2136 WindowServer/GB7 are 16x4-divisible and take `emit_rb_resolve_attachment`
- * instead — zero calls here, zero regression), and an explicit `NM_V2_POST_BLIT_WFI=0` remains
+ * instead — zero calls here, zero regression), and an explicit `A830_V2_POST_BLIT_WFI=0` remains
  * the escape hatch. Table is pure for the host unit test. */
 bool a830_pm4_post_blit_wfi_from_env(const char *value) {
     return !(value != NULL && value[0] == '0');
@@ -86,7 +86,7 @@ static bool pvtmem_2x_enabled(void) {
     return g_pvtmem2x == 1;
 }
 
-#if defined(NM_V2_HOST_TEST)
+#if defined(A830_PM4_HOST_TEST)
 void a830_pm4_test_reset_env_caches(void) {
     g_postBlitWfi = -1;
     g_concurrentResolve = -1;
@@ -96,7 +96,7 @@ void a830_pm4_test_reset_env_caches(void) {
 bool a830_pm4_test_post_blit_wfi_enabled(void) { return post_blit_wfi_enabled(); }
 #endif
 
-#if !(defined(__APPLE__) && !defined(NM_V2_HOST_TEST))
+#if !(defined(__APPLE__) && !defined(A830_PM4_HOST_TEST))
 static uint64_t a830_b6_monotonic_ns(void) {
     struct timespec ts;
 #if defined(CLOCK_MONOTONIC)
@@ -138,7 +138,7 @@ uint32_t a830_pm4_ws_gmem_mode(void) {
      * (the plain statics were a C11 data race; benign on 64-bit but UB). */
     uint32_t env_mode = a830_b6_mode_from_env();
     if (env_mode != 0xFFu) return env_mode; /* env override: always live */
-#if defined(__APPLE__) && !defined(NM_V2_HOST_TEST)
+#if defined(__APPLE__) && !defined(A830_PM4_HOST_TEST)
     static uint32_t s_ios_mode = 0xFFFFFFFFu;
     uint32_t m = __atomic_load_n(&s_ios_mode, __ATOMIC_RELAXED);
     if (m != 0xFFFFFFFFu) return m;
@@ -3644,7 +3644,7 @@ static a830_status_t emit_gmem_store_cp_blit_a830(a830_pm4_stream_t *stream,
      * overwrites `gmem_offset = 0` with the clear colour while the BLIT is still reading it, and
      * the teardown `CCU_INVALIDATE_COLOR` discards the edge tile's unflushed Color CCU rows —
      * which blanks multi-tile GMEM passes (Maps 173 multi-tile MSAA, Torchlight 3D). Always on
-     * (edge tiles only); `NM_V2_POST_BLIT_WFI=0` is the explicit escape. */
+     * (edge tiles only); `A830_V2_POST_BLIT_WFI=0` is the explicit escape. */
     if (post_blit_wfi_enabled()) {
         st = emit_event7(stream, A830_EV_CCU_RESOLVE_CLEAN);
         if (st != A830_OK) return st;
@@ -4318,7 +4318,7 @@ static a830_status_t emit_pass_begin_barrier(a830_pm4_stream_t *stream, bool use
         /* Phase 7 SYSMEM Turbo: already in SYSMEM CCU & VPC carveout.
          * SYSMEM RB->RB is hardware-coherent in the 3 MiB CCU (0 packets,
          * 0 CCU wipes, 0 WFIs). Genuine RB->TPL1 hazards are ordered by
-         * explicit NM_CMD_BARRIER / flush_segment! */
+         * explicit A830_CMD_BARRIER / flush_segment! */
         return A830_OK;
     }
 
@@ -4365,7 +4365,7 @@ static a830_status_t emit_pass_begin_barrier(a830_pm4_stream_t *stream, bool use
 }
 
 typedef enum {
-    A830_GMEM_PHASE_LEGACY_FULL = 0, /* NATIVE_METAL_GMEM_PASS_KEEP=0 原始路径 */
+    A830_GMEM_PHASE_LEGACY_FULL = 0, /* A830_PM4_GMEM_PASS_KEEP=0 原始路径 */
     A830_GMEM_PHASE_PASS_ONLY   = 1, /* Pass/Segment 级单次进入与退出 GMEM */
     A830_GMEM_PHASE_TILE_FAST   = 2, /* Per-Tile 轻量 bin 渲染与并发 resolve */
 } a830_gmem_phase_t;
@@ -5564,7 +5564,7 @@ static a830_status_t emit_rp_end_internal(a830_pm4_stream_t *stream,
         if (gphase == A830_GMEM_PHASE_TILE_FAST) {
             /* G-P1-1: KMD RB_CCU_CNTL=0x68 + EV_CCU_END_RESOLVE_GROUP (0x1f) hardware-interlocks
              * GMEM resolve groups across tiles (Turnip Concurrent Resolve). Only fb_fetch passes
-             * (where TPL1 samples GMEM directly) or NM_A830_GMEM_CONCURRENT_RESOLVE=0 need WFI. */
+             * (where TPL1 samples GMEM directly) or A830_PM4_GMEM_CONCURRENT_RESOLVE=0 need WFI. */
             if (((desc->rp_flags & A830_RP_FLAG_USES_FB_FETCH) != 0u) || !concurrent_resolve_enabled()) {
                 st = a830_pm4_emit_pkt7(stream, A830_CP_WAIT_FOR_IDLE, NULL, 0u);
                 if (st != A830_OK) return st;
@@ -6326,7 +6326,7 @@ static a830_status_t emit_pso_linkage_mrt_a830(a830_pm4_stream_t *stream,
                                                const a830_ir3_shader_t *fs,
                                                const a830_pm4_cabi_draw_state_t *cabi) {
     a830_status_t st;
-    /* 4. Full A830 VS -> VPC -> PS Linkage from pre-packed NmRenderPipeline* payloads */
+    /* 4. Full A830 VS -> VPC -> PS Linkage from pre-packed A830RenderPipeline* payloads */
     st = a830_pm4_emit_reg(stream, A830_REG_VPC_SO_MAPPING_WPTR, 0u);
     if (st != A830_OK) return st;
     st = a830_pm4_emit_reg(stream, A830_REG_VPC_SO_CNTL, 0u);

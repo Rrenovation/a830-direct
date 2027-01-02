@@ -180,7 +180,7 @@ static void a830DbgLogBlitOp(const char *op, A830DirectMetalTexture *st, A830Dir
         }
     }
 
-    NmBufferTextureCopyPayload cp{};
+    A830BufferTextureCopyPayload cp{};
     cp.buf_va            = srcVa;
     cp.tex_va            = texVa;
     cp.tex_size_bytes    = (dtBaseSize > texOff) ? (dtBaseSize - texOff) : 0ULL;
@@ -245,7 +245,7 @@ static void a830DbgLogBlitOp(const char *op, A830DirectMetalTexture *st, A830Dir
         texVa = [st a830BaseIova] + [st a830OffsetForLevel:srcLevel slice:srcSlice outPitch:&texPitch];
     }
 
-    NmBufferTextureCopyPayload cp{};
+    A830BufferTextureCopyPayload cp{};
     cp.buf_va            = [db a830Iova] + dstOff;
     cp.tex_va            = texVa;
     cp.tex_size_bytes    = texSz;
@@ -327,7 +327,7 @@ static void a830DbgLogBlitOp(const char *op, A830DirectMetalTexture *st, A830Dir
 
     A830_BLIT_TRACE("T2T", st, dt, static_cast<uint32_t>(srcOrig.x), static_cast<uint32_t>(srcOrig.y), static_cast<uint32_t>(size.width), static_cast<uint32_t>(size.height));
     if (alignedForA2d) {
-        if (sLayout != NM_LAYOUT_LINEAR || dLayout != NM_LAYOUT_LINEAR ||
+        if (sLayout != A830_LAYOUT_LINEAR || dLayout != A830_LAYOUT_LINEAR ||
             srcOrig.x != 0 || srcOrig.y != 0 || dstOrig.x != 0 || dstOrig.y != 0) {
             _cmdBuf->_batch.blitCopyTextureRect(sBase, dBase,
                                        static_cast<uint32_t>(srcOrig.x), static_cast<uint32_t>(srcOrig.y), sLvlW, sLvlH,
@@ -348,7 +348,7 @@ static void a830DbgLogBlitOp(const char *op, A830DirectMetalTexture *st, A830Dir
         if ([dt a830IsGpuRotated]) {
             [dbk emitGpuRotateStoreOnCommandBuffer:_cmdBuf];
         }
-    } else if (sLayout == NM_LAYOUT_LINEAR && dLayout == NM_LAYOUT_LINEAR &&
+    } else if (sLayout == A830_LAYOUT_LINEAR && dLayout == A830_LAYOUT_LINEAR &&
                [st a830BaseCpuPtr] && [dt a830BaseCpuPtr] &&
                ![st a830IsGpuRotated] && ![dt a830IsGpuRotated] && cbCleanForCpuCopy) {
         // CPU linear memcpy fallback for sub-64B-aligned copy: wait for prior in-flight GPU work on
@@ -434,18 +434,18 @@ static void a830DbgLogBlitOp(const char *op, A830DirectMetalTexture *st, A830Dir
     if (t->_mipmapLevelCount < 2 || baseIova == 0ULL) return;
     uint16_t mipFmt = t->_nmPixelFormat;
     // Map sRGB/packed single-channel variants unsupported by A2D mipgen to their linear equivalent
-    if (mipFmt == NM_FMT_R8_UNORM_SRGB) mipFmt = NM_FMT_R8_UNORM;
-    else if (mipFmt == NM_FMT_RG8_UNORM_SRGB) mipFmt = NM_FMT_RG8_UNORM;
-    else if (mipFmt >= NM_FMT_BC1_RGBA && mipFmt <= NM_FMT_BGRG422) return; // Cannot mipgen compressed/422
-    else if (mipFmt == NM_FMT_B5G6R5_UNORM || mipFmt == NM_FMT_A1BGR5_UNORM ||
-             mipFmt == NM_FMT_ABGR4_UNORM || mipFmt == NM_FMT_BGR5A1_UNORM ||
-             mipFmt == NM_FMT_RGB9E5_FLOAT) return;
+    if (mipFmt == A830_CB_FMT_R8_UNORM_SRGB) mipFmt = A830_CB_FMT_R8_UNORM;
+    else if (mipFmt == A830_CB_FMT_RG8_UNORM_SRGB) mipFmt = A830_CB_FMT_RG8_UNORM;
+    else if (mipFmt >= A830_CB_FMT_BC1_RGBA && mipFmt <= A830_CB_FMT_BGRG422) return; // Cannot mipgen compressed/422
+    else if (mipFmt == A830_CB_FMT_B5G6R5_UNORM || mipFmt == A830_CB_FMT_A1BGR5_UNORM ||
+             mipFmt == A830_CB_FMT_ABGR4_UNORM || mipFmt == A830_CB_FMT_BGR5A1_UNORM ||
+             mipFmt == A830_CB_FMT_RGB9E5_FLOAT) return;
     [_cmdBuf retainResourceIfNeeded:t];
     if ([_cmdBuf isDirtyRtIova:tbk->_bo.iova]) {
         _cmdBuf->_batch.barrierRbToTpl1(_cmdBuf->_dirtyRtHasDepth);
         [_cmdBuf clearDirtyRts];
     }
-    NmMipmapGenPayload mp{};
+    A830MipmapGenPayload mp{};
     mp.base_va          = baseIova;
     mp.total_size_bytes = [t a830BaseSize];
     mp.width0           = static_cast<uint32_t>(t->_width);
@@ -453,7 +453,7 @@ static void a830DbgLogBlitOp(const char *op, A830DirectMetalTexture *st, A830Dir
     mp.pitch0           = [t a830BasePitch];
     mp.layer_size_bytes = tbk->_hasMipLayout ? tbk->_mipLayout.layer_size_bytes : 0u;
     mp.pixel_format     = mipFmt;
-    mp.layout           = NM_LAYOUT_LINEAR;
+    mp.layout           = A830_LAYOUT_LINEAR;
     mp.mip_levels       = static_cast<uint16_t>(t->_mipmapLevelCount);
     mp.array_layers     = static_cast<uint16_t>(t->_arrayLength ? t->_arrayLength : 1u);
     mp.pitchalign_shift = 6u;

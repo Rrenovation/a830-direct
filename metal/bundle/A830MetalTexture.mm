@@ -22,7 +22,7 @@ static inline uint32_t a830ComputeLrzBytes(uint32_t width, uint32_t height, uint
 
 static inline uint8_t mtlSwizzleToNm(MTLTextureSwizzle s) {
     return (static_cast<uint8_t>(s) <= 5u) ? static_cast<uint8_t>(static_cast<uint8_t>(s) + 1u)
-                                           : static_cast<uint8_t>(NM_A830_SWIZ_DEFAULT);
+                                           : static_cast<uint8_t>(A830_SWIZ_DEFAULT);
 }
 
 @implementation A830DirectMetalTexture
@@ -132,7 +132,7 @@ static inline uint8_t mtlSwizzleToNm(MTLTextureSwizzle s) {
         planIn.planeCount = static_cast<uint32_t>(planeCount);
         planIn.fourcc     = IOSurfaceGetPixelFormat(surface);
         if (planeCount == 2u && plane == 0u &&
-            a830::pm4::a830ResolveYuvFourccNmFormat(planIn.fourcc) != NM_FMT_NONE &&
+            a830::pm4::a830ResolveYuvFourccNmFormat(planIn.fourcc) != A830_CB_FMT_NONE &&
             (((a830::pm4::lookupA830Format(planIn.mtlFormat).caps & a830::pm4::A830_FMT_CAP_YUV_BIPLANAR) != 0u) ||
              _pixelFormat == MTLPixelFormatBGRA8Unorm)) {
             surfaceBpr = IOSurfaceGetBytesPerRowOfPlane(surface, 0);
@@ -349,7 +349,7 @@ static inline uint8_t mtlSwizzleToNm(MTLTextureSwizzle s) {
     } else {
         A830TextureBacking *bk = makeDirectBacking(plan.plannedBpr);
         bk->_ownsBo = YES;
-        NmA830Tiled63Layout tmpTiled{};
+        A830Tiled63Layout tmpTiled{};
         a830_surface_layout ubwcLay{};
         if (plan.ubwc &&
             a830_compute_ubwc5_layout(static_cast<uint32_t>(_width),
@@ -364,12 +364,12 @@ static inline uint8_t mtlSwizzleToNm(MTLTextureSwizzle s) {
                 : a830AllocBo(conn, ctxHandle, ubwcLay.total_size, A830_BO_UBWC5, bk->_bo);
             if (!ok) return nil;
         } else if (plan.tileMode == A830_TILE_6_3) {
-            if (nm_a830_compute_tiled63_layout(static_cast<uint32_t>(_width),
+            if (a830_compute_tiled63_layout(static_cast<uint32_t>(_width),
                                                static_cast<uint32_t>(_height),
                                                _nmPixelFormat,
                                                static_cast<uint32_t>(sampleCount),
                                                layers ? layers : 1u,
-                                               &tmpTiled) != NM_EMIT_OK) {
+                                               &tmpTiled) != A830_EMIT_OK) {
                 return nil;
             }
             bk->_layout.tile_mode      = A830_TILE_6_3;
@@ -378,14 +378,14 @@ static inline uint8_t mtlSwizzleToNm(MTLTextureSwizzle s) {
             bk->_layout.height_aligned = tmpTiled.pixel_height_aligned;
             bk->_layout.layer_size     = tmpTiled.layer_size;
             bk->_layout.total_size     = tmpTiled.total_bo_bytes;
-            if (_nmPixelFormat == NM_FMT_DEPTH32_FLOAT_STENCIL8) {
-                NmA830Tiled63Layout sLay{};
-                if (nm_a830_compute_d32s8_stencil_plane(static_cast<uint32_t>(_width),
+            if (_nmPixelFormat == A830_CB_FMT_DEPTH32_FLOAT_STENCIL8) {
+                A830Tiled63Layout sLay{};
+                if (a830_compute_d32s8_stencil_plane(static_cast<uint32_t>(_width),
                                                         static_cast<uint32_t>(_height),
                                                         tmpTiled.pixel_pitch,
                                                         static_cast<uint32_t>(sampleCount),
                                                         &bk->_plane1Offset,
-                                                        &sLay) != NM_EMIT_OK) {
+                                                        &sLay) != A830_EMIT_OK) {
                     return nil;
                 }
                 bk->_plane1BytesPerRow = sLay.pixel_pitch;
@@ -398,14 +398,14 @@ static inline uint8_t mtlSwizzleToNm(MTLTextureSwizzle s) {
                 : a830AllocBo(conn, ctxHandle, tmpTiled.total_bo_bytes, boFlags, bk->_bo);
             if (!ok) return nil;
         } else {
-            const NmEmitStatus mipSt = nm_a830_compute_linear_mip_layout_ex(static_cast<uint32_t>(_width),
+            const A830EmitStatus mipSt = a830_compute_linear_mip_layout_ex(static_cast<uint32_t>(_width),
                                                                             static_cast<uint32_t>(_height),
                                                                             _nmPixelFormat,
                                                                             static_cast<uint32_t>(_mipmapLevelCount),
                                                                             layers ? layers : 1u,
                                                                             plan.plannedBpr,
                                                                             &bk->_mipLayout);
-            if (mipSt != NM_EMIT_OK || bk->_mipLayout.total_bo_bytes == 0ULL) {
+            if (mipSt != A830_EMIT_OK || bk->_mipLayout.total_bo_bytes == 0ULL) {
                 a830LogDiagOnce("[A830DirectMetal] linear mip layout FAIL-FAST %lux%lu fmt=%lu nmFmt=%u levels=%u layers=%u pitch=%u st=%d total=%llu",
                     static_cast<unsigned long>(_width), static_cast<unsigned long>(_height),
                     static_cast<unsigned long>(_pixelFormat), static_cast<unsigned>(_nmPixelFormat),
@@ -431,7 +431,7 @@ static inline uint8_t mtlSwizzleToNm(MTLTextureSwizzle s) {
     }
 
     if ((ctrl & A830_CTRL_DISABLE_LRZ) == 0u &&
-        (_nmPixelFormat == NM_FMT_DEPTH32_FLOAT || _nmPixelFormat == NM_FMT_DEPTH16_UNORM) &&
+        (_nmPixelFormat == A830_CB_FMT_DEPTH32_FLOAT || _nmPixelFormat == A830_CB_FMT_DEPTH16_UNORM) &&
         _textureType == MTLTextureType2D && _mipmapLevelCount == 1 && layers == 1u &&
         sampleCount <= 1 && (_usage & MTLTextureUsageRenderTarget)) {
         const uint32_t lrzBytes = a830ComputeLrzBytes(static_cast<uint32_t>(_width),
@@ -542,8 +542,8 @@ static inline uint8_t mtlSwizzleToNm(MTLTextureSwizzle s) {
     _nmPixelFormat       = a830::pm4::mtlPixelFormatToNm(static_cast<uint32_t>(fmt));
     if (_backing->_adapterKind == A830TextureAdapterCpuRgb2p) {
         const BOOL is10Bit = (_backing->_rgb2pFormat == 543u || _backing->_rgb2pFormat == 544u);
-        _nmPixelFormat = is10Bit ? NM_FMT_RGBA16_UNORM :
-                         (fmt == MTLPixelFormatBGRA8Unorm_sRGB ? NM_FMT_BGRA8_UNORM_SRGB : NM_FMT_BGRA8_UNORM);
+        _nmPixelFormat = is10Bit ? A830_CB_FMT_RGBA16_UNORM :
+                         (fmt == MTLPixelFormatBGRA8Unorm_sRGB ? A830_CB_FMT_BGRA8_UNORM_SRGB : A830_CB_FMT_BGRA8_UNORM);
     }
     _swizzle             = swizzle;
     _hasSwizzle          = (swizzle.red != MTLTextureSwizzleRed ||
@@ -656,20 +656,20 @@ static inline uint8_t mtlSwizzleToNm(MTLTextureSwizzle s) {
 }
 
 - (uint16_t)a830EffectiveLayout {
-    if (_backing->_layout.ubwc && _mipmapLevelCount == 1 && _arrayLength == 1) return NM_LAYOUT_UBWC_4;
-    if (_backing->_layout.tile_mode == A830_TILE_6_3 && _mipmapLevelCount == 1) return NM_LAYOUT_TILED_6_3;
-    return NM_LAYOUT_LINEAR;
+    if (_backing->_layout.ubwc && _mipmapLevelCount == 1 && _arrayLength == 1) return A830_LAYOUT_UBWC_4;
+    if (_backing->_layout.tile_mode == A830_TILE_6_3 && _mipmapLevelCount == 1) return A830_LAYOUT_TILED_6_3;
+    return A830_LAYOUT_LINEAR;
 }
 
 static inline uint32_t a830ResolveTexType(MTLTextureType textureType, NSUInteger sampleCount) {
-    return (textureType == MTLTextureType1D || textureType == MTLTextureType1DArray) ? NM_A830_TEX_1D :
-           (textureType == MTLTextureTypeCube || textureType == MTLTextureTypeCubeArray) ? NM_A830_TEX_CUBE :
-           (textureType == MTLTextureType3D) ? NM_A830_TEX_3D :
-           (textureType == MTLTextureTypeTextureBuffer) ? NM_A830_TEX_BUFFER :
-           (sampleCount > 1) ? NM_A830_TEX_2D_MS : NM_A830_TEX_2D;
+    return (textureType == MTLTextureType1D || textureType == MTLTextureType1DArray) ? A830_DESC_TEX_1D :
+           (textureType == MTLTextureTypeCube || textureType == MTLTextureTypeCubeArray) ? A830_DESC_TEX_CUBE :
+           (textureType == MTLTextureType3D) ? A830_DESC_TEX_3D :
+           (textureType == MTLTextureTypeTextureBuffer) ? A830_DESC_TEX_BUFFER :
+           (sampleCount > 1) ? A830_DESC_TEX_2D_MS : A830_DESC_TEX_2D;
 }
 
-static inline NmEmitStatus a830EmitTextureDesc(const NmA830TextureDescParams *tp,
+static inline A830EmitStatus a830EmitTextureDesc(const A830TextureDescParams *tp,
                                                BOOL hasSwizzle,
                                                const MTLTextureSwizzleChannels &swizzle,
                                                uint32_t outDwords[16]) {
@@ -680,16 +680,16 @@ static inline NmEmitStatus a830EmitTextureDesc(const NmA830TextureDescParams *tp
             mtlSwizzleToNm(swizzle.blue),
             mtlSwizzleToNm(swizzle.alpha),
         };
-        return nm_a830_pack_texture_descriptor_ex(tp, sw, 0.0f, outDwords);
+        return a830_pack_texture_descriptor_ex(tp, sw, 0.0f, outDwords);
     }
-    return nm_a830_pack_texture_descriptor(tp, outDwords);
+    return a830_pack_texture_descriptor(tp, outDwords);
 }
 
-- (NmEmitStatus)a830BakeTextureDescriptor {
+- (A830EmitStatus)a830BakeTextureDescriptor {
     _hwTexDescValid = NO;
     const uint64_t baseIova = [self a830BaseIova];
-    if (baseIova == 0ULL) return NM_EMIT_ERR_INVALID_ARGUMENT;
-    NmA830TextureDescParams tp{};
+    if (baseIova == 0ULL) return A830_EMIT_ERR_INVALID_ARGUMENT;
+    A830TextureDescParams tp{};
     if ([_backing isGpuRotated]) {
         tp.gpu_va              = _backing->_physBo.iova;
         tp.plane1_gpu_va       = 0ULL;
@@ -702,8 +702,8 @@ static inline NmEmitStatus a830EmitTextureDesc(const NmA830TextureDescParams *tp
         tp.mip_levels          = 1u;
         tp.sample_count        = 1u;
         tp.pixel_format        = _nmPixelFormat;
-        tp.layout              = NM_LAYOUT_LINEAR;
-        tp.tex_type            = NM_A830_TEX_2D;
+        tp.layout              = A830_LAYOUT_LINEAR;
+        tp.tex_type            = A830_DESC_TEX_2D;
     } else {
         const uint16_t effLay = [self a830EffectiveLayout];
         tp.gpu_va              = baseIova;
@@ -722,8 +722,8 @@ static inline NmEmitStatus a830EmitTextureDesc(const NmA830TextureDescParams *tp
         tp.layout              = effLay;
         tp.tex_type            = a830ResolveTexType(_textureType, _backing->_sampleCount);
     }
-    const NmEmitStatus pst = a830EmitTextureDesc(&tp, _hasSwizzle, _swizzle, _hwTexDesc);
-    if (pst == NM_EMIT_OK) {
+    const A830EmitStatus pst = a830EmitTextureDesc(&tp, _hasSwizzle, _swizzle, _hwTexDesc);
+    if (pst == A830_EMIT_OK) {
         _hwTexDescLayoutGen = _backing->_layoutGen;
         _hwTexDescValid     = YES;
     } else {
@@ -747,7 +747,7 @@ static inline NmEmitStatus a830EmitTextureDesc(const NmA830TextureDescParams *tp
         std::memcpy(outDwords, _hwTexDesc, sizeof(_hwTexDesc));
         return YES;
     }
-    const NmEmitStatus pst = [self a830BakeTextureDescriptor];
+    const A830EmitStatus pst = [self a830BakeTextureDescriptor];
     if (_hwTexDescValid) {
         std::memcpy(outDwords, _hwTexDesc, sizeof(_hwTexDesc));
         return YES;
@@ -784,7 +784,7 @@ static inline NmEmitStatus a830EmitTextureDesc(const NmA830TextureDescParams *tp
     const uint64_t off = [self a830OffsetForLevel:level slice:0 outPitch:&pitch];
     const uint64_t baseIova = [self a830BaseIova];
 
-    NmA830TextureDescParams tp{};
+    A830TextureDescParams tp{};
     tp.gpu_va              = baseIova + off;
     tp.plane1_gpu_va       = (_backing->_plane1Offset != 0ULL) ? (baseIova + _backing->_plane1Offset) : 0ULL;
     tp.width               = static_cast<uint32_t>((_width >> level) ? (_width >> level) : 1);
@@ -798,9 +798,9 @@ static inline NmEmitStatus a830EmitTextureDesc(const NmA830TextureDescParams *tp
     tp.mip_levels          = 1u;
     tp.sample_count        = static_cast<uint32_t>(_backing->_sampleCount);
     tp.pixel_format        = _nmPixelFormat;
-    tp.layout              = isUbwc ? NM_LAYOUT_UBWC_4 : isTiled ? NM_LAYOUT_TILED_6_3 : NM_LAYOUT_LINEAR;
+    tp.layout              = isUbwc ? A830_LAYOUT_UBWC_4 : isTiled ? A830_LAYOUT_TILED_6_3 : A830_LAYOUT_LINEAR;
     tp.tex_type            = a830ResolveTexType(_textureType, _backing->_sampleCount);
-    return (a830EmitTextureDesc(&tp, _hasSwizzle, _swizzle, outDwords) == NM_EMIT_OK) ? YES : NO;
+    return (a830EmitTextureDesc(&tp, _hasSwizzle, _swizzle, outDwords) == A830_EMIT_OK) ? YES : NO;
 }
 
 - (id<MTLDevice>)device              { return reinterpret_cast<id<MTLDevice>>(_backing->_device); }

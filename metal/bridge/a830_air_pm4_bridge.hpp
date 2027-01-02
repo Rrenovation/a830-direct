@@ -11,14 +11,14 @@
 
 namespace a830::pm4 {
 
-inline NmRenderPipelineBundle buildNmRenderPipelineBundle(
+inline A830RenderPipelineBundle buildNmRenderPipelineBundle(
     uint64_t vsIova, const NmAirReflection &vs,
     uint64_t fsIova, const NmAirReflection *fs,
     const NmAirVsFsLinkage *linkage,
     uint32_t sampleCount,
     uint32_t colorCount,
-    const NmRenderPipelineMrtState *mrtsIn) {
-    NmRenderPipelineBundle out{};
+    const A830RenderPipelineMrtState *mrtsIn) {
+    A830RenderPipelineBundle out{};
     auto &pl   = out.pl;
     auto &mrt  = out.mrt;
     auto &link = out.link;
@@ -72,7 +72,7 @@ inline NmRenderPipelineBundle buildNmRenderPipelineBundle(
         std::memcpy(link.vpc_interp_mode,  linkage->vpc_interp_mode,  sizeof(link.vpc_interp_mode));
         std::memcpy(link.vpc_ps_repl_mode, linkage->vpc_ps_repl_mode, sizeof(link.vpc_ps_repl_mode));
         std::memcpy(link.varmask,          linkage->varmask,          sizeof(link.varmask));
-        link.flags |= NM_LINK_FLAG_HAS_VARMASK;
+        link.flags |= A830_LINK_FLAG_HAS_VARMASK;
         ext2.clip_mask       = linkage->clip_mask;
         ext2.clip_dist_03_loc = linkage->clip_dist_03_loc;
         ext2.clip_dist_47_loc = linkage->clip_dist_47_loc;
@@ -98,7 +98,7 @@ inline NmRenderPipelineBundle buildNmRenderPipelineBundle(
             link.sp_vpc_dst_count  = 1u;
             link.vs_out_reg[0]     = pl.vs_out_reg[0];
             link.vs_vpc_dst[0]     = 0u;
-            link.flags            |= NM_LINK_FLAG_HAS_VARMASK;
+            link.flags            |= A830_LINK_FLAG_HAS_VARMASK;
         } else {
             pl.pos_loc             = 0xFFu;
         }
@@ -113,13 +113,13 @@ inline NmRenderPipelineBundle buildNmRenderPipelineBundle(
         link.fs_coord_zw_regid       = fs->fs_coord_zw_regid;
         link.fs_stencilref_regid     = fs->fs_stencilref_regid;
         for (uint32_t i = 0; i < 7u; ++i) link.fs_ij_regid[i] = fs->fs_ij_regid[i];
-        if (fs->flags & NM_AIR_REFL_FRAG_FACE)      link.flags |= NM_LINK_FLAG_FRAG_FACE;
-        if (fs->flags & NM_AIR_REFL_SAMPLE_SHADING) link.flags |= NM_LINK_FLAG_SAMPLE_SHADING;
-        if (fs->flags & NM_AIR_REFL_NEED_PIXLOD)    link.flags |= NM_LINK_FLAG_NEED_PIXLOD;
-        if (fs->flags & NM_AIR_REFL_NEED_FULL_QUAD) link.flags |= NM_LINK_FLAG_NEED_FULL_QUAD;
-        if (fs->flags & NM_AIR_REFL_DUAL_SRC_BLEND) link.flags |= NM_LINK_FLAG_DUAL_SRC_BLEND;
-        if (fs->flags & NM_AIR_REFL_NO_EARLYZ)      link.flags |= NM_LINK_FLAG_FORCE_LATE_Z;
-        if (fs->flags & NM_AIR_REFL_HAS_KILL)       link.flags |= NM_LINK_FLAG_FS_HAS_KILL;
+        if (fs->flags & NM_AIR_REFL_FRAG_FACE)      link.flags |= A830_LINK_FLAG_FRAG_FACE;
+        if (fs->flags & NM_AIR_REFL_SAMPLE_SHADING) link.flags |= A830_LINK_FLAG_SAMPLE_SHADING;
+        if (fs->flags & NM_AIR_REFL_NEED_PIXLOD)    link.flags |= A830_LINK_FLAG_NEED_PIXLOD;
+        if (fs->flags & NM_AIR_REFL_NEED_FULL_QUAD) link.flags |= A830_LINK_FLAG_NEED_FULL_QUAD;
+        if (fs->flags & NM_AIR_REFL_DUAL_SRC_BLEND) link.flags |= A830_LINK_FLAG_DUAL_SRC_BLEND;
+        if (fs->flags & NM_AIR_REFL_NO_EARLYZ)      link.flags |= A830_LINK_FLAG_FORCE_LATE_Z;
+        if (fs->flags & NM_AIR_REFL_HAS_KILL)       link.flags |= A830_LINK_FLAG_FS_HAS_KILL;
     } else {
         link.fs_face_regid           = NM_AIR_INVALID_REGID;
         link.fs_sample_id_regid      = NM_AIR_INVALID_REGID;
@@ -130,12 +130,12 @@ inline NmRenderPipelineBundle buildNmRenderPipelineBundle(
         for (uint32_t i = 0; i < 7u; ++i) link.fs_ij_regid[i] = NM_AIR_INVALID_REGID;
     }
 
-    pl.cull_mode        = NM_CULL_NONE;
+    pl.cull_mode        = A830_CB_CULL_NONE;
     pl.front_facing_cw  = 0u;
     pl.fill_mode        = 0u;
     pl.sample_count     = sampleCount ? sampleCount : 1u;
     pl.color_write_mask = 0xFu;
-    pl.mrt0_format      = NM_FMT_BGRA8_UNORM;
+    pl.mrt0_format      = A830_CB_FMT_BGRA8_UNORM;
 
     mrt.mrt_count     = (colorCount > 8u) ? 8u : colorCount;
     mrt.fs_depth_regid = fs ? fs->fs_depth_regid : NM_AIR_INVALID_REGID;
@@ -144,7 +144,7 @@ inline NmRenderPipelineBundle buildNmRenderPipelineBundle(
         if (mrtsIn) {
             mrt.mrts[i] = mrtsIn[i];
         } else {
-            mrt.mrts[i].pixel_format     = NM_FMT_BGRA8_UNORM;
+            mrt.mrts[i].pixel_format     = A830_CB_FMT_BGRA8_UNORM;
             mrt.mrts[i].color_write_mask = 0xFu;
         }
         if (fs) {
@@ -168,7 +168,7 @@ inline NmRenderPipelineBundle buildNmRenderPipelineBundle(
 
     ext2.vs_driver_param_offset_vec4 = vs.vs_driver_param_offset_vec4;
     ext2.vs_driver_param_dwords      = vs.vs_driver_param_dwords;
-    if (vs.flags & NM_AIR_REFL_WRITES_PSIZE) ext2.ext2_flags |= NM_EXT2_FLAG_HAS_PSIZE;
+    if (vs.flags & NM_AIR_REFL_WRITES_PSIZE) ext2.ext2_flags |= A830_EXT2_FLAG_HAS_PSIZE;
     // Wire Mesa ir3 constant-zero MRT aliased_components -> SP_PS_OUTPUT_CONST_MASK (ext2.reserved0).
     // Matches tu_shader.cc:2837-2871 and pm4_a830_cabi.cpp:2191-2210; without this, shaders writing
     // constant 0.0 to MRT channels either skip the MRT or emit uninitialized register values.

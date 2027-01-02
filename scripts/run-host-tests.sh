@@ -176,7 +176,7 @@ echo "==> [15/21] C++20 Phase 7 SM8750 UBWC 5.0 + 47-Pass SYSMEM Turbo Composito
 clang -std=c11 -O2 -fsanitize=address,undefined -DNDEBUG -Wall -Wextra -Wno-unused-parameter \
   -I"$ROOT/metal/pm4/include" \
   -c "$ROOT/metal/pm4/src/a830_pm4_encoder.c" -o "$OUT/a830_pm4_encoder_asan.o"
-clang++ -std=c++20 -O2 -fsanitize=address,undefined -DNM_V2_HOST_TEST=1 -Wall -Wextra -Wno-unused-parameter -Werror \
+clang++ -std=c++20 -O2 -fsanitize=address,undefined -DA830_PM4_HOST_TEST=1 -Wall -Wextra -Wno-unused-parameter -Werror \
   -I"$ROOT/abi" -I"$ROOT/metal/pm4" -I"$ROOT/metal/pm4/include" -I"$ROOT/metal/bridge" -I"$ROOT/compiler/air_to_nir/include" \
   "$OUT/a830_pm4_encoder_asan.o" \
   "$ROOT/metal/pm4/src/descriptors_a830.cpp" \

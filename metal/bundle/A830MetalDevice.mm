@@ -1727,24 +1727,24 @@ static inline uint32_t a830BoFlagClass(uint32_t poolFlags) {
     A830DirectMetalSampler *s = [[A830DirectMetalSampler alloc] initWithDevice:reinterpret_cast<id<MTLDevice>>(self) samplerDescriptor:desc];
     if (s) {
         s->_device = self;
-        NmA830SamplerDescParams sp{};
+        A830SamplerDescParams sp{};
         auto mapAddr = [](MTLSamplerAddressMode m) -> uint32_t {
             switch (m) {
-            case MTLSamplerAddressModeClampToEdge:         return NM_A830_ADDR_CLAMP_TO_EDGE;
-            case MTLSamplerAddressModeMirrorClampToEdge:   return NM_A830_ADDR_MIRROR_CLAMP;
-            case MTLSamplerAddressModeRepeat:              return NM_A830_ADDR_REPEAT;
-            case MTLSamplerAddressModeMirrorRepeat:        return NM_A830_ADDR_MIRROR_REPEAT;
-            case MTLSamplerAddressModeClampToZero:         return NM_A830_ADDR_CLAMP_TO_BORDER;
-            case MTLSamplerAddressModeClampToBorderColor:  return NM_A830_ADDR_CLAMP_TO_BORDER;
-            default:                                       return NM_A830_ADDR_CLAMP_TO_EDGE;
+            case MTLSamplerAddressModeClampToEdge:         return A830_DESC_ADDR_CLAMP_TO_EDGE;
+            case MTLSamplerAddressModeMirrorClampToEdge:   return A830_DESC_ADDR_MIRROR_CLAMP;
+            case MTLSamplerAddressModeRepeat:              return A830_DESC_ADDR_REPEAT;
+            case MTLSamplerAddressModeMirrorRepeat:        return A830_DESC_ADDR_MIRROR_REPEAT;
+            case MTLSamplerAddressModeClampToZero:         return A830_DESC_ADDR_CLAMP_TO_BORDER;
+            case MTLSamplerAddressModeClampToBorderColor:  return A830_DESC_ADDR_CLAMP_TO_BORDER;
+            default:                                       return A830_DESC_ADDR_CLAMP_TO_EDGE;
             }
         };
         const bool anyClampZero = (desc.sAddressMode == MTLSamplerAddressModeClampToZero ||
                                    desc.tAddressMode == MTLSamplerAddressModeClampToZero ||
                                    desc.rAddressMode == MTLSamplerAddressModeClampToZero);
-        const uint32_t bc = (desc.borderColor == MTLSamplerBorderColorOpaqueWhite) ? NM_A830_BORDER_OPAQUE_WHITE :
-                            (desc.borderColor == MTLSamplerBorderColorOpaqueBlack) ? NM_A830_BORDER_OPAQUE_BLACK :
-                                                                                     NM_A830_BORDER_TRANSPARENT_BLACK;
+        const uint32_t bc = (desc.borderColor == MTLSamplerBorderColorOpaqueWhite) ? A830_BORDER_OPAQUE_WHITE :
+                            (desc.borderColor == MTLSamplerBorderColorOpaqueBlack) ? A830_BORDER_OPAQUE_BLACK :
+                                                                                     A830_BORDER_TRANSPARENT_BLACK;
         const NSUInteger rawMinF = static_cast<NSUInteger>(desc.minFilter);
         const NSUInteger rawMagF = static_cast<NSUInteger>(desc.magFilter);
         sp.min_filter          = (rawMinF > 2u) ? 0xFFFFFFFFu : static_cast<uint32_t>(rawMinF); // 0=Nearest, 1=Linear, 2=Cubic
@@ -1755,15 +1755,15 @@ static inline uint32_t a830BoFlagClass(uint32_t poolFlags) {
         sp.addr_s              = mapAddr(desc.sAddressMode);
         sp.addr_t              = mapAddr(desc.tAddressMode);
         sp.addr_r              = mapAddr(desc.rAddressMode);
-        sp.border_color        = anyClampZero ? NM_A830_BORDER_TRANSPARENT_BLACK : bc;
+        sp.border_color        = anyClampZero ? A830_BORDER_TRANSPARENT_BLACK : bc;
         sp.compare_enable      = (desc.compareFunction != MTLCompareFunctionNever) ? 1u : 0u;
         sp.compare_func        = a830::pm4::mtlCompareFuncToNm(static_cast<uint32_t>(desc.compareFunction));
         sp.unnormalized_coords = desc.normalizedCoordinates ? 0u : 1u;
         sp.lod_min_clamp       = desc.lodMinClamp;
         sp.lod_max_clamp       = desc.lodMaxClamp;
         s->_params = sp;
-        const NmEmitStatus pst = nm_a830_pack_sampler_descriptor(&sp, s->_hwDesc);
-        if (pst != NM_EMIT_OK) {
+        const A830EmitStatus pst = a830_pack_sampler_descriptor(&sp, s->_hwDesc);
+        if (pst != A830_EMIT_OK) {
             a830LogDiagOnce("[A830DirectMetal] sampler FAIL-FAST pack failed min=%u mag=%u mip=%u st=%d",
                             sp.min_filter, sp.mag_filter, sp.mip_filter, static_cast<int>(pst));
             return nil;
@@ -1780,7 +1780,7 @@ static inline uint32_t a830BoFlagClass(uint32_t poolFlags) {
         ds->_readsDepth   = (desc.depthCompareFunction != MTLCompareFunctionAlways) ? YES : NO;
         ds->_readsStencil = NO;
         ds->_writesStencil = NO;
-        ds->_payload = NmDepthStencilPayload{};
+        ds->_payload = A830DepthStencilPayload{};
         ds->_payload.depth_test_enable  = (desc.depthCompareFunction != MTLCompareFunctionAlways || desc.depthWriteEnabled) ? 1u : 0u;
         ds->_payload.depth_write_enable = desc.depthWriteEnabled ? 1u : 0u;
         ds->_payload.depth_compare_func = a830::pm4::mtlCompareFuncToNm(static_cast<uint32_t>(desc.depthCompareFunction));

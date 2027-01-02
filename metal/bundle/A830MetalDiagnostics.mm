@@ -225,7 +225,7 @@ static void a830WriteDumpFile(const char *dir, const char *prefix, const char *e
 }
 
 A830_INTERNAL void a830DebugDumpEmitFail(int status,
-                                         const NmPm4EmitConfig *cfg,
+                                         const A830Pm4EmitConfig *cfg,
                                          uint32_t batchFlags,
                                          uint64_t batchId,
                                          const void *cmds,
@@ -245,7 +245,7 @@ A830_INTERNAL void a830DebugDumpEmitFail(int status,
     hdr.batchFlags   = batchFlags;
     hdr.recordCount  = cmdCount;
     hdr.payloadBytes = payloadBytes;
-    hdr.recordsBytes = static_cast<uint32_t>(static_cast<size_t>(cmdCount) * sizeof(NmCommandRecord));
+    hdr.recordsBytes = static_cast<uint32_t>(static_cast<size_t>(cmdCount) * sizeof(A830CommandRecord));
     hdr.reserved     = 0u;
     hdr.batchId      = batchId;
     const A830DumpWriteSeg segs[3] = {
@@ -256,7 +256,7 @@ A830_INTERNAL void a830DebugDumpEmitFail(int status,
     a830WriteDumpFile(dir, "emit-fail", "nmcb", segs, 3u);
 }
 
-A830_INTERNAL void a830DebugDumpPackTexFail(const NmA830TextureDescParams *params,
+A830_INTERNAL void a830DebugDumpPackTexFail(const A830TextureDescParams *params,
                                             uint32_t mtlFmt,
                                             uint32_t swizzle,
                                             int32_t status,
