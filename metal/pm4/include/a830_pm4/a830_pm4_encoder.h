@@ -172,12 +172,7 @@ a830_status_t a830_pm4_emit_render_pass_begin(a830_pm4_stream_t *stream,
 a830_status_t a830_pm4_emit_render_pass_end(a830_pm4_stream_t *stream,
                                             const a830_render_pass_desc_t *desc);
 
-a830_status_t a830_pm4_emit_draw(a830_pm4_stream_t *stream,
-                                 const a830_draw_desc_t *draw);
-/* fix5 (AGX-VERDICT-fix5-carbon-spec §3/§5): internal cabi draw-state for
- * a830_pm4_emit_draw_with_cabi_state — staged user constants / UBOs / fb_fetch
- * textures emitted strictly after SP_UPDATE_CNTL + SP_*_CONFIG + shader load and
- * before CP_DRAW_*. Zero a830_contract.h / ABI change (SKIP_RUST=1 safe). */
+/* Constant span descriptor referenced by immutable a830_pso_draw_template_t. */
 typedef struct a830_pm4_cabi_const_span {
     uint32_t dst_vec4;
     uint32_t count_vec4;
@@ -185,123 +180,7 @@ typedef struct a830_pm4_cabi_const_span {
     uint64_t indirect_va; /* 0 = SS6_DIRECT via dwords; non-zero = SS6_INDIRECT from GPU VA */
 } a830_pm4_cabi_const_span_t;
 
-typedef struct a830_pm4_cabi_draw_state {
-    const a830_pm4_cabi_const_span_t *vs_const_spans;
-    uint32_t vs_const_span_count;
-    uint32_t vs_const_max_vec4;
-    const a830_pm4_cabi_const_span_t *fs_const_spans;
-    uint32_t fs_const_span_count;
-    uint32_t fs_const_max_vec4;
-    uint16_t vs_ubo_mask;
-    uint32_t vs_ubo_desc[16][2];
-    uint16_t fs_ubo_mask;
-    uint32_t fs_ubo_desc[16][2];
-    uint32_t fb_fetch_ntex;
-    uint32_t fb_fetch_tex_desc[8][16];
-    /* fix7: SS6_INDIRECT + real 64B-aligned SP_PS_TEXMEMOBJ_BASE via backend ib2_patches */
-    uint8_t  fb_fetch_use_indirect;
-    uint64_t fb_fetch_indirect_iova; /* R1: non-zero emits final 64b VA directly (zero WC patch) */
-    uint32_t *out_fb_base_patch_off;
-    uint32_t *out_fb_load_patch_off;
-    uint32_t *out_sc_cntl_patch_off; /* Optional: word offset of GRAS_SC_CNTL value dword for 1-pass fb_fetch */
-    uint32_t ib1_draw_breadcrumb;
-    /* fix6 (AGX-VERDICT-fix6-spec-review): full A830 3D linkage / MRT / VFD / PVT_MEM */
-    uint8_t  has_cabi_linkage;
-    uint8_t  has_cabi_mrt;
-    uint8_t  has_cabi_vfd;
-    uint8_t  has_cabi_pvtmem;
-    /* VS -> VPC -> PS linkage (pre-packed per A830RenderPipelinePayload + LinkageExt + Ext2) */
-    uint32_t vs_out_count;
-    uint32_t sp_out_reg_count;
-    uint32_t sp_vpc_dst_count;
-    uint32_t vs_out_reg[16];
-    uint32_t vs_vpc_dst[8];
-    uint32_t vpc_stride;
-    uint32_t pos_loc;
-    uint32_t psize_loc;
-    uint32_t num_nonpos_var;
-    uint32_t clip_mask;
-    uint32_t clip_dist_03_loc;
-    uint32_t clip_dist_47_loc;
-    uint32_t layer_loc;
-    uint32_t viewport_loc;
-    uint32_t primid_loc;
-    uint32_t viewid_loc;
-    uint32_t fill_mode;
-    uint32_t vpc_interp_mode[8];
-    uint32_t vpc_ps_repl_mode[8];
-    uint32_t varmask[4];
-    uint32_t ij_regid[7];
-    uint32_t face_regid;
-    uint32_t samp_id_regid;
-    uint32_t smask_in_regid;
-    uint32_t coord_xy_regid;
-    uint32_t coord_zw_regid;
-    uint32_t fragcoord_compmask;
-    uint32_t ps_sysval_regs;
-    uint32_t vfd_vertex_regid;
-    uint32_t vfd_instance_regid;
-    uint8_t  has_varmask;
-    uint8_t  has_psize;
-    uint8_t  raster_discard;
-    uint8_t  depth_clip_neg1_to_1;
-    /* MAPS-B5: dynamic GL clip state (A830_CMD_SET_DEPTH_BIAS APPLY_CLIP_MODE / viewport
-     * flags), OR-ed over the PSO template per draw; a6xx_gras_cl_cntl bit positions. */
-    uint8_t  vp_xform_disable;     /* GRAS_CL_CNTL.VP_XFORM_DISABLE (bit 8) */
-    uint8_t  znear_clip_disable;   /* GRAS_CL_CNTL.ZNEAR_CLIP_DISABLE (bit 1) */
-    uint8_t  zfar_clip_disable;    /* GRAS_CL_CNTL.ZFAR_CLIP_DISABLE (bit 2) */
-    uint8_t  has_varyings;
-    uint8_t  frag_face;
-    uint8_t  sample_shading;
-    uint8_t  post_depth_cov;
-    uint8_t  need_pixlod;
-    uint8_t  need_full_quad;
-    uint8_t  force_late_z;
-    uint8_t  prefetch_eoq;
-    uint8_t  alpha_to_coverage;
-    uint8_t  alpha_to_one;
-    uint8_t  blend_dual_src;
-    uint8_t  fs_dual_src_blend;
-    /* Multi-MRT outputs (0..7) + depth/smask/stencilref + const output */
-    uint32_t mrt_count;
-    uint32_t frag_out_reg[8];
-    uint32_t out_mask;
-    uint32_t out_const_mask;
-    uint32_t fs_depth_regid;
-    uint32_t fs_smask_regid;
-    uint32_t fs_stencilref_regid;
-    /* VFD vertex buffer bindings & fetch/dest instructions */
-    uint32_t vfd_binding_count;
-    uint32_t vfd_attr_count;
-    uint64_t vfd_vb_va[16];
-    uint32_t vfd_vb_size[16];
-    uint32_t vfd_vb_stride[16];
-    uint32_t vfd_fetch_instr[16];
-    uint32_t vfd_fetch_step_rate[16];
-    uint32_t vfd_dest_cntl[16];
-    /* VS/FS PVT_MEM scratch BOs from A830RenderPipelineExt2Payload */
-    uint64_t vs_pvtmem_va;
-    uint32_t vs_pvtmem_size_per_item;
-    uint32_t vs_pvtmem_total_size;
-    uint8_t  vs_pvtmem_per_wave;
-    uint64_t fs_pvtmem_va;
-    uint32_t fs_pvtmem_size_per_item;
-    uint32_t fs_pvtmem_total_size;
-    uint8_t  fs_pvtmem_per_wave;
-    /* fix9 (4 Carbon Q2/Q3): pass-level MSAA sample count & GMEM mode for draw emission */
-    uint8_t rp_sample_count;    /* 0 or 1 = 1x, 2/4 = MSAA */
-    uint8_t rp_use_gmem;        /* 0 = SYSMEM, 1 = GMEM */
-    uint8_t fs_uses_uav_store;  /* 1 = FS performs UAV/image store (forces SINGLE_PRIM_MODE=1) */
-    uint8_t skip_pso_immutable; /* 1 = immutable VS/FS/VPC/PS/MRT regs already active (SDS or same PSO) */
-    uint8_t skip_sp_config;     /* 1 = same PSO as previous draw in pass/IB2 (skip SP_UPDATE_CNTL + CONST_CONFIG) */
-    /* Per-draw dirty-state mask (Turnip TU_CMD_DIRTY_* contract).
-     * When use_dirty_mask == 0, all state blocks emit unconditionally (legacy direct callers). */
-    uint8_t  use_dirty_mask;
-    uint32_t dirty_mask;
-    uint8_t *out_lrz_changed;   /* Optional: set to 1 if draw mutated lrz_valid/dir/write_disabled */
-} a830_pm4_cabi_draw_state_t;
-
-/* Per-draw fine-grained dirty bits shared by pm4_a830_cabi and RenderEncoder. */
+/* Per-draw fine-grained dirty bits shared by 1-Pass RenderEncoder and a830_pm4_3d.c. */
 #define A830_DRAW_DIRTY_PSO_SDS        (1u << 0)
 #define A830_DRAW_DIRTY_SP_CONFIG      (1u << 1)
 #define A830_DRAW_DIRTY_VIEWPORT       (1u << 2)
@@ -531,11 +410,7 @@ a830_status_t a830_pm4_emit_draw_direct(a830_pm4_stream_t *stream,
                                         const a830_pso_draw_template_t *pso,
                                         const a830_draw_dyn_state_t *dyn);
 
-a830_status_t a830_pm4_emit_draw_with_cabi_state(a830_pm4_stream_t *stream,
-                                                 const a830_draw_desc_t *draw,
-                                                 const a830_pm4_cabi_draw_state_t *cabi);
-
-/* Phase 9.2: Emit the exact immutable PSO register block (SP VS/FS shaders + PVT_MEM +
+/* Emit the exact immutable PSO register block (SP VS/FS shaders + PVT_MEM +
  * VPC/SP/PC/GRAS/RB linkage & MRT output mapping, strictly excluding SP_UPDATE_CNTL and
  * SP_*_CONST_CONFIG) for pre-baking into CP_SET_DRAW_STATE group 0. */
 a830_status_t a830_pm4_emit_pso_immutable_direct(a830_pm4_stream_t *stream,
@@ -544,17 +419,8 @@ a830_status_t a830_pm4_emit_pso_immutable_direct(a830_pm4_stream_t *stream,
                                                  uint64_t vs_iova,
                                                  uint64_t fs_iova,
                                                  const a830_pso_draw_template_t *pso);
-a830_status_t a830_pm4_emit_pso_immutable_a830(a830_pm4_stream_t *stream,
-                                               const a830_ir3_shader_t *vs,
-                                               const a830_ir3_shader_t *fs,
-                                               uint64_t vs_iova,
-                                               uint64_t fs_iova,
-                                               const a830_pm4_cabi_draw_state_t *cabi);
 
-/* fix5 thin wrapper: build the fb_fetch texture descriptor for render-pass RT rt_idx
- * (looks up rt_info[A830_MAX_COLOR_RTS] + eff_samples internally, then calls
- * a830_pm4_build_fbfetch_tex_desc). Lets checkpoint-2 pm4_a830_cabi.cpp call it
- * without exposing the internal format-lookup details. Zero a830_contract.h change. */
+/* Build the fb_fetch texture descriptor for render-pass RT rt_idx. */
 a830_status_t a830_pm4_build_fbfetch_tex_desc_for_rp(const a830_gmem_plan_t *plan,
                                                      const a830_render_pass_desc_t *desc,
                                                      uint32_t rt_idx,

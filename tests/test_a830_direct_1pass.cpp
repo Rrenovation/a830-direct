@@ -743,17 +743,14 @@ void test7_pso_fill_and_sds_compile() {
     makeDummyPsoQuartet(pl, mrt, link, ext2);
     mrt.fs_depth_regid = 4u;
 
-    a830_ir3_shader_t vs{}, fs{}, vsW{}, fsW{};
+    a830_ir3_shader_t vs{}, fs{};
     a830_pso_draw_template_t tpl{};
-    a830_pm4_cabi_draw_state_t st{};
     a830_pso_fill_draw_template(&pl, &mrt, &link, &ext2, &vs, &fs, &tpl);
-    a830_pso_fill_shaders_and_draw_state(&pl, &mrt, &link, &ext2, &vsW, &fsW, &st);
     CHECK(vs.merged_regs && fs.merged_regs);
-    CHECK(tpl.out_mask == 0xFu && st.out_mask == tpl.out_mask);
-    CHECK(tpl.force_late_z == 1u && st.force_late_z == tpl.force_late_z);
-    CHECK(tpl.vs_pvtmem_va == UINT64_C(0x40010000) && st.vs_pvtmem_va == tpl.vs_pvtmem_va);
-    CHECK(tpl.prefetch_eoq == 1u && st.prefetch_eoq == tpl.prefetch_eoq);
-    CHECK(std::memcmp(&vs, &vsW, sizeof(vs)) == 0 && std::memcmp(&fs, &fsW, sizeof(fs)) == 0);
+    CHECK(tpl.out_mask == 0xFu);
+    CHECK(tpl.force_late_z == 1u);
+    CHECK(tpl.vs_pvtmem_va == UINT64_C(0x40010000));
+    CHECK(tpl.prefetch_eoq == 1u);
 
     uint32_t sds[256]{};
     uint32_t sdsWords = 0u;

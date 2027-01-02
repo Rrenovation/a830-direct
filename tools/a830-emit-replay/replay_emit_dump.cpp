@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 // Ported from snwct/NativeMetal_SM8750 tools/nm-emit-replay/replay_emit_dump.cpp.
-// Replay offline A830CB01 / A830CB02 / A830IB01 command-batch emit dumps and A830TX01 texture-descriptor
+// Replay offline A830IB01 command-batch emit dumps and A830TX01 texture-descriptor
 // dumps against liba830_pm4_static.a on host Linux.
 //
 //   build: scripts/build-metal-linux.sh
@@ -14,7 +14,6 @@
 #include "a830_pm4/a830_emit_dump.h"
 #include "a830_pm4/a830_pm4_encoder.h"
 #include "a830_pm4/descriptors_a830.h"
-#include "a830_pm4/pm4_a830_cabi.h"
 
 namespace {
 
@@ -28,90 +27,6 @@ bool read_file(const char *path, std::vector<uint8_t> &out) {
     }
     std::fclose(f);
     return true;
-}
-
-int replay_cb01(const char *path, const std::vector<uint8_t> &d) {
-    if (d.size() < sizeof(A830EmitDumpCb01Header) + sizeof(A830Pm4EmitConfig)) {
-        std::printf("%s: truncated A830CB01 dump (%zu bytes)\n", path, d.size());
-        return 1;
-    }
-    A830EmitDumpCb01Header hdr{};
-    A830Pm4EmitConfig cfg{};
-    std::memcpy(&hdr, d.data(), sizeof(hdr));
-    std::memcpy(&cfg, d.data() + sizeof(hdr), sizeof(cfg));
-    const size_t cmds_off = sizeof(hdr) + sizeof(cfg);
-    const size_t cmds_bytes = static_cast<size_t>(hdr.cmdCount) * sizeof(A830CommandRecord);
-    if (hdr.cmdCount > (UINT32_MAX / sizeof(A830CommandRecord)) ||
-        d.size() < cmds_off + cmds_bytes + hdr.payloadBytes) {
-        std::printf("%s: truncated A830CB01 body (cmds=%u payload=%u file=%zu)\n",
-                    path, hdr.cmdCount, hdr.payloadBytes, d.size());
-        return 1;
-    }
-    const auto *cmds = reinterpret_cast<const A830CommandRecord *>(d.data() + cmds_off);
-    const uint8_t *payload = d.data() + cmds_off + cmds_bytes;
-    A830Pm4SegmentedResult res{};
-    const A830EmitStatus st = a830_pm4_emit_records_inprocess_borrowed(
-        cmds, hdr.cmdCount, payload, hdr.payloadBytes,
-        A830_BATCH_FLAG_ALLOW_GMEM_BINNING, 1ULL, 1ULL, &cfg, &res);
-    char site[320] = "-";
-    uint32_t ci = 0u, op = 0u;
-    const int got = a830_pm4_take_last_failure(site, sizeof(site), &ci, &op);
-    std::printf("%s: format=A830CB01 device_status=%d host_status=%d site=%s ci=%ld op=%u "
-                "words=%u segs=%u cfg={dw=%u bo=%u rel=%u seg=%u chip=0x%x flags=0x%x} "
-                "records=%u payload=%u\n",
-                path, hdr.status, static_cast<int>(st), got ? site : "-",
-                got ? static_cast<long>(ci) : -1L, got ? op : 0u,
-                res.word_count, res.segment_count,
-                cfg.max_dwords_per_ib, cfg.max_bo_refs_per_ib, cfg.max_relocs_per_ib,
-                cfg.max_segments, cfg.chip_id, cfg.flags, hdr.cmdCount, hdr.payloadBytes);
-    a830_pm4_release_borrowed();
-    return (st == A830_EMIT_OK) ? 0 : 1;
-}
-
-int replay_cb02(const char *path, const std::vector<uint8_t> &d) {
-    if (d.size() < sizeof(A830EmitDumpCb02Header)) {
-        std::printf("%s: truncated A830CB02 header (%zu bytes)\n", path, d.size());
-        return 1;
-    }
-    A830EmitDumpCb02Header hdr{};
-    std::memcpy(&hdr, d.data(), sizeof(hdr));
-    const size_t expected_rec_bytes = static_cast<size_t>(hdr.recordCount) * sizeof(A830CommandRecord);
-    if (hdr.recordCount > (UINT32_MAX / sizeof(A830CommandRecord)) ||
-        hdr.recordsBytes != expected_rec_bytes ||
-        d.size() < sizeof(hdr) + static_cast<size_t>(hdr.recordsBytes) + hdr.payloadBytes) {
-        std::printf("%s: malformed A830CB02 body (records=%u recBytes=%u exp=%zu payload=%u file=%zu)\n",
-                    path, hdr.recordCount, hdr.recordsBytes, expected_rec_bytes,
-                    hdr.payloadBytes, d.size());
-        return 1;
-    }
-    A830Pm4EmitConfig cfg{};
-    cfg.max_dwords_per_ib  = hdr.maxDw;
-    cfg.max_bo_refs_per_ib = hdr.maxBo;
-    cfg.max_relocs_per_ib  = hdr.maxReloc;
-    cfg.max_segments       = hdr.maxSeg;
-    cfg.chip_id            = A830_ADRENO830_CHIP_ID;
-    cfg.flags              = A830_PM4_EMIT_FLAG_GMEM_IB2 | A830_PM4_EMIT_FLAG_NO_RELOC_TABLES;
-
-    const auto *cmds = reinterpret_cast<const A830CommandRecord *>(d.data() + sizeof(hdr));
-    const uint8_t *payload = d.data() + sizeof(hdr) + hdr.recordsBytes;
-    A830Pm4SegmentedResult res{};
-    const A830EmitStatus st = a830_pm4_emit_records_inprocess_borrowed(
-        cmds, hdr.recordCount, payload, hdr.payloadBytes,
-        hdr.batchFlags, 1ULL, hdr.batchId, &cfg, &res);
-    char site[320] = "-";
-    uint32_t ci = 0u, op = 0u;
-    const int got = a830_pm4_take_last_failure(site, sizeof(site), &ci, &op);
-    std::printf("%s: format=A830CB02 device_status=%d host_status=%d site=%s ci=%ld op=%u "
-                "words=%u segs=%u batchId=%llu cfg={dw=%u bo=%u rel=%u seg=%u flags=0x%x} "
-                "records=%u payload=%u\n",
-                path, hdr.emitStatus, static_cast<int>(st), got ? site : "-",
-                got ? static_cast<long>(ci) : -1L, got ? op : 0u,
-                res.word_count, res.segment_count,
-                static_cast<unsigned long long>(hdr.batchId),
-                cfg.max_dwords_per_ib, cfg.max_bo_refs_per_ib, cfg.max_relocs_per_ib,
-                cfg.max_segments, hdr.batchFlags, hdr.recordCount, hdr.payloadBytes);
-    a830_pm4_release_borrowed();
-    return (st == A830_EMIT_OK) ? 0 : 1;
 }
 
 int replay_ib01(const char *path, const std::vector<uint8_t> &d) {
@@ -191,10 +106,6 @@ int main(int argc, char **argv) {
         }
         if (std::memcmp(d.data(), A830_EMIT_DUMP_MAGIC_IB01, 8u) == 0) {
             failures += replay_ib01(argv[i], d);
-        } else if (std::memcmp(d.data(), A830_EMIT_DUMP_MAGIC_CB02, 8u) == 0) {
-            failures += replay_cb02(argv[i], d);
-        } else if (std::memcmp(d.data(), A830_EMIT_DUMP_MAGIC_CB01, 8u) == 0) {
-            failures += replay_cb01(argv[i], d);
         } else if (std::memcmp(d.data(), A830_EMIT_DUMP_MAGIC_TX01, 8u) == 0) {
             failures += replay_tx01(argv[i], d);
         } else {

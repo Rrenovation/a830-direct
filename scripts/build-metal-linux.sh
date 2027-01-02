@@ -165,8 +165,8 @@ build_nm_pm4_archive() {
   local extra_flags=("$@")
 
   local archive="$out_dir/liba830_pm4_static.a"
-  local cabi_archive="$out_dir/liba830_pm4_cabi_host.a"
   mkdir -p "$out_dir"
+  rm -f "$out_dir/pm4_a830_cabi.o" "$out_dir/liba830_pm4_cabi_host.a"
   local need_rebuild=0
   if [ ! -f "$archive" ]; then
     need_rebuild=1
@@ -177,6 +177,7 @@ build_nm_pm4_archive() {
       "$REPO_ROOT/abi/a830_surface_layout.h" \
       "$A830_PM4_DIR/include/a830_pm4/a830_contract.h" \
       "$A830_PM4_DIR/include/a830_pm4/a830_hw_regs.h" \
+      "$A830_PM4_DIR/include/a830_pm4/a830_pm4_encoder.h" \
       "$A830_PM4_DIR/include/a830_pm4/a830_mtl_bridge.hpp" \
       "$A830_PM4_DIR/include/a830_pm4/a830_emit_dump.h" \
       "$A830_PM4_DIR/include/a830_pm4/pso_sds_a830.h" \
@@ -196,24 +197,6 @@ build_nm_pm4_archive() {
       if [ "$src" -nt "$archive" ]; then need_rebuild=1; break; fi
     done
   fi
-  if [ "$mode" = "ios" ]; then
-    rm -f "$out_dir/pm4_a830_cabi.o" "$cabi_archive"
-  fi
-
-  local need_cabi_rebuild=0
-  if [ "$mode" = "host" ]; then
-    if [ ! -f "$cabi_archive" ] || [ "$need_rebuild" = 1 ]; then
-      need_cabi_rebuild=1
-    else
-      for src in \
-        "$A830_PM4_DIR/include/a830_pm4/pm4_a830_cabi.h" \
-        "$A830_PM4_DIR/a830_pm4_batch_builder.hpp" \
-        "$A830_PM4_DIR/include/a830_pm4/a830_typed_batch.hpp" \
-        "$A830_PM4_DIR/src/pm4_a830_cabi.cpp"; do
-        if [ "$src" -nt "$cabi_archive" ]; then need_cabi_rebuild=1; break; fi
-      done
-    fi
-  fi
 
   local c_flags=("${extra_flags[@]}" -std=c11 -O3 -fPIC -DNDEBUG -Wall -Wextra -Wno-unused-parameter
     -I"$A830_PM4_DIR/include")
@@ -223,7 +206,7 @@ build_nm_pm4_archive() {
   if [ "$need_rebuild" = 0 ]; then
     echo "    Reusing cached ${archive#$REPO_ROOT/}"
   else
-    echo "    Compiling pure C/C++20 Gen8 pm4-a830 (${mode}, ZERO Rust, NO pm4_a830_cabi)..."
+    echo "    Compiling pure 1-Pass C/C++20 Gen8 pm4-a830 (${mode}, ZERO Rust, ZERO CABI)..."
     local pids=()
     "$cc"  "${c_flags[@]}"   -c "$A830_PM4_DIR/src/a830_pm4_core.c"    -o "$out_dir/a830_pm4_core.o" & pids+=("$!")
     "$cc"  "${c_flags[@]}"   -c "$A830_PM4_DIR/src/a830_pm4_a2d.c"     -o "$out_dir/a830_pm4_a2d.o" & pids+=("$!")
@@ -248,18 +231,6 @@ build_nm_pm4_archive() {
       "$out_dir/pso_sds_a830.o" "$out_dir/a830_blit_ops.o" \
       "$out_dir/render_pass_a830.o"
     ls -lh "$archive"
-  fi
-
-  if [ "$mode" = "host" ]; then
-    if [ "$need_cabi_rebuild" = 0 ]; then
-      echo "    Reusing cached ${cabi_archive#$REPO_ROOT/}"
-    else
-      echo "    Compiling host-only pm4_a830_cabi -> liba830_pm4_cabi_host.a..."
-      "$cxx" "${cxx_flags[@]}" -c "$A830_PM4_DIR/src/pm4_a830_cabi.cpp" -o "$out_dir/pm4_a830_cabi.o"
-      rm -f "$cabi_archive"
-      "$ar" rcs "$cabi_archive" "$out_dir/pm4_a830_cabi.o"
-      ls -lh "$cabi_archive"
-    fi
   fi
 }
 
@@ -294,11 +265,11 @@ if [ "$SKIP_HOST" = 0 ]; then
     -Iabi -Imetal/pm4 -I"$A830_AIR_DIR/include" -I"$A830_AIR_DIR/gen8/include" \
     -c tests/test_air_compiler_gen8.cpp -o "$OUT_DIR/test_air_compiler_gen8_host.o"
   clang++ -std=c++20 -O2 -Wall -Wextra -Werror \
-    -Iabi -Imetal/pm4 -Imetal/bridge -I"$A830_AIR_DIR/include" \
+    -Iabi -Imetal/pm4 -I"$A830_AIR_DIR/include" \
     -I"$A830_PM4_DIR/include" \
     -c tests/test_pm4_encoder_a830.cpp -o "$OUT_DIR/test_pm4_encoder_a830_host.o"
   clang++ -std=c++20 -O2 -Wall -Wextra -Werror \
-    -Iabi -Imetal/pm4 -Imetal/bridge -I"$A830_AIR_DIR/include" \
+    -Iabi -Imetal/pm4 -I"$A830_AIR_DIR/include" \
     -I"$A830_PM4_DIR/include" \
     -c tests/test_pm4_ubwc5_compositor.cpp -o "$OUT_DIR/test_pm4_ubwc5_compositor_host.o"
   clang++ -std=c++20 -O2 -Wall -Wextra -Werror \
@@ -322,19 +293,16 @@ if [ "$SKIP_HOST" = 0 ]; then
     -o "$OUT_DIR/test-air-compiler-gen8-host"
   clang++ -O2 -fuse-ld=lld \
     "$OUT_DIR/test_pm4_encoder_a830_host.o" \
-    "$REPO_ROOT/build/a830-pm4-host/liba830_pm4_cabi_host.a" \
     "$REPO_ROOT/build/a830-pm4-host/liba830_pm4_static.a" \
     -lm -lpthread \
     -o "$OUT_DIR/test-pm4-encoder-a830-host"
   clang++ -O2 -fuse-ld=lld \
     "$OUT_DIR/test_pm4_ubwc5_compositor_host.o" \
-    "$REPO_ROOT/build/a830-pm4-host/liba830_pm4_cabi_host.a" \
     "$REPO_ROOT/build/a830-pm4-host/liba830_pm4_static.a" \
     -lm -lpthread \
     -o "$OUT_DIR/test-pm4-ubwc5-compositor-host"
   clang++ -O2 -fuse-ld=lld \
     "$OUT_DIR/replay_emit_dump_host.o" \
-    "$REPO_ROOT/build/a830-pm4-host/liba830_pm4_cabi_host.a" \
     "$REPO_ROOT/build/a830-pm4-host/liba830_pm4_static.a" \
     -lm -lpthread \
     -o "$OUT_DIR/a830-emit-replay-host"
@@ -424,7 +392,7 @@ for SRC_NAME in "${BUNDLE_SOURCES[@]}"; do
   BUNDLE_OBJS+=("$OBJ_PATH")
   "$IOS_CXX" "${IOS_BASE_FLAGS[@]}" \
     -x objective-c++ -fobjc-arc -std=c++20 -O3 -fPIC -Wall -Wextra -Wno-unused-parameter -Werror \
-    -Iabi -Imetal/pm4 -Imetal/bridge -Imetal/runtime -Icompiler/mesa-ir3 \
+    -Iabi -Imetal/pm4 -Imetal/runtime -Icompiler/mesa-ir3 \
     -I"$A830_AIR_DIR/include" -I"$A830_AIR_DIR/gen8/include" \
     -I"$A830_PM4_DIR/include" \
     -c "metal/bundle/$SRC_NAME" -o "$OBJ_PATH" &

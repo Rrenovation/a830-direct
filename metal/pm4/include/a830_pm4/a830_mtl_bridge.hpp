@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: MIT
 //
-// a830_mtl_bridge.hpp -- Pure inline/POD Apple Metal -> Adreno 830v2 mappings.
-// Split out of a830_pm4_batch_builder.hpp so 1-Pass Direct-to-IB encoders and
-// pipeline compilers never depend on pm4_a830_cabi.h or A830Pm4BatchBuilder.
+// a830_mtl_bridge.hpp -- Pure inline/POD Apple Metal -> Adreno 830v2 mappings
+// shared by the 1-Pass Direct-to-IB encoders and pipeline compilers.
 #pragma once
 
 #include "../../a830_format_table.hpp"

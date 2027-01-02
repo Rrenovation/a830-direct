@@ -9,8 +9,7 @@ batch schema headers from `UniXNU/NativeMetal` (via
 
 - **License**: `SPDX-License-Identifier: BSD-2-Clause-Patent` (see [`LICENSE`](./LICENSE)).
 - **Dependencies**: Pure C11 / C++20 only. **ZERO Rust** (`rust/metal-plan` and
-  `rust/native-metal-v2-ffi` are completely excluded and replaced by
-  `metal/pm4/a830_pm4_batch_builder.hpp`), **ZERO `a6xx`/`a7xx` register headers**,
+  `rust/native-metal-v2-ffi` are completely excluded), **ZERO `a6xx`/`a7xx` register headers**,
   **ZERO Vulkan/Turnip**, **ZERO Mesa Gallium**, **ZERO `libLLVM`**.
 - **Transport**: Generated Gen8 IB1/IB2 PM4 streams are submitted directly through
   `A830DirectService`'s zero-syscall lock-free SPSC ring (not `NativeAdrenoABI` ioctls).
