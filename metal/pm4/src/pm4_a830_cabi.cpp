@@ -4764,7 +4764,7 @@ static NmEmitStatus emit_records_core(const NmCommandBatchHeader &hdr,
                             tp.sample_count = rp.sample_count;
                             tp.pixel_format = att.pixel_format;
                             tp.layout = att.layout;
-                            tp.tex_type = (rp.sample_count > 1u) ? NM_A740_TEX_2D_MS : NM_A740_TEX_2D;
+                            tp.tex_type = (rp.sample_count > 1u) ? NM_A830_TEX_2D_MS : NM_A830_TEX_2D;
                             NmEmitStatus tst = nm_a830_pack_texture_descriptor(&tp, fb_info.tex_desc[rt]);
                             if (tst != NM_EMIT_OK) {
                                 return fail_at(tst, __FILE__, __LINE__, ci, cmd.opcode, "fb_fetch sysmem desc");
@@ -5578,7 +5578,7 @@ static NmEmitStatus emit_records_core(const NmCommandBatchHeader &hdr,
                 }
                 NmMipmapGenPayload mp{};
                 std::memcpy(&mp, payload_base + cmd.payload_offset, sizeof(mp));
-                if (mp.layout != NM_LAYOUT_LINEAR || mp.mip_levels < 2u || mp.mip_levels > NM_A740_MAX_MIP_LEVELS) {
+                if (mp.layout != NM_LAYOUT_LINEAR || mp.mip_levels < 2u || mp.mip_levels > NM_A830_MAX_MIP_LEVELS) {
                     return fail_at(NM_EMIT_ERR_UNSUPPORTED_FEATURE, __FILE__, __LINE__, ci, cmd.opcode, "mipgen layout");
                 }
                 nmv2_pixel_format_t pf{};

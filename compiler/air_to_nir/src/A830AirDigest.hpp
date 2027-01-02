@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
-#pragma once
+#ifndef A830_AIR_DIGEST_HPP
+#define A830_AIR_DIGEST_HPP
 
 #include <stddef.h>
 #include <stdint.h>
@@ -8,7 +9,7 @@
 #include <CommonCrypto/CommonDigest.h>
 #endif
 
-namespace x1e_air {
+namespace a830_air {
 
 /* Hardware-accelerated SHA-256 on Darwin (CommonCrypto in libSystem, zero extra link libs).
  * Returns false on non-Apple hosts so callers seamlessly fall back to built-in pure C++ SHA-256
@@ -46,4 +47,6 @@ inline bool digest(const uint8_t *prefix, size_t prefixSize,
 #endif
 }
 
-} // namespace x1e_air
+} // namespace a830_air
+
+#endif /* A830_AIR_DIGEST_HPP */

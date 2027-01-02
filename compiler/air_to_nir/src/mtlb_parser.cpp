@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "air_to_nir/mtlb_parser.hpp"
-#include "X1EAirDigest.hpp"
+#include "A830AirDigest.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -49,7 +49,7 @@ uint32_t tag4(char a, char b, char c, char d) {
 } // namespace
 
 void sha256_bytes(const uint8_t *data, size_t len, uint8_t out[32]) {
-    if (x1e_air::digest(data, len, nullptr, 0u, out)) {
+    if (a830_air::digest(data, len, nullptr, 0u, out)) {
         return;
     }
     static constexpr uint32_t k[64] = {

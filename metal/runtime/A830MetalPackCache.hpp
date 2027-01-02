@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: MIT
-// X1EMetalPackCache.hpp — Standalone host-testable C++17 primitives for NativeAdrenoMetalV2:
+// A830MetalPackCache.hpp — Standalone host-testable C++17 primitives for NativeAdrenoMetalV2:
 //   1. MetalPackStore: crash-safe, zero-mmap, multi-process flock() flat-pack cache
 //      compatible with macOS Seatbelt com.apple.metal/<tag>/(functions|libraries)[0-9]*.(data|list)(.tmp)?
 //   2. CacheTargetSelector: generic bundle-ID + real open/write/unlink Tier A/B/C cache selection
 //   3. LargeStackWorker: POD static persistent reusable 16 MiB stack worker (zero __cxa_atexit)
 //
 // Zero XNU / Objective-C / Foundation headers; compiles cleanly on Linux & macOS (arm64e).
-#pragma once
+#ifndef A830_METAL_PACK_CACHE_HPP
+#define A830_METAL_PACK_CACHE_HPP
 
 #include <algorithm>
 #include <array>
@@ -32,7 +33,7 @@
 #include <CommonCrypto/CommonDigest.h>
 #endif
 
-namespace x1e_metal_cache {
+namespace a830_metal_cache {
 
 // ============================================================================
 // 1. Little-endian codecs, IEEE CRC-32, and SHA-256
@@ -1193,7 +1194,7 @@ struct LargeStackWorker {
 static_assert(std::is_trivially_destructible<LargeStackWorker>::value,
               "LargeStackWorker must be trivially destructible (zero __cxa_atexit)");
 
-#define X1E_LARGE_STACK_WORKER_INIT { \
+#define A830_LARGE_STACK_WORKER_INIT { \
     PTHREAD_MUTEX_INITIALIZER, \
     PTHREAD_MUTEX_INITIALIZER, \
     PTHREAD_COND_INITIALIZER, \
@@ -1316,4 +1317,6 @@ inline void large_stack_worker_shutdown_for_test(LargeStackWorker *w) {
     pthread_mutex_unlock(&w->call_mu);
 }
 
-} // namespace x1e_metal_cache
+} // namespace a830_metal_cache
+
+#endif /* A830_METAL_PACK_CACHE_HPP */

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
-// Host + ASan/UBSan + TSan stress test for X1EAirCompilerPool.hpp.
-#include "X1EAirCompilerPool.hpp"
+// Host + ASan/UBSan + TSan stress test for A830AirCompilerPool.hpp.
+#include "A830AirCompilerPool.hpp"
 
 #include <atomic>
 #include <cassert>
@@ -10,7 +10,7 @@
 #include <thread>
 #include <vector>
 
-using x1e_air_pool::AirCompilerPool;
+using a830_air_pool::AirCompilerPool;
 
 struct FakeCompiler {
     uint32_t id;
@@ -256,6 +256,6 @@ int main() {
     test_warm_reuse_and_idle_teardown();
     test_workers_one_serial();
     test_8threads_x_200_concurrent_with_teardown();
-    printf("ALL X1EAirCompilerPool TESTS PASSED!\n");
+    printf("ALL A830AirCompilerPool TESTS PASSED!\n");
     return 0;
 }

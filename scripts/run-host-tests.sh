@@ -199,19 +199,19 @@ clang++ -std=c++20 -Wall -Wextra -Werror -O2 -fsanitize=address,undefined \
   -o "$OUT/test_a830_mps_dag"
 "$OUT/test_a830_mps_dag"
 
-echo "==> [18/21] C++17 X1EMetalPackCache Seatbelt Flat-Pack & Concurrency suite (ASan + UBSan)"
+echo "==> [18/21] C++17 A830MetalPackCache Seatbelt Flat-Pack & Concurrency suite (ASan + UBSan)"
 clang++ -std=c++17 -O2 -fsanitize=address,undefined -fno-omit-frame-pointer -pthread \
   -I"$ROOT/metal/runtime" \
-  "$ROOT/tests/test_x1e_metal_pack_cache.cpp" \
-  -o "$OUT/test_x1e_metal_pack_cache"
-"$OUT/test_x1e_metal_pack_cache"
+  "$ROOT/tests/test_runtime_metal_pack_cache.cpp" \
+  -o "$OUT/test_runtime_metal_pack_cache"
+"$OUT/test_runtime_metal_pack_cache"
 
-echo "==> [19/21] C++17 X1EAirCompilerPool Lock-Striped Pool & Teardown suite (ASan + UBSan)"
+echo "==> [19/21] C++17 A830AirCompilerPool Lock-Striped Pool & Teardown suite (ASan + UBSan)"
 clang++ -std=c++17 -O2 -fsanitize=address,undefined -fno-omit-frame-pointer -pthread \
   -I"$ROOT/metal/runtime" \
-  "$ROOT/tests/test_x1e_air_compiler_pool.cpp" \
-  -o "$OUT/test_x1e_air_compiler_pool"
-"$OUT/test_x1e_air_compiler_pool"
+  "$ROOT/tests/test_runtime_air_compiler_pool.cpp" \
+  -o "$OUT/test_runtime_air_compiler_pool"
+"$OUT/test_runtime_air_compiler_pool"
 
 echo "==> [20/21] C++20 Offline Emit Replay (A830CB02 / A830TX01) smoke check (ASan + UBSan)"
 clang++ -std=c++20 -O2 -fsanitize=address,undefined -Wall -Wextra -Wno-unused-parameter -Werror \

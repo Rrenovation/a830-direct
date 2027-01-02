@@ -423,8 +423,8 @@ static void a830FreeIsoEvictItems(io_connect_t conn, uint32_t ctxHandle, A830Iso
     // + Seatbelt-sandbox-safe zero-mmap flock MetalPackStore (reused verbatim from Snapdragon-Hackintosh).
     const char *workersEnv = std::getenv("A830_AIR_COMPILER_WORKERS");
     const uint32_t poolWorkers = (workersEnv && workersEnv[0] != '\0')
-        ? x1e_air_pool::AirCompilerPool<NmAirCompiler>::parseWorkerCount(workersEnv)
-        : (tightMemBudget ? 1u : x1e_air_pool::AirCompilerPool<NmAirCompiler>::kDefaultWorkers);
+        ? a830_air_pool::AirCompilerPool<NmAirCompiler>::parseWorkerCount(workersEnv)
+        : (tightMemBudget ? 1u : a830_air_pool::AirCompilerPool<NmAirCompiler>::kDefaultWorkers);
     _airCompilerPoolReady = _airCompilerPool.init(poolWorkers, &a830AirPoolCreateCb, &a830AirPoolDestroyCb, nullptr) ? YES : NO;
 
     // Universal OS memory-pressure handler (WARN/CRITICAL purges BO pool, idle IOSurface cache & AIR workers)
@@ -1727,21 +1727,21 @@ static inline uint32_t a830BoFlagClass(uint32_t poolFlags) {
         NmA830SamplerDescParams sp{};
         auto mapAddr = [](MTLSamplerAddressMode m) -> uint32_t {
             switch (m) {
-            case MTLSamplerAddressModeClampToEdge:         return NM_A740_ADDR_CLAMP_TO_EDGE;
-            case MTLSamplerAddressModeMirrorClampToEdge:   return NM_A740_ADDR_MIRROR_CLAMP;
-            case MTLSamplerAddressModeRepeat:              return NM_A740_ADDR_REPEAT;
-            case MTLSamplerAddressModeMirrorRepeat:        return NM_A740_ADDR_MIRROR_REPEAT;
-            case MTLSamplerAddressModeClampToZero:         return NM_A740_ADDR_CLAMP_TO_BORDER;
-            case MTLSamplerAddressModeClampToBorderColor:  return NM_A740_ADDR_CLAMP_TO_BORDER;
-            default:                                       return NM_A740_ADDR_CLAMP_TO_EDGE;
+            case MTLSamplerAddressModeClampToEdge:         return NM_A830_ADDR_CLAMP_TO_EDGE;
+            case MTLSamplerAddressModeMirrorClampToEdge:   return NM_A830_ADDR_MIRROR_CLAMP;
+            case MTLSamplerAddressModeRepeat:              return NM_A830_ADDR_REPEAT;
+            case MTLSamplerAddressModeMirrorRepeat:        return NM_A830_ADDR_MIRROR_REPEAT;
+            case MTLSamplerAddressModeClampToZero:         return NM_A830_ADDR_CLAMP_TO_BORDER;
+            case MTLSamplerAddressModeClampToBorderColor:  return NM_A830_ADDR_CLAMP_TO_BORDER;
+            default:                                       return NM_A830_ADDR_CLAMP_TO_EDGE;
             }
         };
         const bool anyClampZero = (desc.sAddressMode == MTLSamplerAddressModeClampToZero ||
                                    desc.tAddressMode == MTLSamplerAddressModeClampToZero ||
                                    desc.rAddressMode == MTLSamplerAddressModeClampToZero);
-        const uint32_t bc = (desc.borderColor == MTLSamplerBorderColorOpaqueWhite) ? NM_A740_BORDER_OPAQUE_WHITE :
-                            (desc.borderColor == MTLSamplerBorderColorOpaqueBlack) ? NM_A740_BORDER_OPAQUE_BLACK :
-                                                                                     NM_A740_BORDER_TRANSPARENT_BLACK;
+        const uint32_t bc = (desc.borderColor == MTLSamplerBorderColorOpaqueWhite) ? NM_A830_BORDER_OPAQUE_WHITE :
+                            (desc.borderColor == MTLSamplerBorderColorOpaqueBlack) ? NM_A830_BORDER_OPAQUE_BLACK :
+                                                                                     NM_A830_BORDER_TRANSPARENT_BLACK;
         const NSUInteger rawMinF = static_cast<NSUInteger>(desc.minFilter);
         const NSUInteger rawMagF = static_cast<NSUInteger>(desc.magFilter);
         sp.min_filter          = (rawMinF > 2u) ? 0xFFFFFFFFu : static_cast<uint32_t>(rawMinF); // 0=Nearest, 1=Linear, 2=Cubic
@@ -1752,7 +1752,7 @@ static inline uint32_t a830BoFlagClass(uint32_t poolFlags) {
         sp.addr_s              = mapAddr(desc.sAddressMode);
         sp.addr_t              = mapAddr(desc.tAddressMode);
         sp.addr_r              = mapAddr(desc.rAddressMode);
-        sp.border_color        = anyClampZero ? NM_A740_BORDER_TRANSPARENT_BLACK : bc;
+        sp.border_color        = anyClampZero ? NM_A830_BORDER_TRANSPARENT_BLACK : bc;
         sp.compare_enable      = (desc.compareFunction != MTLCompareFunctionNever) ? 1u : 0u;
         sp.compare_func        = a830::pm4::mtlCompareFuncToNm(static_cast<uint32_t>(desc.compareFunction));
         sp.unnormalized_coords = desc.normalizedCoordinates ? 0u : 1u;

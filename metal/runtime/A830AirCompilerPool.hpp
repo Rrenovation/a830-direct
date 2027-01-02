@@ -1,15 +1,16 @@
 // SPDX-License-Identifier: MIT
-// X1EAirCompilerPool.hpp — Lock-striped bounded pool of independent NmAirCompiler handles.
+// A830AirCompilerPool.hpp — Lock-striped bounded pool of independent NmAirCompiler handles.
 // Standalone C++17 + POSIX pthreads header (zero ObjC / XNU / Metal dependencies) so it can
 // be unit-tested and TSan/ASan/UBSan-verified directly on Linux hosts as well as compiled
 // into arm64e NativeAdrenoMetalV2.bundle.
-#pragma once
+#ifndef A830_AIR_COMPILER_POOL_HPP
+#define A830_AIR_COMPILER_POOL_HPP
 
 #include <pthread.h>
 #include <stdint.h>
 #include <stdlib.h>
 
-namespace x1e_air_pool {
+namespace a830_air_pool {
 
 template <typename CompilerT>
 class AirCompilerPool {
@@ -377,4 +378,6 @@ private:
     void *cbCtx_ = nullptr;
 };
 
-} // namespace x1e_air_pool
+} // namespace a830_air_pool
+
+#endif /* A830_AIR_COMPILER_POOL_HPP */

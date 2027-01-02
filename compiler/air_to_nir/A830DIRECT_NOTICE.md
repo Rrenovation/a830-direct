@@ -10,7 +10,7 @@ from `UniXNU/NativeMetal` (via `mccding/Snapdragon8Elite-Hackintosh`,
   `libfreedreno_ir3.a`. Zero `libLLVM`, zero Mesa Gallium, zero Vulkan/Turnip,
   zero Rust.
 - **A830Direct Modifications**:
-  - `src/X1EAirDigest.hpp`: Uses Darwin `CommonCrypto` (`CC_SHA256`) on iOS `arm64e`
+  - `src/A830AirDigest.hpp`: Uses Darwin `CommonCrypto` (`CC_SHA256`) on iOS `arm64e`
     and cleanly falls back to the built-in pure C++ SHA-256 on Linux hosts (zero
     OpenSSL dependency).
   - Compiled directly against `mesa-26.3.3` patched with

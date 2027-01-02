@@ -310,7 +310,7 @@ static void test_ubwc5_layout_and_tpl1_descriptors() {
     tp.sample_count    = 1u;
     tp.pixel_format    = NM_FMT_BGRA8_UNORM_SRGB;
     tp.layout          = NM_LAYOUT_UBWC_4;
-    tp.tex_type        = NM_A740_TEX_2D;
+    tp.tex_type        = NM_A830_TEX_2D;
     uint32_t dw[16]{};
     CHECK(nm_a830_pack_texture_descriptor(&tp, dw) == NM_EMIT_OK);
     const uint64_t expPixVa = boVa + k90.pixel_offset;
@@ -1431,7 +1431,7 @@ static void test_format_table_and_backing_planner() {
         rgbTp.stride_bytes = r.plannedBpr;
         rgbTp.mip_levels = 1u; rgbTp.sample_count = 1u;
         rgbTp.pixel_format = r.effectiveNmFormat;
-        rgbTp.layout = NM_LAYOUT_LINEAR; rgbTp.tex_type = NM_A740_TEX_2D;
+        rgbTp.layout = NM_LAYOUT_LINEAR; rgbTp.tex_type = NM_A830_TEX_2D;
         CHECK(nm_a830_pack_texture_descriptor(&rgbTp, td) == NM_EMIT_OK);
 
         // 64B-aligned 420f and 10-bit P010 ('xf20') also route to GpuYuvToRgb (RGBA16 for 10-bit)

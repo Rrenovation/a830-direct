@@ -47,7 +47,7 @@ int main() {
     tp.sample_count = 1u;
     tp.pixel_format = NM_FMT_BGRA8_UNORM;
     tp.layout = NM_LAYOUT_LINEAR;
-    tp.tex_type = NM_A740_TEX_2D;
+    tp.tex_type = NM_A830_TEX_2D;
     uint32_t dw[16]{};
     assert(nm_a830_pack_texture_descriptor(&tp, dw) == NM_EMIT_OK);
     assert((dw[7] & 0x7FFFFFu) == (0x28da00u >> 12));
@@ -68,7 +68,7 @@ int main() {
     tp63.sample_count = 1u;
     tp63.pixel_format = NM_FMT_BGRA8_UNORM;
     tp63.layout = NM_LAYOUT_TILED_6_3;
-    tp63.tex_type = NM_A740_TEX_2D;
+    tp63.tex_type = NM_A830_TEX_2D;
     uint32_t dw63[16]{};
     assert(nm_a830_pack_texture_descriptor(&tp63, dw63) == NM_EMIT_OK);
     assert((dw63[4] & 0x3u) == 3u);        // TILE6_3
@@ -150,7 +150,7 @@ int main() {
         mp.sample_count      = 1u;
         mp.pixel_format      = NM_FMT_BGRA8_UNORM;
         mp.layout            = NM_LAYOUT_LINEAR;
-        mp.tex_type          = NM_A740_TEX_2D_ARRAY;
+        mp.tex_type          = NM_A830_TEX_2D_ARRAY;
         uint32_t mdw[16]{};
         assert(nm_a830_pack_texture_descriptor(&mp, mdw) == NM_EMIT_OK);
         assert(mdw[0] == static_cast<uint32_t>(((lvlVa >> 6u) & 0x03FFFFFFULL) << 6u));
@@ -165,26 +165,22 @@ int main() {
 
     // Exact all-16-dword null descriptor check (DESC_BUFFER, NUM_ELEMENTS=0, SWIZ_ZERO x4)
     uint32_t ndw[16]{};
-    uint32_t ndw740[16]{};
     for (uint32_t i = 0u; i < 16u; ++i) {
         ndw[i] = 0xDEADBEEFu;
-        ndw740[i] = 0xCAFEBABEu;
     }
     assert(nm_a830_pack_null_texture_descriptor(ndw) == NM_EMIT_OK);
-    assert(nm_a740_pack_null_texture_descriptor(ndw740) == NM_EMIT_OK);
     assert(ndw[0] == 0x00000000u);
     assert(ndw[1] == 0x00180000u); // TEX_BUFFER(4)<<17 | STRUCTSIZETEXELS(1)<<20
     assert(ndw[2] == 0x00000000u); // NUM_ELEMENTS=0
     assert(ndw[3] == 0x00092430u); // FMT_8_8_8_8_UNORM(0x30) | WZYX(0) | SWIZ_ZERO(1) x4
     for (uint32_t i = 4u; i < 16u; ++i) assert(ndw[i] == 0u);
-    for (uint32_t i = 0u; i < 16u; ++i) assert(ndw[i] == ndw740[i]);
 
     // Slot-247 last mip-table slot boundary (slots 232..247 stay disjoint from 0..199 & 256+)
-    static_assert(NM_A740_SLOT_FB_FETCH_BASE + NM_A740_SLOT_FB_FETCH_MAX == 200u);
-    static_assert(232u >= NM_A740_SLOT_TEXTURE_BASE + NM_A740_SLOT_TEXTURE_MAX);
+    static_assert(NM_A830_SLOT_FB_FETCH_BASE + NM_A830_SLOT_FB_FETCH_MAX == 200u);
+    static_assert(232u >= NM_A830_SLOT_TEXTURE_BASE + NM_A830_SLOT_TEXTURE_MAX);
     static_assert(232u + 15u == 247u);
-    static_assert(247u < NM_A740_SLOT_ARGBUF_BASE);
-    static_assert((247u + 1u) * NM_A740_BINDLESS_DESC_BYTES <= NM_A740_BINDLESS_TABLE_BYTES);
+    static_assert(247u < NM_A830_SLOT_ARGBUF_BASE);
+    static_assert((247u + 1u) * NM_A830_BINDLESS_DESC_BYTES <= NM_A830_BINDLESS_TABLE_BYTES);
 
     std::printf("  [PASS] test_a830_mip_layout (352x1328x3 total=0x%llx, 33x33x3 p1=%u, TILE6_3 bgra=%uB f16=%uB, per-mip/null/slot247 OK)\n",
                 static_cast<unsigned long long>(ml.total_bo_bytes), ml2.level_pitch[1],

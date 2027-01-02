@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// Host unit test: X1EMetalPackCache.hpp MetalPackStore
+// Host unit test: A830MetalPackCache.hpp MetalPackStore
 // Verifies:
 //   - NIST SHA-256 & IEEE CRC-32 test vectors
 //   - functions0 & libraries0 store/load/hit + cross-instance incremental *.list tailing
@@ -8,7 +8,7 @@
 //   - multi-thread + multi-instance flock() concurrency (TSan clean)
 //   - 128 MiB default cap check + cap enforcement (CapExceeded without corrupting existing records)
 //   - Chrome 159 Seatbelt regex compliance on ALL created filenames
-#include "X1EMetalPackCache.hpp"
+#include "A830MetalPackCache.hpp"
 
 #include <atomic>
 #include <cassert>
@@ -24,10 +24,10 @@
 #include <unistd.h>
 #include <vector>
 
-using namespace x1e_metal_cache;
+using namespace a830_metal_cache;
 
 static std::string make_temp_dir(const char *tag) {
-    std::string tmpl = std::string("/tmp/x1e_pack_") + tag + "_XXXXXX";
+    std::string tmpl = std::string("/tmp/a830_pack_") + tag + "_XXXXXX";
     std::vector<char> buf(tmpl.begin(), tmpl.end());
     buf.push_back('\0');
     char *res = ::mkdtemp(buf.data());

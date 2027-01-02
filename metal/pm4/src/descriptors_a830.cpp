@@ -292,13 +292,13 @@ static enum nmv2_a8xx_tex_swiz map_tex_swizzle_a830(uint8_t s,
                                                     const enum nmv2_a8xx_tex_swiz base[4],
                                                     uint32_t channel) {
     switch (s) {
-        case NM_A740_SWIZ_ZERO:  return NMV2_A8XX_SWIZ_ZERO;
-        case NM_A740_SWIZ_ONE:   return NMV2_A8XX_SWIZ_ONE;
-        case NM_A740_SWIZ_RED:   return base[0];
-        case NM_A740_SWIZ_GREEN: return base[1];
-        case NM_A740_SWIZ_BLUE:  return base[2];
-        case NM_A740_SWIZ_ALPHA: return base[3];
-        case NM_A740_SWIZ_DEFAULT:
+        case NM_A830_SWIZ_ZERO:  return NMV2_A8XX_SWIZ_ZERO;
+        case NM_A830_SWIZ_ONE:   return NMV2_A8XX_SWIZ_ONE;
+        case NM_A830_SWIZ_RED:   return base[0];
+        case NM_A830_SWIZ_GREEN: return base[1];
+        case NM_A830_SWIZ_BLUE:  return base[2];
+        case NM_A830_SWIZ_ALPHA: return base[3];
+        case NM_A830_SWIZ_DEFAULT:
         default:
             return base[channel & 3u];
     }
@@ -312,25 +312,25 @@ static float clamp_f32(float v, float lo, float hi) {
 }
 
 static enum nmv2_a6xx_tex_type map_tex_type_a830(uint32_t t, bool *is_cube_out) {
-    if (is_cube_out) *is_cube_out = (t == NM_A740_TEX_CUBE);
+    if (is_cube_out) *is_cube_out = (t == NM_A830_TEX_CUBE);
     switch (t) {
-        case NM_A740_TEX_1D:       return NMV2_TEX_1D;
-        case NM_A740_TEX_CUBE:     return NMV2_TEX_CUBE;
-        case NM_A740_TEX_3D:       return NMV2_TEX_3D;
-        case NM_A740_TEX_BUFFER:   return NMV2_TEX_BUFFER;
-        case NM_A740_TEX_2D:
-        case NM_A740_TEX_2D_ARRAY:
-        case NM_A740_TEX_2D_MS:
+        case NM_A830_TEX_1D:       return NMV2_TEX_1D;
+        case NM_A830_TEX_CUBE:     return NMV2_TEX_CUBE;
+        case NM_A830_TEX_3D:       return NMV2_TEX_3D;
+        case NM_A830_TEX_BUFFER:   return NMV2_TEX_BUFFER;
+        case NM_A830_TEX_2D:
+        case NM_A830_TEX_2D_ARRAY:
+        case NM_A830_TEX_2D_MS:
         default:                   return NMV2_TEX_2D;
     }
 }
 
 static enum nmv2_a6xx_tex_clamp map_addr_mode_a830(uint32_t m) {
     switch (m) {
-        case NM_A740_ADDR_REPEAT:          return NMV2_TEX_REPEAT;
-        case NM_A740_ADDR_MIRROR_REPEAT:   return NMV2_TEX_MIRROR_REPEAT;
-        case NM_A740_ADDR_CLAMP_TO_BORDER: return NMV2_TEX_CLAMP_TO_BORDER;
-        case NM_A740_ADDR_MIRROR_CLAMP:    return NMV2_TEX_MIRROR_CLAMP;
+        case NM_A830_ADDR_REPEAT:          return NMV2_TEX_REPEAT;
+        case NM_A830_ADDR_MIRROR_REPEAT:   return NMV2_TEX_MIRROR_REPEAT;
+        case NM_A830_ADDR_CLAMP_TO_BORDER: return NMV2_TEX_CLAMP_TO_BORDER;
+        case NM_A830_ADDR_MIRROR_CLAMP:    return NMV2_TEX_MIRROR_CLAMP;
         default:                           return NMV2_TEX_CLAMP_TO_EDGE;
     }
 }
@@ -345,9 +345,9 @@ static enum nmv2_a6xx_tex_aniso map_aniso_a830(uint32_t max_aniso) {
 
 static bool map_tex_filter_a830(uint32_t filter, bool use_aniso, enum nmv2_a6xx_tex_filter *out) {
     switch (filter) {
-        case NM_A740_FILTER_NEAREST: *out = NMV2_TEX_NEAREST; return true;
-        case NM_A740_FILTER_LINEAR:  *out = use_aniso ? NMV2_TEX_ANISO : NMV2_TEX_LINEAR; return true;
-        case NM_A740_FILTER_CUBIC:   *out = NMV2_TEX_CUBIC; return true;
+        case NM_A830_FILTER_NEAREST: *out = NMV2_TEX_NEAREST; return true;
+        case NM_A830_FILTER_LINEAR:  *out = use_aniso ? NMV2_TEX_ANISO : NMV2_TEX_LINEAR; return true;
+        case NM_A830_FILTER_CUBIC:   *out = NMV2_TEX_CUBIC; return true;
         default:                     return false;
     }
 }
@@ -433,7 +433,7 @@ NmEmitStatus nm_a830_compute_linear_mip_layout_ex(uint32_t width0, uint32_t heig
                                                   uint32_t array_layers, uint32_t pitch0_override,
                                                   NmA830LinearMipLayout *out_layout) {
     if (!out_layout || width0 == 0u || height0 == 0u ||
-        mip_levels == 0u || mip_levels > NM_A740_MAX_MIP_LEVELS || array_layers == 0u) {
+        mip_levels == 0u || mip_levels > NM_A830_MAX_MIP_LEVELS || array_layers == 0u) {
         return NM_EMIT_ERR_INVALID_ARGUMENT;
     }
     A830FmtMapping fm{};
@@ -511,7 +511,7 @@ NmEmitStatus nm_a830_compute_ubwc4_layout(uint32_t width, uint32_t height,
                                           uint32_t mip_levels, uint32_t layers,
                                           NmA830Ubwc4Layout *out_layout) {
     if (out_layout) std::memset(out_layout, 0, sizeof(*out_layout));
-    if (!out_layout || width < NM_A740_UBWC_MIN_WIDTH || height < NM_A740_UBWC_MIN_WIDTH ||
+    if (!out_layout || width < NM_A830_UBWC_MIN_WIDTH || height < NM_A830_UBWC_MIN_WIDTH ||
         width > 16384u || height > 16384u) {
         return NM_EMIT_ERR_INVALID_ARGUMENT;
     }
@@ -562,7 +562,7 @@ NmEmitStatus nm_a830_validate_ubwc4_surface(uint64_t bo_va, uint64_t size_bytes,
                                             uint16_t pixel_format, uint32_t sample_count,
                                             uint32_t mip_levels, uint32_t layers,
                                             NmA830Ubwc4Layout *out_layout) {
-    if (bo_va == 0ULL || (bo_va & (NM_A740_UBWC_BASE_ALIGN - 1u)) != 0ULL) {
+    if (bo_va == 0ULL || (bo_va & (NM_A830_UBWC_BASE_ALIGN - 1u)) != 0ULL) {
         return NM_EMIT_ERR_INVALID_ALIGNMENT;
     }
     NmA830Ubwc4Layout tmp{};
@@ -577,7 +577,7 @@ NmEmitStatus nm_a830_validate_ubwc4_surface(uint64_t bo_va, uint64_t size_bytes,
         }
         const uint64_t eff_pix_layer = align_up_u64(
             static_cast<uint64_t>(dst->pixel_height_aligned) * stride_bytes,
-            NM_A740_UBWC_BASE_ALIGN);
+            NM_A830_UBWC_BASE_ALIGN);
         if (eff_pix_layer > UINT32_MAX) return NM_EMIT_ERR_BOUNDS_OVERFLOW;
         dst->pixel_pitch = stride_bytes;
         dst->pixel_layer_size = static_cast<uint32_t>(eff_pix_layer);
@@ -816,7 +816,7 @@ NmEmitStatus nm_a830_pack_texture_descriptor_ex(const NmA830TextureDescParams *p
      * TYPE=TEX_BUFFER & STRUCTSIZETEXELS=1 (DW1), contiguous 32-bit NUM_ELEMENTS (DW2),
      * FMT/SWAP/SWIZ (DW3), and zeroed DW4..15.
      */
-    if (params->tex_type == NM_A740_TEX_BUFFER) {
+    if (params->tex_type == NM_A830_TEX_BUFFER) {
         const uint32_t samples = params->sample_count ? params->sample_count : 1u;
         const uint32_t mips = params->mip_levels ? params->mip_levels : 1u;
         if (fm.is_ycbcr_2plane || fm.is_bc || fm.cpp == 0u ||
@@ -843,7 +843,7 @@ NmEmitStatus nm_a830_pack_texture_descriptor_ex(const NmA830TextureDescParams *p
 
     if (params->width == 0u || params->height == 0u || params->width > 16384u ||
         params->height > 16384u || params->depth_or_layers == 0u || params->mip_levels == 0u ||
-        params->mip_levels > NM_A740_MAX_MIP_LEVELS) {
+        params->mip_levels > NM_A830_MAX_MIP_LEVELS) {
         return NM_EMIT_ERR_INVALID_ARGUMENT;
     }
     if ((params->gpu_va & 63ULL) != 0ULL) {
@@ -871,7 +871,7 @@ NmEmitStatus nm_a830_pack_texture_descriptor_ex(const NmA830TextureDescParams *p
         : params->depth_or_layers;
     const bool single_layer_2d =
         params->depth_or_layers <= 1u &&
-        params->tex_type != NM_A740_TEX_3D && params->tex_type != NM_A740_TEX_CUBE;
+        params->tex_type != NM_A830_TEX_3D && params->tex_type != NM_A830_TEX_CUBE;
     if (array_pitch != 0u && (array_pitch & 0xFFFu) != 0u) {
         if (single_layer_2d) {
             array_pitch = 0u;
@@ -1033,11 +1033,11 @@ NmEmitStatus nm_a830_pack_sampler_descriptor(const NmA830SamplerDescParams *para
         return NM_EMIT_ERR_INVALID_ARGUMENT;
     }
     const bool aniso_active = (mag == NMV2_TEX_ANISO || min == NMV2_TEX_ANISO);
-    const uint32_t mip_linear = (params->mip_filter == NM_A740_MIP_LINEAR) ? 1u : 0u;
-    const uint32_t mip_dis = (params->mip_filter == NM_A740_MIP_NONE) ? 1u : 0u;
+    const uint32_t mip_linear = (params->mip_filter == NM_A830_MIP_LINEAR) ? 1u : 0u;
+    const uint32_t mip_dis = (params->mip_filter == NM_A830_MIP_NONE) ? 1u : 0u;
     const enum nmv2_a6xx_fast_border_color fbc =
-        (params->border_color == NM_A740_BORDER_OPAQUE_WHITE) ? NMV2_BORDER_COLOR_1_1_1_1 :
-        (params->border_color == NM_A740_BORDER_OPAQUE_BLACK) ? NMV2_BORDER_COLOR_0_0_0_1 :
+        (params->border_color == NM_A830_BORDER_OPAQUE_WHITE) ? NMV2_BORDER_COLOR_1_1_1_1 :
+        (params->border_color == NM_A830_BORDER_OPAQUE_BLACK) ? NMV2_BORDER_COLOR_0_0_0_1 :
                                                                 NMV2_BORDER_COLOR_0_0_0_0;
 
     /* Clamp LOD fields strictly to 12-bit 4.8 ufixed [0, 4095/256] and 13-bit s4.8 [-16, 4095/256]
@@ -1048,7 +1048,7 @@ NmEmitStatus nm_a830_pack_sampler_descriptor(const NmA830SamplerDescParams *para
     constexpr float kMaxLodU48 = 4095.0f / 256.0f;
     float lod_min = clamp_f32(params->lod_min_clamp, 0.0f, kMaxLodU48);
     float lod_max = clamp_f32(params->lod_max_clamp, 0.0f, kMaxLodU48);
-    if (params->mip_filter == NM_A740_MIP_NONE || params->unnormalized_coords != 0u) {
+    if (params->mip_filter == NM_A830_MIP_NONE || params->unnormalized_coords != 0u) {
         lod_min = 0.0f;
         lod_max = 0.25f;
     } else if (lod_max < lod_min) {
@@ -1075,89 +1075,6 @@ NmEmitStatus nm_a830_pack_sampler_descriptor(const NmA830SamplerDescParams *para
     return NM_EMIT_OK;
 }
 
-/* --- Drop-in nm_a740_* C ABI aliases for UniXNU-NativeMetal integration --- */
-NmEmitStatus nm_a740_pack_buffer_descriptor(uint64_t gpu_va, uint64_t size_bytes,
-                                            uint32_t out_dwords[16]) {
-    return nm_a830_pack_buffer_descriptor(gpu_va, size_bytes, out_dwords);
-}
-
-NmEmitStatus nm_a740_pack_ubo_descriptor(uint64_t gpu_va, uint64_t size_bytes,
-                                         uint32_t out_dwords[16]) {
-    return nm_a830_pack_ubo_descriptor(gpu_va, size_bytes, out_dwords);
-}
-
-NmEmitStatus nm_a740_compute_linear_mip_layout(uint32_t width0, uint32_t height0,
-                                               uint16_t pixel_format, uint32_t mip_levels,
-                                               uint32_t array_layers,
-                                               NmA740LinearMipLayout *out_layout) {
-    return nm_a830_compute_linear_mip_layout(width0, height0, pixel_format, mip_levels,
-                                             array_layers, out_layout);
-}
-
-NmEmitStatus nm_a740_compute_linear_mip_layout_ex(uint32_t width0, uint32_t height0,
-                                                  uint16_t pixel_format, uint32_t mip_levels,
-                                                  uint32_t array_layers, uint32_t pitch0_override,
-                                                  NmA740LinearMipLayout *out_layout) {
-    return nm_a830_compute_linear_mip_layout_ex(width0, height0, pixel_format, mip_levels,
-                                                array_layers, pitch0_override, out_layout);
-}
-
-NmEmitStatus nm_a740_compute_ubwc4_layout(uint32_t width, uint32_t height,
-                                          uint16_t pixel_format, uint32_t sample_count,
-                                          uint32_t mip_levels, uint32_t layers,
-                                          NmA740Ubwc4Layout *out_layout) {
-    return nm_a830_compute_ubwc4_layout(width, height, pixel_format, sample_count,
-                                        mip_levels, layers, out_layout);
-}
-
-NmEmitStatus nm_a740_validate_ubwc4_surface(uint64_t bo_va, uint64_t size_bytes,
-                                            uint32_t check_size, uint32_t width,
-                                            uint32_t height, uint32_t stride_bytes,
-                                            uint16_t pixel_format, uint32_t sample_count,
-                                            uint32_t mip_levels, uint32_t layers,
-                                            NmA740Ubwc4Layout *out_layout) {
-    return nm_a830_validate_ubwc4_surface(bo_va, size_bytes, check_size, width, height,
-                                          stride_bytes, pixel_format, sample_count,
-                                          mip_levels, layers, out_layout);
-}
-
-NmEmitStatus nm_a740_compute_tiled63_layout(uint32_t width, uint32_t height,
-                                            uint16_t pixel_format, uint32_t sample_count,
-                                            uint32_t layers, NmA740Tiled63Layout *out_layout) {
-    return nm_a830_compute_tiled63_layout(width, height, pixel_format, sample_count,
-                                          layers, out_layout);
-}
-
-NmEmitStatus nm_a740_validate_tiled63_surface(uint64_t bo_va, uint64_t size_bytes,
-                                              uint32_t check_size, uint32_t width,
-                                              uint32_t height, uint32_t stride_bytes,
-                                              uint16_t pixel_format, uint32_t sample_count,
-                                              uint32_t layers, NmA740Tiled63Layout *out_layout) {
-    return nm_a830_validate_tiled63_surface(bo_va, size_bytes, check_size, width, height,
-                                            stride_bytes, pixel_format, sample_count,
-                                            layers, out_layout);
-}
-
-NmEmitStatus nm_a740_compute_d32s8_stencil_plane(uint32_t width, uint32_t height,
-                                                 uint32_t depth_stride_bytes, uint32_t sample_count,
-                                                 uint64_t *out_stencil_offset,
-                                                 NmA740Tiled63Layout *out_stencil_layout) {
-    return nm_a830_compute_d32s8_stencil_plane(width, height, depth_stride_bytes, sample_count,
-                                               out_stencil_offset, out_stencil_layout);
-}
-
-NmEmitStatus nm_a740_pack_texture_descriptor(const NmA740TextureDescParams *params,
-                                             uint32_t out_dwords[16]) {
-    return nm_a830_pack_texture_descriptor(params, out_dwords);
-}
-
-NmEmitStatus nm_a740_pack_texture_descriptor_ex(const NmA740TextureDescParams *params,
-                                                const uint8_t swizzle_rgba[4],
-                                                float min_lod_clamp,
-                                                uint32_t out_dwords[16]) {
-    return nm_a830_pack_texture_descriptor_ex(params, swizzle_rgba, min_lod_clamp, out_dwords);
-}
-
 NmEmitStatus nm_a830_pack_null_texture_descriptor(uint32_t out_dwords[16]) {
     if (!out_dwords) {
         return NM_EMIT_ERR_INVALID_ARGUMENT;
@@ -1175,15 +1092,6 @@ NmEmitStatus nm_a830_pack_null_texture_descriptor(uint32_t out_dwords[16]) {
         PM4_A830_SWIZ_ZERO, PM4_A830_SWIZ_ZERO,
         PM4_A830_SWIZ_ZERO, PM4_A830_SWIZ_ZERO);
     return NM_EMIT_OK;
-}
-
-NmEmitStatus nm_a740_pack_null_texture_descriptor(uint32_t out_dwords[16]) {
-    return nm_a830_pack_null_texture_descriptor(out_dwords);
-}
-
-NmEmitStatus nm_a740_pack_sampler_descriptor(const NmA740SamplerDescParams *params,
-                                             uint32_t out_dwords[16]) {
-    return nm_a830_pack_sampler_descriptor(params, out_dwords);
 }
 
 } // extern "C"

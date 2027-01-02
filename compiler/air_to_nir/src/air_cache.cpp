@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: BSD-2-Clause-Patent
 #include "air_to_nir/air_cache_cabi.h"
 #include "air_to_nir/mtlb_parser.hpp"
-#include "X1EAirDigest.hpp"
+#include "A830AirDigest.hpp"
 
 #include <algorithm>
 #include <array>
@@ -921,7 +921,7 @@ static NmAirCacheStatus encode_cache_blob(const NmAirCacheKey *key,
     if (file_buf.size() != 96) return NM_AIR_CACHE_ERR_INVALID;
 
     uint8_t file_sha[32]{};
-    if (!x1e_air::digest(file_buf.data(), 96, payload.data(), payload.size(), file_sha)) {
+    if (!a830_air::digest(file_buf.data(), 96, payload.data(), payload.size(), file_sha)) {
         std::vector<uint8_t> auth_buf;
         auth_buf.reserve(96 + payload.size());
         put_bytes(auth_buf, file_buf.data(), 96);
@@ -1179,7 +1179,7 @@ static NmAirCacheStatus decode_cache_blob(const uint8_t *raw_data,
     }
 
     uint8_t calc_sha[32]{};
-    if (!x1e_air::digest(raw_data, 96, raw_data + 128, payload_bytes, calc_sha)) {
+    if (!a830_air::digest(raw_data, 96, raw_data + 128, payload_bytes, calc_sha)) {
         std::vector<uint8_t> auth_buf;
         auth_buf.reserve(96 + payload_bytes);
         put_bytes(auth_buf, raw_data, 96);

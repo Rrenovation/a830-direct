@@ -86,8 +86,8 @@ void test_descriptors_ssbo_ubo_ycbcr() {
 
 void test_sampler_cubic_and_filter_matrix() {
     auto hw_expected = [](uint32_t f, bool use_aniso) -> uint32_t {
-        if (f == NM_A740_FILTER_NEAREST) return 0u; // NMV2_TEX_NEAREST
-        if (f == NM_A740_FILTER_LINEAR)  return use_aniso ? 2u : 1u; // ANISO / LINEAR
+        if (f == NM_A830_FILTER_NEAREST) return 0u; // NMV2_TEX_NEAREST
+        if (f == NM_A830_FILTER_LINEAR)  return use_aniso ? 2u : 1u; // ANISO / LINEAR
         return 3u; // NMV2_TEX_CUBIC (never overridden by aniso)
     };
 
@@ -99,11 +99,11 @@ void test_sampler_cubic_and_filter_matrix() {
                 NmA830SamplerDescParams sp{};
                 sp.min_filter     = minf;
                 sp.mag_filter     = magf;
-                sp.mip_filter     = NM_A740_MIP_LINEAR;
+                sp.mip_filter     = NM_A830_MIP_LINEAR;
                 sp.max_anisotropy = aniso;
-                sp.addr_s         = NM_A740_ADDR_REPEAT;
-                sp.addr_t         = NM_A740_ADDR_MIRROR_REPEAT;
-                sp.addr_r         = NM_A740_ADDR_CLAMP_TO_EDGE;
+                sp.addr_s         = NM_A830_ADDR_REPEAT;
+                sp.addr_t         = NM_A830_ADDR_MIRROR_REPEAT;
+                sp.addr_r         = NM_A830_ADDR_CLAMP_TO_EDGE;
                 uint32_t dw[16]{};
                 assert(nm_a830_pack_sampler_descriptor(&sp, dw) == NM_EMIT_OK);
                 const uint32_t exp_mag = hw_expected(magf, use_aniso);
@@ -125,22 +125,22 @@ void test_sampler_cubic_and_filter_matrix() {
         NmA830SamplerDescParams sp{};
         uint32_t dw[16]{};
         sp.min_filter = bad;
-        sp.mag_filter = NM_A740_FILTER_LINEAR;
+        sp.mag_filter = NM_A830_FILTER_LINEAR;
         assert(nm_a830_pack_sampler_descriptor(&sp, dw) == NM_EMIT_ERR_INVALID_ARGUMENT);
-        sp.min_filter = NM_A740_FILTER_CUBIC;
+        sp.min_filter = NM_A830_FILTER_CUBIC;
         sp.mag_filter = bad;
         assert(nm_a830_pack_sampler_descriptor(&sp, dw) == NM_EMIT_ERR_INVALID_ARGUMENT);
     }
 
     // 3. Exact K90 wallpaper inline sampler 178: min=mag=CUBIC(2), mip=NONE(0), wrap=CLAMP_TO_EDGE -> DW0 == 0x127e
     NmA830SamplerDescParams wp{};
-    wp.min_filter     = NM_A740_FILTER_CUBIC;
-    wp.mag_filter     = NM_A740_FILTER_CUBIC;
-    wp.mip_filter     = NM_A740_MIP_NONE;
+    wp.min_filter     = NM_A830_FILTER_CUBIC;
+    wp.mag_filter     = NM_A830_FILTER_CUBIC;
+    wp.mip_filter     = NM_A830_MIP_NONE;
     wp.max_anisotropy = 1u;
-    wp.addr_s         = NM_A740_ADDR_CLAMP_TO_EDGE;
-    wp.addr_t         = NM_A740_ADDR_CLAMP_TO_EDGE;
-    wp.addr_r         = NM_A740_ADDR_CLAMP_TO_EDGE;
+    wp.addr_s         = NM_A830_ADDR_CLAMP_TO_EDGE;
+    wp.addr_t         = NM_A830_ADDR_CLAMP_TO_EDGE;
+    wp.addr_r         = NM_A830_ADDR_CLAMP_TO_EDGE;
     uint32_t wpDw[16]{};
     assert(nm_a830_pack_sampler_descriptor(&wp, wpDw) == NM_EMIT_OK);
     assert(wpDw[0] == 0x127eu);

@@ -5,12 +5,12 @@
  * Shared contract across:
  *   1. air_to_nir  (Apple AIR / metallib -> NIR + reflection metadata)
  *   2. ir3_gen8    (NIR -> Adreno Gen8 A830 ir3 machine code + register metadata)
- *   3. pm4_a830    (Direct PM4 Type4/Type7 command stream + PianoA830 ABI v2)
- *   4. metal_spi   (Objective-C++ ARC Metal SPI + M1 CLI / M3 GPUBundle)
+ *   3. pm4_a830    (Direct PM4 Type4/Type7 command stream + A830DirectService ABI)
+ *   4. metal_spi   (Objective-C++ ARC Metal SPI + A830DirectMetal.bundle)
  *
- * Target Hardware: Qualcomm Snapdragon 8 Elite (SM8750) Adreno 830 Gen8
+ * Target Hardware: Qualcomm Snapdragon 8 Elite (SM8750) Adreno 830v2 Gen8
  *   chip_id: 0x44050001 / 0xFFFF44050000 ("qcom,adreno-gpu-gen8-0-1")
- *   OS:      macOS 27.3 (26C5035r) arm64e / PianoA830 UserClient ABI v2 (0x4147)
+ *   OS:      REDMI K90 / iOS 26 arm64e (A830DirectService)
  */
 
 #ifndef NMV2_CONTRACT_H
@@ -31,18 +31,6 @@ extern "C" {
 #define NMV2_A830_CHIP_ID      0x44050001ULL
 #define NMV2_A830_CHIP_ID_ALT  0xFFFF44050000ULL
 #define NMV2_A830_GEN          8u
-#define NMV2_ABI_VERSION       2u
-#define NMV2_IOKIT_OPEN_TYPE          0x4147u
-#define NMV2_IOKIT_HANDOFF_OPEN_TYPE  0x4148u /* display-hold service connection */
-#define NMV2_IOKIT_SEL_DISPLAY_HOLD   17u     /* AGXAccelerator selector 17 */
-#define NMV2_IOKIT_FENCE_PAGE_TYPE    0x464Eu /* 'FN' retired-fence memstore */
-#define NMV2_FENCE_PAGE_MAGIC         0x464E4331u /* 'FNC1' */
-#define NMV2_FENCE_PAGE_VERSION       2u
-#define NMV2_TUNNEL_MAGIC             0x4E544E4Cu /* 'NTNL' */
-
-#define NMV2_DISPLAY_HOLD_RELEASE     0u
-#define NMV2_DISPLAY_HOLD_ACQUIRE     1u
-#define NMV2_DISPLAY_HOLD_PING        2u
 
 #define NMV2_MAX_BINDINGS      32u
 #define NMV2_MAX_IO            34u

@@ -20,7 +20,7 @@ static inline uint32_t a830ComputeLrzBytes(uint32_t width, uint32_t height, uint
 
 static inline uint8_t mtlSwizzleToNm(MTLTextureSwizzle s) {
     return (static_cast<uint8_t>(s) <= 5u) ? static_cast<uint8_t>(static_cast<uint8_t>(s) + 1u)
-                                           : static_cast<uint8_t>(NM_A740_SWIZ_DEFAULT);
+                                           : static_cast<uint8_t>(NM_A830_SWIZ_DEFAULT);
 }
 
 @implementation A830DirectMetalTexture
@@ -660,11 +660,11 @@ static inline uint8_t mtlSwizzleToNm(MTLTextureSwizzle s) {
 }
 
 static inline uint32_t a830ResolveTexType(MTLTextureType textureType, NSUInteger sampleCount) {
-    return (textureType == MTLTextureType1D || textureType == MTLTextureType1DArray) ? NM_A740_TEX_1D :
-           (textureType == MTLTextureTypeCube || textureType == MTLTextureTypeCubeArray) ? NM_A740_TEX_CUBE :
-           (textureType == MTLTextureType3D) ? NM_A740_TEX_3D :
-           (textureType == MTLTextureTypeTextureBuffer) ? NM_A740_TEX_BUFFER :
-           (sampleCount > 1) ? NM_A740_TEX_2D_MS : NM_A740_TEX_2D;
+    return (textureType == MTLTextureType1D || textureType == MTLTextureType1DArray) ? NM_A830_TEX_1D :
+           (textureType == MTLTextureTypeCube || textureType == MTLTextureTypeCubeArray) ? NM_A830_TEX_CUBE :
+           (textureType == MTLTextureType3D) ? NM_A830_TEX_3D :
+           (textureType == MTLTextureTypeTextureBuffer) ? NM_A830_TEX_BUFFER :
+           (sampleCount > 1) ? NM_A830_TEX_2D_MS : NM_A830_TEX_2D;
 }
 
 static inline NmEmitStatus a830EmitTextureDesc(const NmA830TextureDescParams *tp,
@@ -701,7 +701,7 @@ static inline NmEmitStatus a830EmitTextureDesc(const NmA830TextureDescParams *tp
         tp.sample_count        = 1u;
         tp.pixel_format        = _nmPixelFormat;
         tp.layout              = NM_LAYOUT_LINEAR;
-        tp.tex_type            = NM_A740_TEX_2D;
+        tp.tex_type            = NM_A830_TEX_2D;
     } else {
         const uint16_t effLay = [self a830EffectiveLayout];
         tp.gpu_va              = baseIova;

@@ -22,10 +22,9 @@ extern "C" {
 #define NM_A830_GMEM_RESOLVE_ALIGN_W    UINT32_C(16)
 #define NM_A830_GMEM_RESOLVE_ALIGN_H    UINT32_C(4)
 
-#ifndef NATIVE_METAL_GMEM_A740_H
-#define NM_A740_VSC_MAX_PIPES           UINT32_C(32)
+#define NM_A830_VSC_MAX_PIPES           UINT32_C(32)
 
-typedef struct NmA740VscPlan {
+typedef struct NmA830VscPlan {
     uint32_t pipe_w;
     uint32_t pipe_h;
     uint32_t pipe_count_x;
@@ -36,11 +35,11 @@ typedef struct NmA740VscPlan {
     uint32_t prim_offset;
     uint32_t draw_offset;
     uint32_t size_offset;
-    uint32_t pipe_config[NM_A740_VSC_MAX_PIPES];
-    uint32_t pipe_sizes[NM_A740_VSC_MAX_PIPES];
-} NmA740VscPlan;
+    uint32_t pipe_config[NM_A830_VSC_MAX_PIPES];
+    uint32_t pipe_sizes[NM_A830_VSC_MAX_PIPES];
+} NmA830VscPlan;
 
-typedef struct NmA740GmemTilePlan {
+typedef struct NmA830GmemTilePlan {
     uint32_t bin_w;
     uint32_t bin_h;
     uint32_t tile_count_x;
@@ -57,11 +56,7 @@ typedef struct NmA740GmemTilePlan {
     uint32_t color_count;
     uint32_t color_gmem_offset[8];
     uint32_t color_cpp[8];
-} NmA740GmemTilePlan;
-#endif /* NATIVE_METAL_GMEM_A740_H */
-
-typedef NmA740VscPlan      NmA830VscPlan;
-typedef NmA740GmemTilePlan NmA830GmemTilePlan;
+} NmA830GmemTilePlan;
 
 int nm_a830_gmem_blit_can_resolve(uint16_t pixel_format);
 NmEmitStatus nm_a830_plan_gmem_tiles(const NmRenderPassBeginPayload *rp,
@@ -85,33 +80,6 @@ NmEmitStatus nm_a830_plan_gmem_tiles_mrt_for_chip_ex(uint32_t chip_id,
                                                      const NmRenderPassAttachmentDesc *sep_stencil,
                                                      NmA830GmemTilePlan *out_plan);
 int nm_a830_gmem_color_store_uses_cp_blit(const NmRenderPassAttachmentDesc *att,
-                                          uint32_t sample_count,
-                                          uint32_t render_w,
-                                          uint32_t render_h);
-
-/* Drop-in C ABI aliases */
-int nm_a740_gmem_blit_can_resolve(uint16_t pixel_format);
-NmEmitStatus nm_a740_plan_gmem_tiles(const NmRenderPassBeginPayload *rp,
-                                     NmA740GmemTilePlan *out_plan);
-NmEmitStatus nm_a740_plan_gmem_tiles_ex(const NmRenderPassBeginPayload *rp,
-                                        const NmRenderPassAttachmentDesc *resolve_color0,
-                                        NmA740GmemTilePlan *out_plan);
-NmEmitStatus nm_a740_plan_gmem_tiles_mrt(const NmRenderPassBeginPayload *rp,
-                                         const NmRenderPassAttachmentDesc *resolve_colors,
-                                         uint32_t resolve_mask,
-                                         NmA740GmemTilePlan *out_plan);
-NmEmitStatus nm_a740_plan_gmem_tiles_mrt_for_chip(uint32_t chip_id,
-                                                  const NmRenderPassBeginPayload *rp,
-                                                  const NmRenderPassAttachmentDesc *resolve_colors,
-                                                  uint32_t resolve_mask,
-                                                  NmA740GmemTilePlan *out_plan);
-NmEmitStatus nm_a740_plan_gmem_tiles_mrt_for_chip_ex(uint32_t chip_id,
-                                                     const NmRenderPassBeginPayload *rp,
-                                                     const NmRenderPassAttachmentDesc *resolve_colors,
-                                                     uint32_t resolve_mask,
-                                                     const NmRenderPassAttachmentDesc *sep_stencil,
-                                                     NmA740GmemTilePlan *out_plan);
-int nm_a740_gmem_color_store_uses_cp_blit(const NmRenderPassAttachmentDesc *att,
                                           uint32_t sample_count,
                                           uint32_t render_w,
                                           uint32_t render_h);

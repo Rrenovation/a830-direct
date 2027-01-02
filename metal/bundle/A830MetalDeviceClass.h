@@ -3,7 +3,7 @@
 #pragma once
 
 #include "A830MetalInternal.h"
-#include "X1EAirCompilerPool.hpp"
+#include "A830AirCompilerPool.hpp"
 
 @interface A830DirectMetalDevice : _MTLDevice {
 @public
@@ -16,7 +16,7 @@
     std::atomic<uint64_t>            _primaryNextFence;
     std::mutex                       _ctxAdoptLock;
     uint64_t                         _registryID;
-    x1e_air_pool::AirCompilerPool<NmAirCompiler> _airCompilerPool;
+    a830_air_pool::AirCompilerPool<NmAirCompiler> _airCompilerPool;
     BOOL                             _airCompilerPoolReady;
     std::string                      _airCacheDir;
     std::atomic<uint64_t>            _allocatedBytes;

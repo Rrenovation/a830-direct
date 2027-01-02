@@ -91,7 +91,7 @@ build_nm_air_archive() {
       if [ "$NM_AIR_DIR/src/$u" -nt "$archive" ]; then need_rebuild=1; break; fi
     done
     if [ "$NM_AIR_DIR/gen8/src/air_to_nir_gen8_errata.cpp" -nt "$archive" ] || \
-       [ "$NM_AIR_DIR/src/X1EAirDigest.hpp" -nt "$archive" ] || \
+       [ "$NM_AIR_DIR/src/A830AirDigest.hpp" -nt "$archive" ] || \
        [ "$NM_AIR_DIR/src/a830_ir3_opt.inc" -nt "$archive" ]; then
       need_rebuild=1
     fi

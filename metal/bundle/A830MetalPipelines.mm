@@ -2,20 +2,20 @@
 // AIR compiler pool + MetalPackStore cache, reflection, and PSO compilation factories.
 #include "A830MetalCompileInternal.h"
 #include "a830_air_pm4_bridge.hpp"
-#include "X1EMetalPackCache.hpp"
+#include "A830MetalPackCache.hpp"
 #include "air_to_nir/air_cache_cabi.h"
 #include "air_to_nir_gen8_errata.h"
 
 static inline bool a830BakeInlineSamplerDesc(const NmAirInlineSamplerInfo &is, uint32_t outDesc[16]) {
     auto mapAirAddr = [](uint32_t a) -> uint32_t {
         switch (a) {
-        case 0u: return NM_A740_ADDR_CLAMP_TO_BORDER; // AIR clamp_to_zero
-        case 1u: return NM_A740_ADDR_CLAMP_TO_EDGE;   // AIR clamp_to_edge
-        case 2u: return NM_A740_ADDR_REPEAT;          // AIR repeat
-        case 3u: return NM_A740_ADDR_MIRROR_REPEAT;   // AIR mirrored_repeat
-        case 4u: return NM_A740_ADDR_CLAMP_TO_BORDER; // AIR clamp_to_border
-        case 5u: return NM_A740_ADDR_MIRROR_CLAMP;    // AIR mirrored_clamp_to_edge
-        default: return NM_A740_ADDR_CLAMP_TO_EDGE;
+        case 0u: return NM_A830_ADDR_CLAMP_TO_BORDER; // AIR clamp_to_zero
+        case 1u: return NM_A830_ADDR_CLAMP_TO_EDGE;   // AIR clamp_to_edge
+        case 2u: return NM_A830_ADDR_REPEAT;          // AIR repeat
+        case 3u: return NM_A830_ADDR_MIRROR_REPEAT;   // AIR mirrored_repeat
+        case 4u: return NM_A830_ADDR_CLAMP_TO_BORDER; // AIR clamp_to_border
+        case 5u: return NM_A830_ADDR_MIRROR_CLAMP;    // AIR mirrored_clamp_to_edge
+        default: return NM_A830_ADDR_CLAMP_TO_EDGE;
         }
     };
     auto mapAirCmp = [](uint32_t c) -> uint32_t {
@@ -42,7 +42,7 @@ static inline bool a830BakeInlineSamplerDesc(const NmAirInlineSamplerInfo &is, u
     sp.compare_enable      = (is.compare_func < 8u) ? 1u : 0u;
     sp.compare_func        = mapAirCmp(is.compare_func);
     sp.unnormalized_coords = is.unnormalized_coords;
-    sp.border_color        = anyZeroBorder ? NM_A740_BORDER_TRANSPARENT_BLACK : is.border_color;
+    sp.border_color        = anyZeroBorder ? NM_A830_BORDER_TRANSPARENT_BLACK : is.border_color;
     sp.lod_min_clamp       = is.lod_min;
     sp.lod_max_clamp       = is.lod_max;
     const NmEmitStatus pst = nm_a830_pack_sampler_descriptor(&sp, outDesc);
@@ -111,17 +111,17 @@ static dispatch_queue_t a830AsyncPsoQueue(void) {
     return q;
 }
 
-static x1e_metal_cache::LargeStackWorker sA830SlotStackWorkers[x1e_air_pool::AirCompilerPool<NmAirCompiler>::kMaxWorkers] = {
-    X1E_LARGE_STACK_WORKER_INIT, X1E_LARGE_STACK_WORKER_INIT,
-    X1E_LARGE_STACK_WORKER_INIT, X1E_LARGE_STACK_WORKER_INIT,
-    X1E_LARGE_STACK_WORKER_INIT, X1E_LARGE_STACK_WORKER_INIT,
-    X1E_LARGE_STACK_WORKER_INIT, X1E_LARGE_STACK_WORKER_INIT,
+static a830_metal_cache::LargeStackWorker sA830SlotStackWorkers[a830_air_pool::AirCompilerPool<NmAirCompiler>::kMaxWorkers] = {
+    A830_LARGE_STACK_WORKER_INIT, A830_LARGE_STACK_WORKER_INIT,
+    A830_LARGE_STACK_WORKER_INIT, A830_LARGE_STACK_WORKER_INIT,
+    A830_LARGE_STACK_WORKER_INIT, A830_LARGE_STACK_WORKER_INIT,
+    A830_LARGE_STACK_WORKER_INIT, A830_LARGE_STACK_WORKER_INIT,
 };
 
 struct A830CompilePackHandles {
-    x1e_metal_cache::CacheTarget     target;
-    x1e_metal_cache::MetalPackStore *writablePack;
-    x1e_metal_cache::MetalPackStore *sysSeedPack;
+    a830_metal_cache::CacheTarget     target;
+    a830_metal_cache::MetalPackStore *writablePack;
+    a830_metal_cache::MetalPackStore *sysSeedPack;
     bool                             isRootSharedPack;
     std::string                      writablePackDir;
     std::atomic<uint64_t>            packHits;
@@ -141,7 +141,7 @@ static A830CompilePackHandles *a830GetPackHandles(void) {
         sHandles->seedHits.store(0ULL, std::memory_order_relaxed);
         sHandles->compileMisses.store(0ULL, std::memory_order_relaxed);
 
-        x1e_metal_cache::CacheEnvInputs in{};
+        a830_metal_cache::CacheEnvInputs in{};
         const char *disableEnv = std::getenv("A830_DISABLE_DISK_CACHE");
         in.disable_disk_cache = (disableEnv && disableEnv[0] == '1');
         const char *dirEnv = std::getenv("A830_AIR_CACHE_DIR");
@@ -174,7 +174,7 @@ static A830CompilePackHandles *a830GetPackHandles(void) {
         NSBundle *mb = [NSBundle mainBundle];
         if (mb.bundleIdentifier && mb.bundleIdentifier.UTF8String) {
             in.main_bundle_id.assign(mb.bundleIdentifier.UTF8String);
-            in.enclosing_bundle_id = x1e_metal_cache::derive_enclosing_bundle_id_fallback(in.main_bundle_id);
+            in.enclosing_bundle_id = a830_metal_cache::derive_enclosing_bundle_id_fallback(in.main_bundle_id);
         }
         // Persistent root-shared cache on K90 survives reboots and seeds SpringBoard/apps
         if (in.euid == 0u || in.euid == 88u) {
@@ -183,32 +183,32 @@ static A830CompilePackHandles *a830GetPackHandles(void) {
             in.windowserver_root = "/private/var/db/a830-air-cache";
         }
 
-        sHandles->target = x1e_metal_cache::select_cache_target(in);
+        sHandles->target = a830_metal_cache::select_cache_target(in);
 
         // Prefer zero-mmap flock MetalPackStore in every writable mode (zero mkdir/rename churn)
         std::string packDir;
-        if (sHandles->target.mode == x1e_metal_cache::CacheMode::WindowServerDir) {
+        if (sHandles->target.mode == a830_metal_cache::CacheMode::WindowServerDir) {
             (void)::mkdir(kA830SharedRootPackDir, 0755);
             (void)::chmod(kA830SharedRootPackDir, 0755);
             packDir = kA830SharedRootPackDir;
             sHandles->isRootSharedPack = true;
-        } else if (sHandles->target.mode == x1e_metal_cache::CacheMode::MetalPack &&
+        } else if (sHandles->target.mode == a830_metal_cache::CacheMode::MetalPack &&
                    !sHandles->target.pack_dir.empty()) {
             packDir = sHandles->target.pack_dir;
-        } else if ((sHandles->target.mode == x1e_metal_cache::CacheMode::Dir ||
-                    sHandles->target.mode == x1e_metal_cache::CacheMode::TmpDir ||
-                    sHandles->target.mode == x1e_metal_cache::CacheMode::ExplicitDir) &&
+        } else if ((sHandles->target.mode == a830_metal_cache::CacheMode::Dir ||
+                    sHandles->target.mode == a830_metal_cache::CacheMode::TmpDir ||
+                    sHandles->target.mode == a830_metal_cache::CacheMode::ExplicitDir) &&
                    !sHandles->target.air_dir.empty()) {
             packDir = sHandles->target.air_dir;
         }
 
         if (!packDir.empty()) {
             sHandles->writablePackDir = packDir;
-            sHandles->writablePack = new x1e_metal_cache::MetalPackStore(packDir, "functions0", /*read_only=*/false);
+            sHandles->writablePack = new a830_metal_cache::MetalPackStore(packDir, "functions0", /*read_only=*/false);
         }
-        if (!sHandles->isRootSharedPack && sHandles->target.mode != x1e_metal_cache::CacheMode::Disabled) {
+        if (!sHandles->isRootSharedPack && sHandles->target.mode != a830_metal_cache::CacheMode::Disabled) {
             if (::access(kA830SharedRootPackDir, R_OK | X_OK) == 0) {
-                sHandles->sysSeedPack = new x1e_metal_cache::MetalPackStore(
+                sHandles->sysSeedPack = new a830_metal_cache::MetalPackStore(
                     kA830SharedRootPackDir, "functions0", /*read_only=*/true);
             }
         }
@@ -335,15 +335,15 @@ A830_INTERNAL NmAirStatus a830CompileAirPooled(A830DirectMetalDevice *dev,
     } job{ lease.compiler, req, outShader, NM_AIR_ERR_IR3_COMPILE_FAILED };
 
     const uint32_t workerIdx = static_cast<uint32_t>(lease.slot) %
-                               x1e_air_pool::AirCompilerPool<NmAirCompiler>::kMaxWorkers;
-    x1e_metal_cache::large_stack_worker_run(
+                               a830_air_pool::AirCompilerPool<NmAirCompiler>::kMaxWorkers;
+    a830_metal_cache::large_stack_worker_run(
         &sA830SlotStackWorkers[workerIdx],
         [](void *arg) {
             auto *j = static_cast<CompileJob *>(arg);
             j->status = nm_air_compile(j->compiler, j->req, j->out);
         },
         &job,
-        x1e_metal_cache::kLargeStackDefaultBytes);
+        a830_metal_cache::kLargeStackDefaultBytes);
 
     bool needArmTeardown = false;
     dev->_airCompilerPool.release(lease, clock_gettime_nsec_np(CLOCK_UPTIME_RAW), &needArmTeardown);
@@ -370,8 +370,8 @@ A830_INTERNAL NmAirStatus a830CompileAirPooled(A830DirectMetalDevice *dev,
                 const auto storeSt = ph->writablePack->store(key.bytes, blob, blobSz);
                 std::free(blob);
                 if (ph->isRootSharedPack &&
-                    (storeSt == x1e_metal_cache::PackStoreStatus::Stored ||
-                     storeSt == x1e_metal_cache::PackStoreStatus::AlreadyPresent)) {
+                    (storeSt == a830_metal_cache::PackStoreStatus::Stored ||
+                     storeSt == a830_metal_cache::PackStoreStatus::AlreadyPresent)) {
                     static std::atomic<bool> sChmodDone{false};
                     if (!sChmodDone.exchange(true, std::memory_order_acq_rel)) {
                         (void)::chmod((ph->writablePackDir + "/functions0.data").c_str(), 0644);
