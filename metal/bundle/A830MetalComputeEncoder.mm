@@ -431,7 +431,8 @@
         }
     }
 
-    if (__builtin_expect(gA830TraceFilter.active || (gA830DbgMask & A830_DBG_COMPUTE) != 0u, 0)) {
+    if (__builtin_expect(gA830TraceFilter.active ||
+                           ((a830RuntimeCtrlFlags(_cmdBuf->_queue->_stat) & A830_CTRL_LOG_COMPUTE) != 0u), 0)) {
         A830DirectMetalTexture *bt = nil;
         for (uint32_t i = 0u; i < 32u; ++i) {
             A830DirectMetalTexture *t = _csTextures[i];

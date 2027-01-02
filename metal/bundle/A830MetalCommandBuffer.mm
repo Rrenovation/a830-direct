@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: MIT
 // A830DirectMetalCommandBuffer recording, coalesced commit and completion delivery.
-#include "A830MetalInternal.h"
+#include "A830MetalDeviceClass.h"
 
 static dispatch_semaphore_t a830QueueSemaphore(id queue) {
     static Ivar ivar = nullptr;
@@ -110,13 +110,19 @@ static bool a830EmitRawPm4RangeToCommandBuffer(const NmCommandRecord *cmds, uint
             gA830Prof.segs.fetch_add(res.segment_count, std::memory_order_relaxed);
         }
     } else {
+        char failSite[192]{};
+        uint32_t failCi = 0u, failOp = 0u;
+        const int hasSite = nm_pm4_a830_take_last_failure(failSite, sizeof(failSite), &failCi, &failOp);
         const char *detail = nm_pm4_a830_last_error_detail() ? nm_pm4_a830_last_error_detail() : "(null)";
-        fprintf(stderr, "[A830DirectMetal] pm4-a830 emit failed st=%d detail=%s cmds=%u payload=%zu\n",
-                static_cast<int>(st), detail, cmdCount, payloadByteCount);
-        // Optional replay dump: does nothing unless A830_DUMP_DIR is explicitly set in environment.
-        if (std::getenv("A830_DUMP_DIR") != nullptr) {
-            a830DebugDumpEmitFail(static_cast<int>(st), &cfg, sizeof(cfg), cmds, cmdCount,
-                                  payloadBytesPtr, static_cast<uint32_t>(payloadByteCount));
+        a830NoteErrorOnce("pm4-emit", static_cast<NSInteger>(st),
+                          "st=%d detail=%s site=%s ci=%u op=%u cmds=%u payload=%zu",
+                          static_cast<int>(st), detail, hasSite ? failSite : "?",
+                          failCi, failOp, cmdCount, payloadByteCount);
+        const A830StatPage *stPage = cmdBuf->_queue->_stat;
+        if ((a830RuntimeCtrlFlags(stPage) & A830_CTRL_EMIT_DUMP) != 0u) {
+            a830DebugDumpEmitFail(static_cast<int>(st), &cfg, batchFlags, 1ULL,
+                                  cmds, cmdCount, payloadBytesPtr,
+                                  static_cast<uint32_t>(payloadByteCount), stPage);
         }
     }
     nm_pm4_a830_release_borrowed();
@@ -153,6 +159,14 @@ static bool a830EmitPm4BatchToCommandBuffer(const a830::pm4::A830Pm4BatchBuilder
     _status                 = MTLCommandBufferStatusNotEnqueued;
     _encodingErrorCode      = 0;
     _encodingErrorDetail    = nil;
+    _submittedFence         = 0ULL;
+    _commitNs               = 0ULL;
+    _completeNs             = 0ULL;
+    _gpuStartTime           = 0.0;
+    _gpuEndTime             = 0.0;
+    _gpuTsCpuPtr            = nullptr;
+    _gpuTsGpuVa             = 0ULL;
+    _gpuTsSlotId            = UINT32_MAX;
     _writeIOSurfaceCount    = 0u;
     _batchFlushedCmdCount   = 0u;
     _readIOSurfaceCount     = 0u;
@@ -210,6 +224,14 @@ static bool a830EmitPm4BatchToCommandBuffer(const a830::pm4::A830Pm4BatchBuilder
     if (_scratchSliceMask || _ibSliceMask) {
         [_queue finishCommandBufferSlices:self fence:0ULL];
     }
+    if (_gpuTsSlotId != UINT32_MAX) {
+        if (A830DirectMetalDevice *dev = _queue ? _queue->_device : nil) {
+            [dev a830FreeEventSlot:_gpuTsSlotId];
+        }
+        _gpuTsSlotId = UINT32_MAX;
+        _gpuTsCpuPtr = nullptr;
+        _gpuTsGpuVa  = 0ULL;
+    }
     [self a830ReturnQueueSlot];
 }
 
@@ -220,8 +242,8 @@ static bool a830EmitPm4BatchToCommandBuffer(const a830::pm4::A830Pm4BatchBuilder
 - (BOOL)retainedReferences { return _retainedReferences; }
 - (CFTimeInterval)kernelStartTime { return static_cast<double>(_commitNs) * 1e-9; }
 - (CFTimeInterval)kernelEndTime   { return static_cast<double>(_commitNs) * 1e-9; }
-- (CFTimeInterval)GPUStartTime    { return static_cast<double>(_commitNs) * 1e-9; }
-- (CFTimeInterval)GPUEndTime      { return static_cast<double>(_completeNs ? _completeNs : _commitNs) * 1e-9; }
+- (CFTimeInterval)GPUStartTime    { return _gpuStartTime; }
+- (CFTimeInterval)GPUEndTime      { return _gpuEndTime; }
 - (void)setResponsibleTaskIDs:(const unsigned int *)taskIDs count:(unsigned int)count { (void)taskIDs; (void)count; }
 - (void)setProtectionOptions:(NSUInteger)options { _protectionOptions = options; }
 - (NSUInteger)protectionOptions { return _protectionOptions; }
@@ -406,9 +428,9 @@ static bool a830EmitPm4BatchToCommandBuffer(const a830::pm4::A830Pm4BatchBuilder
 
 - (id<MTLRenderCommandEncoder>)renderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)desc {
     const uint64_t rp0 = a830ProfEnabled() ? nowNs() : 0ULL;
-    if (a830DebugQcEnabled()) {
+    if (a830DebugQcEnabledForStat(_queue->_stat)) {
         MTLRenderPassColorAttachmentDescriptor *c0 = desc.colorAttachments[0];
-        fprintf(stderr, "[A830Dbg] newRenderEnc c0=%p(%lux%lu fmt=%lu load=%lu store=%lu) d=%p s=%p\n",
+        a830LogDiag("[A830Dbg] newRenderEnc c0=%p(%lux%lu fmt=%lu load=%lu store=%lu) d=%p s=%p",
                 (__bridge void *)c0.texture,
                 c0.texture ? (unsigned long)c0.texture.width : 0UL,
                 c0.texture ? (unsigned long)c0.texture.height : 0UL,
@@ -700,11 +722,92 @@ static bool a830EmitPm4BatchToCommandBuffer(const a830::pm4::A830Pm4BatchBuilder
     if (a830ProfEnabled()) {
         gA830Prof.ibsSubmitted.fetch_add(static_cast<uint64_t>(ibCount), std::memory_order_relaxed);
     }
+
+    // Opt-in hardware 19.2 MHz CP_ALWAYS_ON_COUNTER timestamps (0 overhead when disabled).
+    // Uses an exclusively owned 64B event slot (same A830_BO_CPU_MAP WC/coherent slab as
+    // MTLSharedEvent CP_MEM_WRITE) so concurrent scratch-slice reuse can never clobber ticks.
+    bool tsBracketActive = false;
+    bool tsStartSubmitted = false;
+    uint64_t tsEndIova = 0ULL;
+    if (ibCount > 0u && (a830RuntimeCtrlFlags(_queue->_stat) & A830_CTRL_GPU_TIMESTAMPS) != 0u) {
+        A830DirectMetalDevice *dev = _queue->_device;
+        if (dev && [dev a830AllocEventSlotOutIova:&_gpuTsGpuVa outCpuPtr:&_gpuTsCpuPtr outSlotId:&_gpuTsSlotId]) {
+            __atomic_store_n(&_gpuTsCpuPtr[0], 0ULL, __ATOMIC_RELEASE);
+            __atomic_store_n(&_gpuTsCpuPtr[1], 0ULL, __ATOMIC_RELEASE);
+            auto tsSlice = [_queue allocIbSlice:9u forCmdBuf:self];
+            if (tsSlice.valid()) {
+                const uint32_t regToMemCfg =
+                    (PM4_A830_REG_CP_ALWAYS_ON_COUNTER & 0x3FFFFu) | (2u << 18u) | (1u << 30u);
+                const uint64_t endTsVa = _gpuTsGpuVa + 8ULL;
+                // tsStartIb (4 dwords): CP_REG_TO_MEM(ALWAYS_ON -> tsVa)
+                tsSlice.cpuPtr[0] = a830::pm4::pkt7Header(a830::pm4::kCpRegToMem, 3u);
+                tsSlice.cpuPtr[1] = regToMemCfg;
+                tsSlice.cpuPtr[2] = static_cast<uint32_t>(_gpuTsGpuVa & 0xFFFFFFFFULL);
+                tsSlice.cpuPtr[3] = static_cast<uint32_t>(_gpuTsGpuVa >> 32u);
+                // tsEndIb (5 dwords): CP_WAIT_FOR_IDLE + CP_REG_TO_MEM(ALWAYS_ON -> tsVa + 8)
+                tsSlice.cpuPtr[4] = a830::pm4::pkt7Header(a830::pm4::kCpWaitForIdle, 0u);
+                tsSlice.cpuPtr[5] = a830::pm4::pkt7Header(a830::pm4::kCpRegToMem, 3u);
+                tsSlice.cpuPtr[6] = regToMemCfg;
+                tsSlice.cpuPtr[7] = static_cast<uint32_t>(endTsVa & 0xFFFFFFFFULL);
+                tsSlice.cpuPtr[8] = static_cast<uint32_t>(endTsVa >> 32u);
+                tsEndIova = tsSlice.iova + 16ULL;
+                __atomic_thread_fence(__ATOMIC_RELEASE);
+
+                A830SlotSurfaces waitSurfs{};
+                uint32_t waitFlags = 0u;
+                waitSurfs.wait_count = _readIOSurfaceCount;
+                for (uint8_t k = 0u; k < _readIOSurfaceCount; ++k) {
+                    waitSurfs.wait_sids[k] = _readIOSurfaces[k];
+                }
+                if (_readIOSurfaceOverflow) waitFlags |= A830_SUBMIT_WAIT_ALL_READS;
+                auto tsStartRes = [_queue submitIb1:tsSlice.iova dwords:4u
+                                            ib2Iova:0ULL ib2Dwords:0u
+                                              flags:waitFlags surfaces:&waitSurfs];
+                if (tsStartRes.ok) {
+                    lastFence = tsStartRes.fenceSeq;
+                    tsStartSubmitted = true;
+                    tsBracketActive = true;
+                } else {
+                    [dev a830FreeEventSlot:_gpuTsSlotId];
+                    _gpuTsSlotId = UINT32_MAX;
+                    _gpuTsCpuPtr = nullptr;
+                    _gpuTsGpuVa  = 0ULL;
+                }
+            } else {
+                [dev a830FreeEventSlot:_gpuTsSlotId];
+                _gpuTsSlotId = UINT32_MAX;
+                _gpuTsCpuPtr = nullptr;
+                _gpuTsGpuVa  = 0ULL;
+            }
+        }
+    }
+
+    auto fillWriteSurfs = [&](A830SlotSurfaces &surfs, uint32_t &sFlags) {
+        surfs.write_count = _writeIOSurfaceCount;
+        uint32_t ubwcMask = 0u;
+        uint32_t linMask  = 0u;
+        for (uint8_t k = 0u; k < _writeIOSurfaceCount; ++k) {
+            surfs.write_sids[k] = _writeIOSurfaces[k];
+            if (_writeIOSurfaceLayout[k] == 1u) ubwcMask |= (1u << k);
+            else if (_writeIOSurfaceLayout[k] == 2u) linMask |= (1u << k);
+        }
+        surfs.write_ubwc5_mask  = ubwcMask;
+        surfs.write_linear_mask = linMask;
+        if (linMask != 0u && ubwcMask == 0u) {
+            sFlags |= A830_SUBMIT_LINEAR_WRITE;
+        } else if (ubwcMask != 0u && linMask == 0u) {
+            sFlags |= A830_SUBMIT_UBWC5_WRITE;
+        } else if (ubwcMask == 0u && linMask == 0u) {
+            if (_writeLinear) sFlags |= A830_SUBMIT_LINEAR_WRITE;
+            else if (_writeUbwc5) sFlags |= A830_SUBMIT_UBWC5_WRITE;
+        }
+    };
+
     for (size_t idx = 0; idx < ibCount; ++idx) {
         const auto &ib = _ibs[idx];
         A830SlotSurfaces surfs{};
         uint32_t sFlags = ib.flags;
-        if (idx == 0u) {
+        if (idx == 0u && !tsStartSubmitted) {
             surfs.wait_count = _readIOSurfaceCount;
             for (uint8_t k = 0u; k < _readIOSurfaceCount; ++k) {
                 surfs.wait_sids[k] = _readIOSurfaces[k];
@@ -713,25 +816,8 @@ static bool a830EmitPm4BatchToCommandBuffer(const a830::pm4::A830Pm4BatchBuilder
                 sFlags |= A830_SUBMIT_WAIT_ALL_READS;
             }
         }
-        if (_writeOverflowSurfs.empty() && idx + 1u == ibCount) {
-            surfs.write_count = _writeIOSurfaceCount;
-            uint32_t ubwcMask = 0u;
-            uint32_t linMask  = 0u;
-            for (uint8_t k = 0u; k < _writeIOSurfaceCount; ++k) {
-                surfs.write_sids[k] = _writeIOSurfaces[k];
-                if (_writeIOSurfaceLayout[k] == 1u) ubwcMask |= (1u << k);
-                else if (_writeIOSurfaceLayout[k] == 2u) linMask |= (1u << k);
-            }
-            surfs.write_ubwc5_mask  = ubwcMask;
-            surfs.write_linear_mask = linMask;
-            if (linMask != 0u && ubwcMask == 0u) {
-                sFlags |= A830_SUBMIT_LINEAR_WRITE;
-            } else if (ubwcMask != 0u && linMask == 0u) {
-                sFlags |= A830_SUBMIT_UBWC5_WRITE;
-            } else if (ubwcMask == 0u && linMask == 0u) {
-                if (_writeLinear) sFlags |= A830_SUBMIT_LINEAR_WRITE;
-                else if (_writeUbwc5) sFlags |= A830_SUBMIT_UBWC5_WRITE;
-            }
+        if (!tsBracketActive && _writeOverflowSurfs.empty() && idx + 1u == ibCount) {
+            fillWriteSurfs(surfs, sFlags);
         }
         auto res = [_queue submitIb1:ib.ib1Iova dwords:ib.ib1Dwords
                              ib2Iova:ib.ib2Iova ib2Dwords:ib.ib2Dwords
@@ -739,15 +825,41 @@ static bool a830EmitPm4BatchToCommandBuffer(const a830::pm4::A830Pm4BatchBuilder
         if (res.ok) lastFence = res.fenceSeq;
     }
 
-    // Overflow write surfaces: emit tiny 1-dword Type-7 CP_NOP (0x70108000) sync slots carrying up to
-    // A830_SLOT_MAX_WRITE_SURFS write SIDs + per-surface layout masks each. Only runs on overflow.
-    if (ibCount == 0u || !_writeOverflowSurfs.empty()) {
+    bool pendingEndSurfsFallback = false;
+    A830SlotSurfaces endSurfs{};
+    uint32_t endFlags = 0u;
+    if (tsBracketActive) {
+        if (_writeOverflowSurfs.empty()) {
+            fillWriteSurfs(endSurfs, endFlags);
+        }
+        auto tsEndRes = [_queue submitIb1:tsEndIova dwords:5u
+                                  ib2Iova:0ULL ib2Dwords:0u
+                                    flags:endFlags surfaces:&endSurfs];
+        if (tsEndRes.ok) {
+            lastFence = tsEndRes.fenceSeq;
+        } else if (_writeOverflowSurfs.empty() &&
+                   (endSurfs.write_count > 0u || endFlags != 0u)) {
+            // Retain _gpuTsSlotId/_gpuTsCpuPtr until lastFence retires in a830FinishOnFenceThread:
+            // (in-flight tsStartIb may still write slot[0]; endTicks==0 skips GPUStart/EndTime).
+            pendingEndSurfsFallback = true;
+        }
+    }
+
+    // Overflow write surfaces (or failed tsEndIb fallback): emit tiny 1-dword Type-7 CP_NOP
+    // (0x70108000) sync slots carrying up to A830_SLOT_MAX_WRITE_SURFS write SIDs + layout masks.
+    if (ibCount == 0u || !_writeOverflowSurfs.empty() || pendingEndSurfsFallback) {
         void *nopRaw = nullptr;
         const uint64_t nopIova = [_queue allocScratchSlab:64u outCpuPtr:&nopRaw zeroInit:YES forCmdBuf:self];
         if (nopIova != 0ULL) {
             uint32_t *nopDw = static_cast<uint32_t *>(nopRaw);
             nopDw[0] = a830::pm4::pkt7Header(a830::pm4::kCpNop, 0u); // 0x70108000u (Type-7 CP_NOP, count 0)
             __atomic_thread_fence(__ATOMIC_RELEASE);
+            if (pendingEndSurfsFallback) {
+                auto res = [_queue submitIb1:nopIova dwords:1u
+                                     ib2Iova:0ULL ib2Dwords:0u
+                                       flags:endFlags surfaces:&endSurfs];
+                if (res.ok) lastFence = res.fenceSeq;
+            }
             if (ibCount == 0u && (_writeIOSurfaceCount > 0u || _readIOSurfaceCount > 0u)) {
                 A830SlotSurfaces surfs{};
                 if (_readIOSurfaceCount > 0u) {
@@ -845,7 +957,8 @@ static bool a830EmitPm4BatchToCommandBuffer(const a830::pm4::A830Pm4BatchBuilder
     }
     needsComplete = (_completedHandlers.count > 0 ||
                      _presentDrawables.count > 0 || !_pendingSignals.empty() ||
-                     (_cpuWritebackBackings && _cpuWritebackBackings.count > 0));
+                     (_cpuWritebackBackings && _cpuWritebackBackings.count > 0) ||
+                     (_gpuTsCpuPtr != nullptr));
     if (needsComplete) {
         _compDispatched.store(true, std::memory_order_release);
     }
@@ -1099,6 +1212,22 @@ static inline void a830ReleaseEventSignals(std::vector<A830PendingEventSignal> &
         return;
     }
     if (_status < MTLCommandBufferStatusCompleted) {
+        if (_gpuTsCpuPtr != nullptr) {
+            const uint64_t startTicks = __atomic_load_n(&_gpuTsCpuPtr[0], __ATOMIC_ACQUIRE);
+            const uint64_t endTicks   = __atomic_load_n(&_gpuTsCpuPtr[1], __ATOMIC_ACQUIRE);
+            if (startTicks != 0ULL && endTicks >= startTicks) {
+                _gpuStartTime = static_cast<double>(startTicks) / 19200000.0;
+                _gpuEndTime   = static_cast<double>(endTicks) / 19200000.0;
+            }
+            if (_gpuTsSlotId != UINT32_MAX) {
+                if (A830DirectMetalDevice *dev = _queue->_device) {
+                    [dev a830FreeEventSlot:_gpuTsSlotId];
+                }
+                _gpuTsSlotId = UINT32_MAX;
+            }
+            _gpuTsCpuPtr = nullptr;
+            _gpuTsGpuVa  = 0ULL;
+        }
         _completeNs = nowNs();
         _status = MTLCommandBufferStatusCompleted;
         sigsCopy.swap(_pendingSignals);

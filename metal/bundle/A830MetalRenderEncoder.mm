@@ -357,7 +357,8 @@ static inline uint32_t a830RenderModeEnvOverride() {
     rp.sample_count  = sampleCount;
 
     const uint32_t envMode = a830RenderModeEnvOverride();
-    const bool forceSysmem = (envMode == 1u);
+    const uint32_t ctrl = a830RuntimeCtrlFlags(_cmdBuf->_queue->_stat);
+    const bool forceSysmem = (ctrl & A830_CTRL_FORCE_SYSMEM) != 0u;
     const bool forceGmem   = (envMode == 2u);
     rp.render_mode = (resolveCount > 0u || sampleCount > 1u) ? NM_RENDER_MODE_GMEM :
                      forceSysmem ? NM_RENDER_MODE_SYSMEM :
@@ -1271,31 +1272,6 @@ static inline void a830MapRenderBarrier(MTLBarrierScope scope,
         _cmdBuf->_batch.setGraphicsBindless(descSet, slabIova, hasUcheWrite);
     };
 
-    static const bool sDbgQc = (std::getenv("A830_DEBUG_QC") != nullptr);
-    static std::atomic<uint32_t> sDbgDrawCount{0u};
-    if (sDbgQc) {
-        const uint32_t dn = sDbgDrawCount.fetch_add(1u, std::memory_order_relaxed);
-        const char *fsN = _pipeline->_fsName ? [_pipeline->_fsName UTF8String] : "?";
-        if (dn < 16u || std::strstr(fsN, "Timg") != nullptr || std::strstr(fsN, "Tbds") != nullptr) {
-            A830DirectMetalTexture *ft3 = _fsTextures[3];
-            A830DirectMetalTexture *ft0 = _fsTextures[0];
-            fprintf(stderr, "[A830Dbg] draw#%u vs=%s fs=%s sc=(%u,%u %ux%u) vsB1=0x%llx vsB2=0x%llx(%llu) vsB3=0x%llx(%llu) fsB2=0x%llx(%llu) ft0=%p ft3=%p(%lux%lu fmt=%lu bpr=%lu iova=0x%llx) vsDirty=%d fsDirty=%d\n",
-                    dn,
-                    _pipeline->_vsName ? [_pipeline->_vsName UTF8String] : "?",
-                    fsN,
-                    _vpScissor.scissor_x, _vpScissor.scissor_y, _vpScissor.scissor_w, _vpScissor.scissor_h,
-                    (unsigned long long)_vsBufIovas[1],
-                    (unsigned long long)_vsBufIovas[2], (unsigned long long)_vsBufSizes[2],
-                    (unsigned long long)_vsBufIovas[3], (unsigned long long)_vsBufSizes[3],
-                    (unsigned long long)_fsBufIovas[2], (unsigned long long)_fsBufSizes[2],
-                    (__bridge void *)ft0, (__bridge void *)ft3,
-                    ft3 ? (unsigned long)ft3->_width : 0UL, ft3 ? (unsigned long)ft3->_height : 0UL,
-                    ft3 ? (unsigned long)ft3->_pixelFormat : 0UL, ft3 ? (unsigned long)[ft3 a830BasePitch] : 0UL,
-                    ft3 ? (unsigned long long)[ft3 a830BaseIova] : 0ULL,
-                    _vsBindlessDirty ? 1 : 0, _fsBindlessDirty ? 1 : 0);
-        }
-    }
-
     if (_vsBindlessDirty || _fsBindlessDirty) {
         const uint64_t bt0 = a830ProfEnabled() ? nowNs() : 0ULL;
         if (_vsBindlessDirty) {
@@ -1515,7 +1491,8 @@ static inline void a830MapRenderBarrier(MTLBarrierScope scope,
         // even with subpass scissors (GRAS_SC_WINDOW_SCISSOR vs GRAS_SC_SCREEN_SCISSOR).
         _cmdBuf->_batch.updateRenderPassBegin(_rp);
         if (_hasSepStencil) _cmdBuf->_batch.updateRenderPassSepStencil(_sepStencil);
-        if (__builtin_expect(gA830TraceFilter.active || (gA830DbgMask & A830_DBG_PASS) != 0u, 0)) {
+        if (__builtin_expect(gA830TraceFilter.active ||
+                               ((a830RuntimeCtrlFlags(_cmdBuf->_queue->_stat) & A830_CTRL_LOG_PASS) != 0u), 0)) {
             const uint32_t dsSid = _dbgDsSid;
             const BOOL hasColor0 = (_rp.color_count > 0u && _rp.colors[0].pixel_format != NM_FMT_NONE);
             const NmRenderPassAttachmentDesc &att = hasColor0 ? _rp.colors[0] : _rp.depth_stencil;
@@ -1597,11 +1574,11 @@ static inline void a830MapRenderBarrier(MTLBarrierScope scope,
         _rotStoreCount = 0u;
     }
     if (rpe0) gA830Prof.rpEndNs.fetch_add(nowNs() - rpe0, std::memory_order_relaxed);
-    if (a830DebugQcEnabled()) {
+    if (a830DebugQcEnabledForStat(_cmdBuf->_queue->_stat)) {
         static std::atomic<uint32_t> sPassCnt{0u};
         const uint32_t pn = sPassCnt.fetch_add(1u, std::memory_order_relaxed);
         if (pn < 4u) {
-            fprintf(stderr, "[A830Dbg] endEncoding pass#%u rt=%ux%u mode=%u subSc=%d hasDraws=%d\n",
+            a830LogDiag("[A830Dbg] endEncoding pass#%u rt=%ux%u mode=%u subSc=%d hasDraws=%d",
                     pn, _rtWidth, _rtHeight, _rp.render_mode, _hasSubpassScissor ? 1 : 0,
                     _hasDraws ? 1 : 0);
         }

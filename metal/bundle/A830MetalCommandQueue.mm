@@ -32,7 +32,7 @@
         self = [super initWithDevice:reinterpret_cast<id<MTLDevice>>(dev) maxCommandBufferCount:64];
     }
     if (!self) {
-        fprintf(stderr, "[A830DirectMetal] CommandQueue super init returned nil\n");
+        a830NoteErrorOnce("queue-init", -1, "CommandQueue super init returned nil");
         return nil;
     }
     _device = dev;
@@ -52,8 +52,8 @@
     auto &io = a830::iokit::api();
     _conn = dev ? [dev boConnection] : 0;
     if (!io.loaded() || !_conn) {
-        fprintf(stderr, "[A830DirectMetal] CommandQueue missing IOKit/conn (loaded=%d conn=0x%x)\n",
-                io.loaded() ? 1 : 0, (unsigned)_conn);
+        a830NoteErrorOnce("queue-init", -2, "CommandQueue missing IOKit/conn (loaded=%d conn=0x%x)",
+                          io.loaded() ? 1 : 0, (unsigned)_conn);
         return nil;
     }
 
@@ -81,8 +81,9 @@
         size_t crsz = sizeof(crep);
         kern_return_t kr = io.callStruct(_conn, A830_METHOD_CREATE_CONTEXT, &creq, sizeof(creq), &crep, &crsz);
         if (kr != KERN_SUCCESS || crep.ctx_handle == 0u) {
-            fprintf(stderr, "[A830DirectMetal] CommandQueue CREATE_CONTEXT failed kr=0x%x handle=%u\n",
-                    (unsigned)kr, crep.ctx_handle);
+            a830NoteErrorOnce("queue-ctx", static_cast<NSInteger>(kr),
+                              "CommandQueue CREATE_CONTEXT failed kr=0x%x handle=%u",
+                              (unsigned)kr, crep.ctx_handle);
             return nil;
         }
         _ownsContext = YES;
@@ -103,8 +104,10 @@
         ? reinterpret_cast<const A830SubmitRing *>(ringVa)->hdr.abi_version : 0u;
     if (m1 != KERN_SUCCESS || m2 != KERN_SUCCESS || m3 != KERN_SUCCESS ||
         ringAbiVer != A830_ABI_VERSION) {
-        fprintf(stderr, "[A830DirectMetal] CommandQueue mapMem64/ABI failed m1=0x%x m2=0x%x m3=0x%x ringAbi=%u expected=%u (toks=%u,%u,%u)\n",
-                (unsigned)m1, (unsigned)m2, (unsigned)m3, ringAbiVer, A830_ABI_VERSION, _ringToken, _hwTsToken, _statToken);
+        a830NoteErrorOnce("queue-map", static_cast<NSInteger>(ringAbiVer),
+                          "CommandQueue mapMem64/ABI failed m1=0x%x m2=0x%x m3=0x%x ringAbi=%u expected=%u (toks=%u,%u,%u)",
+                          (unsigned)m1, (unsigned)m2, (unsigned)m3, ringAbiVer,
+                          A830_ABI_VERSION, _ringToken, _hwTsToken, _statToken);
         if (m1 == KERN_SUCCESS) io.unmapMem64(_conn, _ringToken, mach_task_self(), ringVa);
         if (m2 == KERN_SUCCESS) io.unmapMem64(_conn, _hwTsToken, mach_task_self(), tsVa);
         if (m3 == KERN_SUCCESS) io.unmapMem64(_conn, _statToken, mach_task_self(), statVa);
@@ -159,7 +162,7 @@
     _epochLastFence = 0ULL;
     if (!a830AllocBo(_conn, _ctxHandle, initIbBytes, A830_BO_CPU_MAP | A830_BO_IB1, _ibArenaBo) ||
         !a830AllocBo(_conn, _ctxHandle, initScratchBytes, A830_BO_CPU_MAP, _scratchBo)) {
-        fprintf(stderr, "[A830DirectMetal] CommandQueue IB/scratch BO alloc failed\n");
+        a830NoteErrorOnce("queue-bo", -3, "CommandQueue IB/scratch BO alloc failed");
         a830FreeBo(_conn, _ctxHandle, _ibArenaBo);
         a830FreeBo(_conn, _ctxHandle, _scratchBo);
         if (_ownsContext) {

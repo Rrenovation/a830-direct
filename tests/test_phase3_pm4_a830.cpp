@@ -8,6 +8,7 @@
 #include "a830_gen8_regs.hpp"
 #include "a830_pm4/nmv2_a830_regs.h"
 #include "a830_pm4/nmv2_pm4_a830.h"
+#include "a830_pm4/pm4_a830_regs_ext.h"
 
 #include <cassert>
 #include <cstdio>
@@ -536,6 +537,71 @@ void test_const_tail_zero_and_pkt4_range_guard() {
     std::printf("  [PASS] test_const_tail_zero_and_pkt4_range_guard (O(1) CP_PROTECT cross-range + 5-dw tail zeroed)\n");
 }
 
+void test_write_timestamp_and_take_last_failure() {
+    static_assert(PM4_A830_REG_CP_ALWAYS_ON_COUNTER == 0x000008E7u);
+
+    // 1. Valid 8B-aligned timestamp emits CP_REG_TO_MEM with reg=0x08E7 | CNT(2) | REG64
+    a830::pm4::A830Pm4BatchBuilder b;
+    b.reset(1ULL, 300ULL, false);
+    b.writeTimestamp(0x87000000ULL);
+    NmPm4EmitConfig cfg{};
+    cfg.max_dwords_per_ib  = 65536u;
+    cfg.max_bo_refs_per_ib = 512u;
+    cfg.max_relocs_per_ib  = 512u;
+    cfg.max_segments       = 16u;
+    cfg.chip_id            = NM_ADRENO830_CHIP_ID;
+    cfg.flags              = NM_PM4_EMIT_FLAG_GMEM_IB2 | NM_PM4_EMIT_FLAG_NO_RELOC_TABLES;
+    NmPm4SegmentedResult res{};
+    assert(nm_pm4_a830_emit_records_inprocess_borrowed(
+               b.commandsData(), static_cast<uint32_t>(b.commandCount()),
+               b.payloadData(), b.payloadBytes(),
+               b.batchFlags(), b.asGen(), b.batchId(), &cfg, &res) == NM_EMIT_OK);
+
+    bool foundTs = false;
+    const uint32_t expected0 = (0x000008E7u & 0x3FFFFu) | (2u << 18u) | (1u << 30u);
+    uint32_t i = 0u;
+    while (i < res.word_count) {
+        const uint32_t hdr = res.words[i];
+        if ((hdr >> 28) == 7u) {
+            const uint32_t op = (hdr >> 16) & 0x7Fu;
+            const uint32_t body = hdr & 0x7FFFu;
+            if (op == PM4_A830_PKT_CP_REG_TO_MEM && body == 3u && i + 3u < res.word_count) {
+                assert(res.words[i + 1u] == expected0);
+                assert(res.words[i + 2u] == 0x87000000u);
+                assert(res.words[i + 3u] == 0u);
+                foundTs = true;
+            }
+            i += 1u + body;
+        } else if ((hdr >> 28) == 4u) {
+            i += 1u + (hdr & 0x7Fu);
+        } else {
+            ++i;
+        }
+    }
+    assert(foundTs);
+    nm_pm4_a830_release_borrowed();
+
+    // 2. No failure recorded after success
+    char site[256]{};
+    uint32_t ci = 99u, op = 99u;
+    assert(nm_pm4_a830_take_last_failure(site, sizeof(site), &ci, &op) == 0);
+
+    // 3. Unaligned timestamp triggers failure captured & cleared by take_last_failure
+    b.reset(1ULL, 301ULL, false);
+    b.writeTimestamp(0x87000000ULL); // ci=0 valid
+    b.writeTimestamp(0x87000004ULL); // ci=1 unaligned -> fail
+    assert(nm_pm4_a830_emit_records_inprocess_borrowed(
+               b.commandsData(), static_cast<uint32_t>(b.commandCount()),
+               b.payloadData(), b.payloadBytes(),
+               b.batchFlags(), b.asGen(), b.batchId(), &cfg, &res) == NM_EMIT_ERR_INVALID_ALIGNMENT);
+    assert(nm_pm4_a830_take_last_failure(site, sizeof(site), &ci, &op) == 1);
+    assert(std::strstr(site, "ts align") != nullptr);
+    assert(ci == 1u);
+    assert(op == NM_CMD_WRITE_TIMESTAMP);
+    assert(nm_pm4_a830_take_last_failure(site, sizeof(site), &ci, &op) == 0);
+    std::printf("  [PASS] test_write_timestamp_and_take_last_failure (0x08E7|CNT2|64b + take_last_failure site/ci/op)\n");
+}
+
 void test_a2d_linear_to_ubwc5_emitter() {
     auto lay = a830::pm4::computeA830Ubwc5Layout(1206u, 2622u, a830::pm4::Ubwc5Format::Bgra8Unorm);
     assert(lay.valid);
@@ -698,6 +764,7 @@ int main() {
     test_3d_sysmem_and_gmem_batch_emit();
     test_gfx_bindless_uche_dirty_clean();
     test_const_tail_zero_and_pkt4_range_guard();
+    test_write_timestamp_and_take_last_failure();
     test_a2d_linear_to_ubwc5_emitter();
     test_k90_1206x2622_4tile_gmem_ib2_fbfetch();
     std::printf("ALL PHASE 3 PM4-A830 HOST TESTS PASSED!\n");

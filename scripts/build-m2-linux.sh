@@ -158,6 +158,9 @@ build_nm_pm4_archive() {
       "$REPO_ROOT/abi/a830_surface_layout.h" \
       "$NM_PM4_DIR/include/a830_pm4/nmv2_contract.h" \
       "$NM_PM4_DIR/include/a830_pm4/nmv2_a830_regs.h" \
+      "$NM_PM4_DIR/include/a830_pm4/pm4_a830_regs_ext.h" \
+      "$NM_PM4_DIR/include/a830_pm4/pm4_a830_cabi.h" \
+      "$NM_PM4_DIR/include/a830_pm4/a830_emit_dump.h" \
       "$NM_PM4_DIR/src/nmv2_pm4_encoder.c" \
       "$NM_PM4_DIR/include/a830_pm4/layout_a830.h" \
       "$NM_PM4_DIR/src/descriptors_a830.cpp" \
@@ -234,6 +237,9 @@ if [ "$SKIP_HOST" = 0 ]; then
     -Iabi -Imetal/pm4 -I"$NM_AIR_DIR/include" \
     -I"$NM_PM4_DIR/include" \
     -c tests/test_a830_v59_ubwc5_and_compositor.cpp -o "$OUT_DIR/test_a830_v59_ubwc5_and_compositor_host.o"
+  clang++ -std=c++20 -O2 -Wall -Wextra -Werror \
+    -Iabi -Imetal/pm4 -I"$NM_PM4_DIR/include" \
+    -c tools/a830-emit-replay/replay_emit_dump.cpp -o "$OUT_DIR/replay_emit_dump_host.o"
 
   clang++ -O2 -fuse-ld=lld \
     "$OUT_DIR/a830_ir3_mesa_bridge_host.o" \
@@ -257,6 +263,11 @@ if [ "$SKIP_HOST" = 0 ]; then
     "$REPO_ROOT/build/nm-pm4-host/liba830_nm_pm4_static.a" \
     -lm -lpthread \
     -o "$OUT_DIR/test-a830-v59-ubwc5-compositor-host"
+  clang++ -O2 -fuse-ld=lld \
+    "$OUT_DIR/replay_emit_dump_host.o" \
+    "$REPO_ROOT/build/nm-pm4-host/liba830_nm_pm4_static.a" \
+    -lm -lpthread \
+    -o "$OUT_DIR/a830-emit-replay-host"
   rm -f "$OUT_DIR"/*_host.o
 
   "$OUT_DIR/a830-ir3-smoke-host" | tee "$OUT_DIR/a830-smoke-disasm.txt"
@@ -315,6 +326,7 @@ BUNDLE_OBJ_DIR="$OUT_DIR/bundle_obj"
 rm -rf "$BUNDLE_OBJ_DIR"
 mkdir -p "$BUNDLE_OBJ_DIR"
 BUNDLE_SOURCES=(
+  A830MetalDiagnostics.mm
   A830MetalSupport.mm
   A830MetalResources.mm
   A830TextureBacking.mm
@@ -412,6 +424,16 @@ fi
   -framework Foundation -framework CoreFoundation -framework Metal -framework IOSurface -lz \
   -o "$OUT_DIR/a830-screenshot-arm64e"
 
+# 8) Ported NativeMetal_SM8750 7-scenario GPU correctness & latency benchmark (arm64e)
+"$IOS_CXX" "${IOS_BASE_FLAGS[@]}" \
+  -x objective-c++ -fobjc-arc -std=c++20 -O2 -Wall -Wextra -Werror \
+  -c tools/a830-gpubench/a830_gpubench.mm -o "$OUT_DIR/a830_gpubench_ios.o"
+"$IOS_CXX" "${IOS_LINK_FLAGS[@]}" \
+  -fobjc-arc \
+  "$OUT_DIR/a830_gpubench_ios.o" \
+  -framework Foundation -framework CoreFoundation -framework Metal -framework IOSurface \
+  -o "$OUT_DIR/a830-gpubench-arm64e"
+
 rm -f "$OUT_DIR"/*.o
 rm -rf "$OUT_DIR/bundle_obj"
 
@@ -428,7 +450,8 @@ for BIN in \
   "$OUT_DIR/a830-metal-bundle-probe-arm64e" \
   "$OUT_DIR/a830-quartzcore-120hz-probe-arm64e" \
   "$OUT_DIR/a830-pixel-regression-arm64e" \
-  "$OUT_DIR/a830-screenshot-arm64e"; do
+  "$OUT_DIR/a830-screenshot-arm64e" \
+  "$OUT_DIR/a830-gpubench-arm64e"; do
   if [ "$BIN" = "$OUT_DIR/A830DirectMetal.bundle/A830DirectMetal" ]; then
     chmod 0755 "$OUT_DIR/A830DirectMetal.bundle" "$BIN"
     chmod 0644 "$OUT_DIR/A830DirectMetal.bundle/Info.plist"

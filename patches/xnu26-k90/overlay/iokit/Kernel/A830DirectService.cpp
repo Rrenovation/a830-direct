@@ -131,10 +131,6 @@ enum : uint32_t {
     kA830DbgFault  = 1u << 3,
 };
 static uint32_t gA830DbgMask = 0u;
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wmissing-designated-field-initializers"
-SYSCTL_UINT(_kern, OID_AUTO, a830_dbg_mask, CTLFLAG_RW | CTLFLAG_LOCKED, &gA830DbgMask, 0, "A830Direct debug mask");
-#pragma clang diagnostic pop
 
 namespace {
 
@@ -447,6 +443,47 @@ static uint64_t gDbgDcvsDrainTimeouts = 0ULL;
 static uint64_t gDbgDcvsGateBlocked = 0ULL;
 static uint64_t gDbgFeederSleeps = 0ULL;
 static uint64_t gDbgFeederWakes = 0ULL;
+
+static void a830BroadcastRuntimeCtrlFlags(uint32_t val) {
+    uint64_t m = __atomic_load_n(&gActiveSlotMask, __ATOMIC_ACQUIRE);
+    while (m != 0ULL) {
+        const uint32_t i = static_cast<uint32_t>(__builtin_ctzll(m));
+        m &= (m - 1ULL);
+        FeederSlot &st = gFeederSlots[i];
+        if (__atomic_load_n(&st.active, __ATOMIC_ACQUIRE) == 0u) continue;
+        __atomic_fetch_add(&st.readers, 1u, __ATOMIC_ACQ_REL);
+        if (__atomic_load_n(&st.active, __ATOMIC_ACQUIRE) == 0u) {
+            __atomic_fetch_sub(&st.readers, 1u, __ATOMIC_RELEASE);
+            continue;
+        }
+        if (A830StatPage *sp = __atomic_load_n(&st.statPage, __ATOMIC_ACQUIRE)) {
+            __atomic_store_n(&sp->runtime_ctrl_flags, val, __ATOMIC_RELEASE);
+        }
+        __atomic_fetch_sub(&st.readers, 1u, __ATOMIC_RELEASE);
+    }
+}
+
+static int a830_dbg_mask_sysctl(struct sysctl_oid *oidp __unused,
+                                void *arg1 __unused,
+                                int arg2 __unused,
+                                struct sysctl_req *req) {
+    uint32_t cur = __atomic_load_n(&gA830DbgMask, __ATOMIC_RELAXED);
+    uint32_t next = cur;
+    int changed = 0;
+    int err = sysctl_io_number(req, cur, sizeof(next), &next, &changed);
+    if (err == 0 && changed) {
+        __atomic_store_n(&gA830DbgMask, next, __ATOMIC_RELEASE);
+        a830BroadcastRuntimeCtrlFlags(next);
+    }
+    return err;
+}
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wmissing-designated-field-initializers"
+SYSCTL_PROC(_kern, OID_AUTO, a830_dbg_mask,
+            CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED,
+            nullptr, 0, a830_dbg_mask_sysctl, "IU",
+            "A830Direct debug and runtime control mask");
+#pragma clang diagnostic pop
 
 static void a830LogActiveSlotsSnapshot(const char *reason) {
     IOLog("a830: dbg active slots snapshot (%s):\n", reason);
@@ -2419,8 +2456,8 @@ IOReturn A830DirectUserClient::handleCreateContext(IOExternalMethodArguments *ar
     stat->fault_count     = 0u;
     stat->last_sop_sub_us = 0ULL;
     stat->scheduled_fence = 0ULL;
-    stat->_reserved_flags = 0u;
-    stat->layout_epoch    = __atomic_load_n(&gSurfaceLayoutEpoch, __ATOMIC_ACQUIRE);
+    stat->runtime_ctrl_flags = __atomic_load_n(&gA830DbgMask, __ATOMIC_ACQUIRE);
+    stat->layout_epoch       = __atomic_load_n(&gSurfaceLayoutEpoch, __ATOMIC_ACQUIRE);
 
     if (gHwSlotRefCount[hw.slot] == 0u) {
         gHwSlotLastHwTs[hw.slot] = hw.last_hw_ts;
@@ -2442,6 +2479,9 @@ IOReturn A830DirectUserClient::handleCreateContext(IOExternalMethodArguments *ar
     fs.surfTracker    = fSurfTracker;
     __atomic_fetch_or(&gActiveSlotMask, 1ULL << fsIdx, __ATOMIC_RELEASE);
     __atomic_store_n(&fs.active, 1u, __ATOMIC_RELEASE);
+    __atomic_store_n(&stat->runtime_ctrl_flags,
+                     __atomic_load_n(&gA830DbgMask, __ATOMIC_ACQUIRE),
+                     __ATOMIC_RELEASE);
 
     A830ClientContext &ctx = fContexts[ctxIdx];
     ctx.inUse      = true;

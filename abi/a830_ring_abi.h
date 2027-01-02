@@ -334,10 +334,30 @@ struct A830StatPage {
     uint32_t fault_count;       /* Per-context fault counter */
     uint64_t last_sop_sub_us;   /* Latest measured submit->SOP latency in us */
     uint64_t scheduled_fence;   /* Highest 64-bit fence published to HWSCHED + surf->drawn stamped */
-    uint32_t _reserved_flags;   /* Reserved (was scanout_flags; removed with FORCE_LINEAR) */
-    uint32_t layout_epoch;      /* Monotonic cross-process IOSurface layout epoch (0-syscall cache coherency) */
+    uint32_t runtime_ctrl_flags; /* Live kernel->userspace control mask mirrored from sysctl kern.a830_dbg_mask */
+    uint32_t layout_epoch;       /* Monotonic cross-process IOSurface layout epoch (0-syscall cache coherency) */
 };
 A830_STATIC_ASSERT(sizeof(struct A830StatPage) == 64, "A830StatPage must be 64 bytes");
+
+/* Runtime control flags mirrored into A830StatPage::runtime_ctrl_flags (0-restart sandbox penetration). */
+enum A830RuntimeCtrlFlags {
+    A830_CTRL_KMD_DCVS       = (1u << 0),
+    A830_CTRL_KMD_FEEDER     = (1u << 1),
+    A830_CTRL_KMD_LAYOUT     = (1u << 2),
+    A830_CTRL_KMD_FAULT      = (1u << 3),
+    A830_CTRL_LOG_PASS       = (1u << 16),
+    A830_CTRL_LOG_LAYOUT     = (1u << 17),
+    A830_CTRL_LOG_BLIT       = (1u << 18),
+    A830_CTRL_LOG_COMPUTE    = (1u << 19),
+    A830_CTRL_LOG_SHADER     = (1u << 20),
+    A830_CTRL_LOG_BO         = (1u << 21),
+    A830_CTRL_DEBUG_QC       = (1u << 22),
+    A830_CTRL_FORCE_SYSMEM   = (1u << 23),
+    A830_CTRL_DISABLE_UBWC   = (1u << 24),
+    A830_CTRL_DISABLE_LRZ    = (1u << 25),
+    A830_CTRL_EMIT_DUMP      = (1u << 26),
+    A830_CTRL_GPU_TIMESTAMPS = (1u << 27),
+};
 
 /* =========================================================================
  * 4. Shared Inline Helpers (Validation & Lock-Free SPSC Ring)

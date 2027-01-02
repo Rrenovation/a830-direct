@@ -5643,7 +5643,7 @@ static NmEmitStatus emit_records_core(const NmCommandBatchHeader &hdr,
                     return fail_at(NM_EMIT_ERR_OUT_OF_CAPACITY, __FILE__, __LINE__, ci, cmd.opcode, "ts budget");
                 }
                 const uint32_t pkt[3] = {
-                    (PM4_A830_REG_CP_ALWAYS_ON_COUNTER & 0x3FFFFu) | (1u << 30u), /* 64-bit reg->mem */
+                    (PM4_A830_REG_CP_ALWAYS_ON_COUNTER & 0x3FFFFu) | (2u << 18u) | (1u << 30u), /* CNT=2 | 64-bit reg->mem */
                     static_cast<uint32_t>(dst_va & 0xFFFFFFFFULL),
                     static_cast<uint32_t>(dst_va >> 32u)
                 };
@@ -5913,6 +5913,21 @@ void nm_pm4_a830_release_borrowed(void) {
 
 const char *nm_pm4_a830_last_error_detail(void) {
     return t_fail.detail;
+}
+
+int nm_pm4_a830_take_last_failure(char *site, uint32_t cap, uint32_t *out_ci, uint32_t *out_op) {
+    if (!t_fail.file && t_fail.detail[0] == '\0') {
+        return 0;
+    }
+    if (site && cap > 0u) {
+        const char *base = t_fail.file ? t_fail.file : "<unknown>";
+        if (const char *slash = std::strrchr(base, '/')) base = slash + 1;
+        std::snprintf(site, static_cast<size_t>(cap), "%s:%d (%s)", base, t_fail.line, t_fail.detail);
+    }
+    if (out_ci) *out_ci = t_fail.cmd_index;
+    if (out_op) *out_op = t_fail.opcode;
+    t_fail = FailSiteState{};
+    return 1;
 }
 
 NmEmitStatus nm_pm4_a830_compile_pso_draw_state(

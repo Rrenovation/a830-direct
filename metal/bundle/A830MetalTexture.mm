@@ -2,14 +2,6 @@
 // A830DirectMetalTexture views, TPL1 descriptors and MTLTextureLayout helpers.
 #include "A830MetalDeviceClass.h"
 
-static inline bool a830DisableLrz() {
-    static const bool sDis = []() {
-        const char *e = std::getenv("A830_DISABLE_LRZ");
-        return e && e[0] == '1';
-    }();
-    return sDis;
-}
-
 static inline uint32_t a830ComputeLrzBytes(uint32_t width, uint32_t height, uint32_t sampleCount) {
     if (width < 32u || height < 32u || sampleCount > 1u) return 0u;
     const uint32_t blocksX = (width + 191u) / 192u;
@@ -87,10 +79,6 @@ static inline uint8_t mtlSwizzleToNm(MTLTextureSwizzle s) {
         const char *e = std::getenv("A830_DISABLE_TILED63");
         return e && e[0] != '\0' && e[0] != '0';
     }();
-    static const bool sDisableUbwc5 = []() {
-        const char *e = std::getenv("A830_DISABLE_UBWC5");
-        return e && e[0] != '\0' && e[0] != '0';
-    }();
     static const bool sDisableScanoutUbwc5 = []() {
         const char *e = std::getenv("A830_DISABLE_SCANOUT_UBWC5");
         return e && e[0] != '\0' && e[0] != '0';
@@ -101,6 +89,7 @@ static inline uint8_t mtlSwizzleToNm(MTLTextureSwizzle s) {
     }();
 
     A830DirectMetalCommandQueue *pq = dev ? dev->_primaryQueue : nil;
+    const uint32_t ctrl = a830RuntimeCtrlFlags(pq ? pq->_stat : nullptr);
 
     // Populate pure data-driven backing plan input (zero process-name special-casing!)
     a830::pm4::A830TexturePlanInput planIn{};
@@ -121,7 +110,7 @@ static inline uint8_t mtlSwizzleToNm(MTLTextureSwizzle s) {
     planIn.kernelSurfaceUbwc5Capable = false;
     planIn.forceUbwc5Env             = sForceScanoutUbwc5;
     planIn.disableTiled63Env         = sDisableTiled63;
-    planIn.disableUbwc5Env           = sDisableUbwc5;
+    planIn.disableUbwc5Env           = (ctrl & A830_CTRL_DISABLE_UBWC) != 0u;
     planIn.disableIOSurfaceUbwc5Env  = sDisableScanoutUbwc5;
 
     size_t planeCount = 0u;
@@ -205,11 +194,12 @@ static inline uint8_t mtlSwizzleToNm(MTLTextureSwizzle s) {
             const NSUInteger surfW = (planeCount > plane) ? IOSurfaceGetWidthOfPlane(surface, plane) : IOSurfaceGetWidth(surface);
             const NSUInteger surfH = (planeCount > plane) ? IOSurfaceGetHeightOfPlane(surface, plane) : IOSurfaceGetHeight(surface);
             if (surfW != physW || surfH != physH || (surfaceBpr & 63u) != 0u || (planeOff & 63ULL) != 0ULL) {
-                fprintf(stderr, "[A830DirectMetal] unsupported rotated IOSurface sid=%u rot=%lu logical=%lux%lu surf=%lux%lu bpr=%lu off=%llu\n",
-                        IOSurfaceGetID(surface), (unsigned long)descRotation,
-                        (unsigned long)_width, (unsigned long)_height,
-                        (unsigned long)surfW, (unsigned long)surfH,
-                        (unsigned long)surfaceBpr, (unsigned long long)planeOff);
+                a830NoteErrorOnce("texture", -1,
+                                  "unsupported rotated IOSurface sid=%u rot=%lu logical=%lux%lu surf=%lux%lu bpr=%lu off=%llu",
+                                  IOSurfaceGetID(surface), (unsigned long)descRotation,
+                                  (unsigned long)_width, (unsigned long)_height,
+                                  (unsigned long)surfW, (unsigned long)surfH,
+                                  (unsigned long)surfaceBpr, (unsigned long long)planeOff);
                 return nil;
             }
             const uint64_t rkey = (1ULL << 60) |
@@ -278,13 +268,12 @@ static inline uint8_t mtlSwizzleToNm(MTLTextureSwizzle s) {
             if (!bk) return nil;
             _backing = bk;
         } else if (plan.adapter == a830::pm4::A830PlannedAdapter::CpuLinearStride) {
-            static std::atomic<uint32_t> sShadowDiag{0u};
-            if (sShadowDiag.fetch_add(1u, std::memory_order_relaxed) < 8u) {
-                fprintf(stderr, "[A830DirectMetal] shadow-iosurf sid=%u %lux%lu mtlFmt=%lu bpr=%lu reqAlign=%u plane=%lu planeOff=%llu planes=%zu yuv=%d\n",
-                        IOSurfaceGetID(surface), (unsigned long)_width, (unsigned long)_height,
-                        (unsigned long)_pixelFormat, (unsigned long)surfaceBpr,
-                        plan.reqRowAlign, (unsigned long)plane,
-                        (unsigned long long)planeOff, planeCount, plan.isCombinedYuv ? 1 : 0);
+            if (a830DebugQcEnabledForStat(pq ? pq->_stat : nullptr)) {
+                a830LogDiag("[A830DirectMetal] shadow-iosurf sid=%u %lux%lu mtlFmt=%lu bpr=%lu reqAlign=%u plane=%lu planeOff=%llu planes=%zu yuv=%d",
+                            IOSurfaceGetID(surface), (unsigned long)_width, (unsigned long)_height,
+                            (unsigned long)_pixelFormat, (unsigned long)surfaceBpr,
+                            plan.reqRowAlign, (unsigned long)plane,
+                            (unsigned long long)planeOff, planeCount, plan.isCombinedYuv ? 1 : 0);
             }
             const NSUInteger sh1 = plan.isCombinedYuv ? IOSurfaceGetHeightOfPlane(surface, 1) : 0u;
             const NSUInteger p1H = plan.isCombinedYuv ? (sh1 ? sh1 : ((_height + 1u) / 2u)) : 0u;
@@ -439,7 +428,7 @@ static inline uint8_t mtlSwizzleToNm(MTLTextureSwizzle s) {
         _backing = bk;
     }
 
-    if (!a830DisableLrz() &&
+    if ((ctrl & A830_CTRL_DISABLE_LRZ) == 0u &&
         (_nmPixelFormat == NM_FMT_DEPTH32_FLOAT || _nmPixelFormat == NM_FMT_DEPTH16_UNORM) &&
         _textureType == MTLTextureType2D && _mipmapLevelCount == 1 && layers == 1u &&
         sampleCount <= 1 && (_usage & MTLTextureUsageRenderTarget)) {
@@ -508,10 +497,10 @@ static inline uint8_t mtlSwizzleToNm(MTLTextureSwizzle s) {
     bk->_bo.cpuPtr         = buffer->_bo.cpuPtr ? (reinterpret_cast<uint8_t *>(buffer->_bo.cpuPtr) + offset) : nullptr;
     _backing = bk;
     if (a830DebugQcEnabled()) {
-        fprintf(stderr, "[A830Dbg] texFromBuf: %lux%lu fmt=%lu off=%lu bpr=%lu bufLen=%lu iova=0x%llx\n",
-                (unsigned long)_width, (unsigned long)_height, (unsigned long)_pixelFormat,
-                (unsigned long)offset, (unsigned long)bpr, (unsigned long)buffer->_length,
-                (unsigned long long)bk->_bo.iova);
+        a830LogDiag("[A830Dbg] texFromBuf: %lux%lu fmt=%lu off=%lu bpr=%lu bufLen=%lu iova=0x%llx",
+                    (unsigned long)_width, (unsigned long)_height, (unsigned long)_pixelFormat,
+                    (unsigned long)offset, (unsigned long)bpr, (unsigned long)buffer->_length,
+                    (unsigned long long)bk->_bo.iova);
     }
     [self a830BakeTextureDescriptor];
     return self;
@@ -581,9 +570,10 @@ static inline uint8_t mtlSwizzleToNm(MTLTextureSwizzle s) {
             (viewFmtDesc.bpp == parentFmtDesc.bpp) &&
             sameUbwcFamily;
         if (!viewUbwc5Compatible) {
-            fprintf(stderr, "[A830DirectMetal] FAIL-FAST: incompatible view on UBWC5 texture parentFmt=%lu viewFmt=%lu type=%lu %lux%lu\n",
-                    (unsigned long)parent->_pixelFormat, (unsigned long)fmt,
-                    (unsigned long)type, (unsigned long)_width, (unsigned long)_height);
+            a830NoteErrorOnce("texture", -2,
+                              "incompatible view on UBWC5 texture parentFmt=%lu viewFmt=%lu type=%lu %lux%lu",
+                              (unsigned long)parent->_pixelFormat, (unsigned long)fmt,
+                              (unsigned long)type, (unsigned long)_width, (unsigned long)_height);
             return nil;
         }
     }
@@ -693,10 +683,10 @@ static inline NmEmitStatus a830EmitTextureDesc(const NmA830TextureDescParams *tp
     return nm_a830_pack_texture_descriptor(tp, outDwords);
 }
 
-- (void)a830BakeTextureDescriptor {
+- (NmEmitStatus)a830BakeTextureDescriptor {
     _hwTexDescValid = NO;
     const uint64_t baseIova = [self a830BaseIova];
-    if (baseIova == 0ULL) return;
+    if (baseIova == 0ULL) return NM_EMIT_ERR_INVALID_ARGUMENT;
     NmA830TextureDescParams tp{};
     if ([_backing isGpuRotated]) {
         tp.gpu_va              = _backing->_physBo.iova;
@@ -730,10 +720,21 @@ static inline NmEmitStatus a830EmitTextureDesc(const NmA830TextureDescParams *tp
         tp.layout              = effLay;
         tp.tex_type            = a830ResolveTexType(_textureType, _backing->_sampleCount);
     }
-    if (a830EmitTextureDesc(&tp, _hasSwizzle, _swizzle, _hwTexDesc) == NM_EMIT_OK) {
+    const NmEmitStatus pst = a830EmitTextureDesc(&tp, _hasSwizzle, _swizzle, _hwTexDesc);
+    if (pst == NM_EMIT_OK) {
         _hwTexDescLayoutGen = _backing->_layoutGen;
         _hwTexDescValid     = YES;
+    } else {
+        A830DirectMetalDevice *dev = _backing->_device;
+        const A830StatPage *stPage = (dev && dev->_primaryQueue) ? dev->_primaryQueue->_stat : nullptr;
+        if ((a830RuntimeCtrlFlags(stPage) & A830_CTRL_EMIT_DUMP) != 0u) {
+            a830DebugDumpPackTexFail(&tp, static_cast<uint32_t>(_pixelFormat),
+                                     static_cast<uint32_t>([self swizzleKey]),
+                                     static_cast<int32_t>(pst),
+                                     _hasSwizzle ? 1u : 0u, stPage);
+        }
     }
+    return pst;
 }
 
 - (BOOL)a830PackTextureDescriptor:(uint32_t[16])outDwords {
@@ -744,18 +745,17 @@ static inline NmEmitStatus a830EmitTextureDesc(const NmA830TextureDescParams *tp
         std::memcpy(outDwords, _hwTexDesc, sizeof(_hwTexDesc));
         return YES;
     }
-    [self a830BakeTextureDescriptor];
+    const NmEmitStatus pst = [self a830BakeTextureDescriptor];
     if (_hwTexDescValid) {
         std::memcpy(outDwords, _hwTexDesc, sizeof(_hwTexDesc));
         return YES;
     }
-    static std::atomic<uint32_t> sPackFailLogs{0u};
-    if (sPackFailLogs.fetch_add(1u, std::memory_order_relaxed) < 12u) {
-        fprintf(stderr, "[A830DirectMetal] packTex FAIL %lux%lu mtlFmt=%lu nmFmt=%u bpr=%u iova=0x%llx type=%lu\n",
-                (unsigned long)_width, (unsigned long)_height,
-                (unsigned long)_pixelFormat, _nmPixelFormat, [self a830BasePitch],
-                (unsigned long long)baseIova, (unsigned long)_textureType);
-    }
+    a830NoteErrorOnce("packTex", static_cast<NSInteger>(pst),
+                      "%lux%lu mtlFmt=%lu nmFmt=%u bpr=%u iova=0x%llx type=%lu st=%d",
+                      (unsigned long)_width, (unsigned long)_height,
+                      (unsigned long)_pixelFormat, _nmPixelFormat, [self a830BasePitch],
+                      (unsigned long long)baseIova, (unsigned long)_textureType,
+                      static_cast<int>(pst));
     return NO;
 }
 

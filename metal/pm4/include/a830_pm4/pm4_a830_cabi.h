@@ -113,6 +113,7 @@ NmEmitStatus nm_pm4_a830_emit_records_inprocess_borrowed(const NmCommandRecord *
                                                          NmPm4SegmentedResult *out_result);
 void nm_pm4_a830_release_borrowed(void);
 const char *nm_pm4_a830_last_error_detail(void);
+int nm_pm4_a830_take_last_failure(char *site, uint32_t cap, uint32_t *out_ci, uint32_t *out_op);
 NmEmitStatus nm_pm4_a830_compile_pso_draw_state(
     const NmRenderPipelinePayload *pl,
     const NmRenderPipelineMrtExtPayload *mrt_ext,

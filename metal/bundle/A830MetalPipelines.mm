@@ -874,8 +874,9 @@ static NSArray *a830BuildReflectionBindings(const NmAirReflection &r) {
     if (reflection) {
         NSArray *bindings = a830BuildReflectionBindings(compiled.reflection);
         *reflection = [[A830DirectMetalComputeReflection alloc] initWithBindings:bindings];
-        if (a830DebugQcEnabled() && (!*reflection || bindings.count == 0)) {
-            fprintf(stderr, "[A830DirectMetal] CS refl diag: fn=%s r.bind=%u built=%lu refl=%p\n",
+        if (a830DebugQcEnabledForStat(_primaryQueue ? _primaryQueue->_stat : nullptr) &&
+            (!*reflection || bindings.count == 0)) {
+            a830LogDiag("[A830DirectMetal] CS refl diag: fn=%s r.bind=%u built=%lu refl=%p",
                     computeFunction.name ? [computeFunction.name UTF8String] : "(null)",
                     compiled.reflection.binding_count, (unsigned long)bindings.count, (__bridge void *)(*reflection));
         }
@@ -1095,10 +1096,11 @@ static NSArray *a830BuildReflectionBindings(const NmAirReflection &r) {
             const NmAirStatus lst = nm_air_link_vs_fs(
                 &vsShader.reflection, hasFs ? &fsShader.reflection : nullptr, &linkage);
             if (lst != NM_AIR_OK) {
-                fprintf(stderr, "[A830DirectMetal] VS+FS link FAIL vs=%s fs=%s st=%d\n",
-                        vsFn.name ? [vsFn.name UTF8String] : "(null)",
-                        fsFn.name ? [fsFn.name UTF8String] : "(null)",
-                        static_cast<int>(lst));
+                a830NoteErrorOnce("vs-fs-link", static_cast<NSInteger>(lst),
+                                  "VS+FS link FAIL vs=%s fs=%s st=%d",
+                                  vsFn.name ? [vsFn.name UTF8String] : "(null)",
+                                  fsFn.name ? [fsFn.name UTF8String] : "(null)",
+                                  static_cast<int>(lst));
                 nm_air_shader_free(&vsShader);
                 nm_air_shader_free(&fsShader);
                 if (error) {
@@ -1359,8 +1361,8 @@ static NSArray *a830BuildReflectionBindings(const NmAirReflection &r) {
                 }
             }
             pso->_hasRealShaders = YES;
-            if (a830DebugQcEnabled()) {
-                fprintf(stderr, "[A830Dbg] PSO vs=%s fs=%s vfdB=%zu vfdA=%zu vsBind=%zu vsInlSmp=%zu fsBind=%zu fsInlSmp=%zu mrt0Blend=%u(sRGB=%u,dRGB=%u)\n",
+            if (a830DebugQcEnabledForStat(_primaryQueue ? _primaryQueue->_stat : nullptr)) {
+                a830LogDiag("[A830Dbg] PSO vs=%s fs=%s vfdB=%zu vfdA=%zu vsBind=%zu vsInlSmp=%zu fsBind=%zu fsInlSmp=%zu mrt0Blend=%u(sRGB=%u,dRGB=%u)",
                         vsFn.name ? [vsFn.name UTF8String] : "?",
                         fsFn.name ? [fsFn.name UTF8String] : "?",
                         pso->_vfdBindings.size(), pso->_vfdAttrs.size(),
@@ -1368,19 +1370,19 @@ static NSArray *a830BuildReflectionBindings(const NmAirReflection &r) {
                         pso->_fsBindings.size(), pso->_fsInlineSamplers.size(),
                         mrts[0].blend_enable, mrts[0].src_rgb_factor, mrts[0].dst_rgb_factor);
                 for (const auto &b : pso->_vsBindings) {
-                    fprintf(stderr, "  VS bind: kind=%u metalIdx=%u set=%u slot=%u sz=%llu\n",
+                    a830LogDiag("  VS bind: kind=%u metalIdx=%u set=%u slot=%u sz=%llu",
                             b.kind, b.metal_index, b.desc_set, b.desc_slot, (unsigned long long)b.buffer_size);
                 }
                 for (const auto &b : pso->_fsBindings) {
-                    fprintf(stderr, "  FS bind: kind=%u metalIdx=%u set=%u slot=%u sz=%llu\n",
+                    a830LogDiag("  FS bind: kind=%u metalIdx=%u set=%u slot=%u sz=%llu",
                             b.kind, b.metal_index, b.desc_set, b.desc_slot, (unsigned long long)b.buffer_size);
                 }
                 for (const auto &is : pso->_fsInlineSamplers) {
-                    fprintf(stderr, "  FS inlSmp: set=%u slot=%u min=%u mag=%u addr=%u,%u unnorm=%u\n",
+                    a830LogDiag("  FS inlSmp: set=%u slot=%u min=%u mag=%u addr=%u,%u unnorm=%u",
                             is.desc_set, is.desc_slot, is.min_filter, is.mag_filter, is.address_s, is.address_t, is.unnormalized_coords);
                 }
                 for (const auto &a : pso->_vfdAttrs) {
-                    fprintf(stderr, "  VFD attr: bslot=%u off=%u nmFmt=%u reg=%u\n",
+                    a830LogDiag("  VFD attr: bslot=%u off=%u nmFmt=%u reg=%u",
                             a.bindingSlot, a.offset, a.nmFormat, a.dstRegid);
                 }
             }
@@ -1468,6 +1470,7 @@ static NSArray *a830BuildReflectionBindings(const NmAirReflection &r) {
     (void)desc; (void)options;
     if (reflection) *reflection = nil;
     if (error) {
+        A830_NOTE_UNSUPPORTED("Mesh render pipelines");
         *error = [NSError errorWithDomain:@"A830DirectMetal" code:99
                                  userInfo:@{NSLocalizedDescriptionKey: @"Mesh pipelines are not implemented"}];
     }

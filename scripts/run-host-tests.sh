@@ -213,8 +213,51 @@ clang++ -std=c++17 -O2 -fsanitize=address,undefined -fno-omit-frame-pointer -pth
   -o "$OUT/test_x1e_air_compiler_pool"
 "$OUT/test_x1e_air_compiler_pool"
 
+echo "==> [20/21] C++20 Offline Emit Replay (A830CB02 / A830TX01) smoke check (ASan + UBSan)"
+clang++ -std=c++20 -O2 -fsanitize=address,undefined -Wall -Wextra -Wno-unused-parameter -Werror \
+  -I"$ROOT/abi" -I"$ROOT/metal/pm4" -I"$ROOT/metal/pm4/include" \
+  "$OUT/nmv2_pm4_encoder_asan.o" \
+  "$ROOT/metal/pm4/src/descriptors_a830.cpp" \
+  "$ROOT/metal/pm4/src/gmem_a830.cpp" \
+  "$ROOT/metal/pm4/src/pm4_a830_cabi.cpp" \
+  "$ROOT/tools/a830-emit-replay/replay_emit_dump.cpp" \
+  -lm -lpthread \
+  -o "$OUT/a830-emit-replay-host"
+python3 - "$OUT/a830-emit-replay-host" "$OUT" <<'PY'
+import os, struct, subprocess, sys
+tool, outdir = sys.argv[1], sys.argv[2]
+
+# Synthetic bad A830CB02: ci=0 valid timestamp, ci=1 unaligned timestamp (0x87000004)
+rec0 = struct.pack("<HHIIIIIQQQQQ", 31, 0, 0, 0, 0, 0, 0, 0x87000000, 0, 0, 0, 0)
+rec1 = struct.pack("<HHIIIIIQQQQQ", 31, 0, 0, 0, 0, 0, 0, 0x87000004, 0, 0, 0, 0)
+assert len(rec0) == 64
+cb_hdr = struct.pack("<8siIIIIIIIIIQ", b"A830CB02", -10, 65536, 512, 512, 16, 0, 2, 0, 128, 0, 77)
+assert len(cb_hdr) == 56
+cb_path = os.path.join(outdir, "bad_cb02.bin")
+with open(cb_path, "wb") as f:
+    f.write(cb_hdr + rec0 + rec1)
+
+p_cb = subprocess.run([tool, cb_path], capture_output=True, text=True)
+assert p_cb.returncode == 1, p_cb.stdout + p_cb.stderr
+assert "format=A830CB02" in p_cb.stdout and "host_status=-10" in p_cb.stdout and "ts align" in p_cb.stdout and "ci=1 op=31" in p_cb.stdout, p_cb.stdout
+print("  [PASS] replay bad A830CB02 ->", p_cb.stdout.strip())
+
+# Synthetic bad A830TX01: unaligned gpu_va=0x10000003 for linear BGRA8 (80) 2D texture
+tx_params = struct.pack("<QQIIIIIIIIHHIII", 0x10000003, 0, 64, 64, 1, 256, 0, 0, 1, 1, 80, 0, 1, 0, 0)
+assert len(tx_params) == 64
+tx_blob = struct.pack("<8s", b"A830TX01") + tx_params + struct.pack("<IIiI", 80, 0, -10, 0)
+assert len(tx_blob) == 88
+tx_path = os.path.join(outdir, "bad_tx01.bin")
+with open(tx_path, "wb") as f:
+    f.write(tx_blob)
+
+p_tx = subprocess.run([tool, tx_path], capture_output=True, text=True)
+assert p_tx.returncode == 1, p_tx.stdout + p_tx.stderr
+assert "format=A830TX01" in p_tx.stdout and "host_status=-10" in p_tx.stdout, p_tx.stdout
+print("  [PASS] replay bad A830TX01 ->", p_tx.stdout.strip())
+PY
 if [[ -d "/root/K90/refs/hackios-xnu-kernel-redmi-k90-annibale/xnu" ]]; then
-  echo "==> [20/20] K90 XNU 10-Patch Dry-Run, Apply, Idempotency & Revert check"
+  echo "==> [21/21] K90 XNU 10-Patch Dry-Run, Apply, Idempotency & Revert check"
   TMP_XNU="$(mktemp -d)"
   trap 'rm -rf "$TMP_XNU"' EXIT
   cp -R /root/K90/refs/hackios-xnu-kernel-redmi-k90-annibale/xnu "$TMP_XNU/xnu"

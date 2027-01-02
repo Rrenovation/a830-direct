@@ -383,9 +383,12 @@ static void a830FreeIsoEvictItems(io_connect_t conn, uint32_t ctxHandle, A830Iso
             }
         }
     }
+    a830InitDebugConfig();
     if (!_boConn || _boCtxHandle == 0u) {
-        fprintf(stderr, "[A830DirectMetal] init FAIL prog=%s pid=%d conn=0x%x ctx=%u kr=0x%x\n",
-                progName ? progName : "?", (int)getpid(), (unsigned)_boConn, _boCtxHandle, (unsigned)lastKr);
+        a830NoteErrorOnce("device-init", static_cast<NSInteger>(lastKr),
+                          "init FAIL prog=%s pid=%d conn=0x%x ctx=%u kr=0x%x",
+                          progName ? progName : "?", (int)getpid(),
+                          (unsigned)_boConn, _boCtxHandle, (unsigned)lastKr);
         return nil;
     }
 
@@ -447,7 +450,7 @@ static void a830FreeIsoEvictItems(io_connect_t conn, uint32_t ctxHandle, A830Iso
     if (!initialPackDir.empty()) {
         _airCacheDir = initialPackDir;
     }
-    fprintf(stderr, "[A830DirectMetal] ready prog=%s pid=%d hwCtx=%u prio=%s coherent=%d memLim=%lluMiB cache=%s(%s) workers=%u\n",
+    a830LogDiag("[A830DirectMetal] ready prog=%s pid=%d hwCtx=%u prio=%s coherent=%d memLim=%lluMiB cache=%s(%s) workers=%u",
             progName ? progName : "?", (int)getpid(), _boCtxReply.hw_ctx_id,
             (_boCtxReply.hw_ctx_id == 1u) ? "RB0" : "RB1", _gpuCoherent ? 1 : 0,
             static_cast<unsigned long long>(_procMemLimitBytes >> 20),
@@ -1170,7 +1173,7 @@ static inline uint32_t a830BoFlagClass(uint32_t poolFlags) {
     const int32_t rc = a830_mesa_ir3_compile_yuv_to_rgb_compute(ir3Ctx, is10Bit ? true : false, false, &prog);
     a830_mesa_ir3_destroy(ir3Ctx);
     if (rc != A830_IR3_OK || !prog.base.isa_code || prog.base.isa_bytes == 0u) {
-        fprintf(stderr, "[A830DirectMetal] GPU YUV->RGB shader compile FAIL (10bit=%d rc=%d)\n", idx, rc);
+        a830NoteErrorOnce("yuv-shader", rc, "GPU YUV->RGB shader compile FAIL (10bit=%d rc=%d)", idx, rc);
         a830_mesa_ir3_free_program(&prog);
         pipe.failed = true;
         return NO;
@@ -1438,15 +1441,13 @@ static inline uint32_t a830BoFlagClass(uint32_t poolFlags) {
     if (!bytes || !layout ||
         (usage & (MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget)) ||
         (length != 0 && length < layout->_size)) {
-        static std::atomic<uint32_t> sNoCopyRefuse{0u};
-        if (sNoCopyRefuse.fetch_add(1u, std::memory_order_relaxed) < 8u) {
-            fprintf(stderr, "[A830DirectMetal] newTexNoCopy REFUSE fmt=%lu %lux%lu usage=0x%lx len=%lu laySz=%lu\n",
-                    descriptor ? (unsigned long)descriptor.pixelFormat : 0UL,
-                    descriptor ? (unsigned long)descriptor.width : 0UL,
-                    descriptor ? (unsigned long)descriptor.height : 0UL,
-                    (unsigned long)usage, (unsigned long)length,
-                    layout ? (unsigned long)layout->_size : 0UL);
-        }
+        a830NoteErrorOnce("tex-nocopy", -1,
+                          "newTexNoCopy REFUSE fmt=%lu %lux%lu usage=0x%lx len=%lu laySz=%lu",
+                          descriptor ? (unsigned long)descriptor.pixelFormat : 0UL,
+                          descriptor ? (unsigned long)descriptor.width : 0UL,
+                          descriptor ? (unsigned long)descriptor.height : 0UL,
+                          (unsigned long)usage, (unsigned long)length,
+                          layout ? (unsigned long)layout->_size : 0UL);
         return nil;
     }
     id<MTLTexture> tex = [self newTextureWithDescriptor:descriptor];
@@ -1575,8 +1576,8 @@ static inline uint32_t a830BoFlagClass(uint32_t poolFlags) {
 // ---- Heaps & Shared Events (QuartzCore / RenderBox) ----
 - (id<MTLHeap>)newHeapWithDescriptor:(MTLHeapDescriptor *)descriptor {
     id<MTLHeap> h = reinterpret_cast<id<MTLHeap>>([[A830DirectMetalHeap alloc] initWithA830Device:self descriptor:descriptor]);
-    if (a830DebugQcEnabled()) {
-        fprintf(stderr, "[A830Dbg] newHeap sz=%lu sm=%lu type=%lu -> %p\n",
+    if (a830DebugQcEnabledForStat(_primaryQueue ? _primaryQueue->_stat : nullptr)) {
+        a830LogDiag("[A830Dbg] newHeap sz=%lu sm=%lu type=%lu -> %p",
                 (unsigned long)descriptor.size, (unsigned long)descriptor.storageMode,
                 (unsigned long)descriptor.type, (__bridge void *)h);
     }
@@ -1605,7 +1606,7 @@ static inline uint32_t a830BoFlagClass(uint32_t poolFlags) {
 }
 - (id<MTLSharedEvent>)newSharedEventWithHandle:(MTLSharedEventHandle *)handle {
     (void)handle;
-    a830LogDiag("[A830DirectMetal] newSharedEventWithHandle unsupported cross-process shared handle: fail-fast nil");
+    A830_NOTE_UNSUPPORTED("newSharedEventWithHandle cross-process shared handle");
     return nil;
 }
 
@@ -1698,8 +1699,8 @@ static inline uint32_t a830BoFlagClass(uint32_t poolFlags) {
 
 - (id<MTLTexture>)newTextureWithDescriptor:(MTLTextureDescriptor *)desc {
     id<MTLTexture> t = reinterpret_cast<id<MTLTexture>>([[A830DirectMetalTexture alloc] initWithDevice:self conn:_boConn ctxHandle:_boCtxHandle descriptor:desc iosurface:nullptr plane:0]);
-    if (a830DebugQcEnabled()) {
-        fprintf(stderr, "[A830Dbg] newTex %lux%lu fmt=%lu type=%lu usage=0x%lx sm=%lu -> %p\n",
+    if (a830DebugQcEnabledForStat(_primaryQueue ? _primaryQueue->_stat : nullptr)) {
+        a830LogDiag("[A830Dbg] newTex %lux%lu fmt=%lu type=%lu usage=0x%lx sm=%lu -> %p",
                 (unsigned long)desc.width, (unsigned long)desc.height, (unsigned long)desc.pixelFormat,
                 (unsigned long)desc.textureType, (unsigned long)desc.usage, (unsigned long)desc.storageMode,
                 (__bridge void *)t);
@@ -1711,8 +1712,8 @@ static inline uint32_t a830BoFlagClass(uint32_t poolFlags) {
                                  iosurface:(IOSurfaceRef)iosurface
                                      plane:(NSUInteger)plane {
     id<MTLTexture> t = reinterpret_cast<id<MTLTexture>>([[A830DirectMetalTexture alloc] initWithDevice:self conn:_boConn ctxHandle:_boCtxHandle descriptor:desc iosurface:iosurface plane:plane]);
-    if (a830DebugQcEnabled()) {
-        fprintf(stderr, "[A830Dbg] newTexIOSurf %lux%lu fmt=%lu plane=%lu surf=%p -> %p\n",
+    if (a830DebugQcEnabledForStat(_primaryQueue ? _primaryQueue->_stat : nullptr)) {
+        a830LogDiag("[A830Dbg] newTexIOSurf %lux%lu fmt=%lu plane=%lu surf=%p -> %p",
                 (unsigned long)desc.width, (unsigned long)desc.height, (unsigned long)desc.pixelFormat,
                 (unsigned long)plane, iosurface, (__bridge void *)t);
     }

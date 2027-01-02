@@ -628,6 +628,15 @@ public:
         commands_.push_back(rec);
     }
 
+    void writeTimestamp(uint64_t dstVa) {
+        NmCommandRecord rec{};
+        rec.opcode         = NM_CMD_WRITE_TIMESTAMP;
+        rec.flags          = inPass_ ? NM_CMD_FLAG_IN_UNSPLITTABLE_PASS : 0u;
+        rec.pass_id        = passId_;
+        rec.inline_args[0] = dstVa;
+        commands_.push_back(rec);
+    }
+
     void signalFence(uint64_t eventIova, uint64_t value) {
         NmCommandRecord rec{};
         rec.opcode         = NM_CMD_SIGNAL_FENCE;

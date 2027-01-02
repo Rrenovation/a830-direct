@@ -33,6 +33,7 @@
 #include "a830_pm4_batch_builder.hpp"
 #include "a830_pm4/descriptors_a830.h"
 #include "a830_pm4/layout_a830.h"
+#include "a830_pm4/pm4_a830_regs_ext.h"
 #include "a830_iokit_loader.hpp"
 #include "air_to_nir/air_to_nir_cabi.h"
 
@@ -187,36 +188,13 @@ A830_INTERNAL bool a830ProfEnabled(void);
 extern "C++" {
 #endif
 
-// Cross-TU cold/diagnostic helpers (defined in A830MetalSupport.mm).
-A830_INTERNAL NSString *a830SafeNSString(const char *s, NSString *fallback);
-A830_INTERNAL void a830LogDiag(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+// Unified diagnostics, lock-free dedup, runtime control flags, and offline dumps.
+#include "A830MetalDiagnostics.h"
 
-// Minimal error dedup + opt-in debug logging (default OFF: zero threads, zero file I/O on hot path).
-enum A830DbgBit : uint32_t {
-    A830_DBG_PASS    = 1u << 0,
-    A830_DBG_LAYOUT  = 1u << 1,
-    A830_DBG_BLIT    = 1u << 2,
-    A830_DBG_COMPUTE = 1u << 3,
-    A830_DBG_SHADER  = 1u << 4,
-    A830_DBG_BO      = 1u << 5,
-};
-struct A830TraceFilter { uint32_t sid; uint32_t width; uint32_t height; bool active; };
-extern A830_INTERNAL uint32_t gA830DbgMask;             // Plain zero-initialized BSS scalar (set once at init)
-extern A830_INTERNAL A830TraceFilter gA830TraceFilter;  // Plain zero-initialized BSS struct
-A830_INTERNAL void a830InitDebugConfig(void);
-A830_INTERNAL void a830LogDiagOnce(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+// Cross-TU cold/descriptor helpers (defined in A830MetalSupport.mm).
+A830_INTERNAL NSString *a830SafeNSString(const char *s, NSString *fallback);
 A830_INTERNAL const uint32_t *a830NullTextureDesc(void);
 A830_INTERNAL const uint32_t *a830DefaultSamplerDesc(void);
-A830_INTERNAL void a830DebugDumpEmitFail(int status, const void *cfg, uint32_t cfgBytes,
-                                         const void *cmds, uint32_t cmdCount,
-                                         const void *payload, uint32_t payloadBytes);
-inline bool a830DbgMatchFilter(uint32_t w, uint32_t h, uint32_t sid) {
-    if (!gA830TraceFilter.active) return true; // Only reached when a specific A830_DBG_* bit is enabled.
-    const bool sidMatch = (gA830TraceFilter.sid != 0u && gA830TraceFilter.sid == sid);
-    const bool sizeMatch = (gA830TraceFilter.width != 0u && gA830TraceFilter.width == w &&
-                            gA830TraceFilter.height == h);
-    return sidMatch || sizeMatch;
-}
 A830_INTERNAL void a830ProfDumpAndReset(const char *tag);
 
 // Low-level A830DirectService BO helpers (defined in A830MetalSupport.mm).
@@ -520,7 +498,7 @@ struct A830SharedEventWaiter {
                              loadAction:(MTLLoadAction)loadAction;
 - (void)a830NoteGpuWriteOnCommandBuffer:(A830DirectMetalCommandBuffer *)cb;
 - (uint16_t)a830EffectiveLayout;
-- (void)a830BakeTextureDescriptor;
+- (NmEmitStatus)a830BakeTextureDescriptor;
 - (BOOL)a830PackTextureDescriptor:(uint32_t[16])outDwords;
 - (BOOL)a830PackStorageDescriptorForMipLevel:(NSUInteger)level outDwords:(uint32_t[16])outDwords;
 - (id<MTLDevice>)device;
@@ -846,6 +824,11 @@ struct A830SharedEventWaiter {
     uint64_t                       _submittedFence;
     uint64_t                       _commitNs;
     uint64_t                       _completeNs;
+    double                         _gpuStartTime;
+    double                         _gpuEndTime;
+    uint64_t                      *_gpuTsCpuPtr;
+    uint64_t                       _gpuTsGpuVa;
+    uint32_t                       _gpuTsSlotId;
     BOOL                           _hasGpuBufferWrites;
     uint32_t                       _writeIOSurfaces[A830_SLOT_MAX_WRITE_SURFS];
     uint8_t                        _writeIOSurfaceLayout[A830_SLOT_MAX_WRITE_SURFS]; // 0=none, 1=UBWC5, 2=LINEAR
@@ -1284,11 +1267,6 @@ inline void attachProtocolIfPresent(Class cls, const char *protoName) {
     if (p && !class_conformsToProtocol(cls, p)) {
         class_addProtocol(cls, p);
     }
-}
-
-inline bool a830DebugQcEnabled() {
-    static const bool sOn = (std::getenv("A830_DEBUG_QC") != nullptr);
-    return sOn;
 }
 
 inline uint32_t pixelFormatBytesPerPixel(MTLPixelFormat fmt) {

@@ -23,7 +23,7 @@ static void a830DbgLogBlitOp(const char *op, A830DirectMetalTexture *st, A830Dir
         st ? (unsigned)st->_width : 0u, st ? (unsigned)st->_height : 0u, sf, stl, sub, ssid,
         dt ? (unsigned)dt->_width : 0u, dt ? (unsigned)dt->_height : 0u, df, dtl, dub, dsid, sx, sy, w, h);
 }
-#define A830_BLIT_TRACE(...) do { if (__builtin_expect(gA830TraceFilter.active || (gA830DbgMask & A830_DBG_BLIT) != 0u, 0)) a830DbgLogBlitOp(__VA_ARGS__); } while (0)
+#define A830_BLIT_TRACE(...) do { if (__builtin_expect(gA830TraceFilter.active || ((a830RuntimeCtrlFlags(_cmdBuf->_queue->_stat) & A830_CTRL_LOG_BLIT) != 0u), 0)) a830DbgLogBlitOp(__VA_ARGS__); } while (0)
 
 @implementation A830DirectMetalBlitEncoder
 
