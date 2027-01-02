@@ -160,14 +160,8 @@
     uint32_t                           _activeSdsDwords;
     uint8_t                            _usedSds;
     uint8_t                            _emittedSinglePrimCat;
-    uint8_t                            _emittedFlipWinding;
-    uint8_t                            _emittedPrValid;
     uint8_t                            _emittedPrEn;
     uint32_t                           _emittedPrIdx;
-    uint32_t                           _emittedSpPsNtex;
-    uint32_t                           _emittedFsNsamp;
-    uint32_t                           _emittedVsMaxVec4;
-    uint32_t                           _emittedFsMaxVec4;
     A830DirectMetalRenderPipeline     *_emittedPso;
     uint64_t                           _gfxBlVa[8];
     uint8_t                            _gfxBlDirtyMask;
@@ -194,6 +188,7 @@
     uint32_t                           _drawCsWords;
     BOOL                               _drawCsFromBump;
     a830_pm4_stream_t                  _drawCsStream;
+    a830_pm4_cabi_draw_state_t         _cabiState;
     A830FbFetchPatch                   _fbPatchInline[64];
     uint32_t                           _fbPatchCount;
     std::vector<A830FbFetchPatch>      _fbPatchOverflow;

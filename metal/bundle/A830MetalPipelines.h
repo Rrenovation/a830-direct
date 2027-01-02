@@ -69,6 +69,10 @@
     a830_ir3_shader_t             _vsIr3;
     a830_ir3_shader_t             _fsIr3;
     a830_pm4_cabi_draw_state_t    _psoDrawState;
+    a830_pm4_cabi_const_span_t    _vsImmSpan;
+    a830_pm4_cabi_const_span_t    _fsImmSpan;
+    uint8_t                       _fbNtex;
+    uint8_t                       _singlePrimCat;
     uint32_t                      _psoMrtMask;
     A830AirVsFsLinkage              _linkage;
     std::vector<A830AirBinding>     _vsBindings;

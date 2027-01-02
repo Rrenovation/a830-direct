@@ -91,7 +91,7 @@ A830_INTERNAL BOOL a830CmdBufAllocIb2(A830DirectMetalCommandBuffer *cb,
                                       uint32_t *outCapDwords) {
     A830CmdBufBumpAllocs &bump = a830CmdBufBump(cb);
     if (bump.ib2RemDw < minDwords) {
-        const uint32_t chunkDw = (minDwords > 4096u) ? minDwords : 4096u;
+        const uint32_t chunkDw = (minDwords > 16384u) ? minDwords : 16384u;
         auto slice = [a830CmdBufQueue(cb) allocIbSlice:chunkDw forCmdBuf:cb];
         if (!slice.valid()) {
             *outCpu = nullptr;

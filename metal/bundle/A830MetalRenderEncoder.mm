@@ -59,14 +59,8 @@ static inline void a830ResetRenderEncoderDrawState(A830DirectMetalRenderEncoder 
     enc->_usedSds            = 0u;
     enc->_emittedPso         = nil;
     enc->_emittedSinglePrimCat = 0u;
-    enc->_emittedFlipWinding = 0u;
-    enc->_emittedPrValid     = 0u;
     enc->_emittedPrEn        = 0u;
     enc->_emittedPrIdx       = 0u;
-    enc->_emittedSpPsNtex    = 0u;
-    enc->_emittedFsNsamp     = 0u;
-    enc->_emittedVsMaxVec4   = 0u;
-    enc->_emittedFsMaxVec4   = 0u;
     enc->_passDrawCount      = 0u;
     enc->_drawnColorMask     = 0u;
     enc->_fbFetchMask        = 0u;
@@ -81,7 +75,7 @@ static inline void a830ResetRenderEncoderDrawState(A830DirectMetalRenderEncoder 
 
 static inline BOOL a830EnsureDrawCs(A830DirectMetalRenderEncoder *enc, uint32_t minDwords) {
     if (!enc->_drawCsCpu) {
-        const uint32_t req = (minDwords > 4096u) ? minDwords : 4096u;
+        const uint32_t req = (minDwords > 1024u) ? minDwords : 1024u;
         if (!a830CmdBufAllocIb2(enc->_cmdBuf, req, &enc->_drawCsCpu, &enc->_drawCsIova, &enc->_drawCsCapDw)) {
             return NO;
         }
@@ -1362,8 +1356,6 @@ static inline void a830MapRenderBarrier(MTLBarrierScope scope,
         _desiredSdsVa     = canUseSds ? _pipeline->_sdsIova : 0ULL;
         _desiredSdsDwords = canUseSds ? _pipeline->_sdsDwords : 0u;
         _emittedPso       = nil;
-        _emittedVsMaxVec4 = 0u;
-        _emittedFsMaxVec4 = 0u;
         _vfdAttrCount     = 0u;
         _dirtyMask |= A830_DRAW_DIRTY_PSO_SDS | A830_DRAW_DIRTY_SP_CONFIG |
                       A830_DRAW_DIRTY_RAST | A830_DRAW_DIRTY_VIEWPORT |
@@ -1663,7 +1655,7 @@ static inline void a830MapRenderBarrier(MTLBarrierScope scope,
 }
 
 - (BOOL)a830EmitPreparedDraw {
-    const uint32_t needDw = 2048u +
+    const uint32_t needDw = 768u +
         static_cast<uint32_t>(_pipeline->_vsImmWords.size() + _pipeline->_fsImmWords.size());
     if (!a830EnsureDrawCs(self, needDw)) {
         [_cmdBuf markEncodingError:MTLCommandBufferErrorInternal
@@ -1671,23 +1663,9 @@ static inline void a830MapRenderBarrier(MTLBarrierScope scope,
         return NO;
     }
 
-    uint32_t fsNtex = 0u, fsNsamp = 0u;
-    for (uint32_t ti = 0u; ti < 32u; ++ti) {
-        if (_fsTextures[ti]) fsNtex = ti + 1u;
-    }
-    for (uint32_t si = 0u; si < 16u; ++si) {
-        if (_fsSamplers[si]) fsNsamp = si + 1u;
-    }
-    uint32_t fbNtex = 0u;
-    if (_pipeline->_fsIr3.uses_fb_fetch) {
-        for (uint32_t rt = 0u; rt < 8u; ++rt) {
-            if ((_pipeline->_fsIr3.fb_fetch_mask & (1u << rt)) != 0u) fbNtex = rt + 1u;
-        }
-        if (fbNtex > 8u) fbNtex = 8u;
-    }
-    const uint32_t spPsNtex = (fbNtex > fsNtex) ? fbNtex : fsNtex;
-    _drawDesc.fs_texture_mask = (fsNtex > 0u) ? ((fsNtex >= 32u) ? 0xFFFFFFFFu : ((1u << fsNtex) - 1u)) : 0u;
-    _drawDesc.fs_sampler_mask = (fsNsamp > 0u) ? ((fsNsamp >= 16u) ? 0xFFFFu : ((1u << fsNsamp) - 1u)) : 0u;
+    const uint8_t fbNtex = _pipeline->_fbNtex;
+    _drawDesc.fs_texture_mask = 0u;
+    _drawDesc.fs_sampler_mask = 0u;
 
     // 0. Reserve a patchable 16-dw fb_fetch barrier slot strictly BEFORE bindless/SDS/draw.
     const bool needFbBarrier =
@@ -1758,87 +1736,18 @@ static inline void a830MapRenderBarrier(MTLBarrierScope scope,
         _activeSdsDwords = 0u;
     }
 
-    // 3. Stack copy of pre-baked PSO draw state template + per-draw dirty mask.
-    a830_pm4_cabi_draw_state_t cabi = _pipeline->_psoDrawState;
-    cabi.rp_sample_count    = static_cast<uint8_t>(_rp.sample_count ? _rp.sample_count : 1u);
-    cabi.vp_xform_disable   = _vpXformDisable ? 1u : 0u;
-    cabi.znear_clip_disable = _depthClamp ? 1u : 0u;
-    cabi.zfar_clip_disable  = _depthClamp ? 1u : 0u;
-
-    a830_pm4_cabi_const_span_t vsSpan{}, fsSpan{};
-    const uint32_t vsImmVec4 = static_cast<uint32_t>(_pipeline->_vsImmWords.size() / 4u);
-    const uint32_t fsImmVec4 = static_cast<uint32_t>(_pipeline->_fsImmWords.size() / 4u);
-    uint32_t vsMaxVec4 = 0u, fsMaxVec4 = 0u;
-    if (vsImmVec4 > 0u) {
-        vsSpan.dst_vec4   = _pipeline->_vsImmOffsetVec4;
-        vsSpan.count_vec4 = vsImmVec4;
-        vsSpan.dwords     = _pipeline->_vsImmWords.data();
-        cabi.vs_const_spans      = &vsSpan;
-        cabi.vs_const_span_count = 1u;
-        vsMaxVec4 = vsSpan.dst_vec4 + vsSpan.count_vec4;
-        cabi.vs_const_max_vec4   = vsMaxVec4;
-    }
-    if (fsImmVec4 > 0u) {
-        fsSpan.dst_vec4   = _pipeline->_fsImmOffsetVec4;
-        fsSpan.count_vec4 = fsImmVec4;
-        fsSpan.dwords     = _pipeline->_fsImmWords.data();
-        cabi.fs_const_spans      = &fsSpan;
-        cabi.fs_const_span_count = 1u;
-        fsMaxVec4 = fsSpan.dst_vec4 + fsSpan.count_vec4;
-        cabi.fs_const_max_vec4   = fsMaxVec4;
-    }
-    if (_pipeline->_vsConstsUboIdx >= 0 && _pipeline->_vsConstsUboIdx < 16 && _pipeline->_vsConstDataSize > 0u) {
-        const uint32_t u = static_cast<uint32_t>(_pipeline->_vsConstsUboIdx);
-        const uint64_t uva = _pipeline->_vsBo.iova + _pipeline->_vsConstDataOffset;
-        const uint32_t vec4s = static_cast<uint32_t>(std::min<uint64_t>((_pipeline->_vsConstDataSize + 15ULL) / 16ULL, 0x7FFFULL));
-        cabi.vs_ubo_mask |= static_cast<uint16_t>(1u << u);
-        cabi.vs_ubo_desc[u][0] = pm4_a830_pack_ubo_dw0(uva);
-        cabi.vs_ubo_desc[u][1] = pm4_a830_pack_ubo_dw1(uva, vec4s);
-    }
-    if (_pipeline->_fsConstsUboIdx >= 0 && _pipeline->_fsConstsUboIdx < 16 && _pipeline->_fsConstDataSize > 0u) {
-        const uint32_t u = static_cast<uint32_t>(_pipeline->_fsConstsUboIdx);
-        const uint64_t uva = _pipeline->_fsBo.iova + _pipeline->_fsConstDataOffset;
-        const uint32_t vec4s = static_cast<uint32_t>(std::min<uint64_t>((_pipeline->_fsConstDataSize + 15ULL) / 16ULL, 0x7FFFULL));
-        cabi.fs_ubo_mask |= static_cast<uint16_t>(1u << u);
-        cabi.fs_ubo_desc[u][0] = pm4_a830_pack_ubo_dw0(uva);
-        cabi.fs_ubo_desc[u][1] = pm4_a830_pack_ubo_dw1(uva, vec4s);
-    }
-
-    if (_vfdAttrCount > 0u) {
-        cabi.has_cabi_vfd      = 1u;
-        cabi.vfd_binding_count = _vfdBindingCount;
-        cabi.vfd_attr_count    = _vfdAttrCount;
-        std::memcpy(cabi.vfd_vb_va, _vfdVbVa, _vfdBindingCount * sizeof(uint64_t));
-        std::memcpy(cabi.vfd_vb_size, _vfdVbSize, _vfdBindingCount * sizeof(uint32_t));
-        std::memcpy(cabi.vfd_vb_stride, _vfdVbStride, _vfdBindingCount * sizeof(uint32_t));
-        std::memcpy(cabi.vfd_fetch_instr, _vfdFetchInstr, _vfdAttrCount * sizeof(uint32_t));
-        std::memcpy(cabi.vfd_fetch_step_rate, _vfdFetchStepRate, _vfdAttrCount * sizeof(uint32_t));
-        std::memcpy(cabi.vfd_dest_cntl, _vfdDestCntl, _vfdAttrCount * sizeof(uint32_t));
-    }
-
-    uint32_t baseOff = UINT32_MAX, loadOff = UINT32_MAX, scOff = UINT32_MAX;
-    if (fbNtex > 0u) {
-        cabi.fb_fetch_ntex         = fbNtex;
-        cabi.fb_fetch_use_indirect = 1u;
-        cabi.out_fb_base_patch_off = &baseOff;
-        cabi.out_fb_load_patch_off = &loadOff;
-        cabi.out_sc_cntl_patch_off = &scOff;
-    }
-
+    // 3. Single truth: reload pre-baked PSO draw state template ONLY when PSO changes.
     const bool samePso = (_emittedPso == _pipeline);
-    const uint8_t singlePrimCat = (cabi.fs_uses_uav_store != 0u) ? 1u : (fbNtex > 0u ? 2u : 0u);
     uint32_t drawDirty = (_passDrawCount == 0u) ? A830_DRAW_DIRTY_ALL : _dirtyMask;
-    if (!samePso || vsMaxVec4 > _emittedVsMaxVec4 || fsMaxVec4 > _emittedFsMaxVec4 ||
-        spPsNtex != _emittedSpPsNtex || fsNsamp != _emittedFsNsamp) {
+    if (!samePso) {
+        _cabiState = _pipeline->_psoDrawState;
+        _cabiState.rp_sample_count = static_cast<uint8_t>(_rp.sample_count ? _rp.sample_count : 1u);
         drawDirty |= A830_DRAW_DIRTY_SP_CONFIG;
+        if (_passDrawCount > 0u && _pipeline->_singlePrimCat != _emittedSinglePrimCat) {
+            drawDirty |= A830_DRAW_DIRTY_RAST;
+        }
     }
-    if (_passDrawCount > 0u && singlePrimCat != _emittedSinglePrimCat) {
-        drawDirty |= A830_DRAW_DIRTY_RAST;
-    }
-    const uint8_t flipW = ((_drawDesc.viewport.width < 0.0) != (_drawDesc.viewport.height < 0.0)) ? 1u : 0u;
-    if (_passDrawCount > 0u && flipW != _emittedFlipWinding) {
-        drawDirty |= A830_DRAW_DIRTY_RAST;
-    }
+
     uint8_t prEn = 0u;
     uint32_t prIdx = 0u;
     if (_drawDesc.indexed != 0u) {
@@ -1855,18 +1764,44 @@ static inline void a830MapRenderBarrier(MTLBarrierScope scope,
                 : ((_drawDesc.index_type == 0u) ? 0xFFFFu : 0xFFFFFFFFu);
         }
     }
-    if (!_emittedPrValid || prEn != _emittedPrEn || (prEn && prIdx != _emittedPrIdx)) {
+    if (_passDrawCount > 0u && (prEn != _emittedPrEn || (prEn && prIdx != _emittedPrIdx))) {
         drawDirty |= A830_DRAW_DIRTY_PRIM_RESTART;
     }
 
-    uint8_t lrzChanged = 0u;
-    cabi.skip_pso_immutable = (samePso || _desiredSdsVa != 0ULL) ? 1u : 0u;
-    cabi.skip_sp_config     = ((drawDirty & A830_DRAW_DIRTY_SP_CONFIG) == 0u) ? 1u : 0u;
-    cabi.use_dirty_mask     = 1u;
-    cabi.dirty_mask         = drawDirty;
-    cabi.out_lrz_changed    = &lrzChanged;
+    if ((drawDirty & A830_DRAW_DIRTY_VFD) != 0u) {
+        if (_vfdAttrCount > 0u) {
+            _cabiState.has_cabi_vfd      = 1u;
+            _cabiState.vfd_binding_count = _vfdBindingCount;
+            _cabiState.vfd_attr_count    = _vfdAttrCount;
+            std::memcpy(_cabiState.vfd_vb_va, _vfdVbVa, _vfdBindingCount * sizeof(uint64_t));
+            std::memcpy(_cabiState.vfd_vb_size, _vfdVbSize, _vfdBindingCount * sizeof(uint32_t));
+            std::memcpy(_cabiState.vfd_vb_stride, _vfdVbStride, _vfdBindingCount * sizeof(uint32_t));
+            std::memcpy(_cabiState.vfd_fetch_instr, _vfdFetchInstr, _vfdAttrCount * sizeof(uint32_t));
+            std::memcpy(_cabiState.vfd_fetch_step_rate, _vfdFetchStepRate, _vfdAttrCount * sizeof(uint32_t));
+            std::memcpy(_cabiState.vfd_dest_cntl, _vfdDestCntl, _vfdAttrCount * sizeof(uint32_t));
+        } else {
+            _cabiState.has_cabi_vfd      = 0u;
+            _cabiState.vfd_binding_count = 0u;
+            _cabiState.vfd_attr_count    = 0u;
+        }
+    }
 
-    const a830_status_t st = a830_pm4_emit_draw_with_cabi_state(&_drawCsStream, &_drawDesc, &cabi);
+    uint32_t baseOff = UINT32_MAX, loadOff = UINT32_MAX, scOff = UINT32_MAX;
+    if (fbNtex != 0u) {
+        _cabiState.out_fb_base_patch_off = &baseOff;
+        _cabiState.out_fb_load_patch_off = &loadOff;
+        _cabiState.out_sc_cntl_patch_off = &scOff;
+    }
+
+    uint8_t lrzChanged = 0u;
+    _cabiState.vp_xform_disable   = _vpXformDisable ? 1u : 0u;
+    _cabiState.znear_clip_disable = _depthClamp ? 1u : 0u;
+    _cabiState.zfar_clip_disable  = _depthClamp ? 1u : 0u;
+    _cabiState.skip_pso_immutable = (_desiredSdsVa != 0ULL) ? 1u : 0u;
+    _cabiState.dirty_mask         = drawDirty;
+    _cabiState.out_lrz_changed    = &lrzChanged;
+
+    const a830_status_t st = a830_pm4_emit_draw_with_cabi_state(&_drawCsStream, &_drawDesc, &_cabiState);
     if (st != A830_OK) {
         a830NoteErrorOnce("rp-draw", static_cast<NSInteger>(st),
                           "st=%d draw=%u prim=%u indexed=%u", static_cast<int>(st),
@@ -1899,15 +1834,9 @@ static inline void a830MapRenderBarrier(MTLBarrierScope scope,
     }
     _dirtyMask            = lrzChanged ? A830_DRAW_DIRTY_LRZ_VRS : 0u;
     _emittedPso           = _pipeline;
-    _emittedSinglePrimCat = singlePrimCat;
-    _emittedFlipWinding   = flipW;
-    _emittedPrValid       = 1u;
+    _emittedSinglePrimCat = _pipeline->_singlePrimCat;
     _emittedPrEn          = prEn;
     _emittedPrIdx         = prIdx;
-    _emittedSpPsNtex      = spPsNtex;
-    _emittedFsNsamp       = fsNsamp;
-    if (vsMaxVec4 > _emittedVsMaxVec4) _emittedVsMaxVec4 = vsMaxVec4;
-    if (fsMaxVec4 > _emittedFsMaxVec4) _emittedFsMaxVec4 = fsMaxVec4;
     return YES;
 }
 

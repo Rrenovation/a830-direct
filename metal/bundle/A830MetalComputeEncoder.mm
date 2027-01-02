@@ -177,7 +177,8 @@
                                  detail:@"A830DirectMetal compute sysmem settle failed"];
             return;
         }
-        if (a830CmdBufDirtyRtAny(_cmdBuf) || *ops.ccu_color_dirty != 0u || *ops.ccu_depth_dirty != 0u) {
+        if (a830CmdBufDirtyRtAny(_cmdBuf) || *ops.ccu_color_dirty != 0u ||
+            *ops.ccu_depth_dirty != 0u || *ops.uche_dirty != 0u) {
             const uint8_t hasDepth = (a830CmdBufDirtyRtHasDepth(_cmdBuf) || *ops.ccu_depth_dirty != 0u) ? 1u : 0u;
             if (a830_blit_emit_dirty_rt_barrier(&ops, hasDepth, 1u) != A830_EMIT_OK) {
                 [_cmdBuf markEncodingError:MTLCommandBufferErrorInternal
