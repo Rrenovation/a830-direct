@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /* C ABI wrapper matching UniXNU-NativeMetal pm4_a740_cabi.h at the command_batch.h seam,
- * backed by W2's Adreno 830 (Gen8, 0x44050001) nmv2_pm4_encoder.c.
+ * backed by W2's Adreno 830 (Gen8, 0x44050001) a830_pm4_encoder.c.
  */
 #ifndef NATIVE_METAL_PM4_A830_CABI_H
 #define NATIVE_METAL_PM4_A830_CABI_H

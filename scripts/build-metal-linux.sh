@@ -156,12 +156,12 @@ build_nm_pm4_archive() {
   else
     for src in \
       "$REPO_ROOT/abi/a830_surface_layout.h" \
-      "$NM_PM4_DIR/include/a830_pm4/nmv2_contract.h" \
-      "$NM_PM4_DIR/include/a830_pm4/nmv2_a830_regs.h" \
+      "$NM_PM4_DIR/include/a830_pm4/a830_contract.h" \
+      "$NM_PM4_DIR/include/a830_pm4/a830_hw_regs.h" \
       "$NM_PM4_DIR/include/a830_pm4/pm4_a830_regs_ext.h" \
       "$NM_PM4_DIR/include/a830_pm4/pm4_a830_cabi.h" \
       "$NM_PM4_DIR/include/a830_pm4/a830_emit_dump.h" \
-      "$NM_PM4_DIR/src/nmv2_pm4_encoder.c" \
+      "$NM_PM4_DIR/src/a830_pm4_encoder.c" \
       "$NM_PM4_DIR/include/a830_pm4/layout_a830.h" \
       "$NM_PM4_DIR/src/descriptors_a830.cpp" \
       "$NM_PM4_DIR/src/gmem_a830.cpp" \
@@ -183,7 +183,7 @@ build_nm_pm4_archive() {
     -I"$NM_PM4_DIR/include")
 
   local pids=()
-  "$cc"  "${c_flags[@]}"   -c "$NM_PM4_DIR/src/nmv2_pm4_encoder.c"   -o "$out_dir/nmv2_pm4_encoder.o" & pids+=("$!")
+  "$cc"  "${c_flags[@]}"   -c "$NM_PM4_DIR/src/a830_pm4_encoder.c"   -o "$out_dir/a830_pm4_encoder.o" & pids+=("$!")
   "$cxx" "${cxx_flags[@]}" -c "$NM_PM4_DIR/src/descriptors_a830.cpp"             -o "$out_dir/descriptors_a830.o" & pids+=("$!")
   "$cxx" "${cxx_flags[@]}" -c "$NM_PM4_DIR/src/gmem_a830.cpp"                    -o "$out_dir/gmem_a830.o" & pids+=("$!")
   "$cxx" "${cxx_flags[@]}" -c "$NM_PM4_DIR/src/pm4_a830_cabi.cpp"                -o "$out_dir/pm4_a830_cabi.o" & pids+=("$!")
@@ -194,7 +194,7 @@ build_nm_pm4_archive() {
 
   rm -f "$archive"
   "$ar" rcs "$archive" \
-    "$out_dir/nmv2_pm4_encoder.o" \
+    "$out_dir/a830_pm4_encoder.o" \
     "$out_dir/descriptors_a830.o" "$out_dir/gmem_a830.o" "$out_dir/pm4_a830_cabi.o"
   ls -lh "$archive"
 }

@@ -497,7 +497,7 @@ inline void emitA830A2dSolidColor(pm4::Pm4Writer &w,
                                   uint32_t dstFlagStride, bool dstUbwc5,
                                   uint32_t rgba0, uint32_t rgba1, uint32_t rgba2, uint32_t rgba3) {
     if (width == 0u || height == 0u || (dstPixStride & 63u) != 0u || !w.reserve(80u)) return;
-    // Mesa fd6_blitter.cc / nmv2_pm4_encoder.c emit_clear_2d_raw_ex (a6xx.xml:2170,2800-2827):
+    // Mesa fd6_blitter.cc / a830_pm4_encoder.c emit_clear_2d_raw_ex (a6xx.xml:2170,2800-2827):
     // FMT6_8_8_8_8_UNORM = 0x30; SOLID_COLOR = bit7; COLOR_FORMAT = [15:8]; MASK = [23:20] = 0xF;
     // IFMT = [26:24] = R2D_UNORM8 (0). DEST_INFO: fmt | (tile << 8) | (swap << 10) | (flags << 12).
     const uint32_t fmt  = 0x30u;
@@ -649,7 +649,7 @@ inline bool emitA830A2dLinearToUbwc5(pm4::Pm4Writer &w,
 // Symmetric hardware Adreno 830v2 A2D UBWC 5.0 -> Linear decompressor (zero libc/heap,
 // compiles cleanly in XNU C++17 kernel & host C++20 tests). Used by MiniIOSurface::lockCommon
 // for on-demand CPU readback coherency without any software UBWC decoder.
-// Matches Mesa fd6_blitter.cc / nmv2_pm4_encoder.c:2634-2743:
+// Matches Mesa fd6_blitter.cc / a830_pm4_encoder.c:2634-2743:
 //   - UBWC5/TILE6_3 source always uses swap = WZYX (0) with FLAGS = 1.
 //   - Linear destination uses swap = WXYZ (1) for BGRA8/BGR10A2 Apple memory byte order.
 //   - Full post-sync tail (CCU_RESOLVE_CLEAN + CCU_CLEAN_COLOR + CCU_INVALIDATE_COLOR +
@@ -675,9 +675,9 @@ inline bool emitA830A2dUbwc5ToLinear(pm4::Pm4Writer &w,
                                        : 0x30u /* FMT6_8_8_8_8_UNORM */;
     const uint32_t dstHwFmt  = is10Bit ? 0x37u /* FMT6_10_10_10_2_UNORM_DEST */
                                        : 0x30u /* FMT6_8_8_8_8_UNORM */;
-    const uint32_t r2dIfmt   = is10Bit ? 3u /* NMV2_R2D_FLOAT16 */ : 0u /* NMV2_R2D_UNORM8 */;
+    const uint32_t r2dIfmt   = is10Bit ? 3u /* A830_R2D_FLOAT16 */ : 0u /* A830_R2D_UNORM8 */;
     const uint32_t spIsF16   = is10Bit ? 1u : 0u;
-    const uint32_t linSwap   = 1u; /* NMV2_SWAP_WXYZ (BGRA / BGR10A2 Apple IOSurface byte order) */
+    const uint32_t linSwap   = 1u; /* A830_SWAP_WXYZ (BGRA / BGR10A2 Apple IOSurface byte order) */
 
     // 1. Force BR pipe + SYSMEM CCU (6 CCUs * 128 KiB = 0xC0<<16) + invalidate CCU color
     w.emitRaw(pm4::pkt7Header(0x17u /* CP_THREAD_CONTROL */, 1u));

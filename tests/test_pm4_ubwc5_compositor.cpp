@@ -22,10 +22,10 @@
 #include "a830_pm4/layout_a830.h"
 #include "a830_pm4/pm4_a830_regs_ext.h"
 
-#define NMV2_PM4_NO_ADRENO_ALIASES 1
-#include "a830_pm4/nmv2_a830_regs.h"
-#include "a830_pm4/nmv2_contract.h"
-#include "a830_pm4/nmv2_pm4_a830.h"
+#define A830_PM4_NO_ADRENO_ALIASES 1
+#include "a830_pm4/a830_hw_regs.h"
+#include "a830_pm4/a830_contract.h"
+#include "a830_pm4/a830_pm4_encoder.h"
 
 #include <cstdint>
 #include <cstdio>
@@ -101,108 +101,108 @@ static Pm4ScanStats scanPm4Stream(const uint32_t *words, uint32_t count) {
             for (uint32_t k = 0u; k < n; ++k) {
                 const uint32_t r = reg + k;
                 const uint32_t v = words[i + 1u + k];
-                if (r == NMV2_REG_A8XX_RB_CCU_CACHE_CNTL) st.ccuCntlWrites++;
-                if (r == NMV2_REG_A8XX_SP_UPDATE_CNTL) st.spUpdateCntlCount++;
-                if (r == NMV2_REG_A7XX_SP_VS_CONST_CONFIG || r == NMV2_REG_A7XX_SP_PS_CONST_CONFIG) {
+                if (r == A830_REG_RB_CCU_CACHE_CNTL) st.ccuCntlWrites++;
+                if (r == A830_REG_SP_UPDATE_CNTL) st.spUpdateCntlCount++;
+                if (r == A830_REG_A7XX_SP_VS_CONST_CONFIG || r == A830_REG_A7XX_SP_PS_CONST_CONFIG) {
                     st.spConstConfigCount++;
                 }
-                if (r == NMV2_REG_A8XX_GRAS_LRZ_BUFFER_BASE + 0u) {
+                if (r == A830_REG_GRAS_LRZ_BUFFER_BASE + 0u) {
                     st.lrzBase = (st.lrzBase & 0xFFFFFFFF00000000ULL) | v;
                 }
-                if (r == NMV2_REG_A8XX_GRAS_LRZ_BUFFER_BASE + 1u) {
+                if (r == A830_REG_GRAS_LRZ_BUFFER_BASE + 1u) {
                     st.lrzBase = (st.lrzBase & 0xFFFFFFFFULL) | (static_cast<uint64_t>(v) << 32u);
                 }
-                if (r == NMV2_REG_A6XX_GRAS_LRZ_FAST_CLEAR_BUFFER_BASE + 0u) {
+                if (r == A830_REG_A6XX_GRAS_LRZ_FAST_CLEAR_BUFFER_BASE + 0u) {
                     st.lrzFcBase = (st.lrzFcBase & 0xFFFFFFFF00000000ULL) | v;
                 }
-                if (r == NMV2_REG_A6XX_GRAS_LRZ_FAST_CLEAR_BUFFER_BASE + 1u) {
+                if (r == A830_REG_A6XX_GRAS_LRZ_FAST_CLEAR_BUFFER_BASE + 1u) {
                     st.lrzFcBase = (st.lrzFcBase & 0xFFFFFFFFULL) | (static_cast<uint64_t>(v) << 32u);
                 }
-                if (r == NMV2_REG_A8XX_GRAS_LRZ_CNTL) {
+                if (r == A830_REG_GRAS_LRZ_CNTL) {
                     st.lastLrzCntl = v;
                     if ((v & 1u) != 0u) st.lrzCntlEnabledCnt++;
                     else st.lrzCntlDisabledCnt++;
                 }
-                if (r == NMV2_REG_A6XX_RB_LRZ_CNTL) {
+                if (r == A830_REG_A6XX_RB_LRZ_CNTL) {
                     st.lastRbLrzCntl = v;
                 }
-                if (r == NMV2_REG_A6XX_RB_MRT_BUF_INFO(0)) {
+                if (r == A830_REG_A6XX_RB_MRT_BUF_INFO(0)) {
                     st.rbMrt0Info = v;
-                    if ((v & NMV2_A6XX_RB_MRT_BUF_INFO_LOSSLESSCOMPEN) != 0u) st.sawMrt0Ubwc = true;
+                    if ((v & A830_A6XX_RB_MRT_BUF_INFO_LOSSLESSCOMPEN) != 0u) st.sawMrt0Ubwc = true;
                 }
-                if (r == NMV2_REG_A6XX_RB_MRT_BUF_INFO(0) + 3u) {
+                if (r == A830_REG_A6XX_RB_MRT_BUF_INFO(0) + 3u) {
                     st.rbMrt0Base = (st.rbMrt0Base & 0xFFFFFFFF00000000ULL) | v;
                 }
-                if (r == NMV2_REG_A6XX_RB_MRT_BUF_INFO(0) + 4u) {
+                if (r == A830_REG_A6XX_RB_MRT_BUF_INFO(0) + 4u) {
                     st.rbMrt0Base = (st.rbMrt0Base & 0xFFFFFFFFULL) | (static_cast<uint64_t>(v) << 32u);
                 }
-                if (r == NMV2_REG_A6XX_RB_COLOR_FLAG_BUFFER(0) + 0u) {
+                if (r == A830_REG_A6XX_RB_COLOR_FLAG_BUFFER(0) + 0u) {
                     st.rbColorFlag0Base = (st.rbColorFlag0Base & 0xFFFFFFFF00000000ULL) | v;
                 }
-                if (r == NMV2_REG_A6XX_RB_COLOR_FLAG_BUFFER(0) + 1u) {
+                if (r == A830_REG_A6XX_RB_COLOR_FLAG_BUFFER(0) + 1u) {
                     st.rbColorFlag0Base = (st.rbColorFlag0Base & 0xFFFFFFFFULL) | (static_cast<uint64_t>(v) << 32u);
                 }
-                if (r == NMV2_REG_A6XX_RB_COLOR_FLAG_BUFFER(0) + 2u) {
+                if (r == A830_REG_A6XX_RB_COLOR_FLAG_BUFFER(0) + 2u) {
                     st.rbColorFlag0Pitch = v;
                 }
-                if (r == NMV2_REG_A6XX_RB_RESOLVE_SYSTEM_BUFFER_INFO) {
+                if (r == A830_REG_A6XX_RB_RESOLVE_SYSTEM_BUFFER_INFO) {
                     st.rbResSysInfo = v;
                     if ((v & (1u << 2u)) != 0u) st.sawResolveUbwc = true;
                 }
-                if (r == NMV2_REG_A6XX_RB_RESOLVE_SYSTEM_BUFFER_BASE + 0u) {
+                if (r == A830_REG_A6XX_RB_RESOLVE_SYSTEM_BUFFER_BASE + 0u) {
                     st.rbResSysBase = (st.rbResSysBase & 0xFFFFFFFF00000000ULL) | v;
                 }
-                if (r == NMV2_REG_A6XX_RB_RESOLVE_SYSTEM_BUFFER_BASE + 1u) {
+                if (r == A830_REG_A6XX_RB_RESOLVE_SYSTEM_BUFFER_BASE + 1u) {
                     st.rbResSysBase = (st.rbResSysBase & 0xFFFFFFFFULL) | (static_cast<uint64_t>(v) << 32u);
                 }
-                if (r == NMV2_REG_A6XX_RB_RESOLVE_SYSTEM_FLAG_BUFFER_BASE + 0u) {
+                if (r == A830_REG_A6XX_RB_RESOLVE_SYSTEM_FLAG_BUFFER_BASE + 0u) {
                     st.rbResSysFlagBase = (st.rbResSysFlagBase & 0xFFFFFFFF00000000ULL) | v;
                 }
-                if (r == NMV2_REG_A6XX_RB_RESOLVE_SYSTEM_FLAG_BUFFER_BASE + 1u) {
+                if (r == A830_REG_A6XX_RB_RESOLVE_SYSTEM_FLAG_BUFFER_BASE + 1u) {
                     st.rbResSysFlagBase = (st.rbResSysFlagBase & 0xFFFFFFFFULL) | (static_cast<uint64_t>(v) << 32u);
                 }
-                if (r == NMV2_REG_A6XX_RB_RESOLVE_SYSTEM_FLAG_BUFFER_BASE + 2u) {
+                if (r == A830_REG_A6XX_RB_RESOLVE_SYSTEM_FLAG_BUFFER_BASE + 2u) {
                     st.rbResSysFlagPitch = v;
                 }
-                if (r == NMV2_REG_A6XX_RB_A2D_DEST_BUFFER_INFO) {
+                if (r == A830_REG_A6XX_RB_A2D_DEST_BUFFER_INFO) {
                     st.a2dDstInfo = v;
                     if ((v & (1u << 12u)) != 0u) st.sawA2dDstUbwc = true;
                 }
                 if ((st.a2dDstInfo & (1u << 12u)) != 0u) {
-                    if (r == NMV2_REG_A6XX_RB_A2D_DEST_BUFFER_BASE + 0u) {
+                    if (r == A830_REG_A6XX_RB_A2D_DEST_BUFFER_BASE + 0u) {
                         st.a2dDstBase = (st.a2dDstBase & 0xFFFFFFFF00000000ULL) | v;
                     }
-                    if (r == NMV2_REG_A6XX_RB_A2D_DEST_BUFFER_BASE + 1u) {
+                    if (r == A830_REG_A6XX_RB_A2D_DEST_BUFFER_BASE + 1u) {
                         st.a2dDstBase = (st.a2dDstBase & 0xFFFFFFFFULL) | (static_cast<uint64_t>(v) << 32u);
                     }
-                    if (r == NMV2_REG_A6XX_RB_A2D_DEST_FLAG_BUFFER_BASE + 0u) {
+                    if (r == A830_REG_A6XX_RB_A2D_DEST_FLAG_BUFFER_BASE + 0u) {
                         st.a2dDstFlagBase = (st.a2dDstFlagBase & 0xFFFFFFFF00000000ULL) | v;
                     }
-                    if (r == NMV2_REG_A6XX_RB_A2D_DEST_FLAG_BUFFER_BASE + 1u) {
+                    if (r == A830_REG_A6XX_RB_A2D_DEST_FLAG_BUFFER_BASE + 1u) {
                         st.a2dDstFlagBase = (st.a2dDstFlagBase & 0xFFFFFFFFULL) | (static_cast<uint64_t>(v) << 32u);
                     }
-                    if (r == NMV2_REG_A6XX_RB_A2D_DEST_FLAG_BUFFER_BASE + 2u) {
+                    if (r == A830_REG_A6XX_RB_A2D_DEST_FLAG_BUFFER_BASE + 2u) {
                         st.a2dDstFlagPitch = v;
                     }
                 }
-                if (r == NMV2_REG_A7XX_TPL1_A2D_SRC_TEXTURE_INFO) {
+                if (r == A830_REG_A7XX_TPL1_A2D_SRC_TEXTURE_INFO) {
                     st.a2dSrcInfo = v;
                     if ((v & (1u << 12u)) != 0u) st.sawA2dSrcUbwc = true;
                 }
                 if ((st.a2dSrcInfo & (1u << 12u)) != 0u) {
-                    if (r == NMV2_REG_A7XX_TPL1_A2D_SRC_TEXTURE_INFO + 2u) {
+                    if (r == A830_REG_A7XX_TPL1_A2D_SRC_TEXTURE_INFO + 2u) {
                         st.a2dSrcBase = (st.a2dSrcBase & 0xFFFFFFFF00000000ULL) | v;
                     }
-                    if (r == NMV2_REG_A7XX_TPL1_A2D_SRC_TEXTURE_INFO + 3u) {
+                    if (r == A830_REG_A7XX_TPL1_A2D_SRC_TEXTURE_INFO + 3u) {
                         st.a2dSrcBase = (st.a2dSrcBase & 0xFFFFFFFFULL) | (static_cast<uint64_t>(v) << 32u);
                     }
-                    if (r == NMV2_REG_A7XX_TPL1_A2D_SRC_TEXTURE_FLAG_BASE + 0u) {
+                    if (r == A830_REG_A7XX_TPL1_A2D_SRC_TEXTURE_FLAG_BASE + 0u) {
                         st.a2dSrcFlagBase = (st.a2dSrcFlagBase & 0xFFFFFFFF00000000ULL) | v;
                     }
-                    if (r == NMV2_REG_A7XX_TPL1_A2D_SRC_TEXTURE_FLAG_BASE + 1u) {
+                    if (r == A830_REG_A7XX_TPL1_A2D_SRC_TEXTURE_FLAG_BASE + 1u) {
                         st.a2dSrcFlagBase = (st.a2dSrcFlagBase & 0xFFFFFFFFULL) | (static_cast<uint64_t>(v) << 32u);
                     }
-                    if (r == NMV2_REG_A7XX_TPL1_A2D_SRC_TEXTURE_FLAG_BASE + 2u) {
+                    if (r == A830_REG_A7XX_TPL1_A2D_SRC_TEXTURE_FLAG_BASE + 2u) {
                         st.a2dSrcFlagPitch = v;
                     }
                 }
@@ -213,19 +213,19 @@ static Pm4ScanStats scanPm4Stream(const uint32_t *words, uint32_t count) {
             const uint32_t op = (hdr >> 16u) & 0x7Fu;
             CHECK(i + 1u + n <= count);
             st.pkt7Count++;
-            if (op == NMV2_CP_WAIT_FOR_IDLE) st.wfiCount++;
-            if (op == NMV2_CP_WAIT_MEM_WRITES) st.wmwCount++;
-            if (op == NMV2_CP_SET_DRAW_STATE) st.sdsPktCount++;
-            if (op == NMV2_CP_EVENT_WRITE7 && n >= 1u) {
+            if (op == A830_CP_WAIT_FOR_IDLE) st.wfiCount++;
+            if (op == A830_CP_WAIT_MEM_WRITES) st.wmwCount++;
+            if (op == A830_CP_SET_DRAW_STATE) st.sdsPktCount++;
+            if (op == A830_CP_EVENT_WRITE7 && n >= 1u) {
                 const uint32_t ev = words[i + 1u] & 0xFFu;
-                if (ev == NMV2_EV_CCU_CLEAN_COLOR) st.evCcuCleanColor++;
-                if (ev == NMV2_EV_CCU_CLEAN_DEPTH) st.evCcuCleanDepth++;
-                if (ev == NMV2_EV_CCU_INVALIDATE_COLOR) st.evCcuInvColor++;
-                if (ev == NMV2_EV_CACHE_CLEAN) st.evCacheClean++;
-                if (ev == NMV2_EV_CACHE_INVALIDATE7) st.evCacheInv7++;
-                if (ev == NMV2_EV_LRZ_CLEAR) st.evLrzClear++;
-                if (ev == NMV2_EV_LRZ_CACHE_FLUSH) st.evLrzFlush++;
-                if (ev == NMV2_EV_LRZ_CACHE_INVALIDATE) st.evLrzInv++;
+                if (ev == A830_EV_CCU_CLEAN_COLOR) st.evCcuCleanColor++;
+                if (ev == A830_EV_CCU_CLEAN_DEPTH) st.evCcuCleanDepth++;
+                if (ev == A830_EV_CCU_INVALIDATE_COLOR) st.evCcuInvColor++;
+                if (ev == A830_EV_CACHE_CLEAN) st.evCacheClean++;
+                if (ev == A830_EV_CACHE_INVALIDATE7) st.evCacheInv7++;
+                if (ev == A830_EV_LRZ_CLEAR) st.evLrzClear++;
+                if (ev == A830_EV_LRZ_CACHE_FLUSH) st.evLrzFlush++;
+                if (ev == A830_EV_LRZ_CACHE_INVALIDATE) st.evLrzInv++;
             }
             i += 1u + n;
         } else {
@@ -316,8 +316,8 @@ static void test_ubwc5_layout_and_tpl1_descriptors() {
     const uint64_t expPixVa = boVa + k90.pixel_offset;
     CHECK((dw[0] & 0xFFFFFFC0u) == static_cast<uint32_t>(expPixVa & 0xFFFFFFC0ULL));
     CHECK((dw[1] & 0x1FFFFu) == static_cast<uint32_t>((expPixVa >> 32u) & 0x1FFFFULL));
-    CHECK(((dw[3] >> 8u) & 0x3u) == static_cast<uint32_t>(NMV2_SWAP_WZYX)); /* tiled always WZYX */
-    CHECK((dw[4] & 0x3u) == static_cast<uint32_t>(NMV2_TILE6_3));
+    CHECK(((dw[3] >> 8u) & 0x3u) == static_cast<uint32_t>(A830_SWAP_WZYX)); /* tiled always WZYX */
+    CHECK((dw[4] & 0x3u) == static_cast<uint32_t>(A830_TILE6_3));
     CHECK((dw[4] & (1u << 2u)) != 0u);  /* FLAG = 1 */
     CHECK((dw[4] & (1u << 4u)) != 0u);  /* TILE_ALL = 1 */
     CHECK((dw[4] & (1u << 5u)) != 0u);  /* SRGB = 1 */
@@ -599,17 +599,17 @@ static void test_phase8_async_surface_fence_and_lrz() {
     CHECK(a830_ring_max_pending_surface_fence(&ring, 200u, &fOut) && fOut == 2u);
 
     // Part B: Exact Mesa 26.3.3 A830 (num_slices=3) HW LRZ layout + PM4 emission + direction-flip guard
-    nmv2_a830_lrz_layout_t lrzK90{};
-    CHECK(nmv2_a830_compute_lrz_layout(1206u, 2622u, 1u, &lrzK90));
+    a830_lrz_layout_t lrzK90{};
+    CHECK(a830_compute_lrz_layout(1206u, 2622u, 1u, &lrzK90));
     CHECK(lrzK90.lrz_pitch == 64u);
     CHECK(lrzK90.lrz_slice_pitch == 21u * 16u * 64u * 2u);
     CHECK(lrzK90.lrz_layer_size == lrzK90.lrz_slice_pitch * 3u);
     CHECK(lrzK90.lrz_fc_bytes <= 2048u);
     CHECK(lrzK90.total_bytes >= lrzK90.lrz_fc_offset + 32576u);
 
-    nmv2_a830_lrz_layout_t lrz256{};
-    CHECK(nmv2_a830_compute_lrz_layout(256u, 256u, 1u, &lrz256));
-    CHECK(!nmv2_a830_compute_lrz_layout(256u, 256u, 4u, &lrz256)); // MSAA rejected
+    a830_lrz_layout_t lrz256{};
+    CHECK(a830_compute_lrz_layout(256u, 256u, 1u, &lrz256));
+    CHECK(!a830_compute_lrz_layout(256u, 256u, 4u, &lrz256)); // MSAA rejected
 
     const uint64_t kLrzVa = 0x1A8000000ULL;
     auto emitDepthPass = [&](bool flipDirection) -> Pm4ScanStats {
@@ -654,14 +654,14 @@ static void test_phase8_async_surface_fence_and_lrz() {
         NmDepthStencilPayload dsLess{};
         dsLess.depth_test_enable  = 1u;
         dsLess.depth_write_enable = 1u;
-        dsLess.depth_compare_func = 1u; // NMV2_COMPARE_LESS
+        dsLess.depth_compare_func = 1u; // A830_COMPARE_LESS
         b.setDepthStencilState(dsLess);
         b.drawPrimitives(NM_PRIM_TRIANGLE_LIST, 0u, 6u, 1u, 0u);
         if (flipDirection) {
             NmDepthStencilPayload dsGreater{};
             dsGreater.depth_test_enable  = 1u;
             dsGreater.depth_write_enable = 1u;
-            dsGreater.depth_compare_func = 4u; // NMV2_COMPARE_GREATER (direction flip!)
+            dsGreater.depth_compare_func = 4u; // A830_COMPARE_GREATER (direction flip!)
             b.setDepthStencilState(dsGreater);
         }
         b.drawPrimitives(NM_PRIM_TRIANGLE_LIST, 0u, 6u, 1u, 0u);
@@ -993,15 +993,15 @@ static void test_phase11_gmem_sds_subpass_slice_fence_and_12mb_tiling() {
                 } else if (type == 7u) {
                     const uint32_t n = hdr & 0x7FFFu;
                     const uint32_t op = (hdr >> 16u) & 0x7Fu;
-                    if (op == NMV2_CP_SET_MARKER && n >= 1u && (res.words[i + 1u] & 0x1Fu) == NMV2_RM6_BIN_RENDER_START) {
+                    if (op == A830_CP_SET_MARKER && n >= 1u && (res.words[i + 1u] & 0x1Fu) == A830_RM6_BIN_RENDER_START) {
                         binStartCnt++;
                     }
-                    if (op == NMV2_CP_EVENT_WRITE7 && n >= 1u) {
+                    if (op == A830_CP_EVENT_WRITE7 && n >= 1u) {
                         const uint32_t ev = res.words[i + 1u] & 0xFFu;
-                        if (ev == NMV2_EV_SUBPASS_SLICE_FENCE) { sliceFenceCnt++; sliceFencePos = i; }
-                        if (ev == NMV2_EV_DEBUG_LABEL) dbgLabelCnt++;
+                        if (ev == A830_EV_SUBPASS_SLICE_FENCE) { sliceFenceCnt++; sliceFencePos = i; }
+                        if (ev == A830_EV_DEBUG_LABEL) dbgLabelCnt++;
                     }
-                    if (op == NMV2_CP_SET_DRAW_STATE && n >= 3u) {
+                    if (op == A830_CP_SET_DRAW_STATE && n >= 3u) {
                         const uint32_t dw0 = res.words[i + 1u];
                         if ((dw0 & PM4_A830_CP_SET_DRAW_STATE_DISABLE_ALL) != 0u) {
                             sdsDisableAllCnt++;
@@ -1043,14 +1043,14 @@ static void test_phase11_gmem_sds_subpass_slice_fence_and_12mb_tiling() {
             } else if (type == 7u) {
                 const uint32_t n = hdr & 0x7FFFu;
                 const uint32_t op = (hdr >> 16u) & 0x7Fu;
-                if (op == NMV2_CP_WAIT_FOR_IDLE) wfiInIb2++;
-                if (op == NMV2_CP_EVENT_WRITE7 && n >= 1u) {
+                if (op == A830_CP_WAIT_FOR_IDLE) wfiInIb2++;
+                if (op == A830_CP_EVENT_WRITE7 && n >= 1u) {
                     const uint32_t ev = ib2[i + 1u] & 0xFFu;
-                    if (ev == NMV2_EV_CACHE_INVALIDATE7) inv7InIb2++;
-                    if (ev == NMV2_EV_SUBPASS_SLICE_FENCE) { sliceFenceCnt++; sliceFencePos = i; }
-                    if (ev == NMV2_EV_DEBUG_LABEL) dbgLabelCnt++;
+                    if (ev == A830_EV_CACHE_INVALIDATE7) inv7InIb2++;
+                    if (ev == A830_EV_SUBPASS_SLICE_FENCE) { sliceFenceCnt++; sliceFencePos = i; }
+                    if (ev == A830_EV_DEBUG_LABEL) dbgLabelCnt++;
                 }
-                if (op == NMV2_CP_SET_DRAW_STATE && n >= 3u) {
+                if (op == A830_CP_SET_DRAW_STATE && n >= 3u) {
                     const uint32_t dw0 = ib2[i + 1u];
                     if ((dw0 & PM4_A830_CP_SET_DRAW_STATE_DISABLE_ALL) != 0u) {
                         sdsDisableAllInIb2++;
@@ -1083,8 +1083,8 @@ static void test_phase11_gmem_sds_subpass_slice_fence_and_12mb_tiling() {
             } else if (type == 7u) {
                 const uint32_t n = hdr & 0x7FFFu;
                 const uint32_t op = (hdr >> 16u) & 0x7Fu;
-                if (op == NMV2_CP_INDIRECT_BUFFER) ib1LastIb2Pos = i;
-                if (op == NMV2_CP_SET_DRAW_STATE && n >= 3u &&
+                if (op == A830_CP_INDIRECT_BUFFER) ib1LastIb2Pos = i;
+                if (op == A830_CP_SET_DRAW_STATE && n >= 3u &&
                     (res.words[i + 1u] & PM4_A830_CP_SET_DRAW_STATE_DISABLE_ALL) != 0u) {
                     ib1DisableAllCnt++;
                     ib1DisableAllPos = i;
@@ -1129,8 +1129,8 @@ static void test_phase11_gmem_sds_subpass_slice_fence_and_12mb_tiling() {
             const uint32_t n = hdr & 0x7Fu;
             const uint32_t reg = (hdr >> 8u) & 0x3FFFFu;
             for (uint32_t k = 0u; k < n; ++k) {
-                if (reg + k == NMV2_REG_A6XX_SP_VS_OUTPUT_REG(0)) gotOutReg = sdsVsOnly[i + 1u + k];
-                if (reg + k == NMV2_REG_A8XX_VPC_VS_CNTL)         gotVpcVsCntl = sdsVsOnly[i + 1u + k];
+                if (reg + k == A830_REG_A6XX_SP_VS_OUTPUT_REG(0)) gotOutReg = sdsVsOnly[i + 1u + k];
+                if (reg + k == A830_REG_VPC_VS_CNTL)         gotVpcVsCntl = sdsVsOnly[i + 1u + k];
             }
             i += 1u + n;
         }
@@ -1181,11 +1181,11 @@ static void test_a2d_hardware_rotation_transposed() {
                     for (uint32_t k = 0u; k < n; ++k) {
                         const uint32_t r = reg + k;
                         const uint32_t v = res.words[i + 1u + k];
-                        if (r == NMV2_REG_A6XX_RB_A2D_BLT_CNTL)      gotRbBlt = v;
-                        if (r == NMV2_REG_A8XX_GRAS_A2D_BLT_CNTL)    gotGrasBlt = v;
-                        if (r == NMV2_REG_A8XX_GRAS_A2D_SRC_XMIN + 1u) gotSrcXmax = v >> 8u;
-                        if (r == NMV2_REG_A8XX_GRAS_A2D_SRC_XMIN + 3u) gotSrcYmax = v >> 8u;
-                        if (r == NMV2_REG_A8XX_GRAS_A2D_SRC_XMIN + 5u) gotDstBr = v;
+                        if (r == A830_REG_A6XX_RB_A2D_BLT_CNTL)      gotRbBlt = v;
+                        if (r == A830_REG_GRAS_A2D_BLT_CNTL)    gotGrasBlt = v;
+                        if (r == A830_REG_GRAS_A2D_SRC_XMIN + 1u) gotSrcXmax = v >> 8u;
+                        if (r == A830_REG_GRAS_A2D_SRC_XMIN + 3u) gotSrcYmax = v >> 8u;
+                        if (r == A830_REG_GRAS_A2D_SRC_XMIN + 5u) gotDstBr = v;
                     }
                     i += 1u + n;
                 } else {
@@ -1594,28 +1594,28 @@ static void test_format_table_and_backing_planner() {
                 if (type == 4u) {
                     const uint32_t cnt = hdr & 0x7Fu;
                     const uint32_t reg = (hdr >> 8u) & 0x3FFFFu;
-                    if (reg == NMV2_REG_A6XX_VFD_FETCH_INSTR_INSTR(0) && cnt >= 2u && i + 2u < n) {
+                    if (reg == A830_REG_A6XX_VFD_FETCH_INSTR_INSTR(0) && cnt >= 2u && i + 2u < n) {
                         if (w[i + 2u] == 4u) foundStepRate4 = true;
-                    } else if (reg == NMV2_REG_A6XX_VFD_DEST_CNTL_INSTR(0) && cnt >= 1u && i + 1u < n) {
+                    } else if (reg == A830_REG_A6XX_VFD_DEST_CNTL_INSTR(0) && cnt >= 1u && i + 1u < n) {
                         if (w[i + 1u] == ((4u << 4u) | 0x3u)) foundVfdCompmask3 = true;
-                    } else if (reg == NMV2_REG_A8XX_PC_CNTL && cnt >= 1u && i + 1u < n) {
+                    } else if (reg == A830_REG_PC_CNTL && cnt >= 1u && i + 1u < n) {
                         lastPcCntl = w[i + 1u];
-                    } else if (reg == NMV2_REG_A8XX_PC_RESTART_INDEX && cnt >= 1u && i + 1u < n) {
+                    } else if (reg == A830_REG_PC_RESTART_INDEX && cnt >= 1u && i + 1u < n) {
                         if (w[i + 1u] == 0xBEEFu) foundCustomRestartBeef = true;
                     }
                     i += 1u + cnt;
                 } else if (type == 7u) {
                     const uint32_t cnt = hdr & 0x3FFFu;
                     const uint32_t op  = (hdr >> 16u) & 0x7Fu;
-                    if (op == NMV2_CP_DRAW_INDX_OFFSET && cnt == 7u && i + 7u < n) {
+                    if (op == A830_CP_DRAW_INDX_OFFSET && cnt == 7u && i + 7u < n) {
                         // Indexed DMA draw (7 payload dwords): pkt[3] = FIRST_INDX must be 0!
                         CHECK(w[i + 4u] == 0u);
                         foundIndexedFirstZero = true;
                         if (idxDrawsSeen == 0u && lastPcCntl == 0u) foundPrDisabledOnStrip = true;
                         ++idxDrawsSeen;
-                    } else if (op == NMV2_CP_DRAW_INDIRECT || op == NMV2_CP_DRAW_INDIRECT_MULTI) {
+                    } else if (op == A830_CP_DRAW_INDIRECT || op == A830_CP_DRAW_INDIRECT_MULTI) {
                         foundDrawInd = true;
-                    } else if (op == NMV2_CP_DRAW_INDX_INDIRECT) {
+                    } else if (op == A830_CP_DRAW_INDX_INDIRECT) {
                         foundDrawIdxInd = true;
                     }
                     i += 1u + cnt;
@@ -1692,16 +1692,16 @@ static void test_p1_p2_sysmem_wfi_ubwc_b2t_and_lrz_state_machine() {
             } else if (type == 7u) {
                 const uint32_t cnt = hdr & 0x3FFFu;
                 const uint32_t op  = (hdr >> 16u) & 0x7Fu;
-                if (op == NMV2_CP_BLIT) {
+                if (op == A830_CP_BLIT) {
                     sawA2dClear = true;
-                } else if (sawA2dClear && op == NMV2_CP_EVENT_WRITE7 && cnt >= 1u && i + 1u < res.word_count) {
+                } else if (sawA2dClear && op == A830_CP_EVENT_WRITE7 && cnt >= 1u && i + 1u < res.word_count) {
                     const uint32_t ev = res.words[i + 1u] & 0xFFu;
-                    if (ev == NMV2_EV_CCU_CLEAN_COLOR) sawCleanAfterClear = true;
-                    if (ev == NMV2_EV_CCU_INVALIDATE_COLOR && sawCleanAfterClear) sawInvAfterClear = true;
-                } else if (sawInvAfterClear && op == NMV2_CP_WAIT_FOR_IDLE) {
+                    if (ev == A830_EV_CCU_CLEAN_COLOR) sawCleanAfterClear = true;
+                    if (ev == A830_EV_CCU_INVALIDATE_COLOR && sawCleanAfterClear) sawInvAfterClear = true;
+                } else if (sawInvAfterClear && op == A830_CP_WAIT_FOR_IDLE) {
                     sawWfiAfterClearBeforeDraw = true;
                     break;
-                } else if (op == NMV2_CP_DRAW_INDX_OFFSET) {
+                } else if (op == A830_CP_DRAW_INDX_OFFSET) {
                     break;
                 }
                 i += 1u + cnt;
@@ -1759,8 +1759,8 @@ static void test_p1_p2_sysmem_wfi_ubwc_b2t_and_lrz_state_machine() {
             } else if (type == 7u) {
                 const uint32_t cnt = hdr & 0x3FFFu;
                 const uint32_t op  = (hdr >> 16u) & 0x7Fu;
-                if (op == NMV2_CP_BLIT) ++blits;
-                else if (op == NMV2_CP_WAIT_FOR_IDLE) ++wfis;
+                if (op == A830_CP_BLIT) ++blits;
+                else if (op == A830_CP_WAIT_FOR_IDLE) ++wfis;
                 i += 1u + cnt;
             } else {
                 ++i;
@@ -1774,8 +1774,8 @@ static void test_p1_p2_sysmem_wfi_ubwc_b2t_and_lrz_state_machine() {
     // 3. P2: HW LRZ state machine (a6xx_gras_lrz_cntl DIR bits [7:6], GRAS_LRZ_CNTL2=FC_ENABLE only,
     //    and temporary disable on COMPARE_EQUAL without invalidating subsequent LESS draws).
     {
-        nmv2_a830_lrz_layout_t lrzLay{};
-        CHECK(nmv2_a830_compute_lrz_layout(256u, 256u, 1u, &lrzLay));
+        a830_lrz_layout_t lrzLay{};
+        CHECK(a830_compute_lrz_layout(256u, 256u, 1u, &lrzLay));
         NmA830Tiled63Layout dLay{};
         CHECK(nm_a830_compute_tiled63_layout(256u, 256u, NM_FMT_DEPTH32_FLOAT, 1u, 1u, &dLay) == NM_EMIT_OK);
 
@@ -1861,8 +1861,8 @@ static void test_p1_p2_sysmem_wfi_ubwc_b2t_and_lrz_state_machine() {
                 const uint32_t cnt = hdr & 0x7Fu;
                 const uint32_t reg = (hdr >> 8u) & 0x3FFFFu;
                 for (uint32_t k = 0u; k < cnt && (i + 1u + k) < res.word_count; ++k) {
-                    if (reg + k == NMV2_REG_A8XX_GRAS_LRZ_CNTL) curCntl = res.words[i + 1u + k];
-                    if (reg + k == NMV2_REG_A7XX_GRAS_LRZ_CNTL2) {
+                    if (reg + k == A830_REG_GRAS_LRZ_CNTL) curCntl = res.words[i + 1u + k];
+                    if (reg + k == A830_REG_A7XX_GRAS_LRZ_CNTL2) {
                         curCntl2 = res.words[i + 1u + k];
                         if ((curCntl2 & 1u) != 0u) sawWrongDirBit = true;
                     }
@@ -1871,7 +1871,7 @@ static void test_p1_p2_sysmem_wfi_ubwc_b2t_and_lrz_state_machine() {
             } else if (type == 7u) {
                 const uint32_t cnt = hdr & 0x3FFFu;
                 const uint32_t op  = (hdr >> 16u) & 0x7Fu;
-                if (op == NMV2_CP_DRAW_INDX_OFFSET) {
+                if (op == A830_CP_DRAW_INDX_OFFSET) {
                     drawLrzCntl.push_back(curCntl);
                     drawLrzCntl2.push_back(curCntl2);
                 }
@@ -2066,7 +2066,7 @@ static void test_ubwc5_single_source_per_sid_mask_and_gmem_edge_resolve() {
                 const uint32_t cnt = hdr & 0x7Fu;
                 const uint32_t reg = (hdr >> 8u) & 0x3FFFFu;
                 for (uint32_t k = 0u; k < cnt && (i + 1u + k) < res.word_count; ++k) {
-                    if (reg + k == NMV2_REG_A6XX_RB_RESOLVE_SYSTEM_BUFFER_INFO) {
+                    if (reg + k == A830_REG_A6XX_RB_RESOLVE_SYSTEM_BUFFER_INFO) {
                         rbResolveStoreCnt++;
                     }
                 }
@@ -2074,11 +2074,11 @@ static void test_ubwc5_single_source_per_sid_mask_and_gmem_edge_resolve() {
             } else if (type == 7u) {
                 const uint32_t cnt = hdr & 0x3FFFu;
                 const uint32_t op  = (hdr >> 16u) & 0x7Fu;
-                if (op == NMV2_CP_BLIT) cpBlitCnt++;
-                if (op == NMV2_CP_EVENT_WRITE7 && cnt >= 1u && cpBlitCnt > 0u) {
+                if (op == A830_CP_BLIT) cpBlitCnt++;
+                if (op == A830_CP_EVENT_WRITE7 && cnt >= 1u && cpBlitCnt > 0u) {
                     const uint32_t ev = res.words[i + 1u] & 0xFFu;
-                    if (ev == NMV2_EV_CCU_CLEAN_COLOR)      ccuCleanColorAfterBlit++;
-                    if (ev == NMV2_EV_CCU_INVALIDATE_COLOR) ccuInvColorAfterBlit++;
+                    if (ev == A830_EV_CCU_CLEAN_COLOR)      ccuCleanColorAfterBlit++;
+                    if (ev == A830_EV_CCU_INVALIDATE_COLOR) ccuInvColorAfterBlit++;
                 }
                 i += 1u + cnt;
             } else {
@@ -2230,7 +2230,7 @@ static void test_p1_shared_event_gpu_wait_reg_mem_and_mem_write() {
         } else if (type == 7u) {
             const uint32_t cnt = hdr & 0x3FFFu;
             const uint32_t op  = (hdr >> 16u) & 0x7Fu;
-            if (op == NMV2_CP_WAIT_REG_MEM && cnt == 6u) {
+            if (op == A830_CP_WAIT_REG_MEM && cnt == 6u) {
                 CHECK(res.words[i + 1u] == (5u | (1u << 4u))); // WRITE_GE | POLL_MEMORY
                 const uint64_t addr = static_cast<uint64_t>(res.words[i + 2u]) |
                                       (static_cast<uint64_t>(res.words[i + 3u]) << 32u);
@@ -2240,7 +2240,7 @@ static void test_p1_shared_event_gpu_wait_reg_mem_and_mem_write() {
                 CHECK(res.words[i + 6u] == 20u);
                 sawWait = true;
                 waitPos = i;
-            } else if (op == NMV2_CP_MEM_WRITE && cnt == 4u) {
+            } else if (op == A830_CP_MEM_WRITE && cnt == 4u) {
                 const uint64_t addr = static_cast<uint64_t>(res.words[i + 1u]) |
                                       (static_cast<uint64_t>(res.words[i + 2u]) << 32u);
                 const uint64_t val  = static_cast<uint64_t>(res.words[i + 3u]) |
@@ -2249,7 +2249,7 @@ static void test_p1_shared_event_gpu_wait_reg_mem_and_mem_write() {
                 CHECK(val == 8ULL);
                 sawSig = true;
                 sigPos = i;
-            } else if (op == NMV2_CP_WAIT_MEM_WRITES && sawSig) {
+            } else if (op == A830_CP_WAIT_MEM_WRITES && sawSig) {
                 sawWmwAfterSig = true;
             }
             i += 1u + cnt;
@@ -2308,7 +2308,7 @@ static void test_p1_shared_event_gpu_wait_reg_mem_and_mem_write() {
             else if ((hdr >> 28u) == 7u) {
                 const uint32_t len = hdr & 0x3FFFu;
                 const uint32_t op = (hdr >> 16u) & 0x7Fu;
-                if (op == NMV2_CP_MEM_WRITE && len == 4u && !foundMw64) {
+                if (op == A830_CP_MEM_WRITE && len == 4u && !foundMw64) {
                     const uint64_t mwAddr = static_cast<uint64_t>(rs.words[k + 1u]) |
                                             (static_cast<uint64_t>(rs.words[k + 2u]) << 32u);
                     if (mwAddr == kEvIova &&
@@ -2316,7 +2316,7 @@ static void test_p1_shared_event_gpu_wait_reg_mem_and_mem_write() {
                         rs.words[k + 4u] == 0x00000005u) {
                         foundMw64 = true;
                     }
-                } else if (op == NMV2_CP_WAIT_MEM_WRITES && foundMw64) {
+                } else if (op == A830_CP_WAIT_MEM_WRITES && foundMw64) {
                     foundWmwAfterMw64 = true;
                 }
                 k += 1u + len;
@@ -2333,7 +2333,7 @@ static void test_p1_shared_event_gpu_wait_reg_mem_and_mem_write() {
         bz.waitFence(0ULL, 0ULL);
         NmPm4SegmentedResult rz{};
         CHECK(emitRecords(bz, rz) == NM_EMIT_OK);
-        CHECK(countOp(rz, NMV2_CP_WAIT_REG_MEM) == 0u);
+        CHECK(countOp(rz, A830_CP_WAIT_REG_MEM) == 0u);
         CHECK(rz.word_count > 0u);
         nm_pm4_a830_release_borrowed();
     }
@@ -2365,23 +2365,23 @@ static Pm4Scan scanPm4Detailed(const uint32_t *w, uint32_t n) {
             const uint32_t reg = (hdr >> 8u) & 0x3FFFFu;
             if (i + cnt < n) {
                 if (s.seqCount < 32768u) s.seq[s.seqCount++] = reg;
-                if (reg == NMV2_REG_A6XX_RB_RESOLVE_CLEAR_COLOR_DW0 && cnt >= 4u) {
+                if (reg == A830_REG_A6XX_RB_RESOLVE_CLEAR_COLOR_DW0 && cnt >= 4u) {
                     for (uint32_t d = 0u; d < 4u; ++d) s.clearColorDw0[d] = w[i + 1u + d];
                     s.foundClearColor = true;
                 }
-                if (reg == NMV2_REG_A7XX_SP_A2D_OUTPUT_INFO) {
+                if (reg == A830_REG_A7XX_SP_A2D_OUTPUT_INFO) {
                     s.lastSpA2d = w[i + 1u];
                     ++s.spCount;
                 }
-                if (reg == NMV2_REG_A6XX_RB_A2D_DEST_BUFFER_INFO) s.lastDstInfo = w[i + 1u];
-                if (reg == NMV2_REG_A6XX_RB_RESOLVE_SYSTEM_BUFFER_INFO && cnt >= 5u) {
+                if (reg == A830_REG_A6XX_RB_A2D_DEST_BUFFER_INFO) s.lastDstInfo = w[i + 1u];
+                if (reg == A830_REG_A6XX_RB_RESOLVE_SYSTEM_BUFFER_INFO && cnt >= 5u) {
                     s.rbResolveInfoDw0 = w[i + 1u];
                     s.rbResolveArrPitch = w[i + 5u];
                 }
-                if (reg == NMV2_REG_A6XX_RB_STENCIL_BUFFER_INFO && cnt >= 3u) {
+                if (reg == A830_REG_A6XX_RB_STENCIL_BUFFER_INFO && cnt >= 3u) {
                     s.rbStencilArrPitch = w[i + 3u];
                 }
-                if (reg == NMV2_REG_A6XX_RB_MRT_BUF_INFO(0u) && cnt >= 3u) {
+                if (reg == A830_REG_A6XX_RB_MRT_BUF_INFO(0u) && cnt >= 3u) {
                     s.rbMrt0ArrPitch = w[i + 3u];
                 }
             }
@@ -2390,10 +2390,10 @@ static Pm4Scan scanPm4Detailed(const uint32_t *w, uint32_t n) {
             const uint32_t cnt = hdr & 0x3FFFu;
             const uint32_t op = (hdr >> 16u) & 0x7Fu;
             if (s.seqCount < 32768u) {
-                s.seq[s.seqCount++] = (op == NMV2_CP_BLIT) ? 0xEEEE0001u :
-                                      (op == NMV2_CP_WAIT_FOR_IDLE ? 0xF0000002u : 0xF0000000u | (w[i + 1u] & 0xFFu));
+                s.seq[s.seqCount++] = (op == A830_CP_BLIT) ? 0xEEEE0001u :
+                                      (op == A830_CP_WAIT_FOR_IDLE ? 0xF0000002u : 0xF0000000u | (w[i + 1u] & 0xFFu));
             }
-            if (op == NMV2_CP_BLIT) s.foundCpBlit = true;
+            if (op == A830_CP_BLIT) s.foundCpBlit = true;
             i += 1u + cnt;
         } else {
             ++i;
@@ -2402,18 +2402,18 @@ static Pm4Scan scanPm4Detailed(const uint32_t *w, uint32_t n) {
     return s;
 }
 
-static nmv2_surface_desc_t makeLinearSurf(uint32_t fmt, uint32_t w, uint32_t h, uint32_t bpr,
-                                          uint64_t va, nmv2_bo_t *bo) {
+static a830_surface_desc_t makeLinearSurf(uint32_t fmt, uint32_t w, uint32_t h, uint32_t bpr,
+                                          uint64_t va, a830_bo_t *bo) {
     bo->handle = 1ULL;
     bo->iova = va;
     bo->size = 0ULL;
-    nmv2_surface_desc_t s{};
+    a830_surface_desc_t s{};
     s.bo = bo;
     s.width = w;
     s.height = h;
     s.depth = 1u;
     s.stride_bytes = bpr;
-    s.format = static_cast<nmv2_pixel_format_t>(fmt);
+    s.format = static_cast<a830_pixel_format_t>(fmt);
     s.sample_count = 1u;
     s.mip_levels = 1u;
     s.array_layers = 1u;
@@ -2424,84 +2424,84 @@ static void test_batch3_pm4_mesa_26_3_alignment() {
     using namespace a830::pm4;
 
     // P1 #1: pack_gmem_clear_color packs RGB10A2 & R16_UNORM at true channel bit widths.
-    // Force NMV2_WS_GMEM_MODE via env so GMEM RB_RESOLVE clear path is active (mode 9 default).
+    // Force A830_WS_GMEM_MODE via env so GMEM RB_RESOLVE clear path is active (mode 9 default).
     CHECK(setenv("NMV2_WS_GMEM_MODE", "9", 1) == 0);
     {
-        nmv2_bo_t sbo{};
-        nmv2_render_pass_desc_t rp{};
+        a830_bo_t sbo{};
+        a830_render_pass_desc_t rp{};
         rp.color_count = 1u;
         rp.render_width = 128u;
         rp.render_height = 64u;
         rp.use_gmem = 1u;
-        rp.color[0].load_action = NMV2_LOAD_CLEAR;
-        rp.color[0].store_action = NMV2_STORE_STORE;
-        rp.color[0].surface = makeLinearSurf(NMV2_FMT_RGB10A2_UNORM, 128u, 64u, 512u, 0x180000000ULL, &sbo);
+        rp.color[0].load_action = A830_LOAD_CLEAR;
+        rp.color[0].store_action = A830_STORE_STORE;
+        rp.color[0].surface = makeLinearSurf(A830_FMT_RGB10A2_UNORM, 128u, 64u, 512u, 0x180000000ULL, &sbo);
         // R=0.5 -> 512, G=0.25 -> 256, B=1.0 -> 1023, A=1.0 -> 3
         rp.color[0].clear_color[0] = 0.5f;
         rp.color[0].clear_color[1] = 0.25f;
         rp.color[0].clear_color[2] = 1.0f;
         rp.color[0].clear_color[3] = 1.0f;
         std::vector<uint32_t> buf(65536u, 0u);
-        nmv2_pm4_stream_t st{};
+        a830_pm4_stream_t st{};
         st.words = buf.data(); st.word_capacity = static_cast<uint32_t>(buf.size());
-        CHECK(nmv2_pm4_emit_render_pass_begin(&st, &rp) == NMV2_OK);
+        CHECK(a830_pm4_emit_render_pass_begin(&st, &rp) == A830_OK);
         Pm4Scan ps = scanPm4Detailed(buf.data(), st.word_count);
         const uint32_t exp10 = 512u | (256u << 10u) | (1023u << 20u) | (3u << 30u);
         CHECK(ps.foundClearColor && ps.clearColorDw0[0] == exp10);
 
         // R16_UNORM GMEM clear: clear_color R=0.5 -> 0x8000 (previously bpp/4=0 emitted 0).
-        nmv2_pm4_stream_t st2{};
+        a830_pm4_stream_t st2{};
         st2.words = buf.data(); st2.word_capacity = static_cast<uint32_t>(buf.size());
-        rp.color[0].surface = makeLinearSurf(NMV2_FMT_R16_UNORM, 128u, 64u, 256u, 0x180010000ULL, &sbo);
+        rp.color[0].surface = makeLinearSurf(A830_FMT_R16_UNORM, 128u, 64u, 256u, 0x180010000ULL, &sbo);
         rp.color[0].clear_color[0] = 0.5f;
-        CHECK(nmv2_pm4_emit_render_pass_begin(&st2, &rp) == NMV2_OK);
+        CHECK(a830_pm4_emit_render_pass_begin(&st2, &rp) == A830_OK);
         Pm4Scan ps2 = scanPm4Detailed(buf.data(), st2.word_count);
         CHECK(ps2.foundClearColor && ps2.clearColorDw0[0] == 0x8000u);
 
         // RG16_UNORM GMEM clear: R=1.0(0xFFFF), G=0.5(0x8000) -> 0x8000FFFF.
-        nmv2_pm4_stream_t st3{};
+        a830_pm4_stream_t st3{};
         st3.words = buf.data(); st3.word_capacity = static_cast<uint32_t>(buf.size());
-        rp.color[0].surface = makeLinearSurf(NMV2_FMT_RG16_UNORM, 128u, 64u, 512u, 0x180020000ULL, &sbo);
+        rp.color[0].surface = makeLinearSurf(A830_FMT_RG16_UNORM, 128u, 64u, 512u, 0x180020000ULL, &sbo);
         rp.color[0].clear_color[0] = 1.0f;
         rp.color[0].clear_color[1] = 0.5f;
-        CHECK(nmv2_pm4_emit_render_pass_begin(&st3, &rp) == NMV2_OK);
+        CHECK(a830_pm4_emit_render_pass_begin(&st3, &rp) == A830_OK);
         Pm4Scan ps3 = scanPm4Detailed(buf.data(), st3.word_count);
         CHECK(ps3.foundClearColor && ps3.clearColorDw0[0] == 0x8000FFFFu);
 
         // RGBA8_SNORM GMEM clear: R=-1.0 -> 0x81 (-127), G=-0.5 -> 0xC0 (-64), B=1.0 -> 0x7F (127), A=1.0 -> 0x7F.
-        nmv2_pm4_stream_t st4{};
+        a830_pm4_stream_t st4{};
         st4.words = buf.data(); st4.word_capacity = static_cast<uint32_t>(buf.size());
-        rp.color[0].surface = makeLinearSurf(NMV2_FMT_RGBA8_SNORM, 128u, 64u, 512u, 0x180030000ULL, &sbo);
+        rp.color[0].surface = makeLinearSurf(A830_FMT_RGBA8_SNORM, 128u, 64u, 512u, 0x180030000ULL, &sbo);
         rp.color[0].clear_color[0] = -1.0f;
         rp.color[0].clear_color[1] = -0.5f;
         rp.color[0].clear_color[2] = 1.0f;
         rp.color[0].clear_color[3] = 1.0f;
-        CHECK(nmv2_pm4_emit_render_pass_begin(&st4, &rp) == NMV2_OK);
+        CHECK(a830_pm4_emit_render_pass_begin(&st4, &rp) == A830_OK);
         Pm4Scan ps4 = scanPm4Detailed(buf.data(), st4.word_count);
         CHECK(ps4.foundClearColor && ps4.clearColorDw0[0] == 0x7F7FC081u);
 
         // A8_UNORM clearColor (0,0,0,1) must pack alpha (c[3]) = 0xFF, not c[0].
-        nmv2_pm4_stream_t st5{};
+        a830_pm4_stream_t st5{};
         st5.words = buf.data(); st5.word_capacity = static_cast<uint32_t>(buf.size());
-        rp.color[0].surface = makeLinearSurf(NMV2_FMT_A8_UNORM, 128u, 64u, 128u, 0x180040000ULL, &sbo);
+        rp.color[0].surface = makeLinearSurf(A830_FMT_A8_UNORM, 128u, 64u, 128u, 0x180040000ULL, &sbo);
         rp.color[0].clear_color[0] = 0.0f;
         rp.color[0].clear_color[1] = 0.0f;
         rp.color[0].clear_color[2] = 0.0f;
         rp.color[0].clear_color[3] = 1.0f;
-        CHECK(nmv2_pm4_emit_render_pass_begin(&st5, &rp) == NMV2_OK);
+        CHECK(a830_pm4_emit_render_pass_begin(&st5, &rp) == A830_OK);
         Pm4Scan ps5 = scanPm4Detailed(buf.data(), st5.word_count);
         CHECK(ps5.foundClearColor && ps5.clearColorDw0[0] == 0xFFu);
     }
 
     // P1 #2: 10-bit SP_A2D_OUTPUT_INFO uses 0x62 (COLOR_FORMAT) and HALF_PRECISION=0 for UNORM source.
     {
-        nmv2_bo_t sbo{}, dbo{};
-        nmv2_surface_desc_t src = makeLinearSurf(NMV2_FMT_RGB10A2_UNORM, 128u, 64u, 512u, 0x181000000ULL, &sbo);
-        nmv2_surface_desc_t dst = makeLinearSurf(NMV2_FMT_RGB10A2_UNORM, 128u, 64u, 512u, 0x181100000ULL, &dbo);
+        a830_bo_t sbo{}, dbo{};
+        a830_surface_desc_t src = makeLinearSurf(A830_FMT_RGB10A2_UNORM, 128u, 64u, 512u, 0x181000000ULL, &sbo);
+        a830_surface_desc_t dst = makeLinearSurf(A830_FMT_RGB10A2_UNORM, 128u, 64u, 512u, 0x181100000ULL, &dbo);
         std::vector<uint32_t> buf(16384u, 0u);
-        nmv2_pm4_stream_t st{};
+        a830_pm4_stream_t st{};
         st.words = buf.data(); st.word_capacity = static_cast<uint32_t>(buf.size());
-        CHECK(nmv2_pm4_emit_blit_2d_surfaces(&st, &src, nullptr, &dst, nullptr, false) == NMV2_OK);
+        CHECK(a830_pm4_emit_blit_2d_surfaces(&st, &src, nullptr, &dst, nullptr, false) == A830_OK);
         Pm4Scan ps = scanPm4Detailed(buf.data(), st.word_count);
         CHECK(ps.spCount >= 1u);
         CHECK(((ps.lastSpA2d >> 3u) & 0xFFu) == 0x62u);
@@ -2509,47 +2509,47 @@ static void test_batch3_pm4_mesa_26_3_alignment() {
         CHECK((ps.lastDstInfo & 0xFFu) == 0x37u);         // RB dest keeps 0x37
 
         // 16F source -> 10-bit UNORM target: HALF_PRECISION=1, SP color_format still 0x62.
-        nmv2_surface_desc_t src16 = makeLinearSurf(NMV2_FMT_RGBA16_FLOAT, 128u, 64u, 1024u, 0x181200000ULL, &sbo);
-        nmv2_pm4_stream_t st2{};
+        a830_surface_desc_t src16 = makeLinearSurf(A830_FMT_RGBA16_FLOAT, 128u, 64u, 1024u, 0x181200000ULL, &sbo);
+        a830_pm4_stream_t st2{};
         st2.words = buf.data(); st2.word_capacity = static_cast<uint32_t>(buf.size());
-        CHECK(nmv2_pm4_emit_blit_2d_surfaces(&st2, &src16, nullptr, &dst, nullptr, false) == NMV2_OK);
+        CHECK(a830_pm4_emit_blit_2d_surfaces(&st2, &src16, nullptr, &dst, nullptr, false) == A830_OK);
         Pm4Scan ps2 = scanPm4Detailed(buf.data(), st2.word_count);
         CHECK(((ps2.lastSpA2d >> 3u) & 0xFFu) == 0x62u && (ps2.lastSpA2d & 0x1u) == 1u);
 
         // GMEM clear SP_A2D_OUTPUT_INFO on 10-bit target also maps 0x37 -> 0x62, HALF_PRECISION=0.
-        nmv2_bo_t cbo{};
-        nmv2_render_pass_desc_t crp{};
+        a830_bo_t cbo{};
+        a830_render_pass_desc_t crp{};
         crp.color_count = 1u; crp.render_width = 128u; crp.render_height = 64u; crp.use_gmem = 1u;
-        crp.color[0].load_action = NMV2_LOAD_CLEAR; crp.color[0].store_action = NMV2_STORE_STORE;
-        crp.color[0].surface = makeLinearSurf(NMV2_FMT_RGB10A2_UNORM, 128u, 64u, 512u, 0x181300000ULL, &cbo);
+        crp.color[0].load_action = A830_LOAD_CLEAR; crp.color[0].store_action = A830_STORE_STORE;
+        crp.color[0].surface = makeLinearSurf(A830_FMT_RGB10A2_UNORM, 128u, 64u, 512u, 0x181300000ULL, &cbo);
         // Sysmem A2D clear path (emit_clear_2d_raw_ex) emits SP_A2D_OUTPUT_INFO.
         crp.use_gmem = 0u;
-        nmv2_pm4_stream_t st3{};
+        a830_pm4_stream_t st3{};
         st3.words = buf.data(); st3.word_capacity = static_cast<uint32_t>(buf.size());
-        CHECK(nmv2_pm4_emit_render_pass_begin(&st3, &crp) == NMV2_OK);
+        CHECK(a830_pm4_emit_render_pass_begin(&st3, &crp) == A830_OK);
         Pm4Scan ps3 = scanPm4Detailed(buf.data(), st3.word_count);
         CHECK(ps3.spCount >= 1u && ((ps3.lastSpA2d >> 3u) & 0xFFu) == 0x62u);
     }
 
     // P1 #3: GMEM fb-fetch TPL1 MEMOBJ uses 0x36 for 10-bit with WZYX swap & TILE6_2.
     {
-        nmv2_bo_t sbo{};
-        nmv2_render_pass_desc_t rp{};
+        a830_bo_t sbo{};
+        a830_render_pass_desc_t rp{};
         rp.color_count = 1u; rp.render_width = 128u; rp.render_height = 64u; rp.use_gmem = 1u;
-        rp.rp_flags = NMV2_RP_FLAG_USES_FB_FETCH;
-        rp.color[0].surface = makeLinearSurf(NMV2_FMT_RGB10A2_UNORM, 128u, 64u, 512u, 0x182000000ULL, &sbo);
+        rp.rp_flags = A830_RP_FLAG_USES_FB_FETCH;
+        rp.color[0].surface = makeLinearSurf(A830_FMT_RGB10A2_UNORM, 128u, 64u, 512u, 0x182000000ULL, &sbo);
         rp.color[0].surface.sample_count = 1u;
-        nmv2_a830_format_info_t rt_info[NMV2_MAX_COLOR_RTS]{};
-        CHECK(nmv2_a830_map_pixel_format(NMV2_FMT_RGB10A2_UNORM, &rt_info[0]) == NMV2_OK);
-        nmv2_gmem_plan_t plan{};
+        a830_format_info_t rt_info[A830_MAX_COLOR_RTS]{};
+        CHECK(a830_map_pixel_format(A830_FMT_RGB10A2_UNORM, &rt_info[0]) == A830_OK);
+        a830_gmem_plan_t plan{};
         plan.valid = 1u; plan.use_gmem = 1u; plan.tile_w = 128u; plan.tile_h = 64u;
         plan.nbins_x = 1u; plan.nbins_y = 1u;
         plan.color_gmem_cpp[0] = 4u; plan.color_gmem_offset[0] = 0u;
         uint32_t outDw[16]{};
-        nmv2_pm4_build_fbfetch_tex_desc(&plan, &rp, rt_info, 1u, 0u, outDw);
+        a830_pm4_build_fbfetch_tex_desc(&plan, &rp, rt_info, 1u, 0u, outDw);
         CHECK((outDw[3] & 0xFFu) == 0x36u);
-        CHECK(((outDw[3] >> 8u) & 0x3u) == NMV2_SWAP_WZYX);
-        CHECK((outDw[4] & 0x3u) == NMV2_TILE6_2);
+        CHECK(((outDw[3] >> 8u) & 0x3u) == A830_SWAP_WZYX);
+        CHECK((outDw[4] & 0x3u) == A830_TILE6_2);
     }
 
     // P1 #6: SNORM raw texture & b2t copies reinterpret as UNORM (preserve 0x80 bits).
@@ -2578,13 +2578,13 @@ static void test_batch3_pm4_mesa_26_3_alignment() {
                 const uint32_t hdr = w[i], t = hdr >> 28u;
                 if (t == 4u) {
                     const uint32_t cnt = hdr & 0x7Fu, reg = (hdr >> 8u) & 0x3FFFFu;
-                    if (reg == NMV2_REG_A6XX_RB_A2D_BLT_CNTL && cnt >= 1u) {
+                    if (reg == A830_REG_A6XX_RB_A2D_BLT_CNTL && cnt >= 1u) {
                         const uint32_t fmt6 = (w[i + 1u] >> 8u) & 0xFFu;
-                        CHECK(fmt6 != NMV2_FMT6_8_SNORM && fmt6 != NMV2_FMT6_8_8_SNORM &&
-                              fmt6 != NMV2_FMT6_8_8_8_8_SNORM && fmt6 != NMV2_FMT6_16_SNORM &&
-                              fmt6 != NMV2_FMT6_16_16_SNORM && fmt6 != NMV2_FMT6_16_16_16_16_SNORM);
-                        if (fmt6 == NMV2_FMT6_8_UNORM) ++sawUnorm8;
-                        if (fmt6 == NMV2_FMT6_16_16_16_16_UNORM) ++sawUnorm16x4;
+                        CHECK(fmt6 != A830_FMT6_8_SNORM && fmt6 != A830_FMT6_8_8_SNORM &&
+                              fmt6 != A830_FMT6_8_8_8_8_SNORM && fmt6 != A830_FMT6_16_SNORM &&
+                              fmt6 != A830_FMT6_16_16_SNORM && fmt6 != A830_FMT6_16_16_16_16_SNORM);
+                        if (fmt6 == A830_FMT6_8_UNORM) ++sawUnorm8;
+                        if (fmt6 == A830_FMT6_16_16_16_16_UNORM) ++sawUnorm16x4;
                     }
                     i += 1u + cnt;
                 } else if (t == 7u) { i += 1u + (hdr & 0x3FFFu); }
@@ -2616,12 +2616,12 @@ static void test_batch3_pm4_mesa_26_3_alignment() {
                 const uint32_t hdr = w[i], t = hdr >> 28u;
                 if (t == 4u) {
                     const uint32_t cnt = hdr & 0x7Fu, reg = (hdr >> 8u) & 0x3FFFFu;
-                    if (reg == NMV2_REG_A7XX_TPL1_A2D_SRC_TEXTURE_INFO && cnt >= 1u) {
-                        CHECK((w[i + 1u] & 0xFFu) == NMV2_FMT6_8_UNORM);
+                    if (reg == A830_REG_A7XX_TPL1_A2D_SRC_TEXTURE_INFO && cnt >= 1u) {
+                        CHECK((w[i + 1u] & 0xFFu) == A830_FMT6_8_UNORM);
                         sawSniff = true;
                     }
-                    if (reg == NMV2_REG_A6XX_RB_A2D_DEST_BUFFER_INFO && cnt >= 1u) {
-                        CHECK((w[i + 1u] & 0xFFu) == NMV2_FMT6_8_8_8_8_UNORM);
+                    if (reg == A830_REG_A6XX_RB_A2D_DEST_BUFFER_INFO && cnt >= 1u) {
+                        CHECK((w[i + 1u] & 0xFFu) == A830_FMT6_8_8_8_8_UNORM);
                     }
                     i += 1u + cnt;
                 } else if (t == 7u) {
@@ -2656,8 +2656,8 @@ static void test_batch3_pm4_mesa_26_3_alignment() {
                 const uint32_t hdr = w[i], t = hdr >> 28u;
                 if (t == 4u) {
                     const uint32_t cnt = hdr & 0x7Fu, reg = (hdr >> 8u) & 0x3FFFFu;
-                    if (reg == NMV2_REG_A7XX_TPL1_A2D_SRC_TEXTURE_INFO || reg == NMV2_REG_A6XX_RB_A2D_DEST_BUFFER_INFO) {
-                        CHECK((w[i + 1u] & 0xFFu) == NMV2_FMT6_8_UNORM);
+                    if (reg == A830_REG_A7XX_TPL1_A2D_SRC_TEXTURE_INFO || reg == A830_REG_A6XX_RB_A2D_DEST_BUFFER_INFO) {
+                        CHECK((w[i + 1u] & 0xFFu) == A830_FMT6_8_UNORM);
                         foundB2t = true;
                     }
                     i += 1u + cnt;
@@ -2672,17 +2672,17 @@ static void test_batch3_pm4_mesa_26_3_alignment() {
     // P1 #7: >16384px per-row copy splits cleanly without 14-bit DEST_BR wrap; encoder rejects overflow.
     {
         // Direct encoder guard: dr.x + width > 16384 must be rejected.
-        nmv2_bo_t sbo{}, dbo{};
-        nmv2_surface_desc_t src = makeLinearSurf(NMV2_FMT_RGBA8_UNORM, 20000u, 4u, 80000u, 0x185000000ULL, &sbo);
-        nmv2_surface_desc_t dst = makeLinearSurf(NMV2_FMT_RGBA8_UNORM, 20000u, 4u, 80000u, 0x186000000ULL, &dbo);
-        nmv2_rect_t sr{0u, 0u, 20000u, 1u};
-        nmv2_rect_t dr{0u, 0u, 20000u, 1u};
+        a830_bo_t sbo{}, dbo{};
+        a830_surface_desc_t src = makeLinearSurf(A830_FMT_RGBA8_UNORM, 20000u, 4u, 80000u, 0x185000000ULL, &sbo);
+        a830_surface_desc_t dst = makeLinearSurf(A830_FMT_RGBA8_UNORM, 20000u, 4u, 80000u, 0x186000000ULL, &dbo);
+        a830_rect_t sr{0u, 0u, 20000u, 1u};
+        a830_rect_t dr{0u, 0u, 20000u, 1u};
         std::vector<uint32_t> buf(32768u, 0u);
-        nmv2_pm4_stream_t st{}; st.words = buf.data(); st.word_capacity = static_cast<uint32_t>(buf.size());
-        CHECK(nmv2_pm4_emit_blit_2d_surfaces(&st, &src, &sr, &dst, &dr, false) == NMV2_ERR_INVALID_ARG);
-        nmv2_rect_t dr2{16380u, 0u, 10u, 1u};
+        a830_pm4_stream_t st{}; st.words = buf.data(); st.word_capacity = static_cast<uint32_t>(buf.size());
+        CHECK(a830_pm4_emit_blit_2d_surfaces(&st, &src, &sr, &dst, &dr, false) == A830_ERR_INVALID_ARG);
+        a830_rect_t dr2{16380u, 0u, 10u, 1u};
         src.width = 20000u; dst.width = 20000u;
-        CHECK(nmv2_pm4_emit_blit_2d_surfaces(&st, &src, &sr, &dst, &dr2, false) == NMV2_ERR_INVALID_ARG);
+        CHECK(a830_pm4_emit_blit_2d_surfaces(&st, &src, &sr, &dst, &dr2, false) == A830_ERR_INVALID_ARG);
 
         // T2B per-row path with unaligned dst buffer (dst offset in 14-bit window): tx_origin_x forces
         // B2T buffer offset x shift -> segment width bounded by 16384 - x.
@@ -2722,13 +2722,13 @@ static void test_batch3_pm4_mesa_26_3_alignment() {
                     const uint32_t cnt = hdr & 0x7Fu, reg = (hdr >> 8u) & 0x3FFFFu;
                     for (uint32_t d = 0u; d < cnt; ++d) {
                         const uint32_t raddr = reg + d;
-                        if (raddr == NMV2_REG_A8XX_GRAS_A2D_DEST_TL) { tlX = w[i + 1u + d] & 0x3FFFu; haveTl = true; }
-                        if (raddr == NMV2_REG_A8XX_GRAS_A2D_DEST_BR) brX = w[i + 1u + d] & 0x3FFFu;
+                        if (raddr == A830_REG_GRAS_A2D_DEST_TL) { tlX = w[i + 1u + d] & 0x3FFFu; haveTl = true; }
+                        if (raddr == A830_REG_GRAS_A2D_DEST_BR) brX = w[i + 1u + d] & 0x3FFFu;
                     }
                     i += 1u + cnt;
                 } else if (t == 7u) {
                     const uint32_t cnt = hdr & 0x3FFFu, op = (hdr >> 16u) & 0x7Fu;
-                    if (op == NMV2_CP_BLIT) {
+                    if (op == A830_CP_BLIT) {
                         ++blitCount;
                         if (!haveTl || brX < tlX) allWithin14 = false;
                     }
@@ -2762,7 +2762,7 @@ static void test_batch3_pm4_mesa_26_3_alignment() {
                 if (t == 4u) { i += 1u + (hdr & 0x7Fu); }
                 else if (t == 7u) {
                     const uint32_t cnt = hdr & 0x3FFFu, op = (hdr >> 16u) & 0x7Fu;
-                    if (op == NMV2_CP_BLIT) ++blits2;
+                    if (op == A830_CP_BLIT) ++blits2;
                     i += 1u + cnt;
                 } else { ++i; }
             }
@@ -2826,20 +2826,20 @@ static void test_batch3_pm4_mesa_26_3_alignment() {
                         const uint32_t cnt = hdr & 0x7Fu, reg = (hdr >> 8u) & 0x3FFFFu;
                         for (uint32_t d = 0u; d < cnt; ++d) {
                             const uint32_t raddr = reg + d;
-                            if (raddr == NMV2_REG_A6XX_RB_A2D_DEST_BUFFER_BASE) {
+                            if (raddr == A830_REG_A6XX_RB_A2D_DEST_BUFFER_BASE) {
                                 curDstBase = (curDstBase & 0xFFFFFFFF00000000ULL) | w[i + 1u + d];
-                            } else if (raddr == NMV2_REG_A6XX_RB_A2D_DEST_BUFFER_BASE + 1u) {
+                            } else if (raddr == A830_REG_A6XX_RB_A2D_DEST_BUFFER_BASE + 1u) {
                                 curDstBase = (curDstBase & 0xFFFFFFFFULL) | (static_cast<uint64_t>(w[i + 1u + d]) << 32u);
-                            } else if (raddr == NMV2_REG_A8XX_GRAS_A2D_DEST_TL) {
+                            } else if (raddr == A830_REG_GRAS_A2D_DEST_TL) {
                                 tlX = w[i + 1u + d] & 0x3FFFu;
-                            } else if (raddr == NMV2_REG_A8XX_GRAS_A2D_DEST_BR) {
+                            } else if (raddr == A830_REG_GRAS_A2D_DEST_BR) {
                                 brX = w[i + 1u + d] & 0x3FFFu;
                             }
                         }
                         i += 1u + cnt;
                     } else if (t == 7u) {
                         const uint32_t cnt = hdr & 0x3FFFu, op = (hdr >> 16u) & 0x7Fu;
-                        if (op == NMV2_CP_BLIT) blitsInfo.push_back({curDstBase, tlX, brX});
+                        if (op == A830_CP_BLIT) blitsInfo.push_back({curDstBase, tlX, brX});
                         i += 1u + cnt;
                     } else { ++i; }
                 }
@@ -2861,49 +2861,49 @@ static void test_batch3_pm4_mesa_26_3_alignment() {
     {
         // 4a: Direct encoder pass-end defer_end -> next pass A2D depth clear.
         setenv("NMV2_WS_GMEM_MODE", "9", 1);
-        nmv2_bo_t cbo{}, dbo{};
-        nmv2_render_pass_desc_t rp1{};
+        a830_bo_t cbo{}, dbo{};
+        a830_render_pass_desc_t rp1{};
         rp1.color_count = 1u; rp1.render_width = 128u; rp1.render_height = 64u; rp1.use_gmem = 0u;
-        rp1.rp_flags = NMV2_RP_FLAG_DEFER_SYSMEM_END_FLUSH;
-        rp1.color[0].load_action = NMV2_LOAD_CLEAR; rp1.color[0].store_action = NMV2_STORE_STORE;
-        rp1.color[0].surface = makeLinearSurf(NMV2_FMT_BGRA8_UNORM, 128u, 64u, 512u, 0x189000000ULL, &cbo);
-        rp1.depth_surface = makeLinearSurf(NMV2_FMT_DEPTH32_FLOAT, 128u, 64u, 512u, 0x189010000ULL, &dbo);
+        rp1.rp_flags = A830_RP_FLAG_DEFER_SYSMEM_END_FLUSH;
+        rp1.color[0].load_action = A830_LOAD_CLEAR; rp1.color[0].store_action = A830_STORE_STORE;
+        rp1.color[0].surface = makeLinearSurf(A830_FMT_BGRA8_UNORM, 128u, 64u, 512u, 0x189000000ULL, &cbo);
+        rp1.depth_surface = makeLinearSurf(A830_FMT_DEPTH32_FLOAT, 128u, 64u, 512u, 0x189010000ULL, &dbo);
         rp1.depth_surface.tiled = 1u;
         rp1.depth_surface.stride_bytes = 512u; // TILE6_3 cpp=4 -> pitch_align=256, min pitch 128*4=512
         dbo.size = 65536ULL;
-        rp1.depth_load_action = NMV2_LOAD_DONT_CARE;
-        rp1.depth_store_action = NMV2_STORE_STORE;
+        rp1.depth_load_action = A830_LOAD_DONT_CARE;
+        rp1.depth_store_action = A830_STORE_STORE;
 
-        nmv2_gmem_plan_t planSys{};
+        a830_gmem_plan_t planSys{};
         planSys.valid = 1u; planSys.use_gmem = 0u;
         std::vector<uint32_t> buf(65536u, 0u);
-        nmv2_pm4_stream_t st{}; st.words = buf.data(); st.word_capacity = static_cast<uint32_t>(buf.size());
-        CHECK(nmv2_pm4_emit_render_pass_begin_planned(&st, &rp1, &planSys) == NMV2_OK);
-        CHECK(nmv2_pm4_emit_render_pass_end_planned(&st, &rp1, &planSys) == NMV2_OK);
-        CHECK((st.flags & NMV2_STREAM_INTERNAL_DEFER_DEPTH) != 0u);
+        a830_pm4_stream_t st{}; st.words = buf.data(); st.word_capacity = static_cast<uint32_t>(buf.size());
+        CHECK(a830_pm4_emit_render_pass_begin_planned(&st, &rp1, &planSys) == A830_OK);
+        CHECK(a830_pm4_emit_render_pass_end_planned(&st, &rp1, &planSys) == A830_OK);
+        CHECK((st.flags & A830_STREAM_INTERNAL_DEFER_DEPTH) != 0u);
 
         // Second SYSMEM pass with A2D D/S clear must emit CLEAN_DEPTH -> INV_DEPTH -> WFI before first CP_BLIT.
-        nmv2_render_pass_desc_t rp2 = rp1;
+        a830_render_pass_desc_t rp2 = rp1;
         rp2.rp_flags = 0u;
-        rp2.depth_load_action = NMV2_LOAD_CLEAR;
+        rp2.depth_load_action = A830_LOAD_CLEAR;
         rp2.clear_depth = 1.0;
         const uint32_t mark = st.word_count;
-        CHECK(nmv2_pm4_emit_render_pass_begin_planned(&st, &rp2, &planSys) == NMV2_OK);
+        CHECK(a830_pm4_emit_render_pass_begin_planned(&st, &rp2, &planSys) == A830_OK);
         Pm4Scan ps = scanPm4Detailed(buf.data() + mark, st.word_count - mark);
         int posCleanD = -1, posInvD = -1, posWfi = -1, posBlit = -1;
         for (uint32_t k = 0u; k < ps.seqCount; ++k) {
-            if (ps.seq[k] == (0xF0000000u | NMV2_EV_CCU_CLEAN_DEPTH) && posCleanD < 0) posCleanD = static_cast<int>(k);
-            if (posCleanD >= 0 && ps.seq[k] == (0xF0000000u | NMV2_EV_CCU_INVALIDATE_DEPTH) && posInvD < 0) posInvD = static_cast<int>(k);
+            if (ps.seq[k] == (0xF0000000u | A830_EV_CCU_CLEAN_DEPTH) && posCleanD < 0) posCleanD = static_cast<int>(k);
+            if (posCleanD >= 0 && ps.seq[k] == (0xF0000000u | A830_EV_CCU_INVALIDATE_DEPTH) && posInvD < 0) posInvD = static_cast<int>(k);
             if (posInvD >= 0 && ps.seq[k] == 0xF0000002u && posWfi < 0) posWfi = static_cast<int>(k);
             if (ps.seq[k] == 0xEEEE0001u) { posBlit = static_cast<int>(k); break; }
         }
         CHECK(posCleanD >= 0 && posInvD > posCleanD && posWfi > posInvD && posBlit > posWfi);
-        CHECK((st.flags & NMV2_STREAM_INTERNAL_DEFER_DEPTH) == 0u);
+        CHECK((st.flags & A830_STREAM_INTERNAL_DEFER_DEPTH) == 0u);
 
         // Also emit post-clear CLEAN_DEPTH still present.
         bool sawCleanAfterBlit = false;
         for (int k = posBlit + 1; k < static_cast<int>(ps.seqCount); ++k) {
-            if (ps.seq[k] == (0xF0000000u | NMV2_EV_CCU_CLEAN_DEPTH)) sawCleanAfterBlit = true;
+            if (ps.seq[k] == (0xF0000000u | A830_EV_CCU_CLEAN_DEPTH)) sawCleanAfterBlit = true;
         }
         CHECK(sawCleanAfterBlit);
 
@@ -2946,8 +2946,8 @@ static void test_batch3_pm4_mesa_26_3_alignment() {
             Pm4Scan ps2 = scanPm4Detailed(w, n);
             int pc = -1, pi = -1, pw = -1, pb = -1;
             for (uint32_t k = 0u; k < ps2.seqCount; ++k) {
-                if (ps2.seq[k] == (0xF0000000u | NMV2_EV_CCU_CLEAN_DEPTH) && pc < 0) pc = static_cast<int>(k);
-                if (pc >= 0 && ps2.seq[k] == (0xF0000000u | NMV2_EV_CCU_INVALIDATE_DEPTH) && pi < 0) pi = static_cast<int>(k);
+                if (ps2.seq[k] == (0xF0000000u | A830_EV_CCU_CLEAN_DEPTH) && pc < 0) pc = static_cast<int>(k);
+                if (pc >= 0 && ps2.seq[k] == (0xF0000000u | A830_EV_CCU_INVALIDATE_DEPTH) && pi < 0) pi = static_cast<int>(k);
                 if (pi >= 0 && ps2.seq[k] == 0xF0000002u && pw < 0) pw = static_cast<int>(k);
                 if (ps2.seq[k] == 0xEEEE0001u) { pb = static_cast<int>(k); break; }
             }
@@ -2959,40 +2959,40 @@ static void test_batch3_pm4_mesa_26_3_alignment() {
 
     // P2 #1: pack_tex_desc_a830 10-bit fmt 0x36 + tiled swap WZYX + TILE_ALL=1 + single-mip MIN_LINE + UBWC fields.
     {
-        nmv2_bo_t bo{};
-        nmv2_surface_desc_t s = makeLinearSurf(NMV2_FMT_RGB10A2_UNORM, 64u, 64u, 512u, 0x18B000000ULL, &bo);
+        a830_bo_t bo{};
+        a830_surface_desc_t s = makeLinearSurf(A830_FMT_RGB10A2_UNORM, 64u, 64u, 512u, 0x18B000000ULL, &bo);
         uint32_t dw[16]{};
-        CHECK(nmv2_pm4_pack_tex_desc_a830(&s, dw) == NMV2_OK);
+        CHECK(a830_pm4_pack_tex_desc_a830(&s, dw) == A830_OK);
         CHECK((dw[3] & 0xFFu) == 0x36u);
-        CHECK((dw[4] & 0x3u) == NMV2_TILE6_LINEAR);
+        CHECK((dw[4] & 0x3u) == A830_TILE6_LINEAR);
 
         // Single-mip tiled RGBA8: pitch 512B (align 256B -> pitchalign_rel=2), TILE_ALL=1, MIN_LINE=2.
-        nmv2_bo_t tbo{};
+        a830_bo_t tbo{};
         tbo.size = 32768ULL;
-        nmv2_surface_desc_t ts = makeLinearSurf(NMV2_FMT_RGBA8_UNORM, 64u, 64u, 512u, 0x18B010000ULL, &tbo);
+        a830_surface_desc_t ts = makeLinearSurf(A830_FMT_RGBA8_UNORM, 64u, 64u, 512u, 0x18B010000ULL, &tbo);
         ts.tiled = 1u;
-        CHECK(nmv2_pm4_pack_tex_desc_a830(&ts, dw) == NMV2_OK);
-        CHECK(((dw[3] >> 8u) & 0x3u) == NMV2_SWAP_WZYX);
+        CHECK(a830_pm4_pack_tex_desc_a830(&ts, dw) == A830_OK);
+        CHECK(((dw[3] >> 8u) & 0x3u) == A830_SWAP_WZYX);
         CHECK((dw[4] & (1u << 4u)) != 0u); // TILE_ALL=1
         CHECK(((dw[6] >> 24u) & 0xFu) == 2u); // MIN_LINE = pitchalign_rel
 
         // R8_UNORM swiz W = ONE (A8XX_SWIZ_ONE = 2).
-        nmv2_surface_desc_t r8 = makeLinearSurf(NMV2_FMT_R8_UNORM, 64u, 64u, 256u, 0x18B020000ULL, &bo);
-        CHECK(nmv2_pm4_pack_tex_desc_a830(&r8, dw) == NMV2_OK);
-        CHECK(((dw[3] >> 19u) & 0x7u) == NMV2_A8XX_SWIZ_ONE);
+        a830_surface_desc_t r8 = makeLinearSurf(A830_FMT_R8_UNORM, 64u, 64u, 256u, 0x18B020000ULL, &bo);
+        CHECK(a830_pm4_pack_tex_desc_a830(&r8, dw) == A830_OK);
+        CHECK(((dw[3] >> 19u) & 0x7u) == A830_GEN8_SWIZ_ONE);
 
         // UBWC5 descriptor fields (DW4 FLAG/TILE_ALL, DW5 flag pitch, DW8 flag array pitch & logw/logh).
         NmA830Ubwc4Layout ul{};
         CHECK(nm_a830_compute_ubwc4_layout(1206u, 2622u, NM_FMT_BGRA8_UNORM, 1u, 1u, 1u, &ul) == NM_EMIT_OK);
-        nmv2_bo_t ubo{};
+        a830_bo_t ubo{};
         ubo.handle = 1ULL; ubo.iova = 0x18C000000ULL; ubo.size = ul.total_bo_bytes;
-        nmv2_surface_desc_t us{};
+        a830_surface_desc_t us{};
         us.bo = &ubo; us.width = 1206u; us.height = 2622u; us.depth = 1u;
-        us.stride_bytes = ul.pixel_pitch; us.format = NMV2_FMT_BGRA8_UNORM; us.sample_count = 1u;
+        us.stride_bytes = ul.pixel_pitch; us.format = A830_FMT_BGRA8_UNORM; us.sample_count = 1u;
         us.mip_levels = 1u; us.array_layers = 1u; us.tiled = 1u; us.ubwc = 1u;
         us.ubwc_flag_pitch = ul.flag_pitch; us.ubwc_flag_array_pitch = ul.flag_layer_size;
         us.ubwc_pixel_offset = ul.pixel_offset;
-        CHECK(nmv2_pm4_pack_tex_desc_a830(&us, dw) == NMV2_OK);
+        CHECK(a830_pm4_pack_tex_desc_a830(&us, dw) == A830_OK);
         CHECK((dw[4] & (1u << 2u)) != 0u && (dw[4] & (1u << 4u)) != 0u);
         CHECK((dw[4] & 0xFFFFFFC0u) == static_cast<uint32_t>(0x18C000000ULL & 0xFFFFFFC0ULL));
         CHECK(((dw[5] >> 17u) & 0xFFu) == (ul.flag_pitch >> 6u));
@@ -3000,30 +3000,30 @@ static void test_batch3_pm4_mesa_26_3_alignment() {
         CHECK(((dw[8] >> 24u) & 0xFu) == ul.flag_logw && ((dw[8] >> 28u) & 0xFu) == ul.flag_logh);
 
         // P2 #3: invalid TILE6_3 base alignment (not 4KiB) or pitch (not pitch_align) rejected.
-        nmv2_bo_t badBo{};
-        nmv2_surface_desc_t badBase = makeLinearSurf(NMV2_FMT_RGBA8_UNORM, 64u, 64u, 512u, 0x18B010040ULL, &badBo);
+        a830_bo_t badBo{};
+        a830_surface_desc_t badBase = makeLinearSurf(A830_FMT_RGBA8_UNORM, 64u, 64u, 512u, 0x18B010040ULL, &badBo);
         badBase.tiled = 1u; badBo.size = 32768ULL;
-        CHECK(nmv2_pm4_pack_tex_desc_a830(&badBase, dw) == NMV2_ERR_INVALID_ARG);
-        nmv2_surface_desc_t badPitch = ts;
-        nmv2_bo_t pbo{};
-        badPitch = makeLinearSurf(NMV2_FMT_RGBA8_UNORM, 64u, 64u, 520u, 0x18B030000ULL, &pbo);
+        CHECK(a830_pm4_pack_tex_desc_a830(&badBase, dw) == A830_ERR_INVALID_ARG);
+        a830_surface_desc_t badPitch = ts;
+        a830_bo_t pbo{};
+        badPitch = makeLinearSurf(A830_FMT_RGBA8_UNORM, 64u, 64u, 520u, 0x18B030000ULL, &pbo);
         badPitch.tiled = 1u;
-        CHECK(nmv2_pm4_pack_tex_desc_a830(&badPitch, dw) == NMV2_ERR_INVALID_ARG);
+        CHECK(a830_pm4_pack_tex_desc_a830(&badPitch, dw) == A830_ERR_INVALID_ARG);
     }
 
     // P2 #2: RB MRT / Resolve / Stencil ARRAY_PITCH h-alignment (RG8 1x -> H=32, MSAA stencil -> H=16).
     {
         // RG8 1x MRT: height=10 -> h_aligned=32 -> layer_size = align(512*32,4096) -> >>6 = 256.
-        nmv2_bo_t cbo{}, dbo{};
-        nmv2_render_pass_desc_t rp{};
+        a830_bo_t cbo{}, dbo{};
+        a830_render_pass_desc_t rp{};
         rp.color_count = 1u; rp.render_width = 64u; rp.render_height = 10u; rp.use_gmem = 0u;
-        rp.color[0].surface = makeLinearSurf(NMV2_FMT_RG8_UNORM, 64u, 10u, 512u, 0x18D000000ULL, &cbo);
-        rp.color[0].load_action = NMV2_LOAD_DONT_CARE; rp.color[0].store_action = NMV2_STORE_STORE;
-        rp.stencil_surface = makeLinearSurf(NMV2_FMT_STENCIL8, 64u, 10u, 256u, 0x18D010000ULL, &dbo);
+        rp.color[0].surface = makeLinearSurf(A830_FMT_RG8_UNORM, 64u, 10u, 512u, 0x18D000000ULL, &cbo);
+        rp.color[0].load_action = A830_LOAD_DONT_CARE; rp.color[0].store_action = A830_STORE_STORE;
+        rp.stencil_surface = makeLinearSurf(A830_FMT_STENCIL8, 64u, 10u, 256u, 0x18D010000ULL, &dbo);
         rp.stencil_surface.tiled = 1u; rp.stencil_surface.sample_count = 4u; rp.sample_count = 4u;
         std::vector<uint32_t> buf(65536u, 0u);
-        nmv2_pm4_stream_t st{}; st.words = buf.data(); st.word_capacity = static_cast<uint32_t>(buf.size());
-        CHECK(nmv2_pm4_emit_render_pass_begin(&st, &rp) == NMV2_OK);
+        a830_pm4_stream_t st{}; st.words = buf.data(); st.word_capacity = static_cast<uint32_t>(buf.size());
+        CHECK(a830_pm4_emit_render_pass_begin(&st, &rp) == A830_OK);
         Pm4Scan ps = scanPm4Detailed(buf.data(), st.word_count);
         // RG8 1x cpp=2 (samples=1): H=32 -> 512*32 = 16384 (already 4K aligned) -> >>6 = 256.
         CHECK(ps.rbMrt0ArrPitch == 256u);
@@ -3031,16 +3031,16 @@ static void test_batch3_pm4_mesa_26_3_alignment() {
         CHECK(ps.rbStencilArrPitch == 64u);
 
         // RG8 4x MSAA (cpp = 2*4 = 8 -> H=16): 512*16=8192 -> >>6 = 128.
-        rp.stencil_surface.bo = nullptr; rp.stencil_surface.format = NMV2_FMT_INVALID;
+        rp.stencil_surface.bo = nullptr; rp.stencil_surface.format = A830_FMT_INVALID;
         rp.sample_count = 4u;
-        nmv2_bo_t rg4bo{};
+        a830_bo_t rg4bo{};
         rg4bo.size = 131072ULL;
-        rp.color[0].surface = makeLinearSurf(NMV2_FMT_RG8_UNORM, 64u, 10u, 512u, 0x18D000000ULL, &rg4bo);
+        rp.color[0].surface = makeLinearSurf(A830_FMT_RG8_UNORM, 64u, 10u, 512u, 0x18D000000ULL, &rg4bo);
         rp.color[0].surface.sample_count = 4u;
         rp.color[0].surface.tiled = 1u;
         std::vector<uint32_t> buf2(65536u, 0u);
-        nmv2_pm4_stream_t st2{}; st2.words = buf2.data(); st2.word_capacity = static_cast<uint32_t>(buf2.size());
-        CHECK(nmv2_pm4_emit_render_pass_begin(&st2, &rp) == NMV2_OK);
+        a830_pm4_stream_t st2{}; st2.words = buf2.data(); st2.word_capacity = static_cast<uint32_t>(buf2.size());
+        CHECK(a830_pm4_emit_render_pass_begin(&st2, &rp) == A830_OK);
         Pm4Scan ps2 = scanPm4Detailed(buf2.data(), st2.word_count);
         CHECK(ps2.rbMrt0ArrPitch == 128u);
     }
@@ -3083,8 +3083,8 @@ static void test_batch3_pm4_mesa_26_3_alignment() {
                 const uint32_t hdr = w[i], t = hdr >> 28u;
                 if (t == 4u) {
                     const uint32_t cnt = hdr & 0x7Fu, reg = (hdr >> 8u) & 0x3FFFFu;
-                    if (reg == NMV2_REG_A6XX_RB_MRT_BUF_INFO(0u) && cnt >= 1u) {
-                        if (((w[i + 1u] >> 8u) & 0x3u) == NMV2_TILE6_3) sawTile6_3 = true;
+                    if (reg == A830_REG_A6XX_RB_MRT_BUF_INFO(0u) && cnt >= 1u) {
+                        if (((w[i + 1u] >> 8u) & 0x3u) == A830_TILE6_3) sawTile6_3 = true;
                     }
                     i += 1u + cnt;
                 } else if (t == 7u) { i += 1u + (hdr & 0x3FFFu); }
@@ -3129,9 +3129,9 @@ static void test_p2_batch_b_refined_wfi_ccu_uche_barriers() {
             if (t == 4u) { i += 1u + (hdr & 0x7Fu); continue; }
             if (t == 7u) {
                 const uint32_t cnt = hdr & 0x3FFFu, op = (hdr >> 16u) & 0x7Fu;
-                if (op == NMV2_CP_WAIT_FOR_IDLE) out.push_back(-1);
-                else if (op == NMV2_CP_WAIT_MEM_WRITES) out.push_back(-2);
-                else if (op == NMV2_CP_EVENT_WRITE7 && cnt >= 1u) out.push_back(static_cast<int32_t>(w[i + 1u] & 0xFFu));
+                if (op == A830_CP_WAIT_FOR_IDLE) out.push_back(-1);
+                else if (op == A830_CP_WAIT_MEM_WRITES) out.push_back(-2);
+                else if (op == A830_CP_EVENT_WRITE7 && cnt >= 1u) out.push_back(static_cast<int32_t>(w[i + 1u] & 0xFFu));
                 i += 1u + cnt;
             } else ++i;
         }
@@ -3162,12 +3162,12 @@ static void test_p2_batch_b_refined_wfi_ccu_uche_barriers() {
         const auto ev = collectEvents(res.words, res.word_count);
         int lastCcuCleanIdx = -1;
         for (size_t i = 0; i < ev.size(); ++i) {
-            if (ev[i] == NMV2_EV_CCU_CLEAN_COLOR || ev[i] == NMV2_EV_CCU_CLEAN_DEPTH) lastCcuCleanIdx = static_cast<int>(i);
+            if (ev[i] == A830_EV_CCU_CLEAN_COLOR || ev[i] == A830_EV_CCU_CLEAN_DEPTH) lastCcuCleanIdx = static_cast<int>(i);
         }
         uint32_t ucC = 0, ucI = 0, wf = 0;
         for (size_t i = static_cast<size_t>(lastCcuCleanIdx >= 0 ? lastCcuCleanIdx : 0); i < ev.size(); ++i) {
-            if (ev[i] == NMV2_EV_CACHE_CLEAN) ucC++;
-            if (ev[i] == NMV2_EV_CACHE_INVALIDATE7) ucI++;
+            if (ev[i] == A830_EV_CACHE_CLEAN) ucC++;
+            if (ev[i] == A830_EV_CACHE_INVALIDATE7) ucI++;
             if (ev[i] == -1) wf++;
         }
         CHECK(lastCcuCleanIdx >= 0);
@@ -3187,11 +3187,11 @@ static void test_p2_batch_b_refined_wfi_ccu_uche_barriers() {
         runBatch(b, res);
         const auto ev = collectEvents(res.words, res.word_count);
         int lastUcClean = -1;
-        for (size_t i = 0; i < ev.size(); ++i) if (ev[i] == NMV2_EV_CACHE_CLEAN) lastUcClean = static_cast<int>(i);
+        for (size_t i = 0; i < ev.size(); ++i) if (ev[i] == A830_EV_CACHE_CLEAN) lastUcClean = static_cast<int>(i);
         CHECK(lastUcClean >= 0);
         uint32_t tailInv = 0, tailWfi = 0;
         for (size_t i = static_cast<size_t>(lastUcClean + 1); i < ev.size(); ++i) {
-            if (ev[i] == NMV2_EV_CACHE_INVALIDATE7) tailInv++;
+            if (ev[i] == A830_EV_CACHE_INVALIDATE7) tailInv++;
             if (ev[i] == -1) tailWfi++;
         }
         CHECK(tailInv == 0u);
@@ -3273,9 +3273,9 @@ static void test_p2_batch_b_refined_wfi_ccu_uche_barriers() {
                 int start = static_cast<int>(w) - 1;
                 for (int k = start; k >= 0; --k) {
                     if (ev[k] == -2 || ev[k] == -1) break;
-                    if (ev[k] == NMV2_EV_CCU_INVALIDATE_COLOR || ev[k] == NMV2_EV_CCU_INVALIDATE_DEPTH) hasInv = true;
-                    if (ev[k] == NMV2_EV_CCU_CLEAN_COLOR) res.first++;
-                    if (ev[k] == NMV2_EV_CCU_CLEAN_DEPTH) res.second++;
+                    if (ev[k] == A830_EV_CCU_INVALIDATE_COLOR || ev[k] == A830_EV_CCU_INVALIDATE_DEPTH) hasInv = true;
+                    if (ev[k] == A830_EV_CCU_CLEAN_COLOR) res.first++;
+                    if (ev[k] == A830_EV_CCU_CLEAN_DEPTH) res.second++;
                 }
                 if (!hasInv && (res.first > 0 || res.second > 0)) return res;
             }
@@ -3321,8 +3321,8 @@ static void test_p2_batch_b_refined_wfi_ccu_uche_barriers() {
         bool sawClean = false, sawInv = false;
         for (int k = lastWmw - 1; k >= 0; --k) {
             if (ev[k] == -2 || ev[k] == -1) break;
-            if (ev[k] == NMV2_EV_CACHE_CLEAN) sawClean = true;
-            if (ev[k] == NMV2_EV_CACHE_INVALIDATE7) sawInv = true;
+            if (ev[k] == A830_EV_CACHE_CLEAN) sawClean = true;
+            if (ev[k] == A830_EV_CACHE_INVALIDATE7) sawInv = true;
         }
         CHECK(sawClean); // UCHE dirty flushed via EV_CACHE_CLEAN
         CHECK(sawInv);   // and invalidated via EV_CACHE_INVALIDATE7 for TPL1 visibility!
@@ -3394,16 +3394,16 @@ static void test_p2_batch_b_refined_wfi_ccu_uche_barriers() {
                 bool hasColorClean = false, hasInvColor = false;
                 for (int k = static_cast<int>(i) - 1; k >= 0 && k >= static_cast<int>(i) - 6; --k) {
                     if (ev[k] == -1 || ev[k] == -2) break;
-                    if (ev[k] == NMV2_EV_CCU_CLEAN_COLOR) hasColorClean = true;
-                    if (ev[k] == NMV2_EV_CCU_INVALIDATE_COLOR) hasInvColor = true;
+                    if (ev[k] == A830_EV_CCU_CLEAN_COLOR) hasColorClean = true;
+                    if (ev[k] == A830_EV_CCU_INVALIDATE_COLOR) hasInvColor = true;
                 }
                 if (hasColorClean && !hasInvColor) { lastBarrierWmw = static_cast<int>(i); break; }
             }
             CHECK(lastBarrierWmw >= 0);
             uint32_t ccuCleanAfter = 0, ccuInvAfter = 0;
             for (size_t i = static_cast<size_t>(lastBarrierWmw + 1); i < ev.size(); ++i) {
-                if (ev[i] == NMV2_EV_CCU_CLEAN_COLOR) ccuCleanAfter++;
-                if (ev[i] == NMV2_EV_CCU_INVALIDATE_COLOR) ccuInvAfter++;
+                if (ev[i] == A830_EV_CCU_CLEAN_COLOR) ccuCleanAfter++;
+                if (ev[i] == A830_EV_CCU_INVALIDATE_COLOR) ccuInvAfter++;
             }
             CHECK(ccuCleanAfter == 0u);
             CHECK(ccuInvAfter == 0u);

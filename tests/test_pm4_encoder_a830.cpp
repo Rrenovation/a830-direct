@@ -6,8 +6,8 @@
 #include "a830_pm4_batch_builder.hpp"
 #include "a830_air_pm4_bridge.hpp"
 #include "a830_gen8_regs.hpp"
-#include "a830_pm4/nmv2_a830_regs.h"
-#include "a830_pm4/nmv2_pm4_a830.h"
+#include "a830_pm4/a830_hw_regs.h"
+#include "a830_pm4/a830_pm4_encoder.h"
 #include "a830_pm4/pm4_a830_regs_ext.h"
 
 #include <cassert>
@@ -86,9 +86,9 @@ void test_descriptors_ssbo_ubo_ycbcr() {
 
 void test_sampler_cubic_and_filter_matrix() {
     auto hw_expected = [](uint32_t f, bool use_aniso) -> uint32_t {
-        if (f == NM_A830_FILTER_NEAREST) return 0u; // NMV2_TEX_NEAREST
+        if (f == NM_A830_FILTER_NEAREST) return 0u; // A830_TEX_NEAREST
         if (f == NM_A830_FILTER_LINEAR)  return use_aniso ? 2u : 1u; // ANISO / LINEAR
-        return 3u; // NMV2_TEX_CUBIC (never overridden by aniso)
+        return 3u; // A830_TEX_CUBIC (never overridden by aniso)
     };
 
     // 1. Full 3x3 min/mag matrix with aniso=1 and aniso=8
@@ -144,8 +144,8 @@ void test_sampler_cubic_and_filter_matrix() {
     uint32_t wpDw[16]{};
     assert(nm_a830_pack_sampler_descriptor(&wp, wpDw) == NM_EMIT_OK);
     assert(wpDw[0] == 0x127eu);
-    assert(((wpDw[0] >> 2) & 0x3u) == 3u); // XY_MAG = NMV2_TEX_CUBIC
-    assert(((wpDw[0] >> 4) & 0x3u) == 3u); // XY_MIN = NMV2_TEX_CUBIC
+    assert(((wpDw[0] >> 2) & 0x3u) == 3u); // XY_MAG = A830_TEX_CUBIC
+    assert(((wpDw[0] >> 4) & 0x3u) == 3u); // XY_MIN = A830_TEX_CUBIC
 
     // Also confirm aniso > 1 does NOT alter wallpaper cubic sampler DW0
     wp.max_anisotropy = 16u;
@@ -302,8 +302,8 @@ void test_gfx_bindless_uche_dirty_clean() {
             if ((hdr >> 28) == 7u) {
                 const uint32_t op = (hdr >> 16) & 0x7Fu;
                 const uint32_t body = hdr & 0x7FFFu;
-                if (op == NMV2_CP_EVENT_WRITE7 && body >= 1u && i + 1u < count) {
-                    if ((words[i + 1u] & 0xFFu) == NMV2_EV_CACHE_CLEAN) ++hits;
+                if (op == A830_CP_EVENT_WRITE7 && body >= 1u && i + 1u < count) {
+                    if ((words[i + 1u] & 0xFFu) == A830_EV_CACHE_CLEAN) ++hits;
                 }
                 i += 1u + body;
             } else if ((hdr >> 28) == 4u) {
@@ -452,34 +452,34 @@ void test_gfx_bindless_uche_dirty_clean() {
 void test_const_tail_zero_and_pkt4_range_guard() {
     uint32_t words[256];
     std::memset(words, 0xA5, sizeof(words));
-    nmv2_pm4_stream_t st{};
-    assert(nmv2_pm4_init(&st, words, 256u, nullptr, 0x80000000ULL) == NMV2_OK);
+    a830_pm4_stream_t st{};
+    assert(a830_pm4_init(&st, words, 256u, nullptr, 0x80000000ULL) == A830_OK);
 
     // 1. O(1) KMD CP_PROTECT interval overlap checks (single-reg + cross-boundary multi-reg)
     uint32_t dummy[4] = { 1u, 2u, 3u, 4u };
-    assert(nmv2_pm4_emit_pkt4(&st, 0x08FFu, dummy, 1u) == NMV2_ERR_UNSUPPORTED);
-    assert(nmv2_pm4_emit_pkt4(&st, 0x0DFFu, dummy, 2u) == NMV2_ERR_UNSUPPORTED); // crosses 0x0E00
-    assert(nmv2_pm4_emit_pkt4(&st, 0x8DFEu, dummy, 4u) == NMV2_ERR_UNSUPPORTED); // crosses 0x8E00
-    assert(nmv2_pm4_emit_reg(&st, 0x08FFu, 0x1234u) == NMV2_ERR_UNSUPPORTED);
+    assert(a830_pm4_emit_pkt4(&st, 0x08FFu, dummy, 1u) == A830_ERR_UNSUPPORTED);
+    assert(a830_pm4_emit_pkt4(&st, 0x0DFFu, dummy, 2u) == A830_ERR_UNSUPPORTED); // crosses 0x0E00
+    assert(a830_pm4_emit_pkt4(&st, 0x8DFEu, dummy, 4u) == A830_ERR_UNSUPPORTED); // crosses 0x8E00
+    assert(a830_pm4_emit_reg(&st, 0x08FFu, 0x1234u) == A830_ERR_UNSUPPORTED);
 
-    assert(nmv2_pm4_emit_reg(&st, 0x0900u, 0xCAFEu) == NMV2_OK);
+    assert(a830_pm4_emit_reg(&st, 0x0900u, 0xCAFEu) == A830_OK);
     assert(words[1] == 0xCAFEu);
-    assert(nmv2_pm4_emit_pkt4(&st, 0x0DFEu, dummy, 2u) == NMV2_OK); // ends at 0x0DFF
-    assert(nmv2_pm4_emit_pkt4(&st, 0x8DFEu, dummy, 2u) == NMV2_OK); // ends at 0x8DFF
-    assert(nmv2_pm4_emit_reg(&st, 0x8F00u, 0xBEEFu) == NMV2_OK);
+    assert(a830_pm4_emit_pkt4(&st, 0x0DFEu, dummy, 2u) == A830_OK); // ends at 0x0DFF
+    assert(a830_pm4_emit_pkt4(&st, 0x8DFEu, dummy, 2u) == A830_OK); // ends at 0x8DFF
+    assert(a830_pm4_emit_reg(&st, 0x8F00u, 0xBEEFu) == A830_OK);
 
-    // Also verify nmv2_pm4_validate rejects cross-boundary type-4 packets
+    // Also verify a830_pm4_validate rejects cross-boundary type-4 packets
     for (auto bad : { std::pair<uint32_t, uint32_t>{0x0DFFu, 2u}, {0x8DFEu, 4u} }) {
         uint32_t hdr = 0u;
-        assert(nmv2_pm4_type4_header(bad.first, bad.second, &hdr));
+        assert(a830_pm4_type4_header(bad.first, bad.second, &hdr));
         uint32_t badPkt[5] = { hdr, 0u, 0u, 0u, 0u };
-        assert(nmv2_pm4_validate(badPkt, 1u + bad.second, nullptr) == NMV2_ERR_UNSUPPORTED);
+        assert(a830_pm4_validate(badPkt, 1u + bad.second, nullptr) == A830_ERR_UNSUPPORTED);
     }
 
     // 2. emit_const_load_direct_bytes direct stream write with non-4-dword-aligned imm_words=5
     uint32_t imm5[5] = { 0x11111111u, 0x22222222u, 0x33333333u, 0x44444444u, 0x55555555u };
-    nmv2_ir3_shader_t cs{};
-    cs.stage           = NMV2_STAGE_COMPUTE;
+    a830_ir3_shader_t cs{};
+    cs.stage           = A830_STAGE_COMPUTE;
     cs.instrlen        = 1u;
     cs.constlen_vec4   = 8u;
     cs.max_full_reg    = 4;
@@ -494,7 +494,7 @@ void test_const_tail_zero_and_pkt4_range_guard() {
     cs.workgroup_size[1] = 1u;
     cs.workgroup_size[2] = 1u;
 
-    nmv2_compute_dispatch_desc_t disp{};
+    a830_compute_dispatch_desc_t disp{};
     disp.cs                = &cs;
     disp.cs_iova           = 0x81000000ULL;
     disp.threadgroups[0]   = 1u;
@@ -505,8 +505,8 @@ void test_const_tail_zero_and_pkt4_range_guard() {
     disp.threads_per_tg[2] = 1u;
 
     std::memset(words, 0xA5, sizeof(words));
-    assert(nmv2_pm4_init(&st, words, 256u, nullptr, 0x80000000ULL) == NMV2_OK);
-    assert(nmv2_pm4_emit_compute_dispatch(&st, &disp) == NMV2_OK);
+    assert(a830_pm4_init(&st, words, 256u, nullptr, 0x80000000ULL) == A830_OK);
+    assert(a830_pm4_emit_compute_dispatch(&st, &disp) == A830_OK);
 
     bool foundImm = false;
     uint32_t i = 0u;
@@ -515,7 +515,7 @@ void test_const_tail_zero_and_pkt4_range_guard() {
         if ((hdr >> 28) == 7u) {
             const uint32_t op = (hdr >> 16) & 0x7Fu;
             const uint32_t body = hdr & 0x7FFFu;
-            if (op == NMV2_CP_LOAD_STATE6 && body == 3u + 8u && i + 1u + body <= st.word_count) {
+            if (op == A830_CP_LOAD_STATE6 && body == 3u + 8u && i + 1u + body <= st.word_count) {
                 const uint32_t ls0 = words[i + 1u];
                 const uint32_t dst_off = ls0 & 0x3FFFu;
                 const uint32_t num_unit = (ls0 >> 22) & 0x3FFu;
@@ -718,21 +718,21 @@ void test_partial_render_area_and_viewport_scissor() {
                    b.batchFlags(), b.asGen(), b.batchId(), &cfg, &res) == NM_EMIT_OK);
 
         uint32_t mrtPitch = 0u, winTl = 0u, winBr = 0u, a2dTl = 0u, a2dBr = 0u;
-        assert(find_last_reg(res.words, res.word_count, NMV2_REG_A6XX_RB_MRT_BUF_INFO(0) + 1u, &mrtPitch));
+        assert(find_last_reg(res.words, res.word_count, A830_REG_A6XX_RB_MRT_BUF_INFO(0) + 1u, &mrtPitch));
         assert((mrtPitch & 0xFFFFu) == (256u >> 6u)); // physical 64x64 pitch preserved
-        assert(find_first_reg(res.words, res.word_count, NMV2_REG_A8XX_GRAS_A2D_DEST_TL, &a2dTl));
-        assert(find_first_reg(res.words, res.word_count, NMV2_REG_A8XX_GRAS_A2D_DEST_BR, &a2dBr));
+        assert(find_first_reg(res.words, res.word_count, A830_REG_GRAS_A2D_DEST_TL, &a2dTl));
+        assert(find_first_reg(res.words, res.word_count, A830_REG_GRAS_A2D_DEST_BR, &a2dBr));
         assert(unpack_x(a2dTl) == 0u && unpack_y(a2dTl) == 0u);
         assert(unpack_x(a2dBr) == 30u && unpack_y(a2dBr) == 28u);
-        assert(find_first_reg(res.words, res.word_count, NMV2_REG_A8XX_GRAS_SC_WINDOW_SCISSOR_TL, &winTl));
-        assert(find_first_reg(res.words, res.word_count, NMV2_REG_A8XX_GRAS_SC_WINDOW_SCISSOR_BR, &winBr));
+        assert(find_first_reg(res.words, res.word_count, A830_REG_GRAS_SC_WINDOW_SCISSOR_TL, &winTl));
+        assert(find_first_reg(res.words, res.word_count, A830_REG_GRAS_SC_WINDOW_SCISSOR_BR, &winBr));
         assert(unpack_x(winTl) == 0u && unpack_y(winTl) == 0u);
         assert(unpack_x(winBr) == 63u && unpack_y(winBr) == 63u);
         nm_pm4_a830_release_borrowed();
 
         // Direct GMEM tile path with use_gmem=1 (64x64 linear would otherwise be demoted to SYSMEM)
-        nmv2_bo_t rtBo{ 1ULL, 0x83000000ULL, 64ULL * 64ULL * 4ULL, nullptr, 0u, 0u, 0ULL };
-        nmv2_render_pass_desc_t grp{};
+        a830_bo_t rtBo{ 1ULL, 0x83000000ULL, 64ULL * 64ULL * 4ULL, nullptr, 0u, 0u, 0ULL };
+        a830_render_pass_desc_t grp{};
         grp.color_count              = 1u;
         grp.render_width             = 31u;
         grp.render_height            = 29u;
@@ -743,13 +743,13 @@ void test_partial_render_area_and_viewport_scissor() {
         grp.color[0].surface.height  = 64u;
         grp.color[0].surface.depth   = 1u;
         grp.color[0].surface.stride_bytes = 256u;
-        grp.color[0].surface.format       = NMV2_FMT_BGRA8_UNORM;
+        grp.color[0].surface.format       = A830_FMT_BGRA8_UNORM;
         grp.color[0].surface.sample_count = 1u;
         grp.color[0].surface.mip_levels   = 1u;
         grp.color[0].surface.array_layers = 1u;
-        grp.color[0].load_action          = NMV2_LOAD_CLEAR;
-        grp.color[0].store_action         = NMV2_STORE_STORE;
-        nmv2_gmem_plan_t plan{};
+        grp.color[0].load_action          = A830_LOAD_CLEAR;
+        grp.color[0].store_action         = A830_STORE_STORE;
+        a830_gmem_plan_t plan{};
         plan.valid             = 1u;
         plan.use_gmem          = 1u;
         plan.tile_w            = 64u;
@@ -758,26 +758,26 @@ void test_partial_render_area_and_viewport_scissor() {
         plan.nbins_y           = 1u;
         plan.color_gmem_cpp[0] = 4u;
         uint32_t gwords[2048]{};
-        nmv2_pm4_stream_t gst{};
-        assert(nmv2_pm4_init(&gst, gwords, 2048u, nullptr, 0x80000000ULL) == NMV2_OK);
-        assert(nmv2_pm4_emit_gmem_tile_begin(&gst, &grp, &plan, 0u, 0u) == NMV2_OK);
+        a830_pm4_stream_t gst{};
+        assert(a830_pm4_init(&gst, gwords, 2048u, nullptr, 0x80000000ULL) == A830_OK);
+        assert(a830_pm4_emit_gmem_tile_begin(&gst, &grp, &plan, 0u, 0u) == A830_OK);
         const uint32_t beginWords = gst.word_count;
-        assert(nmv2_pm4_emit_gmem_tile_end(&gst, &grp, &plan, 0u, 0u) == NMV2_OK);
+        assert(a830_pm4_emit_gmem_tile_end(&gst, &grp, &plan, 0u, 0u) == A830_OK);
         uint32_t gMrtPitch = 0u, gClrTl = 0u, gClrBr = 0u, gStoreTl = 0u, gStoreBr = 0u, gEndResTl = 0u;
-        assert(find_last_reg(gwords, beginWords, NMV2_REG_A6XX_RB_MRT_BUF_INFO(0) + 1u, &gMrtPitch));
+        assert(find_last_reg(gwords, beginWords, A830_REG_A6XX_RB_MRT_BUF_INFO(0) + 1u, &gMrtPitch));
         assert((gMrtPitch & 0xFFFFu) == (256u >> 6u));
         // GMEM CLEAR rounds up to 16x4 alignment inside on-chip GMEM: (0,0)..(31,31).
-        assert(find_last_reg(gwords, beginWords, NMV2_REG_A6XX_RB_RESOLVE_CNTL_1, &gClrTl));
-        assert(find_last_reg(gwords, beginWords, NMV2_REG_A6XX_RB_RESOLVE_CNTL_2, &gClrBr));
+        assert(find_last_reg(gwords, beginWords, A830_REG_A6XX_RB_RESOLVE_CNTL_1, &gClrTl));
+        assert(find_last_reg(gwords, beginWords, A830_REG_A6XX_RB_RESOLVE_CNTL_2, &gClrBr));
         assert(unpack_x(gClrTl) == 0u && unpack_y(gClrTl) == 0u);
         assert(unpack_x(gClrBr) == 31u && unpack_y(gClrBr) == 31u);
         // Unaligned linear GMEM STORE takes A2D CP_BLIT with exact (0,0)..(30,28) bounds (no DRAM halo overwrite).
         assert(!find_last_reg(gwords + beginWords, gst.word_count - beginWords,
-                              NMV2_REG_A6XX_RB_RESOLVE_CNTL_1, &gEndResTl));
+                              A830_REG_A6XX_RB_RESOLVE_CNTL_1, &gEndResTl));
         assert(find_last_reg(gwords + beginWords, gst.word_count - beginWords,
-                             NMV2_REG_A8XX_GRAS_A2D_DEST_TL, &gStoreTl));
+                             A830_REG_GRAS_A2D_DEST_TL, &gStoreTl));
         assert(find_last_reg(gwords + beginWords, gst.word_count - beginWords,
-                             NMV2_REG_A8XX_GRAS_A2D_DEST_BR, &gStoreBr));
+                             A830_REG_GRAS_A2D_DEST_BR, &gStoreBr));
         assert(unpack_x(gStoreTl) == 0u && unpack_y(gStoreTl) == 0u);
         assert(unpack_x(gStoreBr) == 30u && unpack_y(gStoreBr) == 28u);
     }
@@ -797,17 +797,17 @@ void test_partial_render_area_and_viewport_scissor() {
         {   1.5,   2.2,  3.4,   4.1, 0u, 0u, 61u, 57u, 0u, 0u, 60u, 56u,  1u,  2u,  4u,  6u },
     };
 
-    nmv2_ir3_shader_t vs{}, fs{};
-    vs.stage = NMV2_STAGE_VERTEX;   vs.instrlen = 1u; vs.constlen_vec4 = 4u; vs.max_full_reg = 4; vs.max_half_reg = -1; vs.branchstack = 2u; vs.merged_regs = true;
-    fs.stage = NMV2_STAGE_FRAGMENT; fs.instrlen = 1u; fs.constlen_vec4 = 4u; fs.max_full_reg = 4; fs.max_half_reg = -1; fs.branchstack = 2u; fs.merged_regs = true;
+    a830_ir3_shader_t vs{}, fs{};
+    vs.stage = A830_STAGE_VERTEX;   vs.instrlen = 1u; vs.constlen_vec4 = 4u; vs.max_full_reg = 4; vs.max_half_reg = -1; vs.branchstack = 2u; vs.merged_regs = true;
+    fs.stage = A830_STAGE_FRAGMENT; fs.instrlen = 1u; fs.constlen_vec4 = 4u; fs.max_full_reg = 4; fs.max_half_reg = -1; fs.branchstack = 2u; fs.merged_regs = true;
     for (const VpCase &tc : cases) {
         uint32_t words[512]{};
-        nmv2_pm4_stream_t st{};
-        assert(nmv2_pm4_init(&st, words, 512u, nullptr, 0x80000000ULL) == NMV2_OK);
-        nmv2_draw_desc_t draw{};
+        a830_pm4_stream_t st{};
+        assert(a830_pm4_init(&st, words, 512u, nullptr, 0x80000000ULL) == A830_OK);
+        a830_draw_desc_t draw{};
         draw.vs = &vs; draw.vs_iova = 0x84000000ULL;
         draw.fs = &fs; draw.fs_iova = 0x84001000ULL;
-        draw.primitive_type = NMV2_PRIM_TRIANGLE;
+        draw.primitive_type = A830_PRIM_TRIANGLE;
         draw.vertex_count   = 3u;
         draw.instance_count = 1u;
         draw.viewport.origin_x = tc.ox;
@@ -820,13 +820,13 @@ void test_partial_render_area_and_viewport_scissor() {
         draw.scissor.y         = tc.sc_y;
         draw.scissor.width     = tc.sc_w;
         draw.scissor.height    = tc.sc_h;
-        assert(nmv2_pm4_emit_draw(&st, &draw) == NMV2_OK);
+        assert(a830_pm4_emit_draw(&st, &draw) == A830_OK);
 
         uint32_t scTl = 0u, scBr = 0u, vpTl = 0u, vpBr = 0u;
-        assert(find_last_reg(words, st.word_count, NMV2_REG_A8XX_GRAS_SC_SCREEN_SCISSOR(0), &scTl));
-        assert(find_last_reg(words, st.word_count, NMV2_REG_A8XX_GRAS_SC_SCREEN_SCISSOR(0) + 1u, &scBr));
-        assert(find_last_reg(words, st.word_count, NMV2_REG_A8XX_GRAS_SC_VIEWPORT_SCISSOR(0), &vpTl));
-        assert(find_last_reg(words, st.word_count, NMV2_REG_A8XX_GRAS_SC_VIEWPORT_SCISSOR(0) + 1u, &vpBr));
+        assert(find_last_reg(words, st.word_count, A830_REG_GRAS_SC_SCREEN_SCISSOR(0), &scTl));
+        assert(find_last_reg(words, st.word_count, A830_REG_GRAS_SC_SCREEN_SCISSOR(0) + 1u, &scBr));
+        assert(find_last_reg(words, st.word_count, A830_REG_GRAS_SC_VIEWPORT_SCISSOR(0), &vpTl));
+        assert(find_last_reg(words, st.word_count, A830_REG_GRAS_SC_VIEWPORT_SCISSOR(0) + 1u, &vpBr));
         assert(unpack_x(scTl) == tc.exp_sc_x0 && unpack_y(scTl) == tc.exp_sc_y0);
         assert(unpack_x(scBr) == tc.exp_sc_x1 && unpack_y(scBr) == tc.exp_sc_y1);
         assert(unpack_x(vpTl) == tc.exp_vp_x0 && unpack_y(vpTl) == tc.exp_vp_y0);

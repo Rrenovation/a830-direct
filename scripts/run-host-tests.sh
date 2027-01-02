@@ -175,10 +175,10 @@ clang++ -std=c++20 -Wall -Wextra -Werror -O2 -fsanitize=address,undefined \
 echo "==> [15/21] C++20 Phase 7 SM8750 UBWC 5.0 + 47-Pass SYSMEM Turbo Compositor suite (ASan + UBSan)"
 clang -std=c11 -O2 -fsanitize=address,undefined -DNDEBUG -Wall -Wextra -Wno-unused-parameter \
   -I"$ROOT/metal/pm4/include" \
-  -c "$ROOT/metal/pm4/src/nmv2_pm4_encoder.c" -o "$OUT/nmv2_pm4_encoder_asan.o"
+  -c "$ROOT/metal/pm4/src/a830_pm4_encoder.c" -o "$OUT/a830_pm4_encoder_asan.o"
 clang++ -std=c++20 -O2 -fsanitize=address,undefined -DNM_V2_HOST_TEST=1 -Wall -Wextra -Wno-unused-parameter -Werror \
   -I"$ROOT/abi" -I"$ROOT/metal/pm4" -I"$ROOT/metal/pm4/include" -I"$ROOT/metal/bridge" -I"$ROOT/compiler/air_to_nir/include" \
-  "$OUT/nmv2_pm4_encoder_asan.o" \
+  "$OUT/a830_pm4_encoder_asan.o" \
   "$ROOT/metal/pm4/src/descriptors_a830.cpp" \
   "$ROOT/metal/pm4/src/gmem_a830.cpp" \
   "$ROOT/metal/pm4/src/pm4_a830_cabi.cpp" \
@@ -219,7 +219,7 @@ clang++ -std=c++17 -O2 -fsanitize=address,undefined -fno-omit-frame-pointer -pth
 echo "==> [20/21] C++20 Offline Emit Replay (A830CB02 / A830TX01) smoke check (ASan + UBSan)"
 clang++ -std=c++20 -O2 -fsanitize=address,undefined -Wall -Wextra -Wno-unused-parameter -Werror \
   -I"$ROOT/abi" -I"$ROOT/metal/pm4" -I"$ROOT/metal/pm4/include" \
-  "$OUT/nmv2_pm4_encoder_asan.o" \
+  "$OUT/a830_pm4_encoder_asan.o" \
   "$ROOT/metal/pm4/src/descriptors_a830.cpp" \
   "$ROOT/metal/pm4/src/gmem_a830.cpp" \
   "$ROOT/metal/pm4/src/pm4_a830_cabi.cpp" \

@@ -12,8 +12,8 @@
 #include "a830_pm4/layout_a830.h"
 #include "a830_pm4/pm4_a830_regs_ext.h"
 
-#define NMV2_PM4_NO_ADRENO_ALIASES 1
-#include "a830_pm4/nmv2_a830_regs.h"
+#define A830_PM4_NO_ADRENO_ALIASES 1
+#include "a830_pm4/a830_hw_regs.h"
 
 #include <cmath>
 #include <cstddef>
@@ -54,7 +54,7 @@ static inline uint32_t ufixed_from_float(float val, uint32_t int_bits, uint32_t 
 
 struct A830FmtMapping {
     uint32_t hw_fmt;
-    enum nmv2_a3xx_color_swap swap;
+    enum a830_a3xx_color_swap swap;
     uint32_t cpp;
     uint8_t bw;
     uint8_t bh;
@@ -66,7 +66,7 @@ struct A830FmtMapping {
 };
 
 static inline A830FmtMapping make_fmt(uint32_t hw_fmt,
-                                      enum nmv2_a3xx_color_swap swap,
+                                      enum a830_a3xx_color_swap swap,
                                       uint32_t cpp,
                                       uint8_t bw,
                                       uint8_t bh,
@@ -80,154 +80,154 @@ static inline A830FmtMapping make_fmt(uint32_t hw_fmt,
 
 static bool map_pixel_format_a830(uint16_t fmt, uint16_t layout, A830FmtMapping *out) {
     if (!out) return false;
-    *out = make_fmt(PM4_A830_FMT_NONE, NMV2_SWAP_WZYX, 0u, 1u, 1u, false, false, false, false, false);
+    *out = make_fmt(PM4_A830_FMT_NONE, A830_SWAP_WZYX, 0u, 1u, 1u, false, false, false, false, false);
     switch (fmt) {
-        case NM_FMT_A8_UNORM:          *out = make_fmt(PM4_A830_FMT_A8_UNORM, NMV2_SWAP_WZYX, 1u, 1u, 1u, false, false, false, false, false); return true;
-        case NM_FMT_R8_UNORM:          *out = make_fmt(PM4_A830_FMT_8_UNORM, NMV2_SWAP_WZYX, 1u, 1u, 1u, false, false, false, false, false); return true;
-        case NM_FMT_R8_UNORM_SRGB:     *out = make_fmt(PM4_A830_FMT_8_UNORM, NMV2_SWAP_WZYX, 1u, 1u, 1u, true,  false, false, false, false); return true;
-        case NM_FMT_R8_SNORM:          *out = make_fmt(PM4_A830_FMT_8_SNORM, NMV2_SWAP_WZYX, 1u, 1u, 1u, false, false, false, false, false); return true;
-        case NM_FMT_R8_UINT:           *out = make_fmt(PM4_A830_FMT_8_UINT,  NMV2_SWAP_WZYX, 1u, 1u, 1u, false, false, false, false, false); return true;
-        case NM_FMT_R8_SINT:           *out = make_fmt(PM4_A830_FMT_8_SINT,  NMV2_SWAP_WZYX, 1u, 1u, 1u, false, false, false, false, false); return true;
-        case NM_FMT_STENCIL8:          *out = make_fmt(PM4_A830_FMT_8_UINT,  NMV2_SWAP_WZYX, 1u, 1u, 1u, false, false, false, true,  false); return true;
+        case NM_FMT_A8_UNORM:          *out = make_fmt(PM4_A830_FMT_A8_UNORM, A830_SWAP_WZYX, 1u, 1u, 1u, false, false, false, false, false); return true;
+        case NM_FMT_R8_UNORM:          *out = make_fmt(PM4_A830_FMT_8_UNORM, A830_SWAP_WZYX, 1u, 1u, 1u, false, false, false, false, false); return true;
+        case NM_FMT_R8_UNORM_SRGB:     *out = make_fmt(PM4_A830_FMT_8_UNORM, A830_SWAP_WZYX, 1u, 1u, 1u, true,  false, false, false, false); return true;
+        case NM_FMT_R8_SNORM:          *out = make_fmt(PM4_A830_FMT_8_SNORM, A830_SWAP_WZYX, 1u, 1u, 1u, false, false, false, false, false); return true;
+        case NM_FMT_R8_UINT:           *out = make_fmt(PM4_A830_FMT_8_UINT,  A830_SWAP_WZYX, 1u, 1u, 1u, false, false, false, false, false); return true;
+        case NM_FMT_R8_SINT:           *out = make_fmt(PM4_A830_FMT_8_SINT,  A830_SWAP_WZYX, 1u, 1u, 1u, false, false, false, false, false); return true;
+        case NM_FMT_STENCIL8:          *out = make_fmt(PM4_A830_FMT_8_UINT,  A830_SWAP_WZYX, 1u, 1u, 1u, false, false, false, true,  false); return true;
 
-        case NM_FMT_DEPTH16_UNORM:     *out = make_fmt(PM4_A830_FMT_16_UNORM, NMV2_SWAP_WZYX, 2u, 1u, 1u, false, false, false, true,  false); return true;
-        case NM_FMT_R16_UNORM:         *out = make_fmt(PM4_A830_FMT_16_UNORM, NMV2_SWAP_WZYX, 2u, 1u, 1u, false, false, false, false, false); return true;
-        case NM_FMT_R16_SNORM:         *out = make_fmt(PM4_A830_FMT_16_SNORM, NMV2_SWAP_WZYX, 2u, 1u, 1u, false, false, false, false, false); return true;
-        case NM_FMT_R16_UINT:          *out = make_fmt(PM4_A830_FMT_16_UINT,  NMV2_SWAP_WZYX, 2u, 1u, 1u, false, false, false, false, false); return true;
-        case NM_FMT_R16_SINT:          *out = make_fmt(PM4_A830_FMT_16_SINT,  NMV2_SWAP_WZYX, 2u, 1u, 1u, false, false, false, false, false); return true;
-        case NM_FMT_R16_FLOAT:         *out = make_fmt(PM4_A830_FMT_16_FLOAT, NMV2_SWAP_WZYX, 2u, 1u, 1u, false, false, false, false, false); return true;
+        case NM_FMT_DEPTH16_UNORM:     *out = make_fmt(PM4_A830_FMT_16_UNORM, A830_SWAP_WZYX, 2u, 1u, 1u, false, false, false, true,  false); return true;
+        case NM_FMT_R16_UNORM:         *out = make_fmt(PM4_A830_FMT_16_UNORM, A830_SWAP_WZYX, 2u, 1u, 1u, false, false, false, false, false); return true;
+        case NM_FMT_R16_SNORM:         *out = make_fmt(PM4_A830_FMT_16_SNORM, A830_SWAP_WZYX, 2u, 1u, 1u, false, false, false, false, false); return true;
+        case NM_FMT_R16_UINT:          *out = make_fmt(PM4_A830_FMT_16_UINT,  A830_SWAP_WZYX, 2u, 1u, 1u, false, false, false, false, false); return true;
+        case NM_FMT_R16_SINT:          *out = make_fmt(PM4_A830_FMT_16_SINT,  A830_SWAP_WZYX, 2u, 1u, 1u, false, false, false, false, false); return true;
+        case NM_FMT_R16_FLOAT:         *out = make_fmt(PM4_A830_FMT_16_FLOAT, A830_SWAP_WZYX, 2u, 1u, 1u, false, false, false, false, false); return true;
 
-        case NM_FMT_RG8_UNORM:         *out = make_fmt(PM4_A830_FMT_8_8_UNORM, NMV2_SWAP_WZYX, 2u, 1u, 1u, false, false, false, false, true); return true;
-        case NM_FMT_RG8_UNORM_SRGB:    *out = make_fmt(PM4_A830_FMT_8_8_UNORM, NMV2_SWAP_WZYX, 2u, 1u, 1u, true,  false, false, false, true); return true;
-        case NM_FMT_RG8_SNORM:         *out = make_fmt(PM4_A830_FMT_8_8_SNORM, NMV2_SWAP_WZYX, 2u, 1u, 1u, false, false, false, false, true); return true;
-        case NM_FMT_RG8_UINT:          *out = make_fmt(PM4_A830_FMT_8_8_UINT,  NMV2_SWAP_WZYX, 2u, 1u, 1u, false, false, false, false, true); return true;
-        case NM_FMT_RG8_SINT:          *out = make_fmt(PM4_A830_FMT_8_8_SINT,  NMV2_SWAP_WZYX, 2u, 1u, 1u, false, false, false, false, true); return true;
+        case NM_FMT_RG8_UNORM:         *out = make_fmt(PM4_A830_FMT_8_8_UNORM, A830_SWAP_WZYX, 2u, 1u, 1u, false, false, false, false, true); return true;
+        case NM_FMT_RG8_UNORM_SRGB:    *out = make_fmt(PM4_A830_FMT_8_8_UNORM, A830_SWAP_WZYX, 2u, 1u, 1u, true,  false, false, false, true); return true;
+        case NM_FMT_RG8_SNORM:         *out = make_fmt(PM4_A830_FMT_8_8_SNORM, A830_SWAP_WZYX, 2u, 1u, 1u, false, false, false, false, true); return true;
+        case NM_FMT_RG8_UINT:          *out = make_fmt(PM4_A830_FMT_8_8_UINT,  A830_SWAP_WZYX, 2u, 1u, 1u, false, false, false, false, true); return true;
+        case NM_FMT_RG8_SINT:          *out = make_fmt(PM4_A830_FMT_8_8_SINT,  A830_SWAP_WZYX, 2u, 1u, 1u, false, false, false, false, true); return true;
 
-        case NM_FMT_B5G6R5_UNORM:      *out = make_fmt(PM4_A830_FMT_5_6_5_UNORM, NMV2_SWAP_WXYZ, 2u, 1u, 1u, false, false, false, false, false); return true;
+        case NM_FMT_B5G6R5_UNORM:      *out = make_fmt(PM4_A830_FMT_5_6_5_UNORM, A830_SWAP_WXYZ, 2u, 1u, 1u, false, false, false, false, false); return true;
         case NM_FMT_A1BGR5_UNORM:
             *out = (layout == NM_LAYOUT_LINEAR)
-                ? make_fmt(PM4_A830_FMT_1_5_5_5_UNORM, NMV2_SWAP_WXYZ, 2u, 1u, 1u, false, false, false, false, false)
-                : make_fmt(PM4_A830_FMT_5_5_5_1_UNORM, NMV2_SWAP_XYZW, 2u, 1u, 1u, false, false, false, false, false);
+                ? make_fmt(PM4_A830_FMT_1_5_5_5_UNORM, A830_SWAP_WXYZ, 2u, 1u, 1u, false, false, false, false, false)
+                : make_fmt(PM4_A830_FMT_5_5_5_1_UNORM, A830_SWAP_XYZW, 2u, 1u, 1u, false, false, false, false, false);
             return true;
-        case NM_FMT_ABGR4_UNORM:       *out = make_fmt(PM4_A830_FMT_4_4_4_4_UNORM, NMV2_SWAP_XYZW, 2u, 1u, 1u, false, false, false, false, false); return true;
-        case NM_FMT_BGR5A1_UNORM:      *out = make_fmt(PM4_A830_FMT_5_5_5_1_UNORM, NMV2_SWAP_WXYZ, 2u, 1u, 1u, false, false, false, false, false); return true;
+        case NM_FMT_ABGR4_UNORM:       *out = make_fmt(PM4_A830_FMT_4_4_4_4_UNORM, A830_SWAP_XYZW, 2u, 1u, 1u, false, false, false, false, false); return true;
+        case NM_FMT_BGR5A1_UNORM:      *out = make_fmt(PM4_A830_FMT_5_5_5_1_UNORM, A830_SWAP_WXYZ, 2u, 1u, 1u, false, false, false, false, false); return true;
 
-        case NM_FMT_R32_UINT:          *out = make_fmt(PM4_A830_FMT_32_UINT,  NMV2_SWAP_WZYX, 4u, 1u, 1u, false, false, false, false, false); return true;
-        case NM_FMT_R32_SINT:          *out = make_fmt(PM4_A830_FMT_32_SINT,  NMV2_SWAP_WZYX, 4u, 1u, 1u, false, false, false, false, false); return true;
-        case NM_FMT_R32_FLOAT:         *out = make_fmt(PM4_A830_FMT_32_FLOAT, NMV2_SWAP_WZYX, 4u, 1u, 1u, false, false, false, false, false); return true;
-        case NM_FMT_DEPTH32_FLOAT:     *out = make_fmt(PM4_A830_FMT_32_FLOAT, NMV2_SWAP_WZYX, 4u, 1u, 1u, false, false, false, true,  false); return true;
+        case NM_FMT_R32_UINT:          *out = make_fmt(PM4_A830_FMT_32_UINT,  A830_SWAP_WZYX, 4u, 1u, 1u, false, false, false, false, false); return true;
+        case NM_FMT_R32_SINT:          *out = make_fmt(PM4_A830_FMT_32_SINT,  A830_SWAP_WZYX, 4u, 1u, 1u, false, false, false, false, false); return true;
+        case NM_FMT_R32_FLOAT:         *out = make_fmt(PM4_A830_FMT_32_FLOAT, A830_SWAP_WZYX, 4u, 1u, 1u, false, false, false, false, false); return true;
+        case NM_FMT_DEPTH32_FLOAT:     *out = make_fmt(PM4_A830_FMT_32_FLOAT, A830_SWAP_WZYX, 4u, 1u, 1u, false, false, false, true,  false); return true;
         case NM_FMT_DEPTH32_FLOAT_STENCIL8:
-            *out = make_fmt(PM4_A830_FMT_32_FLOAT, NMV2_SWAP_WZYX, 4u, 1u, 1u, false, false, false, true, false); return true;
+            *out = make_fmt(PM4_A830_FMT_32_FLOAT, A830_SWAP_WZYX, 4u, 1u, 1u, false, false, false, true, false); return true;
 
-        case NM_FMT_RG16_UNORM:        *out = make_fmt(PM4_A830_FMT_16_16_UNORM, NMV2_SWAP_WZYX, 4u, 1u, 1u, false, false, false, false, false); return true;
-        case NM_FMT_RG16_SNORM:        *out = make_fmt(PM4_A830_FMT_16_16_SNORM, NMV2_SWAP_WZYX, 4u, 1u, 1u, false, false, false, false, false); return true;
-        case NM_FMT_RG16_UINT:         *out = make_fmt(PM4_A830_FMT_16_16_UINT,  NMV2_SWAP_WZYX, 4u, 1u, 1u, false, false, false, false, false); return true;
-        case NM_FMT_RG16_SINT:         *out = make_fmt(PM4_A830_FMT_16_16_SINT,  NMV2_SWAP_WZYX, 4u, 1u, 1u, false, false, false, false, false); return true;
-        case NM_FMT_RG16_FLOAT:        *out = make_fmt(PM4_A830_FMT_16_16_FLOAT, NMV2_SWAP_WZYX, 4u, 1u, 1u, false, false, false, false, false); return true;
+        case NM_FMT_RG16_UNORM:        *out = make_fmt(PM4_A830_FMT_16_16_UNORM, A830_SWAP_WZYX, 4u, 1u, 1u, false, false, false, false, false); return true;
+        case NM_FMT_RG16_SNORM:        *out = make_fmt(PM4_A830_FMT_16_16_SNORM, A830_SWAP_WZYX, 4u, 1u, 1u, false, false, false, false, false); return true;
+        case NM_FMT_RG16_UINT:         *out = make_fmt(PM4_A830_FMT_16_16_UINT,  A830_SWAP_WZYX, 4u, 1u, 1u, false, false, false, false, false); return true;
+        case NM_FMT_RG16_SINT:         *out = make_fmt(PM4_A830_FMT_16_16_SINT,  A830_SWAP_WZYX, 4u, 1u, 1u, false, false, false, false, false); return true;
+        case NM_FMT_RG16_FLOAT:        *out = make_fmt(PM4_A830_FMT_16_16_FLOAT, A830_SWAP_WZYX, 4u, 1u, 1u, false, false, false, false, false); return true;
 
-        case NM_FMT_RGBA8_UNORM:       *out = make_fmt(PM4_A830_FMT_8_8_8_8_UNORM, NMV2_SWAP_WZYX, 4u, 1u, 1u, false, false, false, false, false); return true;
-        case NM_FMT_RGBA8_UNORM_SRGB:  *out = make_fmt(PM4_A830_FMT_8_8_8_8_UNORM, NMV2_SWAP_WZYX, 4u, 1u, 1u, true,  false, false, false, false); return true;
-        case NM_FMT_RGBA8_SNORM:       *out = make_fmt(PM4_A830_FMT_8_8_8_8_SNORM, NMV2_SWAP_WZYX, 4u, 1u, 1u, false, false, false, false, false); return true;
-        case NM_FMT_RGBA8_UINT:        *out = make_fmt(PM4_A830_FMT_8_8_8_8_UINT,  NMV2_SWAP_WZYX, 4u, 1u, 1u, false, false, false, false, false); return true;
-        case NM_FMT_RGBA8_SINT:        *out = make_fmt(PM4_A830_FMT_8_8_8_8_SINT,  NMV2_SWAP_WZYX, 4u, 1u, 1u, false, false, false, false, false); return true;
-        case NM_FMT_BGRA8_UNORM:       *out = make_fmt(PM4_A830_FMT_8_8_8_8_UNORM, NMV2_SWAP_WXYZ, 4u, 1u, 1u, false, false, false, false, false); return true;
-        case NM_FMT_BGRA8_UNORM_SRGB:  *out = make_fmt(PM4_A830_FMT_8_8_8_8_UNORM, NMV2_SWAP_WXYZ, 4u, 1u, 1u, true,  false, false, false, false); return true;
-        case NM_FMT_RGB10A2_UNORM:     *out = make_fmt(PM4_A830_FMT_10_10_10_2_UNORM, NMV2_SWAP_WZYX, 4u, 1u, 1u, false, false, false, false, false); return true;
-        case NM_FMT_RGB10A2_UINT:      *out = make_fmt(PM4_A830_FMT_10_10_10_2_UINT,  NMV2_SWAP_WZYX, 4u, 1u, 1u, false, false, false, false, false); return true;
-        case NM_FMT_BGR10A2_UNORM:     *out = make_fmt(PM4_A830_FMT_10_10_10_2_UNORM, NMV2_SWAP_WXYZ, 4u, 1u, 1u, false, false, false, false, false); return true;
-        case NM_FMT_RG11B10_FLOAT:     *out = make_fmt(PM4_A830_FMT_11_11_10_FLOAT, NMV2_SWAP_WZYX, 4u, 1u, 1u, false, false, false, false, false); return true;
-        case NM_FMT_RGB9E5_FLOAT:      *out = make_fmt(PM4_A830_FMT_9_9_9_E5_FLOAT, NMV2_SWAP_WZYX, 4u, 1u, 1u, false, false, false, false, false); return true;
-        case NM_FMT_GBGR422:           *out = make_fmt(PM4_A830_FMT_G8R8B8R8_422_UNORM, NMV2_SWAP_WZYX, 4u, 2u, 1u, false, false, false, false, false); return true;
-        case NM_FMT_BGRG422:           *out = make_fmt(PM4_A830_FMT_R8G8R8B8_422_UNORM, NMV2_SWAP_WZYX, 4u, 2u, 1u, false, false, false, false, false); return true;
+        case NM_FMT_RGBA8_UNORM:       *out = make_fmt(PM4_A830_FMT_8_8_8_8_UNORM, A830_SWAP_WZYX, 4u, 1u, 1u, false, false, false, false, false); return true;
+        case NM_FMT_RGBA8_UNORM_SRGB:  *out = make_fmt(PM4_A830_FMT_8_8_8_8_UNORM, A830_SWAP_WZYX, 4u, 1u, 1u, true,  false, false, false, false); return true;
+        case NM_FMT_RGBA8_SNORM:       *out = make_fmt(PM4_A830_FMT_8_8_8_8_SNORM, A830_SWAP_WZYX, 4u, 1u, 1u, false, false, false, false, false); return true;
+        case NM_FMT_RGBA8_UINT:        *out = make_fmt(PM4_A830_FMT_8_8_8_8_UINT,  A830_SWAP_WZYX, 4u, 1u, 1u, false, false, false, false, false); return true;
+        case NM_FMT_RGBA8_SINT:        *out = make_fmt(PM4_A830_FMT_8_8_8_8_SINT,  A830_SWAP_WZYX, 4u, 1u, 1u, false, false, false, false, false); return true;
+        case NM_FMT_BGRA8_UNORM:       *out = make_fmt(PM4_A830_FMT_8_8_8_8_UNORM, A830_SWAP_WXYZ, 4u, 1u, 1u, false, false, false, false, false); return true;
+        case NM_FMT_BGRA8_UNORM_SRGB:  *out = make_fmt(PM4_A830_FMT_8_8_8_8_UNORM, A830_SWAP_WXYZ, 4u, 1u, 1u, true,  false, false, false, false); return true;
+        case NM_FMT_RGB10A2_UNORM:     *out = make_fmt(PM4_A830_FMT_10_10_10_2_UNORM, A830_SWAP_WZYX, 4u, 1u, 1u, false, false, false, false, false); return true;
+        case NM_FMT_RGB10A2_UINT:      *out = make_fmt(PM4_A830_FMT_10_10_10_2_UINT,  A830_SWAP_WZYX, 4u, 1u, 1u, false, false, false, false, false); return true;
+        case NM_FMT_BGR10A2_UNORM:     *out = make_fmt(PM4_A830_FMT_10_10_10_2_UNORM, A830_SWAP_WXYZ, 4u, 1u, 1u, false, false, false, false, false); return true;
+        case NM_FMT_RG11B10_FLOAT:     *out = make_fmt(PM4_A830_FMT_11_11_10_FLOAT, A830_SWAP_WZYX, 4u, 1u, 1u, false, false, false, false, false); return true;
+        case NM_FMT_RGB9E5_FLOAT:      *out = make_fmt(PM4_A830_FMT_9_9_9_E5_FLOAT, A830_SWAP_WZYX, 4u, 1u, 1u, false, false, false, false, false); return true;
+        case NM_FMT_GBGR422:           *out = make_fmt(PM4_A830_FMT_G8R8B8R8_422_UNORM, A830_SWAP_WZYX, 4u, 2u, 1u, false, false, false, false, false); return true;
+        case NM_FMT_BGRG422:           *out = make_fmt(PM4_A830_FMT_R8G8R8B8_422_UNORM, A830_SWAP_WZYX, 4u, 2u, 1u, false, false, false, false, false); return true;
 
-        case NM_FMT_RG32_UINT:         *out = make_fmt(PM4_A830_FMT_32_32_UINT,  NMV2_SWAP_WZYX, 8u, 1u, 1u, false, false, false, false, false); return true;
-        case NM_FMT_RG32_SINT:         *out = make_fmt(PM4_A830_FMT_32_32_SINT,  NMV2_SWAP_WZYX, 8u, 1u, 1u, false, false, false, false, false); return true;
-        case NM_FMT_RG32_FLOAT:        *out = make_fmt(PM4_A830_FMT_32_32_FLOAT, NMV2_SWAP_WZYX, 8u, 1u, 1u, false, false, false, false, false); return true;
-        case NM_FMT_RGBA16_UNORM:      *out = make_fmt(PM4_A830_FMT_16_16_16_16_UNORM, NMV2_SWAP_WZYX, 8u, 1u, 1u, false, false, false, false, false); return true;
-        case NM_FMT_RGBA16_SNORM:      *out = make_fmt(PM4_A830_FMT_16_16_16_16_SNORM, NMV2_SWAP_WZYX, 8u, 1u, 1u, false, false, false, false, false); return true;
-        case NM_FMT_RGBA16_UINT:       *out = make_fmt(PM4_A830_FMT_16_16_16_16_UINT,  NMV2_SWAP_WZYX, 8u, 1u, 1u, false, false, false, false, false); return true;
-        case NM_FMT_RGBA16_SINT:       *out = make_fmt(PM4_A830_FMT_16_16_16_16_SINT,  NMV2_SWAP_WZYX, 8u, 1u, 1u, false, false, false, false, false); return true;
-        case NM_FMT_RGBA16_FLOAT:      *out = make_fmt(PM4_A830_FMT_16_16_16_16_FLOAT, NMV2_SWAP_WZYX, 8u, 1u, 1u, false, false, false, false, false); return true;
+        case NM_FMT_RG32_UINT:         *out = make_fmt(PM4_A830_FMT_32_32_UINT,  A830_SWAP_WZYX, 8u, 1u, 1u, false, false, false, false, false); return true;
+        case NM_FMT_RG32_SINT:         *out = make_fmt(PM4_A830_FMT_32_32_SINT,  A830_SWAP_WZYX, 8u, 1u, 1u, false, false, false, false, false); return true;
+        case NM_FMT_RG32_FLOAT:        *out = make_fmt(PM4_A830_FMT_32_32_FLOAT, A830_SWAP_WZYX, 8u, 1u, 1u, false, false, false, false, false); return true;
+        case NM_FMT_RGBA16_UNORM:      *out = make_fmt(PM4_A830_FMT_16_16_16_16_UNORM, A830_SWAP_WZYX, 8u, 1u, 1u, false, false, false, false, false); return true;
+        case NM_FMT_RGBA16_SNORM:      *out = make_fmt(PM4_A830_FMT_16_16_16_16_SNORM, A830_SWAP_WZYX, 8u, 1u, 1u, false, false, false, false, false); return true;
+        case NM_FMT_RGBA16_UINT:       *out = make_fmt(PM4_A830_FMT_16_16_16_16_UINT,  A830_SWAP_WZYX, 8u, 1u, 1u, false, false, false, false, false); return true;
+        case NM_FMT_RGBA16_SINT:       *out = make_fmt(PM4_A830_FMT_16_16_16_16_SINT,  A830_SWAP_WZYX, 8u, 1u, 1u, false, false, false, false, false); return true;
+        case NM_FMT_RGBA16_FLOAT:      *out = make_fmt(PM4_A830_FMT_16_16_16_16_FLOAT, A830_SWAP_WZYX, 8u, 1u, 1u, false, false, false, false, false); return true;
 
-        case NM_FMT_RGBA32_UINT:       *out = make_fmt(PM4_A830_FMT_32_32_32_32_UINT,  NMV2_SWAP_WZYX, 16u, 1u, 1u, false, false, false, false, false); return true;
-        case NM_FMT_RGBA32_SINT:       *out = make_fmt(PM4_A830_FMT_32_32_32_32_SINT,  NMV2_SWAP_WZYX, 16u, 1u, 1u, false, false, false, false, false); return true;
-        case NM_FMT_RGBA32_FLOAT:      *out = make_fmt(PM4_A830_FMT_32_32_32_32_FLOAT, NMV2_SWAP_WZYX, 16u, 1u, 1u, false, false, false, false, false); return true;
+        case NM_FMT_RGBA32_UINT:       *out = make_fmt(PM4_A830_FMT_32_32_32_32_UINT,  A830_SWAP_WZYX, 16u, 1u, 1u, false, false, false, false, false); return true;
+        case NM_FMT_RGBA32_SINT:       *out = make_fmt(PM4_A830_FMT_32_32_32_32_SINT,  A830_SWAP_WZYX, 16u, 1u, 1u, false, false, false, false, false); return true;
+        case NM_FMT_RGBA32_FLOAT:      *out = make_fmt(PM4_A830_FMT_32_32_32_32_FLOAT, A830_SWAP_WZYX, 16u, 1u, 1u, false, false, false, false, false); return true;
 
-        case NM_FMT_BC1_RGBA:          *out = make_fmt(PM4_A830_FMT_DXT1,            NMV2_SWAP_WZYX, 8u,  4u, 4u, false, true, false, false, false); return true;
-        case NM_FMT_BC1_RGBA_SRGB:     *out = make_fmt(PM4_A830_FMT_DXT1,            NMV2_SWAP_WZYX, 8u,  4u, 4u, true,  true, false, false, false); return true;
-        case NM_FMT_BC2_RGBA:          *out = make_fmt(PM4_A830_FMT_DXT3,            NMV2_SWAP_WZYX, 16u, 4u, 4u, false, true, false, false, false); return true;
-        case NM_FMT_BC2_RGBA_SRGB:     *out = make_fmt(PM4_A830_FMT_DXT3,            NMV2_SWAP_WZYX, 16u, 4u, 4u, true,  true, false, false, false); return true;
-        case NM_FMT_BC3_RGBA:          *out = make_fmt(PM4_A830_FMT_DXT5,            NMV2_SWAP_WZYX, 16u, 4u, 4u, false, true, false, false, false); return true;
-        case NM_FMT_BC3_RGBA_SRGB:     *out = make_fmt(PM4_A830_FMT_DXT5,            NMV2_SWAP_WZYX, 16u, 4u, 4u, true,  true, false, false, false); return true;
-        case NM_FMT_BC4_R_UNORM:       *out = make_fmt(PM4_A830_FMT_RGTC1_UNORM_FAST, NMV2_SWAP_WZYX, 8u,  4u, 4u, false, true, false, false, false); return true;
-        case NM_FMT_BC4_R_SNORM:       *out = make_fmt(PM4_A830_FMT_RGTC1_SNORM_FAST, NMV2_SWAP_WZYX, 8u,  4u, 4u, false, true, false, false, false); return true;
-        case NM_FMT_BC5_RG_UNORM:      *out = make_fmt(PM4_A830_FMT_RGTC2_UNORM_FAST, NMV2_SWAP_WZYX, 16u, 4u, 4u, false, true, false, false, false); return true;
-        case NM_FMT_BC5_RG_SNORM:      *out = make_fmt(PM4_A830_FMT_RGTC2_SNORM_FAST, NMV2_SWAP_WZYX, 16u, 4u, 4u, false, true, false, false, false); return true;
-        case NM_FMT_BC6H_RGB_FLOAT:    *out = make_fmt(PM4_A830_FMT_BPTC_FLOAT,      NMV2_SWAP_WZYX, 16u, 4u, 4u, false, true, false, false, false); return true;
-        case NM_FMT_BC6H_RGB_UFLOAT:   *out = make_fmt(PM4_A830_FMT_BPTC_UFLOAT,     NMV2_SWAP_WZYX, 16u, 4u, 4u, false, true, false, false, false); return true;
-        case NM_FMT_BC7_RGBA_UNORM:    *out = make_fmt(PM4_A830_FMT_BPTC,            NMV2_SWAP_WZYX, 16u, 4u, 4u, false, true, false, false, false); return true;
-        case NM_FMT_BC7_RGBA_UNORM_SRGB:*out= make_fmt(PM4_A830_FMT_BPTC,            NMV2_SWAP_WZYX, 16u, 4u, 4u, true,  true, false, false, false); return true;
+        case NM_FMT_BC1_RGBA:          *out = make_fmt(PM4_A830_FMT_DXT1,            A830_SWAP_WZYX, 8u,  4u, 4u, false, true, false, false, false); return true;
+        case NM_FMT_BC1_RGBA_SRGB:     *out = make_fmt(PM4_A830_FMT_DXT1,            A830_SWAP_WZYX, 8u,  4u, 4u, true,  true, false, false, false); return true;
+        case NM_FMT_BC2_RGBA:          *out = make_fmt(PM4_A830_FMT_DXT3,            A830_SWAP_WZYX, 16u, 4u, 4u, false, true, false, false, false); return true;
+        case NM_FMT_BC2_RGBA_SRGB:     *out = make_fmt(PM4_A830_FMT_DXT3,            A830_SWAP_WZYX, 16u, 4u, 4u, true,  true, false, false, false); return true;
+        case NM_FMT_BC3_RGBA:          *out = make_fmt(PM4_A830_FMT_DXT5,            A830_SWAP_WZYX, 16u, 4u, 4u, false, true, false, false, false); return true;
+        case NM_FMT_BC3_RGBA_SRGB:     *out = make_fmt(PM4_A830_FMT_DXT5,            A830_SWAP_WZYX, 16u, 4u, 4u, true,  true, false, false, false); return true;
+        case NM_FMT_BC4_R_UNORM:       *out = make_fmt(PM4_A830_FMT_RGTC1_UNORM_FAST, A830_SWAP_WZYX, 8u,  4u, 4u, false, true, false, false, false); return true;
+        case NM_FMT_BC4_R_SNORM:       *out = make_fmt(PM4_A830_FMT_RGTC1_SNORM_FAST, A830_SWAP_WZYX, 8u,  4u, 4u, false, true, false, false, false); return true;
+        case NM_FMT_BC5_RG_UNORM:      *out = make_fmt(PM4_A830_FMT_RGTC2_UNORM_FAST, A830_SWAP_WZYX, 16u, 4u, 4u, false, true, false, false, false); return true;
+        case NM_FMT_BC5_RG_SNORM:      *out = make_fmt(PM4_A830_FMT_RGTC2_SNORM_FAST, A830_SWAP_WZYX, 16u, 4u, 4u, false, true, false, false, false); return true;
+        case NM_FMT_BC6H_RGB_FLOAT:    *out = make_fmt(PM4_A830_FMT_BPTC_FLOAT,      A830_SWAP_WZYX, 16u, 4u, 4u, false, true, false, false, false); return true;
+        case NM_FMT_BC6H_RGB_UFLOAT:   *out = make_fmt(PM4_A830_FMT_BPTC_UFLOAT,     A830_SWAP_WZYX, 16u, 4u, 4u, false, true, false, false, false); return true;
+        case NM_FMT_BC7_RGBA_UNORM:    *out = make_fmt(PM4_A830_FMT_BPTC,            A830_SWAP_WZYX, 16u, 4u, 4u, false, true, false, false, false); return true;
+        case NM_FMT_BC7_RGBA_UNORM_SRGB:*out= make_fmt(PM4_A830_FMT_BPTC,            A830_SWAP_WZYX, 16u, 4u, 4u, true,  true, false, false, false); return true;
 
-        case NM_FMT_EAC_R11_UNORM:     *out = make_fmt(PM4_A830_FMT_ETC2_R11_UNORM,  NMV2_SWAP_WZYX, 8u,  4u, 4u, false, true, false, false, false); return true;
-        case NM_FMT_EAC_R11_SNORM:     *out = make_fmt(PM4_A830_FMT_ETC2_R11_SNORM,  NMV2_SWAP_WZYX, 8u,  4u, 4u, false, true, false, false, false); return true;
-        case NM_FMT_EAC_RG11_UNORM:    *out = make_fmt(PM4_A830_FMT_ETC2_RG11_UNORM, NMV2_SWAP_WZYX, 16u, 4u, 4u, false, true, false, false, false); return true;
-        case NM_FMT_EAC_RG11_SNORM:    *out = make_fmt(PM4_A830_FMT_ETC2_RG11_SNORM, NMV2_SWAP_WZYX, 16u, 4u, 4u, false, true, false, false, false); return true;
-        case NM_FMT_EAC_RGBA8:         *out = make_fmt(PM4_A830_FMT_ETC2_RGBA8,      NMV2_SWAP_WZYX, 16u, 4u, 4u, false, true, false, false, false); return true;
-        case NM_FMT_EAC_RGBA8_SRGB:    *out = make_fmt(PM4_A830_FMT_ETC2_RGBA8,      NMV2_SWAP_WZYX, 16u, 4u, 4u, true,  true, false, false, false); return true;
-        case NM_FMT_ETC2_RGB8:         *out = make_fmt(PM4_A830_FMT_ETC2_RGB8,       NMV2_SWAP_WZYX, 8u,  4u, 4u, false, true, false, false, false); return true;
-        case NM_FMT_ETC2_RGB8_SRGB:    *out = make_fmt(PM4_A830_FMT_ETC2_RGB8,       NMV2_SWAP_WZYX, 8u,  4u, 4u, true,  true, false, false, false); return true;
-        case NM_FMT_ETC2_RGB8A1:       *out = make_fmt(PM4_A830_FMT_ETC2_RGB8A1,     NMV2_SWAP_WZYX, 8u,  4u, 4u, false, true, false, false, false); return true;
-        case NM_FMT_ETC2_RGB8A1_SRGB:  *out = make_fmt(PM4_A830_FMT_ETC2_RGB8A1,     NMV2_SWAP_WZYX, 8u,  4u, 4u, true,  true, false, false, false); return true;
+        case NM_FMT_EAC_R11_UNORM:     *out = make_fmt(PM4_A830_FMT_ETC2_R11_UNORM,  A830_SWAP_WZYX, 8u,  4u, 4u, false, true, false, false, false); return true;
+        case NM_FMT_EAC_R11_SNORM:     *out = make_fmt(PM4_A830_FMT_ETC2_R11_SNORM,  A830_SWAP_WZYX, 8u,  4u, 4u, false, true, false, false, false); return true;
+        case NM_FMT_EAC_RG11_UNORM:    *out = make_fmt(PM4_A830_FMT_ETC2_RG11_UNORM, A830_SWAP_WZYX, 16u, 4u, 4u, false, true, false, false, false); return true;
+        case NM_FMT_EAC_RG11_SNORM:    *out = make_fmt(PM4_A830_FMT_ETC2_RG11_SNORM, A830_SWAP_WZYX, 16u, 4u, 4u, false, true, false, false, false); return true;
+        case NM_FMT_EAC_RGBA8:         *out = make_fmt(PM4_A830_FMT_ETC2_RGBA8,      A830_SWAP_WZYX, 16u, 4u, 4u, false, true, false, false, false); return true;
+        case NM_FMT_EAC_RGBA8_SRGB:    *out = make_fmt(PM4_A830_FMT_ETC2_RGBA8,      A830_SWAP_WZYX, 16u, 4u, 4u, true,  true, false, false, false); return true;
+        case NM_FMT_ETC2_RGB8:         *out = make_fmt(PM4_A830_FMT_ETC2_RGB8,       A830_SWAP_WZYX, 8u,  4u, 4u, false, true, false, false, false); return true;
+        case NM_FMT_ETC2_RGB8_SRGB:    *out = make_fmt(PM4_A830_FMT_ETC2_RGB8,       A830_SWAP_WZYX, 8u,  4u, 4u, true,  true, false, false, false); return true;
+        case NM_FMT_ETC2_RGB8A1:       *out = make_fmt(PM4_A830_FMT_ETC2_RGB8A1,     A830_SWAP_WZYX, 8u,  4u, 4u, false, true, false, false, false); return true;
+        case NM_FMT_ETC2_RGB8A1_SRGB:  *out = make_fmt(PM4_A830_FMT_ETC2_RGB8A1,     A830_SWAP_WZYX, 8u,  4u, 4u, true,  true, false, false, false); return true;
 
-        case NM_FMT_ASTC_4X4_SRGB:     *out = make_fmt(PM4_A830_FMT_ASTC_4x4,   NMV2_SWAP_WZYX, 16u, 4u,  4u,  true, true, false, false, false); return true;
-        case NM_FMT_ASTC_5X4_SRGB:     *out = make_fmt(PM4_A830_FMT_ASTC_5x4,   NMV2_SWAP_WZYX, 16u, 5u,  4u,  true, true, false, false, false); return true;
-        case NM_FMT_ASTC_5X5_SRGB:     *out = make_fmt(PM4_A830_FMT_ASTC_5x5,   NMV2_SWAP_WZYX, 16u, 5u,  5u,  true, true, false, false, false); return true;
-        case NM_FMT_ASTC_6X5_SRGB:     *out = make_fmt(PM4_A830_FMT_ASTC_6x5,   NMV2_SWAP_WZYX, 16u, 6u,  5u,  true, true, false, false, false); return true;
-        case NM_FMT_ASTC_6X6_SRGB:     *out = make_fmt(PM4_A830_FMT_ASTC_6x6,   NMV2_SWAP_WZYX, 16u, 6u,  6u,  true, true, false, false, false); return true;
-        case NM_FMT_ASTC_8X5_SRGB:     *out = make_fmt(PM4_A830_FMT_ASTC_8x5,   NMV2_SWAP_WZYX, 16u, 8u,  5u,  true, true, false, false, false); return true;
-        case NM_FMT_ASTC_8X6_SRGB:     *out = make_fmt(PM4_A830_FMT_ASTC_8x6,   NMV2_SWAP_WZYX, 16u, 8u,  6u,  true, true, false, false, false); return true;
-        case NM_FMT_ASTC_8X8_SRGB:     *out = make_fmt(PM4_A830_FMT_ASTC_8x8,   NMV2_SWAP_WZYX, 16u, 8u,  8u,  true, true, false, false, false); return true;
-        case NM_FMT_ASTC_10X5_SRGB:    *out = make_fmt(PM4_A830_FMT_ASTC_10x5,  NMV2_SWAP_WZYX, 16u, 10u, 5u,  true, true, false, false, false); return true;
-        case NM_FMT_ASTC_10X6_SRGB:    *out = make_fmt(PM4_A830_FMT_ASTC_10x6,  NMV2_SWAP_WZYX, 16u, 10u, 6u,  true, true, false, false, false); return true;
-        case NM_FMT_ASTC_10X8_SRGB:    *out = make_fmt(PM4_A830_FMT_ASTC_10x8,  NMV2_SWAP_WZYX, 16u, 10u, 8u,  true, true, false, false, false); return true;
-        case NM_FMT_ASTC_10X10_SRGB:   *out = make_fmt(PM4_A830_FMT_ASTC_10x10, NMV2_SWAP_WZYX, 16u, 10u, 10u, true, true, false, false, false); return true;
-        case NM_FMT_ASTC_12X10_SRGB:   *out = make_fmt(PM4_A830_FMT_ASTC_12x10, NMV2_SWAP_WZYX, 16u, 12u, 10u, true, true, false, false, false); return true;
-        case NM_FMT_ASTC_12X12_SRGB:   *out = make_fmt(PM4_A830_FMT_ASTC_12x12, NMV2_SWAP_WZYX, 16u, 12u, 12u, true, true, false, false, false); return true;
+        case NM_FMT_ASTC_4X4_SRGB:     *out = make_fmt(PM4_A830_FMT_ASTC_4x4,   A830_SWAP_WZYX, 16u, 4u,  4u,  true, true, false, false, false); return true;
+        case NM_FMT_ASTC_5X4_SRGB:     *out = make_fmt(PM4_A830_FMT_ASTC_5x4,   A830_SWAP_WZYX, 16u, 5u,  4u,  true, true, false, false, false); return true;
+        case NM_FMT_ASTC_5X5_SRGB:     *out = make_fmt(PM4_A830_FMT_ASTC_5x5,   A830_SWAP_WZYX, 16u, 5u,  5u,  true, true, false, false, false); return true;
+        case NM_FMT_ASTC_6X5_SRGB:     *out = make_fmt(PM4_A830_FMT_ASTC_6x5,   A830_SWAP_WZYX, 16u, 6u,  5u,  true, true, false, false, false); return true;
+        case NM_FMT_ASTC_6X6_SRGB:     *out = make_fmt(PM4_A830_FMT_ASTC_6x6,   A830_SWAP_WZYX, 16u, 6u,  6u,  true, true, false, false, false); return true;
+        case NM_FMT_ASTC_8X5_SRGB:     *out = make_fmt(PM4_A830_FMT_ASTC_8x5,   A830_SWAP_WZYX, 16u, 8u,  5u,  true, true, false, false, false); return true;
+        case NM_FMT_ASTC_8X6_SRGB:     *out = make_fmt(PM4_A830_FMT_ASTC_8x6,   A830_SWAP_WZYX, 16u, 8u,  6u,  true, true, false, false, false); return true;
+        case NM_FMT_ASTC_8X8_SRGB:     *out = make_fmt(PM4_A830_FMT_ASTC_8x8,   A830_SWAP_WZYX, 16u, 8u,  8u,  true, true, false, false, false); return true;
+        case NM_FMT_ASTC_10X5_SRGB:    *out = make_fmt(PM4_A830_FMT_ASTC_10x5,  A830_SWAP_WZYX, 16u, 10u, 5u,  true, true, false, false, false); return true;
+        case NM_FMT_ASTC_10X6_SRGB:    *out = make_fmt(PM4_A830_FMT_ASTC_10x6,  A830_SWAP_WZYX, 16u, 10u, 6u,  true, true, false, false, false); return true;
+        case NM_FMT_ASTC_10X8_SRGB:    *out = make_fmt(PM4_A830_FMT_ASTC_10x8,  A830_SWAP_WZYX, 16u, 10u, 8u,  true, true, false, false, false); return true;
+        case NM_FMT_ASTC_10X10_SRGB:   *out = make_fmt(PM4_A830_FMT_ASTC_10x10, A830_SWAP_WZYX, 16u, 10u, 10u, true, true, false, false, false); return true;
+        case NM_FMT_ASTC_12X10_SRGB:   *out = make_fmt(PM4_A830_FMT_ASTC_12x10, A830_SWAP_WZYX, 16u, 12u, 10u, true, true, false, false, false); return true;
+        case NM_FMT_ASTC_12X12_SRGB:   *out = make_fmt(PM4_A830_FMT_ASTC_12x12, A830_SWAP_WZYX, 16u, 12u, 12u, true, true, false, false, false); return true;
 
-        case NM_FMT_ASTC_4X4_LDR: case NM_FMT_ASTC_4X4_HDR:     *out = make_fmt(PM4_A830_FMT_ASTC_4x4,   NMV2_SWAP_WZYX, 16u, 4u,  4u,  false, true, false, false, false); return true;
-        case NM_FMT_ASTC_5X4_LDR: case NM_FMT_ASTC_5X4_HDR:     *out = make_fmt(PM4_A830_FMT_ASTC_5x4,   NMV2_SWAP_WZYX, 16u, 5u,  4u,  false, true, false, false, false); return true;
-        case NM_FMT_ASTC_5X5_LDR: case NM_FMT_ASTC_5X5_HDR:     *out = make_fmt(PM4_A830_FMT_ASTC_5x5,   NMV2_SWAP_WZYX, 16u, 5u,  5u,  false, true, false, false, false); return true;
-        case NM_FMT_ASTC_6X5_LDR: case NM_FMT_ASTC_6X5_HDR:     *out = make_fmt(PM4_A830_FMT_ASTC_6x5,   NMV2_SWAP_WZYX, 16u, 6u,  5u,  false, true, false, false, false); return true;
-        case NM_FMT_ASTC_6X6_LDR: case NM_FMT_ASTC_6X6_HDR:     *out = make_fmt(PM4_A830_FMT_ASTC_6x6,   NMV2_SWAP_WZYX, 16u, 6u,  6u,  false, true, false, false, false); return true;
-        case NM_FMT_ASTC_8X5_LDR: case NM_FMT_ASTC_8X5_HDR:     *out = make_fmt(PM4_A830_FMT_ASTC_8x5,   NMV2_SWAP_WZYX, 16u, 8u,  5u,  false, true, false, false, false); return true;
-        case NM_FMT_ASTC_8X6_LDR: case NM_FMT_ASTC_8X6_HDR:     *out = make_fmt(PM4_A830_FMT_ASTC_8x6,   NMV2_SWAP_WZYX, 16u, 8u,  6u,  false, true, false, false, false); return true;
-        case NM_FMT_ASTC_8X8_LDR: case NM_FMT_ASTC_8X8_HDR:     *out = make_fmt(PM4_A830_FMT_ASTC_8x8,   NMV2_SWAP_WZYX, 16u, 8u,  8u,  false, true, false, false, false); return true;
-        case NM_FMT_ASTC_10X5_LDR: case NM_FMT_ASTC_10X5_HDR:   *out = make_fmt(PM4_A830_FMT_ASTC_10x5,  NMV2_SWAP_WZYX, 16u, 10u, 5u,  false, true, false, false, false); return true;
-        case NM_FMT_ASTC_10X6_LDR: case NM_FMT_ASTC_10X6_HDR:   *out = make_fmt(PM4_A830_FMT_ASTC_10x6,  NMV2_SWAP_WZYX, 16u, 10u, 6u,  false, true, false, false, false); return true;
-        case NM_FMT_ASTC_10X8_LDR: case NM_FMT_ASTC_10X8_HDR:   *out = make_fmt(PM4_A830_FMT_ASTC_10x8,  NMV2_SWAP_WZYX, 16u, 10u, 8u,  false, true, false, false, false); return true;
-        case NM_FMT_ASTC_10X10_LDR: case NM_FMT_ASTC_10X10_HDR: *out = make_fmt(PM4_A830_FMT_ASTC_10x10, NMV2_SWAP_WZYX, 16u, 10u, 10u, false, true, false, false, false); return true;
-        case NM_FMT_ASTC_12X10_LDR: case NM_FMT_ASTC_12X10_HDR: *out = make_fmt(PM4_A830_FMT_ASTC_12x10, NMV2_SWAP_WZYX, 16u, 12u, 10u, false, true, false, false, false); return true;
-        case NM_FMT_ASTC_12X12_LDR: case NM_FMT_ASTC_12X12_HDR: *out = make_fmt(PM4_A830_FMT_ASTC_12x12, NMV2_SWAP_WZYX, 16u, 12u, 12u, false, true, false, false, false); return true;
+        case NM_FMT_ASTC_4X4_LDR: case NM_FMT_ASTC_4X4_HDR:     *out = make_fmt(PM4_A830_FMT_ASTC_4x4,   A830_SWAP_WZYX, 16u, 4u,  4u,  false, true, false, false, false); return true;
+        case NM_FMT_ASTC_5X4_LDR: case NM_FMT_ASTC_5X4_HDR:     *out = make_fmt(PM4_A830_FMT_ASTC_5x4,   A830_SWAP_WZYX, 16u, 5u,  4u,  false, true, false, false, false); return true;
+        case NM_FMT_ASTC_5X5_LDR: case NM_FMT_ASTC_5X5_HDR:     *out = make_fmt(PM4_A830_FMT_ASTC_5x5,   A830_SWAP_WZYX, 16u, 5u,  5u,  false, true, false, false, false); return true;
+        case NM_FMT_ASTC_6X5_LDR: case NM_FMT_ASTC_6X5_HDR:     *out = make_fmt(PM4_A830_FMT_ASTC_6x5,   A830_SWAP_WZYX, 16u, 6u,  5u,  false, true, false, false, false); return true;
+        case NM_FMT_ASTC_6X6_LDR: case NM_FMT_ASTC_6X6_HDR:     *out = make_fmt(PM4_A830_FMT_ASTC_6x6,   A830_SWAP_WZYX, 16u, 6u,  6u,  false, true, false, false, false); return true;
+        case NM_FMT_ASTC_8X5_LDR: case NM_FMT_ASTC_8X5_HDR:     *out = make_fmt(PM4_A830_FMT_ASTC_8x5,   A830_SWAP_WZYX, 16u, 8u,  5u,  false, true, false, false, false); return true;
+        case NM_FMT_ASTC_8X6_LDR: case NM_FMT_ASTC_8X6_HDR:     *out = make_fmt(PM4_A830_FMT_ASTC_8x6,   A830_SWAP_WZYX, 16u, 8u,  6u,  false, true, false, false, false); return true;
+        case NM_FMT_ASTC_8X8_LDR: case NM_FMT_ASTC_8X8_HDR:     *out = make_fmt(PM4_A830_FMT_ASTC_8x8,   A830_SWAP_WZYX, 16u, 8u,  8u,  false, true, false, false, false); return true;
+        case NM_FMT_ASTC_10X5_LDR: case NM_FMT_ASTC_10X5_HDR:   *out = make_fmt(PM4_A830_FMT_ASTC_10x5,  A830_SWAP_WZYX, 16u, 10u, 5u,  false, true, false, false, false); return true;
+        case NM_FMT_ASTC_10X6_LDR: case NM_FMT_ASTC_10X6_HDR:   *out = make_fmt(PM4_A830_FMT_ASTC_10x6,  A830_SWAP_WZYX, 16u, 10u, 6u,  false, true, false, false, false); return true;
+        case NM_FMT_ASTC_10X8_LDR: case NM_FMT_ASTC_10X8_HDR:   *out = make_fmt(PM4_A830_FMT_ASTC_10x8,  A830_SWAP_WZYX, 16u, 10u, 8u,  false, true, false, false, false); return true;
+        case NM_FMT_ASTC_10X10_LDR: case NM_FMT_ASTC_10X10_HDR: *out = make_fmt(PM4_A830_FMT_ASTC_10x10, A830_SWAP_WZYX, 16u, 10u, 10u, false, true, false, false, false); return true;
+        case NM_FMT_ASTC_12X10_LDR: case NM_FMT_ASTC_12X10_HDR: *out = make_fmt(PM4_A830_FMT_ASTC_12x10, A830_SWAP_WZYX, 16u, 12u, 10u, false, true, false, false, false); return true;
+        case NM_FMT_ASTC_12X12_LDR: case NM_FMT_ASTC_12X12_HDR: *out = make_fmt(PM4_A830_FMT_ASTC_12x12, A830_SWAP_WZYX, 16u, 12u, 12u, false, true, false, false, false); return true;
 
         case NM_FMT_YCBCR_420V:
         case NM_FMT_YCBCR_420F:
-            *out = make_fmt(PM4_A830_FMT_R8_G8B8_2PLANE_420_UNORM, NMV2_SWAP_WZYX, 1u, 1u, 1u, false, false, true, false, false); return true;
+            *out = make_fmt(PM4_A830_FMT_R8_G8B8_2PLANE_420_UNORM, A830_SWAP_WZYX, 1u, 1u, 1u, false, false, true, false, false); return true;
         case NM_FMT_YCBCR_P010:
-            *out = make_fmt(PM4_A830_FMT_P010, NMV2_SWAP_WZYX, 2u, 1u, 1u, false, false, true, false, false); return true;
+            *out = make_fmt(PM4_A830_FMT_P010, A830_SWAP_WZYX, 2u, 1u, 1u, false, false, true, false, false); return true;
         default:
             return false;
     }
 }
 
-static void format_default_swizzle_a830(uint16_t fmt, enum nmv2_a8xx_tex_swiz base[4]) {
+static void format_default_swizzle_a830(uint16_t fmt, enum a830_gen8_tex_swiz base[4]) {
     /* Exact match to Mesa 85fda3b36405 fdl6_format_swiz() & descriptors_a740.cpp:600-672:
      * Force SWIZ_W = ONE on all non-alpha formats (R*, RG*, B5G6R5, RG11B10, RGB9E5,
      * Depth/Stencil, BC4/5/6H, EAC_R11/RG11, ETC2_RGB8*), and (Z, X, Y, ONE) on 4:2:2.
      */
-    base[0] = NMV2_A8XX_SWIZ_X;
-    base[1] = NMV2_A8XX_SWIZ_Y;
-    base[2] = NMV2_A8XX_SWIZ_Z;
-    base[3] = NMV2_A8XX_SWIZ_W;
+    base[0] = A830_GEN8_SWIZ_X;
+    base[1] = A830_GEN8_SWIZ_Y;
+    base[2] = A830_GEN8_SWIZ_Z;
+    base[3] = A830_GEN8_SWIZ_W;
     switch (fmt) {
         case NM_FMT_R8_UNORM:
         case NM_FMT_R8_UNORM_SRGB:
@@ -274,26 +274,26 @@ static void format_default_swizzle_a830(uint16_t fmt, enum nmv2_a8xx_tex_swiz ba
         case NM_FMT_EAC_RG11_SNORM:
         case NM_FMT_ETC2_RGB8:
         case NM_FMT_ETC2_RGB8_SRGB:
-            base[3] = NMV2_A8XX_SWIZ_ONE;
+            base[3] = A830_GEN8_SWIZ_ONE;
             break;
         case NM_FMT_GBGR422:
         case NM_FMT_BGRG422:
-            base[0] = NMV2_A8XX_SWIZ_Z;
-            base[1] = NMV2_A8XX_SWIZ_X;
-            base[2] = NMV2_A8XX_SWIZ_Y;
-            base[3] = NMV2_A8XX_SWIZ_ONE;
+            base[0] = A830_GEN8_SWIZ_Z;
+            base[1] = A830_GEN8_SWIZ_X;
+            base[2] = A830_GEN8_SWIZ_Y;
+            base[3] = A830_GEN8_SWIZ_ONE;
             break;
         default:
             break;
     }
 }
 
-static enum nmv2_a8xx_tex_swiz map_tex_swizzle_a830(uint8_t s,
-                                                    const enum nmv2_a8xx_tex_swiz base[4],
+static enum a830_gen8_tex_swiz map_tex_swizzle_a830(uint8_t s,
+                                                    const enum a830_gen8_tex_swiz base[4],
                                                     uint32_t channel) {
     switch (s) {
-        case NM_A830_SWIZ_ZERO:  return NMV2_A8XX_SWIZ_ZERO;
-        case NM_A830_SWIZ_ONE:   return NMV2_A8XX_SWIZ_ONE;
+        case NM_A830_SWIZ_ZERO:  return A830_GEN8_SWIZ_ZERO;
+        case NM_A830_SWIZ_ONE:   return A830_GEN8_SWIZ_ONE;
         case NM_A830_SWIZ_RED:   return base[0];
         case NM_A830_SWIZ_GREEN: return base[1];
         case NM_A830_SWIZ_BLUE:  return base[2];
@@ -311,68 +311,68 @@ static float clamp_f32(float v, float lo, float hi) {
     return v;
 }
 
-static enum nmv2_a6xx_tex_type map_tex_type_a830(uint32_t t, bool *is_cube_out) {
+static enum a830_a6xx_tex_type map_tex_type_a830(uint32_t t, bool *is_cube_out) {
     if (is_cube_out) *is_cube_out = (t == NM_A830_TEX_CUBE);
     switch (t) {
-        case NM_A830_TEX_1D:       return NMV2_TEX_1D;
-        case NM_A830_TEX_CUBE:     return NMV2_TEX_CUBE;
-        case NM_A830_TEX_3D:       return NMV2_TEX_3D;
-        case NM_A830_TEX_BUFFER:   return NMV2_TEX_BUFFER;
+        case NM_A830_TEX_1D:       return A830_TEX_1D;
+        case NM_A830_TEX_CUBE:     return A830_TEX_CUBE;
+        case NM_A830_TEX_3D:       return A830_TEX_3D;
+        case NM_A830_TEX_BUFFER:   return A830_TEX_BUFFER;
         case NM_A830_TEX_2D:
         case NM_A830_TEX_2D_ARRAY:
         case NM_A830_TEX_2D_MS:
-        default:                   return NMV2_TEX_2D;
+        default:                   return A830_TEX_2D;
     }
 }
 
-static enum nmv2_a6xx_tex_clamp map_addr_mode_a830(uint32_t m) {
+static enum a830_a6xx_tex_clamp map_addr_mode_a830(uint32_t m) {
     switch (m) {
-        case NM_A830_ADDR_REPEAT:          return NMV2_TEX_REPEAT;
-        case NM_A830_ADDR_MIRROR_REPEAT:   return NMV2_TEX_MIRROR_REPEAT;
-        case NM_A830_ADDR_CLAMP_TO_BORDER: return NMV2_TEX_CLAMP_TO_BORDER;
-        case NM_A830_ADDR_MIRROR_CLAMP:    return NMV2_TEX_MIRROR_CLAMP;
-        default:                           return NMV2_TEX_CLAMP_TO_EDGE;
+        case NM_A830_ADDR_REPEAT:          return A830_TEX_REPEAT;
+        case NM_A830_ADDR_MIRROR_REPEAT:   return A830_TEX_MIRROR_REPEAT;
+        case NM_A830_ADDR_CLAMP_TO_BORDER: return A830_TEX_CLAMP_TO_BORDER;
+        case NM_A830_ADDR_MIRROR_CLAMP:    return A830_TEX_MIRROR_CLAMP;
+        default:                           return A830_TEX_CLAMP_TO_EDGE;
     }
 }
 
-static enum nmv2_a6xx_tex_aniso map_aniso_a830(uint32_t max_aniso) {
-    if (max_aniso >= 16u) return NMV2_TEX_ANISO_16;
-    if (max_aniso >= 8u)  return NMV2_TEX_ANISO_8;
-    if (max_aniso >= 4u)  return NMV2_TEX_ANISO_4;
-    if (max_aniso >= 2u)  return NMV2_TEX_ANISO_2;
-    return NMV2_TEX_ANISO_1;
+static enum a830_a6xx_tex_aniso map_aniso_a830(uint32_t max_aniso) {
+    if (max_aniso >= 16u) return A830_TEX_ANISO_16;
+    if (max_aniso >= 8u)  return A830_TEX_ANISO_8;
+    if (max_aniso >= 4u)  return A830_TEX_ANISO_4;
+    if (max_aniso >= 2u)  return A830_TEX_ANISO_2;
+    return A830_TEX_ANISO_1;
 }
 
-static bool map_tex_filter_a830(uint32_t filter, bool use_aniso, enum nmv2_a6xx_tex_filter *out) {
+static bool map_tex_filter_a830(uint32_t filter, bool use_aniso, enum a830_a6xx_tex_filter *out) {
     switch (filter) {
-        case NM_A830_FILTER_NEAREST: *out = NMV2_TEX_NEAREST; return true;
-        case NM_A830_FILTER_LINEAR:  *out = use_aniso ? NMV2_TEX_ANISO : NMV2_TEX_LINEAR; return true;
-        case NM_A830_FILTER_CUBIC:   *out = NMV2_TEX_CUBIC; return true;
+        case NM_A830_FILTER_NEAREST: *out = A830_TEX_NEAREST; return true;
+        case NM_A830_FILTER_LINEAR:  *out = use_aniso ? A830_TEX_ANISO : A830_TEX_LINEAR; return true;
+        case NM_A830_FILTER_CUBIC:   *out = A830_TEX_CUBIC; return true;
         default:                     return false;
     }
 }
 
-static enum nmv2_adreno_compare_func map_compare_a830(uint32_t fn) {
+static enum a830_adreno_compare_func map_compare_a830(uint32_t fn) {
     switch (fn) {
-        case NM_COMPARE_NEVER:         return NMV2_FUNC_NEVER;
-        case NM_COMPARE_LESS:          return NMV2_FUNC_LESS;
-        case NM_COMPARE_EQUAL:         return NMV2_FUNC_EQUAL;
-        case NM_COMPARE_LESS_EQUAL:    return NMV2_FUNC_LEQUAL;
-        case NM_COMPARE_GREATER:       return NMV2_FUNC_GREATER;
-        case NM_COMPARE_NOT_EQUAL:     return NMV2_FUNC_NOTEQUAL;
-        case NM_COMPARE_GREATER_EQUAL: return NMV2_FUNC_GEQUAL;
-        default:                       return NMV2_FUNC_ALWAYS;
+        case NM_COMPARE_NEVER:         return A830_FUNC_NEVER;
+        case NM_COMPARE_LESS:          return A830_FUNC_LESS;
+        case NM_COMPARE_EQUAL:         return A830_FUNC_EQUAL;
+        case NM_COMPARE_LESS_EQUAL:    return A830_FUNC_LEQUAL;
+        case NM_COMPARE_GREATER:       return A830_FUNC_GREATER;
+        case NM_COMPARE_NOT_EQUAL:     return A830_FUNC_NOTEQUAL;
+        case NM_COMPARE_GREATER_EQUAL: return A830_FUNC_GEQUAL;
+        default:                       return A830_FUNC_ALWAYS;
     }
 }
 
-static enum nmv2_a3xx_msaa_samples map_samples_a830(uint32_t s) {
+static enum a830_a3xx_msaa_samples map_samples_a830(uint32_t s) {
     switch (s) {
         case 0u:
-        case 1u: return NMV2_MSAA_ONE;
-        case 2u: return NMV2_MSAA_TWO;
-        case 4u: return NMV2_MSAA_FOUR;
-        case 8u: return NMV2_MSAA_EIGHT;
-        default: return NMV2_MSAA_ONE;
+        case 1u: return A830_MSAA_ONE;
+        case 2u: return A830_MSAA_TWO;
+        case 4u: return A830_MSAA_FOUR;
+        case 8u: return A830_MSAA_EIGHT;
+        default: return A830_MSAA_ONE;
     }
 }
 
@@ -402,7 +402,7 @@ NmEmitStatus nm_a830_pack_buffer_descriptor(uint64_t gpu_va, uint64_t size_bytes
     out_dwords[2] = num_elements;
     out_dwords[3] = pm4_a830_pack_memobj_buf_dw3(
         PM4_A830_FMT_16_UINT,
-        static_cast<uint32_t>(NMV2_SWAP_WZYX),
+        static_cast<uint32_t>(A830_SWAP_WZYX),
         PM4_A830_SWIZ_X, PM4_A830_SWIZ_Y, PM4_A830_SWIZ_Z, PM4_A830_SWIZ_W);
     return NM_EMIT_OK;
 }
@@ -551,7 +551,7 @@ NmEmitStatus nm_a830_compute_ubwc4_layout(uint32_t width, uint32_t height,
     out_layout->flag_total_bytes = core.ubwc_layer_size;
     out_layout->flag_logw = log2_ceil_u32(core.blocks_w);
     out_layout->flag_logh = log2_ceil_u32(core.blocks_h);
-    out_layout->flag_pitch_reg_val = nmv2_a6xx_flag_buffer_pitch(core.ubwc_pitch, core.ubwc_layer_size);
+    out_layout->flag_pitch_reg_val = a830_a6xx_flag_buffer_pitch(core.ubwc_pitch, core.ubwc_layer_size);
     out_layout->total_bo_bytes = core.total_size;
     return NM_EMIT_OK;
 }
@@ -784,7 +784,7 @@ NmEmitStatus nm_a830_pack_texture_descriptor_ex(const NmA830TextureDescParams *p
         return NM_EMIT_ERR_UNSUPPORTED_FEATURE;
     }
 
-    enum nmv2_a8xx_tex_swiz base_swiz[4];
+    enum a830_gen8_tex_swiz base_swiz[4];
     format_default_swizzle_a830(params->pixel_format, base_swiz);
     /* fix9 (4 Carbon Q3 / SnapMetal a750_3d.cpp:1163-1176):
      * On Adreno Gen7/Gen8 TPL1, sampling native FMT6_A8_UNORM (0x02) can return 0 in .w.
@@ -798,18 +798,18 @@ NmEmitStatus nm_a830_pack_texture_descriptor_ex(const NmA830TextureDescParams *p
     }();
     if (!sA8NativeFmt && params->pixel_format == NM_FMT_A8_UNORM) {
         fm.hw_fmt = PM4_A830_FMT_8_UNORM;
-        fm.swap = NMV2_SWAP_WZYX;
-        base_swiz[0] = NMV2_A8XX_SWIZ_ZERO;
-        base_swiz[1] = NMV2_A8XX_SWIZ_ZERO;
-        base_swiz[2] = NMV2_A8XX_SWIZ_ZERO;
-        base_swiz[3] = NMV2_A8XX_SWIZ_X;
+        fm.swap = A830_SWAP_WZYX;
+        base_swiz[0] = A830_GEN8_SWIZ_ZERO;
+        base_swiz[1] = A830_GEN8_SWIZ_ZERO;
+        base_swiz[2] = A830_GEN8_SWIZ_ZERO;
+        base_swiz[3] = A830_GEN8_SWIZ_X;
     }
     const uint8_t default_swiz[4] = {0u, 0u, 0u, 0u};
     const uint8_t *swz = swizzle_rgba ? swizzle_rgba : default_swiz;
-    const enum nmv2_a8xx_tex_swiz sx = map_tex_swizzle_a830(swz[0], base_swiz, 0u);
-    const enum nmv2_a8xx_tex_swiz sy = map_tex_swizzle_a830(swz[1], base_swiz, 1u);
-    const enum nmv2_a8xx_tex_swiz sz = map_tex_swizzle_a830(swz[2], base_swiz, 2u);
-    const enum nmv2_a8xx_tex_swiz sw = map_tex_swizzle_a830(swz[3], base_swiz, 3u);
+    const enum a830_gen8_tex_swiz sx = map_tex_swizzle_a830(swz[0], base_swiz, 0u);
+    const enum a830_gen8_tex_swiz sy = map_tex_swizzle_a830(swz[1], base_swiz, 1u);
+    const enum a830_gen8_tex_swiz sz = map_tex_swizzle_a830(swz[2], base_swiz, 2u);
+    const enum a830_gen8_tex_swiz sw = map_tex_swizzle_a830(swz[3], base_swiz, 3u);
 
     /* Typed texture buffer (MTLTextureTypeTextureBuffer) -> A8XX_TEX_MEMOBJ DESC_BUFFER:
      * a8xx_descriptors.xml:47-69 uses byte-aligned INSTANCE_DESC_BASE_LO/HI (DW0..1),
@@ -858,11 +858,11 @@ NmEmitStatus nm_a830_pack_texture_descriptor_ex(const NmA830TextureDescParams *p
     NmA830Ubwc4Layout ubwc{};
     uint64_t pixel_va = params->gpu_va;
     uint64_t flag_va = 0ULL;
-    const enum nmv2_a6xx_tile_mode tile_mode =
-        (params->layout == NM_LAYOUT_TILED_6_3 || is_ubwc) ? NMV2_TILE6_3 : NMV2_TILE6_LINEAR;
+    const enum a830_a6xx_tile_mode tile_mode =
+        (params->layout == NM_LAYOUT_TILED_6_3 || is_ubwc) ? A830_TILE6_3 : A830_TILE6_LINEAR;
 
     bool is_cube = false;
-    const enum nmv2_a6xx_tex_type hw_type = map_tex_type_a830(params->tex_type, &is_cube);
+    const enum a830_a6xx_tex_type hw_type = map_tex_type_a830(params->tex_type, &is_cube);
     if (is_cube && (params->depth_or_layers % 6u) != 0u) {
         return NM_EMIT_ERR_INVALID_ARGUMENT;
     }
@@ -900,7 +900,7 @@ NmEmitStatus nm_a830_pack_texture_descriptor_ex(const NmA830TextureDescParams *p
         if (st != NM_EMIT_OK) return st;
         pitch = t63.pixel_pitch;
         pitchalign = t63.pitchalign_rel;
-        const bool is3D = (hw_type == NMV2_TEX_3D);
+        const bool is3D = (hw_type == A830_TEX_3D);
         if (array_pitch == 0u || is3D) {
             const uint32_t heightAlign = ((fm.is_r8g8 && params->sample_count <= 1u) || t63.cpp == 1u) ? 32u : 16u;
             uint64_t pyramidBytes = 0ULL;
@@ -951,7 +951,7 @@ NmEmitStatus nm_a830_pack_texture_descriptor_ex(const NmA830TextureDescParams *p
             }
         }
         min_slice_sz = 0u;
-        if (hw_type == NMV2_TEX_3D) {
+        if (hw_type == A830_TEX_3D) {
             uint64_t baseSize0 = 0ULL;
             uint64_t min3dSize = 0ULL;
             for (uint32_t lvl = 0u; lvl < params->mip_levels; ++lvl) {
@@ -969,22 +969,22 @@ NmEmitStatus nm_a830_pack_texture_descriptor_ex(const NmA830TextureDescParams *p
     /* Mesa fd6_format_table.c:392-397 (fd6_pipe2swap): CCU/A2D always uses WZYX when tiled,
      * so TPL1 MUST also use WZYX on TILE6_3/UBWC to prevent R<->B swap on BGRA8 textures.
      */
-    const enum nmv2_a3xx_color_swap eff_swap =
-        (tile_mode != NMV2_TILE6_LINEAR) ? NMV2_SWAP_WZYX : fm.swap;
+    const enum a830_a3xx_color_swap eff_swap =
+        (tile_mode != A830_TILE6_LINEAR) ? A830_SWAP_WZYX : fm.swap;
     /* Mesa fd6_layout.c:163-173 & freedreno_layout.h:266-273: compute_tiled63_layout / UBWC5
      * never fall back to linear for narrow textures or mip tails, so TILE_ALL must be 1. */
-    const uint32_t tile_all = (tile_mode == NMV2_TILE6_3) ? 1u : 0u;
+    const uint32_t tile_all = (tile_mode == A830_TILE6_3) ? 1u : 0u;
     /* Mesa a8xx_descriptors.xml:96 & fd6_gmem.cc:464: TEX_LINE_OFFSET is in BITS (pitch * 8)! */
     const uint32_t tex_line_offset_bits = pitch * 8u;
 
     std::memset(out_dwords, 0, sizeof(uint32_t) * 16u);
-    out_dwords[0] = nmv2_a8xx_tex_memobj_0(pixel_va);
-    out_dwords[1] = nmv2_a8xx_tex_memobj_1(pixel_va, hw_type, hw_depth);
-    out_dwords[2] = nmv2_a8xx_tex_memobj_2(
+    out_dwords[0] = a830_gen8_tex_memobj_0(pixel_va);
+    out_dwords[1] = a830_gen8_tex_memobj_1(pixel_va, hw_type, hw_depth);
+    out_dwords[2] = a830_gen8_tex_memobj_2(
         params->width, params->height, map_samples_a830(params->sample_count));
-    out_dwords[3] = nmv2_a8xx_tex_memobj_3(
-        static_cast<enum nmv2_a6xx_format>(fm.hw_fmt), eff_swap, sx, sy, sz, sw);
-    out_dwords[4] = nmv2_a8xx_tex_memobj_4(
+    out_dwords[3] = a830_gen8_tex_memobj_3(
+        static_cast<enum a830_a6xx_format>(fm.hw_fmt), eff_swap, sx, sy, sz, sw);
+    out_dwords[4] = a830_gen8_tex_memobj_4(
         tile_mode, is_ubwc ? 1u : 0u, 0u, tile_all, fm.srgb ? 1u : 0u,
         fm.is_ycbcr_2plane ? params->plane1_gpu_va : flag_va);
 
@@ -995,7 +995,7 @@ NmEmitStatus nm_a830_pack_texture_descriptor_ex(const NmA830TextureDescParams *p
         }
         /* DW5: BASE_U_HI for multiplanar (UV_PITCH is in DW9[26:17]) */
         out_dwords[5] = static_cast<uint32_t>((params->plane1_gpu_va >> 32u) & 0x1FFFFULL);
-        out_dwords[6] = nmv2_a8xx_tex_memobj_6(tex_line_offset_bits, pitchalign, 0u);
+        out_dwords[6] = a830_gen8_tex_memobj_6(tex_line_offset_bits, pitchalign, 0u);
         out_dwords[7] =
             ((params->chroma_midpoint_x & 0x3u) << 24u) |
             ((params->chroma_midpoint_y & 0x3u) << 26u);
@@ -1005,13 +1005,13 @@ NmEmitStatus nm_a830_pack_texture_descriptor_ex(const NmA830TextureDescParams *p
             (((params->plane1_stride_bytes >> 6u) & 0x3FFu) << 17u);
     } else {
         out_dwords[5] = is_ubwc
-            ? nmv2_a8xx_tex_memobj_5(flag_va, ubwc.flag_pitch, 0u, 0u)
+            ? a830_gen8_tex_memobj_5(flag_va, ubwc.flag_pitch, 0u, 0u)
             : 0u;
-        out_dwords[6] = nmv2_a8xx_tex_memobj_6(
+        out_dwords[6] = a830_gen8_tex_memobj_6(
             tex_line_offset_bits, pitchalign, params->mip_levels - 1u);
-        out_dwords[7] = nmv2_a8xx_tex_memobj_7(array_pitch, 0u, min_slice_sz);
+        out_dwords[7] = a830_gen8_tex_memobj_7(array_pitch, 0u, min_slice_sz);
         out_dwords[8] = is_ubwc
-            ? nmv2_a8xx_tex_memobj_8(ubwc.flag_layer_size, ubwc.flag_logw, ubwc.flag_logh)
+            ? a830_gen8_tex_memobj_8(ubwc.flag_layer_size, ubwc.flag_logw, ubwc.flag_logh)
             : 0u;
         const uint32_t min_lod_bits = ufixed_from_float(min_lod_clamp, 4u, 8u);
         out_dwords[9] = (min_lod_bits & 0xFFFu) << 19u;
@@ -1026,19 +1026,19 @@ NmEmitStatus nm_a830_pack_sampler_descriptor(const NmA830SamplerDescParams *para
     }
     std::memset(out_dwords, 0, sizeof(uint32_t) * 16u);
     const bool use_aniso = (params->max_anisotropy > 1u && !params->unnormalized_coords);
-    enum nmv2_a6xx_tex_filter mag = NMV2_TEX_NEAREST;
-    enum nmv2_a6xx_tex_filter min = NMV2_TEX_NEAREST;
+    enum a830_a6xx_tex_filter mag = A830_TEX_NEAREST;
+    enum a830_a6xx_tex_filter min = A830_TEX_NEAREST;
     if (!map_tex_filter_a830(params->mag_filter, use_aniso, &mag) ||
         !map_tex_filter_a830(params->min_filter, use_aniso, &min)) {
         return NM_EMIT_ERR_INVALID_ARGUMENT;
     }
-    const bool aniso_active = (mag == NMV2_TEX_ANISO || min == NMV2_TEX_ANISO);
+    const bool aniso_active = (mag == A830_TEX_ANISO || min == A830_TEX_ANISO);
     const uint32_t mip_linear = (params->mip_filter == NM_A830_MIP_LINEAR) ? 1u : 0u;
     const uint32_t mip_dis = (params->mip_filter == NM_A830_MIP_NONE) ? 1u : 0u;
-    const enum nmv2_a6xx_fast_border_color fbc =
-        (params->border_color == NM_A830_BORDER_OPAQUE_WHITE) ? NMV2_BORDER_COLOR_1_1_1_1 :
-        (params->border_color == NM_A830_BORDER_OPAQUE_BLACK) ? NMV2_BORDER_COLOR_0_0_0_1 :
-                                                                NMV2_BORDER_COLOR_0_0_0_0;
+    const enum a830_a6xx_fast_border_color fbc =
+        (params->border_color == NM_A830_BORDER_OPAQUE_WHITE) ? A830_BORDER_COLOR_1_1_1_1 :
+        (params->border_color == NM_A830_BORDER_OPAQUE_BLACK) ? A830_BORDER_COLOR_0_0_0_1 :
+                                                                A830_BORDER_COLOR_0_0_0_0;
 
     /* Clamp LOD fields strictly to 12-bit 4.8 ufixed [0, 4095/256] and 13-bit s4.8 [-16, 4095/256]
      * (Mesa tu_sampler.cc:110-111); without clamping, 16.0f/FLT_MAX wraps to 0!
@@ -1056,22 +1056,22 @@ NmEmitStatus nm_a830_pack_sampler_descriptor(const NmA830SamplerDescParams *para
     }
     const float lod_bias = clamp_f32(params->lod_bias, -16.0f, kMaxLodU48);
 
-    out_dwords[0] = nmv2_a8xx_tex_samp_0(
+    out_dwords[0] = a830_gen8_tex_samp_0(
         mip_linear, mip_dis, mag, min,
         map_addr_mode_a830(params->addr_s),
         map_addr_mode_a830(params->addr_t),
         map_addr_mode_a830(params->addr_r),
         lod_bias,
-        aniso_active ? map_aniso_a830(params->max_anisotropy) : NMV2_TEX_ANISO_1);
-    out_dwords[1] = nmv2_a8xx_tex_samp_1(
+        aniso_active ? map_aniso_a830(params->max_anisotropy) : A830_TEX_ANISO_1);
+    out_dwords[1] = a830_gen8_tex_samp_1(
         lod_max, lod_min,
-        NMV2_REDUCTION_MODE_AVERAGE,
-        params->compare_enable ? map_compare_a830(params->compare_func) : NMV2_FUNC_NEVER,
+        A830_REDUCTION_MODE_AVERAGE,
+        params->compare_enable ? map_compare_a830(params->compare_func) : A830_FUNC_NEVER,
         params->chroma_linear ? 1u : 0u,
         0u,
         params->unnormalized_coords ? 1u : 0u);
-    out_dwords[2] = nmv2_a8xx_tex_samp_2(1u, fbc, 0u);
-    out_dwords[3] = nmv2_a8xx_tex_samp_3();
+    out_dwords[2] = a830_gen8_tex_samp_2(1u, fbc, 0u);
+    out_dwords[3] = a830_gen8_tex_samp_3();
     return NM_EMIT_OK;
 }
 
@@ -1088,7 +1088,7 @@ NmEmitStatus nm_a830_pack_null_texture_descriptor(uint32_t out_dwords[16]) {
     out_dwords[2] = 0u;
     out_dwords[3] = pm4_a830_pack_memobj_buf_dw3(
         PM4_A830_FMT_8_8_8_8_UNORM,
-        static_cast<uint32_t>(NMV2_SWAP_WZYX),
+        static_cast<uint32_t>(A830_SWAP_WZYX),
         PM4_A830_SWIZ_ZERO, PM4_A830_SWIZ_ZERO,
         PM4_A830_SWIZ_ZERO, PM4_A830_SWIZ_ZERO);
     return NM_EMIT_OK;

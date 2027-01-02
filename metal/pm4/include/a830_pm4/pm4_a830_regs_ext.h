@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: BSD-2-Clause-Patent */
 /* Gen8 / Adreno 830 (0x44050001) supplementary register & descriptor definitions.
  * Derived strictly from Mesa 85fda3b36405 a8xx_descriptors.xml / a8xx_enums.xml / a6xx.xml
- * and W2 nmv2_a830_regs.h — ZERO a6xx/a7xx register headers included.
+ * and W2 a830_hw_regs.h — ZERO a6xx/a7xx register headers included.
  */
 #ifndef NATIVE_METAL_PM4_A830_REGS_EXT_H
 #define NATIVE_METAL_PM4_A830_REGS_EXT_H
