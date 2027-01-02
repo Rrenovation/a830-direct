@@ -189,6 +189,8 @@
     _scratchCursor = 0u;
     std::memset(_scratchSliceFence, 0, sizeof(_scratchSliceFence));
     std::memset(_scratchSliceActive, 0, sizeof(_scratchSliceActive));
+    _vscDrawPitch = A830_VSC_DRAW_STRM_PITCH;
+    _vscPrimPitch = A830_VSC_PRIM_STRM_PITCH;
     return self;
 }
 
@@ -240,9 +242,8 @@
         a830FreeBo(_conn, _ctxHandle, _scratchBo);
         a830FreeBo(_conn, _ctxHandle, _staticNopBo);
         _staticNopIova = 0ULL;
-        a830FreeBo(_conn, _ctxHandle, _vscBo);
-        _vscBoIova.store(0ULL, std::memory_order_relaxed);
-        _vscBoSize = 0u;
+        _vscBoHolder = nil;
+        _vscLayout = A830VscLayout{};
         if (_ring) io.unmapMem64(_conn, _ringToken, mach_task_self(), reinterpret_cast<mach_vm_address_t>(_ring));
         if (_hwTs) io.unmapMem64(_conn, _hwTsToken, mach_task_self(), reinterpret_cast<mach_vm_address_t>(_hwTs));
         if (_stat) io.unmapMem64(_conn, _statToken, mach_task_self(), reinterpret_cast<mach_vm_address_t>(_stat));
@@ -262,36 +263,101 @@
 
 - (A830DirectMetalCommandQueue *)canonicalPrimaryQueue { return _sharedTarget ? _sharedTarget : self; }
 
-- (BOOL)a830EnsureVscBoIova:(uint64_t *)outIova size:(uint32_t *)outSize {
+- (BOOL)a830EnsureVscBoIova:(uint64_t *)outIova
+                       size:(uint32_t *)outSize
+                  drawPitch:(uint32_t *)outDrawPitch
+                  primPitch:(uint32_t *)outPrimPitch
+                  forCmdBuf:(A830DirectMetalCommandBuffer *)cb {
     if (_sharedTarget) {
-        return [_sharedTarget a830EnsureVscBoIova:outIova size:outSize];
+        return [_sharedTarget a830EnsureVscBoIova:outIova size:outSize
+                                        drawPitch:outDrawPitch primPitch:outPrimPitch
+                                        forCmdBuf:cb];
     }
-    const uint64_t cached = _vscBoIova.load(std::memory_order_acquire);
-    if (__builtin_expect(cached != 0ULL, 1)) {
-        *outIova = cached;
-        *outSize = _vscBoSize;
-        return YES;
+    A830RetiredBoHolder *oldHolder = nil;
+    BOOL ok = YES;
+    {
+        std::lock_guard<std::mutex> lg(_vscBoLock);
+        A830RetiredBoHolder *cur = _vscBoHolder;
+        if (!cur) {
+            a830_vsc_compute_layout_ex(_vscDrawPitch, _vscPrimPitch, &_vscLayout);
+            A830BoAllocation bo{};
+            if (!a830AllocBo(_conn, _ctxHandle, _vscLayout.total_bytes,
+                             A830_BO_CPU_MAP | A830_BO_NO_EXEC, bo)) {
+                a830NoteErrorOnce("vsc-bo", -3, "CommandQueue VSC binning BO alloc failed (%u bytes)",
+                                  _vscLayout.total_bytes);
+                ok = NO;
+            } else {
+                std::memset(bo.cpuPtr, 0, _vscLayout.total_bytes);
+                __atomic_thread_fence(__ATOMIC_RELEASE);
+                cur = [A830RetiredBoHolder new];
+                cur->_conn      = _conn;
+                cur->_ctxHandle = _ctxHandle;
+                cur->_bo        = bo;
+                _vscBoHolder    = cur;
+            }
+        } else {
+            uint8_t *base = reinterpret_cast<uint8_t *>(cur->_bo.cpuPtr);
+            uint32_t *ovDrawPtr = reinterpret_cast<uint32_t *>(base + _vscLayout.draw_overflow_offset);
+            uint32_t *ovPrimPtr = reinterpret_cast<uint32_t *>(base + _vscLayout.prim_overflow_offset);
+            const uint32_t drawOv = __atomic_load_n(ovDrawPtr, __ATOMIC_ACQUIRE);
+            const uint32_t primOv = __atomic_load_n(ovPrimPtr, __ATOMIC_ACQUIRE);
+            const bool drawHit = (drawOv >= _vscDrawPitch - A830_VSC_PAD);
+            const bool primHit = (primOv >= _vscPrimPitch - A830_VSC_PAD);
+            const bool canGrowDraw = drawHit && (_vscDrawPitch < A830_VSC_MAX_DRAW_STRM_PITCH);
+            const bool canGrowPrim = primHit && (_vscPrimPitch < A830_VSC_MAX_PRIM_STRM_PITCH);
+            if (canGrowDraw || canGrowPrim) {
+                uint32_t nextDraw = _vscDrawPitch;
+                uint32_t nextPrim = _vscPrimPitch;
+                if (canGrowDraw) {
+                    const uint64_t doubled =
+                        static_cast<uint64_t>(_vscDrawPitch - A830_VSC_PAD) * 2ULL + A830_VSC_PAD;
+                    nextDraw = (doubled > A830_VSC_MAX_DRAW_STRM_PITCH)
+                        ? A830_VSC_MAX_DRAW_STRM_PITCH : static_cast<uint32_t>(doubled);
+                }
+                if (canGrowPrim) {
+                    const uint64_t doubled =
+                        static_cast<uint64_t>(_vscPrimPitch - A830_VSC_PAD) * 2ULL + A830_VSC_PAD;
+                    nextPrim = (doubled > A830_VSC_MAX_PRIM_STRM_PITCH)
+                        ? A830_VSC_MAX_PRIM_STRM_PITCH : static_cast<uint32_t>(doubled);
+                }
+                A830VscLayout nextLayout{};
+                a830_vsc_compute_layout_ex(nextDraw, nextPrim, &nextLayout);
+                A830BoAllocation nextBo{};
+                if (a830AllocBo(_conn, _ctxHandle, nextLayout.total_bytes,
+                                A830_BO_CPU_MAP | A830_BO_NO_EXEC, nextBo)) {
+                    std::memset(nextBo.cpuPtr, 0, nextLayout.total_bytes);
+                    __atomic_thread_fence(__ATOMIC_RELEASE);
+                    A830RetiredBoHolder *nextHolder = [A830RetiredBoHolder new];
+                    nextHolder->_conn      = _conn;
+                    nextHolder->_ctxHandle = _ctxHandle;
+                    nextHolder->_bo        = nextBo;
+                    oldHolder     = cur;
+                    cur           = nextHolder;
+                    _vscBoHolder  = nextHolder;
+                    _vscLayout    = nextLayout;
+                    _vscDrawPitch = nextDraw;
+                    _vscPrimPitch = nextPrim;
+                } else {
+                    if (drawHit) __atomic_store_n(ovDrawPtr, 0u, __ATOMIC_RELEASE);
+                    if (primHit) __atomic_store_n(ovPrimPtr, 0u, __ATOMIC_RELEASE);
+                }
+            } else if (drawHit || primHit) {
+                if (drawHit) __atomic_store_n(ovDrawPtr, 0u, __ATOMIC_RELEASE);
+                if (primHit) __atomic_store_n(ovPrimPtr, 0u, __ATOMIC_RELEASE);
+            }
+        }
+        if (ok) {
+            a830RetainResourceFast(cb, cur);
+            *outIova      = cur->_bo.iova;
+            *outSize      = _vscLayout.total_bytes;
+            *outDrawPitch = _vscDrawPitch;
+            *outPrimPitch = _vscPrimPitch;
+        }
     }
-    std::lock_guard<std::mutex> lg(_vscBoLock);
-    const uint64_t again = _vscBoIova.load(std::memory_order_relaxed);
-    if (again != 0ULL) {
-        *outIova = again;
-        *outSize = _vscBoSize;
-        return YES;
-    }
-    A830VscLayout lay{};
-    a830_vsc_compute_layout(&lay);
-    if (!a830AllocBo(_conn, _ctxHandle, lay.total_bytes, A830_BO_CPU_MAP | A830_BO_NO_EXEC, _vscBo)) {
-        a830NoteErrorOnce("vsc-bo", -3, "CommandQueue VSC binning BO alloc failed (%u bytes)", lay.total_bytes);
-        return NO;
-    }
-    std::memset(_vscBo.cpuPtr, 0, lay.total_bytes);
-    __atomic_thread_fence(__ATOMIC_RELEASE);
-    _vscBoSize = lay.total_bytes;
-    _vscBoIova.store(_vscBo.iova, std::memory_order_release);
-    *outIova = _vscBo.iova;
-    *outSize = _vscBoSize;
-    return YES;
+    // Release outside _vscBoLock; every CB that encoded with oldHolder keeps it retained until GPU fence retires.
+    (void)oldHolder;
+    oldHolder = nil;
+    return ok;
 }
 - (id<MTLDevice>)device { return reinterpret_cast<id<MTLDevice>>(_device); }
 

@@ -162,8 +162,11 @@ enum a830_cp_pseudo_reg {
 #define A830_CP_SET_DRAW_STATE_SYSMEM      (UINT32_C(1) << 22)
 #define A830_CP_SET_DRAW_STATE_GROUP_ID(g) (((uint32_t)(g) & 0x3Fu) << 24)
 
-/* adreno_pm4.xml:1219, 1975-1980, 2010-2038 */
+/* adreno_pm4.xml:1219, 1496-1515, 1975-1980, 2010-2038 */
 #define A830_CP_SET_BIN_DATA5_ABS_MASK     (UINT32_C(1) << 28)
+#define A830_COND_WRITE_GE                 UINT32_C(5)
+#define A830_POLL_REGISTER                 UINT32_C(0)
+#define A830_COND_WRITE_MEMORY             (UINT32_C(1) << 8)
 #define A830_REG_TEST_SOURCE_OC_MEM        (UINT32_C(1) << 18)
 #define A830_REG_TEST_SKIP_WFM             (UINT32_C(1) << 25)
 #define A830_COND_EXEC_PRED_TEST           (UINT32_C(1) << 28)
@@ -1012,6 +1015,10 @@ static inline uint32_t a830_gen8_cond_reg_exec_pred_0(uint32_t pred_bit, uint32_
     return A830_COND_EXEC_PRED_TEST |
            ((pred_bit & 0x1Fu) << 18) |
            (skip_wfm ? A830_COND_EXEC_SKIP_WFM : 0u);
+}
+
+static inline uint32_t a830_gen8_cond_write5_ge_reg_to_mem0(void) {
+    return A830_COND_WRITE_GE | (A830_POLL_REGISTER << 4) | A830_COND_WRITE_MEMORY;
 }
 
 static inline uint32_t a830_gen8_rb_ccu_cache_cntl(uint32_t color_off_bytes,

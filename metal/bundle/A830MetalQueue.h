@@ -12,6 +12,7 @@
 #include "epoch_pool.hpp"
 #include "a830_pm4/a830_blit_ops.h"
 #include "a830_pm4/a830_pm4_encoder.h"
+#include "a830_pm4/render_pass_a830.h"
 
 struct A830RenderEncoderState;
 struct A830ComputeEncoderState;
@@ -51,9 +52,10 @@ struct A830CmdBufBumpAllocs {
     A830BoAllocation              _scratchBo;  // Demand-scaled 8-slice fenced staging ring BO
     A830BoAllocation              _staticNopBo; // Static 4 KiB read-only 1-dw CP_NOP BO (0 alloc / 0 WC memset)
     uint64_t                      _staticNopIova;
-    A830BoAllocation              _vscBo;      // Lazy 648 KiB GPU-private RW VSC binning BO (root queue only)
-    std::atomic<uint64_t>         _vscBoIova;
-    uint32_t                      _vscBoSize;
+    id                            _vscBoHolder;  // Lazy A830RetiredBoHolder* for GPU-private RW VSC binning BO (root queue only, _vscBoLock)
+    A830VscLayout                 _vscLayout;
+    uint32_t                      _vscDrawPitch;
+    uint32_t                      _vscPrimPitch;
     std::mutex                    _vscBoLock;
     uint64_t                      _ibArenaMaxBytes;
     uint64_t                      _scratchArenaMaxBytes;
@@ -106,7 +108,11 @@ struct A830CmdBufBumpAllocs {
                    overflow:(std::vector<const void *> &)ov
                  untilFence:(uint64_t)fence;
 - (uint32_t)reapRetiredResources;
-- (BOOL)a830EnsureVscBoIova:(uint64_t *)outIova size:(uint32_t *)outSize;
+- (BOOL)a830EnsureVscBoIova:(uint64_t *)outIova
+                       size:(uint32_t *)outSize
+                  drawPitch:(uint32_t *)outDrawPitch
+                  primPitch:(uint32_t *)outPrimPitch
+                  forCmdBuf:(A830DirectMetalCommandBuffer *)cb;
 - (void)a830RetireEventSlot:(uint32_t)slotId afterFence:(uint64_t)fence;
 - (void)borrowRetVec:(std::vector<const void *> &)outRet;
 - (void)returnRetVec:(std::vector<const void *> &)ret;

@@ -1452,22 +1452,26 @@ static a830_status_t emit_draw_core(a830_pm4_stream_t *stream,
                         vfd->fetch_step_rate[ai]
                     };
                     emit_pkt4_fast(&p, A830_REG_A6XX_VFD_FETCH_INSTR_INSTR(ai), fetch, 2u);
-                    emit_reg_fast(&p, A830_REG_A6XX_VFD_DEST_CNTL_INSTR(ai), vfd->dest_cntl[ai]);
+                    if (!skip_pso_imm) {
+                        emit_reg_fast(&p, A830_REG_A6XX_VFD_DEST_CNTL_INSTR(ai), vfd->dest_cntl[ai]);
+                    }
                 }
             }
             emit_reg_fast(&p, A830_REG_A6XX_VFD_CNTL_0, (attr_cnt & 0x3Fu) | ((attr_cnt & 0x3Fu) << 8));
-            uint32_t sideband_cnt = ((vtx_regid != 0xFCu) ? 1u : 0u) +
-                                    ((inst_regid != 0xFCu) ? 1u : 0u);
-            emit_reg_fast(&p, A830_REG_PC_VS_INPUT_CNTL, a830_gen8_pc_vs_input_cntl(attr_cnt, sideband_cnt));
-            uint32_t vfd_sys[6] = {
-                vtx_regid | (inst_regid << 8) | 0xFCFC0000u,
-                0x0000FCFCu,
-                0xFCFCFCFCu,
-                0x000000FCu,
-                0x0000FCFCu,
-                (pso->primid_loc != 255u) ? 1u : 0u
-            };
-            emit_pkt4_fast(&p, A830_REG_A6XX_VFD_CNTL_1, vfd_sys, 6u);
+            if (!skip_pso_imm) {
+                uint32_t sideband_cnt = ((vtx_regid != 0xFCu) ? 1u : 0u) +
+                                        ((inst_regid != 0xFCu) ? 1u : 0u);
+                emit_reg_fast(&p, A830_REG_PC_VS_INPUT_CNTL, a830_gen8_pc_vs_input_cntl(attr_cnt, sideband_cnt));
+                uint32_t vfd_sys[6] = {
+                    vtx_regid | (inst_regid << 8) | 0xFCFC0000u,
+                    0x0000FCFCu,
+                    0xFCFCFCFCu,
+                    0x000000FCu,
+                    0x0000FCFCu,
+                    (pso->primid_loc != 255u) ? 1u : 0u
+                };
+                emit_pkt4_fast(&p, A830_REG_A6XX_VFD_CNTL_1, vfd_sys, 6u);
+            }
             blk.p = p;
             a830_pm4_end_block(stream, &blk);
         }

@@ -1724,12 +1724,29 @@ static NSArray *a830BuildReflectionBindings(const A830AirReflection &r) {
 
         if (a830AllocBo(_boConn, _boCtxHandle, 4096ULL, A830_BO_CPU_MAP | A830_BO_IB1, pso->_pm4Bo)) {
             uint32_t sdsWords = 0u;
+            A830VfdDestPayload vsVfdDest{};
+            if (pso->_hasRealShaders) {
+                const uint32_t vfdCnt = static_cast<uint32_t>(pso->_vfdAttrs.size());
+                vsVfdDest.count = vfdCnt;
+                for (uint32_t i = 0u; i < vfdCnt; ++i) {
+                    const auto &as = pso->_vfdAttrs[i];
+                    bool isFloat = true;
+                    uint32_t writemask = 0xFu;
+                    uint32_t vswap = 0u;
+                    (void)a830_map_vertex_format_vfd_ex(as.nmFormat, &isFloat, &writemask, &vswap);
+                    const uint32_t dstReg   = as.dstRegid & 0xFFu;
+                    const uint32_t shaderWm = (as.dstRegid >> 8u) & 0xFu;
+                    const uint32_t effWm    = shaderWm ? shaderWm : writemask;
+                    vsVfdDest.dest_cntl[i]  = (effWm & 0xFu) | ((dstReg & 0xFFu) << 4u);
+                }
+            }
             if (pso->_hasRealShaders &&
                 a830_pm4_compile_pso_draw_state_ex(&pso->_pipeBundle.pl,
                                                    &pso->_pipeBundle.mrt,
                                                    &pso->_pipeBundle.link,
                                                    &pso->_pipeBundle.ext2,
                                                    fsPrefetchPtr,
+                                                   &vsVfdDest,
                                                    reinterpret_cast<uint32_t *>(pso->_pm4Bo.cpuPtr),
                                                    1024u,
                                                    &sdsWords) == A830_EMIT_OK &&

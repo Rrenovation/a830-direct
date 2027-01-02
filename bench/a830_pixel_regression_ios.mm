@@ -153,6 +153,27 @@ static NSString *const kPixelRegShaders = @
 "    const float4 peerVal = imgBlk.data(peer)->rgba;\n"
 "    outBuf[uint(tid.y) * uint(w) + uint(tid.x)] = peerVal;\n"
 "    dstTex.write(imgBlk.slice(me->rgba), ushort2(0, 0));\n"
+"}\n"
+"\n"
+"struct V3DHwBinIn {\n"
+"    float4 pos    [[attribute(0)]];\n"
+"    float3 normal [[attribute(1)]];\n"
+"    float2 uv     [[attribute(2)]];\n"
+"};\n"
+"struct V3DHwBinOut {\n"
+"    float4 pos    [[position]];\n"
+"    float3 normal;\n"
+"    float2 uv;\n"
+"};\n"
+"vertex V3DHwBinOut v_hwbin_3d(V3DHwBinIn in [[stage_in]]) {\n"
+"    V3DHwBinOut o;\n"
+"    o.pos = in.pos;\n"
+"    o.normal = in.normal;\n"
+"    o.uv = in.uv;\n"
+"    return o;\n"
+"}\n"
+"fragment float4 f_hwbin_3d(V3DHwBinOut in [[stage_in]]) {\n"
+"    return float4(saturate(in.normal.x), saturate(in.normal.y), saturate(in.uv.x), 1.0);\n"
 "}\n";
 
 static id<MTLTexture> makeTex2D(id<MTLDevice> dev, NSUInteger w, NSUInteger h,
@@ -1561,6 +1582,182 @@ int main() {
                 }
             }
             report("31_shared_event_sameq_cpu_wakeup_notify_and_handles", ok && okB && okC);
+        }
+
+        // 32: High-poly 3D HW-Binning + same-PSO dirty VFD (4 independent VBs, >= 4096 verts, bs prunes normal/uv)
+        {
+            constexpr NSUInteger kW = 1206u;
+            constexpr NSUInteger kH = 2622u;
+            constexpr uint32_t kGridX = 16u;
+            constexpr uint32_t kGridY = 16u;
+            constexpr uint32_t kBandCount = 4u;
+            struct V3DVertex {
+                float pos[4];
+                float normal[3];
+                float pad0;
+                float uv[2];
+                float pad1[2];
+            };
+            static_assert(sizeof(V3DVertex) == 48u, "V3DVertex stride must be 48 B");
+
+            MTLVertexDescriptor *vd = [MTLVertexDescriptor vertexDescriptor];
+            vd.attributes[0].format = MTLVertexFormatFloat4;
+            vd.attributes[0].offset = offsetof(V3DVertex, pos);
+            vd.attributes[0].bufferIndex = 0;
+            vd.attributes[1].format = MTLVertexFormatFloat3;
+            vd.attributes[1].offset = offsetof(V3DVertex, normal);
+            vd.attributes[1].bufferIndex = 0;
+            vd.attributes[2].format = MTLVertexFormatFloat2;
+            vd.attributes[2].offset = offsetof(V3DVertex, uv);
+            vd.attributes[2].bufferIndex = 0;
+            vd.layouts[0].stride = sizeof(V3DVertex);
+            vd.layouts[0].stepFunction = MTLVertexStepFunctionPerVertex;
+
+            MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+            pd.vertexFunction = [lib newFunctionWithName:@"v_hwbin_3d"];
+            pd.fragmentFunction = [lib newFunctionWithName:@"f_hwbin_3d"];
+            pd.vertexDescriptor = vd;
+            pd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA16Float;
+            pd.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float;
+            NSError *psoErr = nil;
+            id<MTLRenderPipelineState> pso3d = [dev newRenderPipelineStateWithDescriptor:pd error:&psoErr];
+
+            MTLDepthStencilDescriptor *dsd = [MTLDepthStencilDescriptor new];
+            dsd.depthCompareFunction = MTLCompareFunctionLessEqual;
+            dsd.depthWriteEnabled = YES;
+            id<MTLDepthStencilState> dss3d = [dev newDepthStencilStateWithDescriptor:dsd];
+
+            id<MTLTexture> rtF16 = makeTex2D(dev, kW, kH, MTLPixelFormatRGBA16Float,
+                                             MTLStorageModePrivate,
+                                             MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
+            id<MTLTexture> depthTex = makeTex2D(dev, kW, kH, MTLPixelFormatDepth32Float,
+                                                MTLStorageModePrivate,
+                                                MTLTextureUsageRenderTarget);
+            id<MTLTexture> readBgra = makeTex2D(dev, kW, kH, MTLPixelFormatBGRA8Unorm,
+                                                MTLStorageModeShared,
+                                                MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead);
+
+            // Band colors ordered bottom-to-top in NDC Y ([-1,-0.5] .. [0.5,1]).
+            const float bandCol[kBandCount][3] = {
+                { 0.90f, 0.20f, 0.20f }, // NDC [-1.0, -0.5] -> bottom rows
+                { 0.20f, 0.90f, 0.25f }, // NDC [-0.5,  0.0]
+                { 0.20f, 0.35f, 0.95f }, // NDC [ 0.0,  0.5]
+                { 0.90f, 0.80f, 0.15f }, // NDC [ 0.5,  1.0] -> top rows
+            };
+            const uint32_t vertsPerDraw = kGridX * kGridY * 6u; // 1536 verts/draw (6144 total)
+            id<MTLBuffer> vbs[kBandCount]{};
+            bool ok = (pso3d != nil && dss3d != nil && rtF16 != nil && depthTex != nil && readBgra != nil);
+            if (ok) {
+                for (uint32_t b = 0u; b < kBandCount; ++b) {
+                    const float y0 = -1.0f + 0.5f * static_cast<float>(b);
+                    const float y1 = y0 + 0.5f;
+                    const float cr = bandCol[b][0];
+                    const float cg = bandCol[b][1];
+                    const float cb = bandCol[b][2];
+                    std::vector<V3DVertex> verts;
+                    verts.reserve(vertsPerDraw);
+                    auto makeV = [&](uint32_t ix, uint32_t iy) -> V3DVertex {
+                        float fx = static_cast<float>(ix) / static_cast<float>(kGridX);
+                        float fy = static_cast<float>(iy) / static_cast<float>(kGridY);
+                        if (ix > 0u && ix < kGridX && iy > 0u && iy < kGridY) {
+                            // Subtle diagonal shear across tile boundaries while keeping edges flush.
+                            fx += 0.015f * std::sinf(fy * 3.14159265f);
+                        }
+                        V3DVertex v{};
+                        v.pos[0] = -1.0f + 2.0f * fx;
+                        v.pos[1] = y0 + (y1 - y0) * fy;
+                        v.pos[2] = 0.25f;
+                        v.pos[3] = 1.0f;
+                        v.normal[0] = cr;
+                        v.normal[1] = cg;
+                        v.normal[2] = 1.0f;
+                        v.uv[0] = cb;
+                        v.uv[1] = 0.5f;
+                        return v;
+                    };
+                    for (uint32_t iy = 0u; iy < kGridY; ++iy) {
+                        for (uint32_t ix = 0u; ix < kGridX; ++ix) {
+                            V3DVertex v00 = makeV(ix, iy);
+                            V3DVertex v10 = makeV(ix + 1u, iy);
+                            V3DVertex v01 = makeV(ix, iy + 1u);
+                            V3DVertex v11 = makeV(ix + 1u, iy + 1u);
+                            verts.push_back(v00); verts.push_back(v10); verts.push_back(v01);
+                            verts.push_back(v01); verts.push_back(v10); verts.push_back(v11);
+                        }
+                    }
+                    vbs[b] = [dev newBufferWithBytes:verts.data()
+                                              length:verts.size() * sizeof(V3DVertex)
+                                             options:MTLResourceStorageModeShared];
+                    if (!vbs[b]) ok = false;
+                }
+            }
+            if (ok) {
+                id<MTLCommandBuffer> cb = [q commandBuffer];
+                MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];
+                rpd.colorAttachments[0].texture = rtF16;
+                rpd.colorAttachments[0].loadAction = MTLLoadActionClear;
+                rpd.colorAttachments[0].storeAction = MTLStoreActionStore;
+                rpd.colorAttachments[0].clearColor = MTLClearColorMake(0.0, 0.0, 0.0, 1.0);
+                rpd.depthAttachment.texture = depthTex;
+                rpd.depthAttachment.loadAction = MTLLoadActionClear;
+                rpd.depthAttachment.storeAction = MTLStoreActionDontCare;
+                rpd.depthAttachment.clearDepth = 1.0;
+                id<MTLRenderCommandEncoder> re = [cb renderCommandEncoderWithDescriptor:rpd];
+                [re setRenderPipelineState:pso3d];
+                [re setDepthStencilState:dss3d];
+                for (uint32_t b = 0u; b < kBandCount; ++b) {
+                    [re setVertexBuffer:vbs[b] offset:0 atIndex:0];
+                    [re drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:vertsPerDraw];
+                }
+                [re endEncoding];
+                [cb commit];
+                [cb waitUntilCompleted];
+
+                std::vector<uint8_t> outBgra;
+                sampleTexToBgra(q, psoTex, nearSamp, rtF16, readBgra, outBgra);
+
+                uint64_t badPx = 0u;
+                NSUInteger firstBadX = 0u, firstBadY = 0u;
+                uint8_t gotR = 0u, gotG = 0u, gotB = 0u;
+                uint8_t expR0 = 0u, expG0 = 0u, expB0 = 0u;
+                for (NSUInteger y = 0u; y < kH; ++y) {
+                    // Metal NDC Y=+1 is top row (y=0); skip 2 px around band seams (H/4, H/2, 3H/4).
+                    const float ndcY = 1.0f - 2.0f * ((static_cast<float>(y) + 0.5f) / static_cast<float>(kH));
+                    if (std::fabs(ndcY - 0.5f) < 0.004f ||
+                        std::fabs(ndcY - 0.0f) < 0.004f ||
+                        std::fabs(ndcY + 0.5f) < 0.004f) {
+                        continue;
+                    }
+                    uint32_t band = 0u;
+                    if (ndcY >= 0.5f) band = 3u;
+                    else if (ndcY >= 0.0f) band = 2u;
+                    else if (ndcY >= -0.5f) band = 1u;
+                    const uint8_t eR = static_cast<uint8_t>(std::lround(bandCol[band][0] * 255.0f));
+                    const uint8_t eG = static_cast<uint8_t>(std::lround(bandCol[band][1] * 255.0f));
+                    const uint8_t eB = static_cast<uint8_t>(std::lround(bandCol[band][2] * 255.0f));
+                    for (NSUInteger x = 0u; x < kW; ++x) {
+                        if (!checkBgraPx(outBgra, kW, x, y, eR, eG, eB, 255u, 6)) {
+                            if (badPx == 0u) {
+                                const size_t i = (y * kW + x) * 4u;
+                                firstBadX = x; firstBadY = y;
+                                gotB = outBgra[i + 0]; gotG = outBgra[i + 1]; gotR = outBgra[i + 2];
+                                expR0 = eR; expG0 = eG; expB0 = eB;
+                            }
+                            ++badPx;
+                        }
+                    }
+                }
+                if (badPx > 0u) {
+                    std::fprintf(stderr,
+                                 "    32_high_poly_3d_hw_binning_dirty_vfd badPx=%llu first=(%lu,%lu) got=(%u,%u,%u) exp=(%u,%u,%u)\n",
+                                 static_cast<unsigned long long>(badPx),
+                                 static_cast<unsigned long>(firstBadX),
+                                 static_cast<unsigned long>(firstBadY),
+                                 gotR, gotG, gotB, expR0, expG0, expB0);
+                    ok = false;
+                }
+            }
+            report("32_high_poly_3d_hw_binning_dirty_vfd", ok);
         }
 
         std::printf("[a830-pixel-regression] SUMMARY: %d/%d PASSED (%d FAILED)\n",

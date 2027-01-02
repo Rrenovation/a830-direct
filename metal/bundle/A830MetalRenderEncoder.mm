@@ -1196,7 +1196,11 @@ static inline void a830MapRenderBarrier(MTLBarrierScope scope,
         es->passDrawCount >= A830_HW_BINNING_MIN_DRAWS &&
         es->totalVerts >= A830_HW_BINNING_MIN_VERTS &&
         bin.all_psos_binnable != 0u && bin.disable_hw_binning == 0u) {
-        [a830CmdBufQueue(_cmdBuf) a830EnsureVscBoIova:&bin.vsc_bo_iova size:&bin.vsc_bo_size];
+        [a830CmdBufQueue(_cmdBuf) a830EnsureVscBoIova:&bin.vsc_bo_iova
+                                                 size:&bin.vsc_bo_size
+                                            drawPitch:&bin.vsc_draw_pitch
+                                            primPitch:&bin.vsc_prim_pitch
+                                            forCmdBuf:_cmdBuf];
     }
     st = a830_rp_stitch_ib1_with_draw_cs_ex(&ops, &plan, &meta,
                                             es->drawCsIova, es->drawCsWords,
@@ -1959,9 +1963,8 @@ static inline void a830MapRenderBarrier(MTLBarrierScope scope,
     es->drawFast.indirect_draw_count  = 1u;
     es->drawFast.indirect_stride      = 16u;
     es->drawFast.prim_restart_explicit = 0u;
-    if ([self a830EmitPreparedDraw]) {
-        es->totalVerts = (es->totalVerts > UINT32_MAX - 12u) ? UINT32_MAX : (es->totalVerts + 12u);
-    }
+    es->allPsosBinnable = 0u;
+    [self a830EmitPreparedDraw];
 }
 
 - (void)a830ResolvePrimRestartForIndexType:(uint32_t)nmIdxType
@@ -2020,9 +2023,8 @@ static inline void a830MapRenderBarrier(MTLBarrierScope scope,
     es->drawFast.prim_restart_enable      = ((prFlags & A830_CB_PRIM_RESTART_FLAG_DISABLE) == 0u && prFlags != 0u) ? 1u : 0u;
     es->drawFast.prim_restart_has_custom  = ((prFlags & A830_CB_PRIM_RESTART_FLAG_CUSTOM_INDEX) != 0u) ? 1u : 0u;
     es->drawFast.prim_restart_custom_index = prIdx;
-    if ([self a830EmitPreparedDraw]) {
-        es->totalVerts = (es->totalVerts > UINT32_MAX - 12u) ? UINT32_MAX : (es->totalVerts + 12u);
-    }
+    es->allPsosBinnable = 0u;
+    [self a830EmitPreparedDraw];
     es->drawFast.index_bo = nullptr;
 }
 

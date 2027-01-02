@@ -44,15 +44,24 @@ A830EmitStatus a830_pso_apply_fs_prefetch(
     a830_pso_draw_template_t *pso,
     const A830FsPrefetchPayload *pf);
 
+/* Per-PSO full VS VFD destination mapping baked into Group 0 (GMEM|SYSMEM) SDS
+ * (aligned with Mesa tu6_emit_vfd_dest so draw_cs VFD dirty updates never clobber Group 1). */
+typedef struct A830VfdDestPayload {
+    uint32_t count;          /* 0..32; 1:1 with draw_cs VFD_FETCH_INSTR_INSTR(0..count-1) */
+    uint32_t dest_cntl[32];  /* (compmask & 0xF) | (regid << 4) */
+} A830VfdDestPayload;
+
 /* Bakes the full immutable PSO register block (SP VS/FS shaders + PVT_MEM +
- * VPC/SP/PC/GRAS/RB linkage + SP_PS_INITIAL_TEX prefetch + MRT output mapping)
- * for CP_SET_DRAW_STATE group 0. */
+ * VPC/SP/PC/GRAS/RB linkage + SP_PS_INITIAL_TEX prefetch + MRT output mapping +
+ * optional VFD_DEST_CNTL_INSTR / PC_VS_INPUT_CNTL / VFD_CNTL_1..6) for
+ * CP_SET_DRAW_STATE group 0. */
 A830EmitStatus a830_pm4_compile_pso_draw_state_ex(
     const A830RenderPipelinePayload *pl,
     const A830RenderPipelineMrtExtPayload *mrt_ext,
     const A830RenderPipelineLinkageExtPayload *link_ext,
     const A830RenderPipelineExt2Payload *ext2,
     const A830FsPrefetchPayload *pf,
+    const A830VfdDestPayload *vfd_dest,
     uint32_t *out_words,
     uint32_t out_capacity_words,
     uint32_t *out_word_count);

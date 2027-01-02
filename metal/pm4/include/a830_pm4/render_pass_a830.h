@@ -17,16 +17,21 @@
 extern "C" {
 #endif
 
-#define A830_VSC_NUM_PIPES       UINT32_C(32)
-#define A830_VSC_PAD             UINT32_C(0x40)
-#define A830_VSC_DRAW_STRM_PITCH (UINT32_C(0x1000) + A830_VSC_PAD) /* tu_device.cc:3080 */
-#define A830_VSC_PRIM_STRM_PITCH (UINT32_C(0x4000) + A830_VSC_PAD) /* tu_device.cc:3081 */
+#define A830_VSC_NUM_PIPES           UINT32_C(32)
+#define A830_VSC_PAD                 UINT32_C(0x40)
+#define A830_VSC_DRAW_STRM_PITCH     (UINT32_C(0x1000) + A830_VSC_PAD)   /* 4 KiB + 64 B */
+#define A830_VSC_PRIM_STRM_PITCH     (UINT32_C(0x10000) + A830_VSC_PAD)  /* 64 KiB + 64 B */
+#define A830_VSC_MAX_DRAW_STRM_PITCH (UINT32_C(0x40000) + A830_VSC_PAD)  /* 256 KiB + 64 B */
+#define A830_VSC_MAX_PRIM_STRM_PITCH (UINT32_C(0x100000) + A830_VSC_PAD) /* 1 MiB + 64 B */
 
-#define A830_HW_BINNING_MIN_TILES UINT32_C(3)
+/* Serial-BR HW binning admission thresholds (single source of truth). */
+#define A830_HW_BINNING_MIN_TILES UINT32_C(4)
 #define A830_HW_BINNING_MIN_DRAWS UINT32_C(2)
-#define A830_HW_BINNING_MIN_VERTS UINT32_C(12)
+#define A830_HW_BINNING_MIN_VERTS UINT32_C(1024)
 
 typedef struct A830VscLayout {
+    uint32_t draw_pitch;
+    uint32_t prim_pitch;
     uint32_t prim_strm_offset;
     uint32_t draw_strm_offset;
     uint32_t size_buf_offset;
@@ -36,11 +41,17 @@ typedef struct A830VscLayout {
     uint32_t total_bytes; /* 4 KiB page-aligned (_vscBo allocation size) */
 } A830VscLayout;
 
-static inline void a830_vsc_compute_layout(A830VscLayout *out) {
-    const uint32_t prim_sz = A830_VSC_PRIM_STRM_PITCH * A830_VSC_NUM_PIPES;
-    const uint32_t draw_sz = A830_VSC_DRAW_STRM_PITCH * A830_VSC_NUM_PIPES;
+static inline void a830_vsc_compute_layout_ex(uint32_t draw_pitch,
+                                              uint32_t prim_pitch,
+                                              A830VscLayout *out) {
+    const uint32_t dp = draw_pitch ? draw_pitch : A830_VSC_DRAW_STRM_PITCH;
+    const uint32_t pp = prim_pitch ? prim_pitch : A830_VSC_PRIM_STRM_PITCH;
+    const uint32_t prim_sz = pp * A830_VSC_NUM_PIPES;
+    const uint32_t draw_sz = dp * A830_VSC_NUM_PIPES;
     const uint32_t sz_buf  = 4u * A830_VSC_NUM_PIPES;
     const uint32_t st_buf  = 4u * A830_VSC_NUM_PIPES;
+    out->draw_pitch           = dp;
+    out->prim_pitch           = pp;
     out->prim_strm_offset     = 0u;
     out->draw_strm_offset     = prim_sz;
     out->size_buf_offset      = out->draw_strm_offset + draw_sz;
@@ -48,6 +59,10 @@ static inline void a830_vsc_compute_layout(A830VscLayout *out) {
     out->draw_overflow_offset = out->state_buf_offset + st_buf;
     out->prim_overflow_offset = out->draw_overflow_offset + 64u;
     out->total_bytes          = (out->prim_overflow_offset + 64u + 4095u) & ~4095u;
+}
+
+static inline void a830_vsc_compute_layout(A830VscLayout *out) {
+    a830_vsc_compute_layout_ex(A830_VSC_DRAW_STRM_PITCH, A830_VSC_PRIM_STRM_PITCH, out);
 }
 
 typedef struct A830VscConfig {
@@ -67,6 +82,8 @@ typedef struct A830VscConfig {
 typedef struct A830RpBinningInput {
     uint64_t vsc_bo_iova;
     uint32_t vsc_bo_size;
+    uint32_t vsc_draw_pitch; /* 0 = A830_VSC_DRAW_STRM_PITCH */
+    uint32_t vsc_prim_pitch; /* 0 = A830_VSC_PRIM_STRM_PITCH */
     uint32_t total_verts;
     uint8_t  all_psos_binnable;
     uint8_t  disable_hw_binning;

@@ -397,10 +397,13 @@ A830EmitStatus a830_pm4_compile_pso_draw_state_ex(
     const A830RenderPipelineLinkageExtPayload *link_ext,
     const A830RenderPipelineExt2Payload *ext2,
     const A830FsPrefetchPayload *pf,
+    const A830VfdDestPayload *vfd_dest,
     uint32_t *out_words,
     uint32_t out_capacity_words,
     uint32_t *out_word_count) {
-    if (!pl || !out_words || !out_word_count) return A830_EMIT_ERR_INVALID_ARGUMENT;
+    if (!pl || !out_words || !out_word_count || (vfd_dest && vfd_dest->count > 32u)) {
+        return A830_EMIT_ERR_INVALID_ARGUMENT;
+    }
     /* Gen8 invariant: NEVER put SP_UPDATE_CNTL, SP_*_CONST_CONFIG, or SP_*_CONFIG inside
      * CP_SET_DRAW_STATE group 0 — CP executes group 0 lazily at CP_DRAW_* time AFTER per-draw
      * CP_LOAD_STATE6 constants/UBOs, so SP_UPDATE_CNTL inside SDS would wipe uploaded constants!
@@ -413,13 +416,39 @@ A830EmitStatus a830_pm4_compile_pso_draw_state_ex(
         if (pst != A830_EMIT_OK) return pst;
     }
 
-    uint32_t tmp[256]{};
-    a830_bo_t bo{1ULL, UINT64_C(0x20000000), 1024u, nullptr, 0u, 0u, 0ULL};
+    uint32_t tmp[320]{};
+    a830_bo_t bo{1ULL, UINT64_C(0x20000000), 1280u, nullptr, 0u, 0u, 0ULL};
     a830_pm4_stream_t st_s{};
-    a830_pm4_init(&st_s, tmp, 256u, &bo, bo.iova);
-    const a830_status_t est = a830_pm4_emit_pso_immutable_direct(
+    a830_pm4_init(&st_s, tmp, 320u, &bo, bo.iova);
+    a830_status_t est = a830_pm4_emit_pso_immutable_direct(
         &st_s, &vs, (pl->fs_va != 0ULL) ? &fs : nullptr, pl->vs_va, pl->fs_va, &tpl);
     if (est != A830_OK) return map_status(est);
+
+    if (vfd_dest) {
+        if (vfd_dest->count > 0u) {
+            est = a830_pm4_emit_pkt4(&st_s, A830_REG_A6XX_VFD_DEST_CNTL_INSTR(0),
+                                     vfd_dest->dest_cntl, vfd_dest->count);
+            if (est != A830_OK) return map_status(est);
+        }
+        const uint32_t vtx_r = sanitize_regid(tpl.vfd_vertex_regid);
+        const uint32_t inst_r = sanitize_regid(tpl.vfd_instance_regid);
+        const uint32_t sideband_cnt = ((vtx_r != 0xFCu) ? 1u : 0u) +
+                                      ((inst_r != 0xFCu) ? 1u : 0u);
+        est = a830_pm4_emit_reg(&st_s, A830_REG_PC_VS_INPUT_CNTL,
+                                a830_gen8_pc_vs_input_cntl(vfd_dest->count, sideband_cnt));
+        if (est != A830_OK) return map_status(est);
+        const uint32_t vfd_sys[6] = {
+            vtx_r | (inst_r << 8) | 0xFCFC0000u,
+            0x0000FCFCu,
+            0xFCFCFCFCu,
+            0x000000FCu,
+            0x0000FCFCu,
+            (tpl.primid_loc != 255u) ? 1u : 0u
+        };
+        est = a830_pm4_emit_pkt4(&st_s, A830_REG_A6XX_VFD_CNTL_1, vfd_sys, 6u);
+        if (est != A830_OK) return map_status(est);
+    }
+
     *out_word_count = st_s.word_count;
     if (st_s.word_count > out_capacity_words) return A830_EMIT_ERR_OUT_OF_CAPACITY;
     std::memcpy(out_words, tmp, static_cast<size_t>(st_s.word_count) * sizeof(uint32_t));
@@ -435,7 +464,7 @@ A830EmitStatus a830_pm4_compile_pso_draw_state(
     uint32_t out_capacity_words,
     uint32_t *out_word_count) {
     return a830_pm4_compile_pso_draw_state_ex(
-        pl, mrt_ext, link_ext, ext2, nullptr, out_words, out_capacity_words, out_word_count);
+        pl, mrt_ext, link_ext, ext2, nullptr, nullptr, out_words, out_capacity_words, out_word_count);
 }
 
 A830EmitStatus a830_pm4_compile_binning_vs_sds(
@@ -488,6 +517,10 @@ A830EmitStatus a830_pm4_compile_binning_vs_sds(
 
     /* Binning pass disables FS entirely (tu6_emit_vpc with fs == NULL). */
     st = a830_pm4_emit_reg(&st_s, A830_REG_A6XX_SP_PS_CNTL_0, 0u);
+    if (st != A830_OK) return map_status(st);
+    st = a830_pm4_emit_reg(&st_s, A830_REG_A7XX_SP_PS_CONST_CONFIG, 0u);
+    if (st != A830_OK) return map_status(st);
+    st = a830_pm4_emit_reg(&st_s, A830_REG_A6XX_SP_PS_CONFIG, 0u);
     if (st != A830_OK) return map_status(st);
     st = a830_pm4_emit_reg(&st_s, A830_REG_RB_PS_CNTL, 0u);
     if (st != A830_OK) return map_status(st);
@@ -560,8 +593,15 @@ A830EmitStatus a830_pm4_compile_binning_vs_sds(
     st = a830_pm4_emit_reg(&st_s, A830_REG_PC_VS_INPUT_CNTL,
                            a830_gen8_pc_vs_input_cntl(bs->bs_vfd_dest_count, bs_sideband_cnt));
     if (st != A830_OK) return map_status(st);
-    st = a830_pm4_emit_reg(&st_s, A830_REG_A6XX_VFD_CNTL_1,
-                           vtx_r | (inst_r << 8) | 0xFCFC0000u);
+    const uint32_t vfd_sys[6] = {
+        vtx_r | (inst_r << 8) | 0xFCFC0000u,
+        0x0000FCFCu,
+        0xFCFCFCFCu,
+        0x000000FCu,
+        0x0000FCFCu,
+        0u
+    };
+    st = a830_pm4_emit_pkt4(&st_s, A830_REG_A6XX_VFD_CNTL_1, vfd_sys, 6u);
     if (st != A830_OK) return map_status(st);
 
     *out_word_count = st_s.word_count;
