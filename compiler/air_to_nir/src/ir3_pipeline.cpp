@@ -13,7 +13,7 @@
 #include <unordered_set>
 #include <vector>
 
-#ifdef NM_AIR_HAS_MESA
+#ifdef A830_AIR_HAS_MESA
 extern "C" {
 #include "compiler/nir/nir_control_flow.h"
 #include "util/half_float.h"
@@ -21,9 +21,9 @@ extern "C" {
 }
 #endif
 
-namespace nm::air {
+namespace a830::air {
 
-#ifdef NM_AIR_HAS_MESA
+#ifdef A830_AIR_HAS_MESA
 namespace {
 
 std::string nir_to_string(nir_shader *s) {
@@ -40,11 +40,11 @@ std::string nir_to_string(nir_shader *s) {
 
 uint32_t stage_to_cabi(AirStage st) {
     switch (st) {
-        case AirStage::Vertex:   return NM_AIR_STAGE_VERTEX;
-        case AirStage::Fragment: return NM_AIR_STAGE_FRAGMENT;
-        case AirStage::Compute:  return NM_AIR_STAGE_COMPUTE;
-        case AirStage::Visible:  return NM_AIR_STAGE_VISIBLE;
-        default:                 return NM_AIR_STAGE_UNKNOWN;
+        case AirStage::Vertex:   return A830_AIR_STAGE_VERTEX;
+        case AirStage::Fragment: return A830_AIR_STAGE_FRAGMENT;
+        case AirStage::Compute:  return A830_AIR_STAGE_COMPUTE;
+        case AirStage::Visible:  return A830_AIR_STAGE_VISIBLE;
+        default:                 return A830_AIR_STAGE_UNKNOWN;
     }
 }
 
@@ -259,7 +259,7 @@ static bool extract_const_ssbo_slot(const nir_src &src, uint32_t &out_slot) {
 #include "a830_ir3_opt.inc"
 
 // A read-only buffer load may be reordered when nothing in the shader writes buffer or image memory,
-// OR (when NM_AIR_RO_SSBO_ISAM != 0, default on) when a shader has no device-scope memory barrier,
+// OR (when A830_AIR_RO_SSBO_ISAM != 0, default on) when a shader has no device-scope memory barrier,
 // no atomics, and no global/unknown-slot stores, and the load targets an explicitly read-only
 // (`const device`) binding slot that is never written by any store_ssbo in this shader.
 // ACCESS_CAN_REORDER lets Mesa ir3 route scalar/vec2 reads through the 64 KiB/SP TPL1 L1 cache
@@ -822,7 +822,7 @@ bool run_frontend_nir_passes(nir_shader *nir,
 // (shift=0) for any 8-bit SSBO, which indexes 2-byte elements by byte offset (2x wrong offset,
 // OOB zero for the second half of the buffer). Lower all 8-bit and sub-2B-aligned SSBO accesses
 // before ir3_finalize_nir so every SSBO intrinsic reaching ir3 has bit_size >= 16 and align >= 2.
-nir_mem_access_size_align nm_ssbo_no8bit_size_align(nir_intrinsic_op intrin,
+nir_mem_access_size_align a830_ssbo_no8bit_size_align(nir_intrinsic_op intrin,
                                                     uint8_t bytes,
                                                     uint8_t bit_size,
                                                     uint32_t align_mul,
@@ -864,7 +864,7 @@ nir_mem_access_size_align nm_ssbo_no8bit_size_align(nir_intrinsic_op intrin,
 
 void lower_ssbo_sub16_and_unaligned(nir_shader *nir) {
     nir_lower_mem_access_bit_sizes_options opts{};
-    opts.callback = nm_ssbo_no8bit_size_align;
+    opts.callback = a830_ssbo_no8bit_size_align;
     opts.modes = nir_var_mem_ssbo;
     opts.may_lower_unaligned_stores_to_atomics = true;
     opts.cb_data = nullptr;
@@ -1832,26 +1832,26 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
                                         const AirEntryPointMeta &entry,
                                         const LoweringOptions &opts) {
     LoweringResult res;
-#ifndef NM_AIR_HAS_MESA
+#ifndef A830_AIR_HAS_MESA
     (void)mesa_ir3_compiler;
     (void)chip_id;
     (void)mod;
     (void)entry;
     (void)opts;
-    res.status = NM_AIR_ERR_BACKEND_UNAVAILABLE;
+    res.status = A830_AIR_ERR_BACKEND_UNAVAILABLE;
     res.error_detail = "air-to-nir compiled without NM_AIR_HAS_MESA backend";
     return res;
 #else
     auto *compiler = static_cast<struct ir3_compiler *>(mesa_ir3_compiler);
     if (!compiler) {
-        res.status = NM_AIR_ERR_BACKEND_UNAVAILABLE;
+        res.status = A830_AIR_ERR_BACKEND_UNAVAILABLE;
         res.error_detail = "null Mesa ir3_compiler handle";
         return res;
     }
 
     NirBuildOutput built = lower_air_to_nir(compiler, mod, entry, opts);
-    if (built.status != NM_AIR_OK || !built.nir) {
-        res.status = built.status != NM_AIR_OK ? built.status : NM_AIR_ERR_NIR_LOWERING_FAILED;
+    if (built.status != A830_AIR_OK || !built.nir) {
+        res.status = built.status != A830_AIR_OK ? built.status : A830_AIR_ERR_NIR_LOWERING_FAILED;
         res.error_detail = built.error_detail;
         if (built.nir) ralloc_free(built.nir);
         return res;
@@ -1867,7 +1867,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
     bool used_shfl_deriv = false;
     if (!run_frontend_nir_passes(nir, budget_err, chip_id, &used_shfl_deriv)) {
         ralloc_free(nir);
-        res.status = NM_AIR_ERR_IR3_COMPILE_FAILED;
+        res.status = A830_AIR_ERR_IR3_COMPILE_FAILED;
         res.error_detail = std::move(budget_err);
         return res;
     }
@@ -1877,7 +1877,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
     if (compiler->gen >= 8) {
         if (nir->info.shared_size > 32768u) {
             ralloc_free(nir);
-            res.status = NM_AIR_ERR_IR3_COMPILE_FAILED;
+            res.status = A830_AIR_ERR_IR3_COMPILE_FAILED;
             res.error_detail = "Adreno 830 threadgroup shared memory exceeds 32768 bytes";
             return res;
         }
@@ -1912,7 +1912,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
     std::string ssbo_err;
     if (has_illegal_8bit_or_unaligned_ssbo(nir, ssbo_err)) {
         ralloc_free(nir);
-        res.status = NM_AIR_ERR_IR3_COMPILE_FAILED;
+        res.status = A830_AIR_ERR_IR3_COMPILE_FAILED;
         res.error_detail = std::move(ssbo_err);
         return res;
     }
@@ -1996,7 +1996,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
         }
         if (unsupported_atomic) {
             ralloc_free(nir);
-            res.status = NM_AIR_ERR_UNSUPPORTED_INTRINSIC;
+            res.status = A830_AIR_ERR_UNSUPPORTED_INTRINSIC;
             res.error_detail = "unsupported Adreno atomic op=" + std::to_string(static_cast<unsigned>(bad_op));
             return res;
         }
@@ -2006,7 +2006,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
     nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
     if ((nir->info.bit_sizes_float & 64u) != 0u) {
         ralloc_free(nir);
-        res.status = NM_AIR_ERR_UNSUPPORTED_OPCODE;
+        res.status = A830_AIR_ERR_UNSUPPORTED_OPCODE;
         res.error_detail = "unsupported FP64 (double) operations on Adreno 830";
         return res;
     }
@@ -2019,7 +2019,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
         nir->info.stage == MESA_SHADER_COMPUTE, true);
     if (exceeds_ir3_spill_matrix_budget(nir, post_limit, "post-finalize", spill_budget_err)) {
         ralloc_free(nir);
-        res.status = NM_AIR_ERR_IR3_COMPILE_FAILED;
+        res.status = A830_AIR_ERR_IR3_COMPILE_FAILED;
         res.error_detail = std::move(spill_budget_err);
         return res;
     }
@@ -2041,7 +2041,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
     struct ir3_shader *shader = ir3_shader_from_nir(compiler, nir, &sh_opts);
     if (!shader) {
         ralloc_free(nir);
-        res.status = NM_AIR_ERR_IR3_COMPILE_FAILED;
+        res.status = A830_AIR_ERR_IR3_COMPILE_FAILED;
         res.error_detail = "ir3_shader_from_nir returned null";
         return res;
     }
@@ -2052,7 +2052,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
         ir3_shader_get_variant(shader, &key, false, opts.capture_disasm, nullptr, nullptr);
     if (!v || !v->bin || v->info.size == 0 || v->info.sizedwords == 0) {
         ir3_shader_destroy(shader);
-        res.status = NM_AIR_ERR_IR3_COMPILE_FAILED;
+        res.status = A830_AIR_ERR_IR3_COMPILE_FAILED;
         res.error_detail = "ir3_shader_get_variant failed to emit Adreno 830 IR3 binary";
         return res;
     }
@@ -2071,7 +2071,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
         const unsigned sh = v->shared_size;
         const unsigned cl = v->constlen;
         ir3_shader_destroy(shader);
-        res.status = NM_AIR_ERR_IR3_COMPILE_FAILED;
+        res.status = A830_AIR_ERR_IR3_COMPILE_FAILED;
         res.error_detail = "Adreno 830 variant violated Gen8 guard (dts=" +
                            std::to_string(dts) + " shared=" + std::to_string(sh) +
                            " constlen=" + std::to_string(cl) + ")";
@@ -2087,7 +2087,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
         res.disasm_text = v->disasm_info.disasm;
     }
 
-    NmAirReflection &refl = res.reflection;
+    A830AirReflection &refl = res.reflection;
     std::memset(&refl, 0, sizeof(refl));
     refl.chip_id = chip_id;
     refl.stage = stage_to_cabi(entry.stage);
@@ -2117,33 +2117,33 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
     refl.fb_fetch_mask = res.meta.fb_fetch_mask;
 
     const bool has_kill = v->has_kill || res.meta.uses_discard;
-    if (v->info.max_half_reg >= 0 || nir_uses_fp16) refl.flags |= NM_AIR_REFL_USES_FP16;
-    if (res.meta.uses_bindless)    refl.flags |= NM_AIR_REFL_USES_BINDLESS;
-    if (v->info.double_threadsize) refl.flags |= NM_AIR_REFL_DOUBLE_THREADSIZE;
-    if (v->writes_pos)             refl.flags |= NM_AIR_REFL_WRITES_POSITION;
-    if (has_kill)                  refl.flags |= (NM_AIR_REFL_USES_DISCARD | NM_AIR_REFL_HAS_KILL);
-    if (v->early_preamble)         refl.flags |= NM_AIR_REFL_EARLY_PREAMBLE;
-    if (res.meta.uses_subgroups)   refl.flags |= NM_AIR_REFL_USES_SUBGROUPS;
-    if (v->shared_size > 0 || res.meta.uses_shared_mem) refl.flags |= NM_AIR_REFL_USES_SHARED_MEM;
-    if (v->mergedregs)             refl.flags |= NM_AIR_REFL_MERGED_REGS;
-    if (v->need_pixlod)                         refl.flags |= NM_AIR_REFL_NEED_PIXLOD;
-    if (v->need_full_quad || used_shfl_deriv)   refl.flags |= NM_AIR_REFL_NEED_FULL_QUAD;
-    if (v->no_earlyz)              refl.flags |= NM_AIR_REFL_NO_EARLYZ;
-    if (v->sample_shading)         refl.flags |= NM_AIR_REFL_SAMPLE_SHADING;
-    if (v->dual_src_blend)         refl.flags |= NM_AIR_REFL_DUAL_SRC_BLEND;
-    if (v->writes_smask)           refl.flags |= NM_AIR_REFL_WRITES_SMASK;
-    if (v->writes_psize)           refl.flags |= NM_AIR_REFL_WRITES_PSIZE;
-    if (v->pvtmem_per_wave)        refl.flags |= NM_AIR_REFL_PVTMEM_PER_WAVE;
-    if (v->frag_face)              refl.flags |= NM_AIR_REFL_FRAG_FACE;
-    if (res.meta.uses_simdgroup_matrix) refl.flags |= NM_AIR_REFL_USES_SIMDGROUP_MATRIX;
-    if (entry.stage == AirStage::Compute && (v->cs.force_linear_dispatch || res.meta.uses_subgroups || res.meta.uses_simdgroup_matrix)) refl.flags |= NM_AIR_REFL_CS_FORCE_LINEAR;
-    if (entry.stage == AirStage::Compute && v->cs.round_robin_mode)      refl.flags |= NM_AIR_REFL_CS_ROUND_ROBIN;
-    if (entry.stage == AirStage::Compute && v->has_barrier)              refl.flags |= NM_AIR_REFL_CS_HAS_BARRIER;
+    if (v->info.max_half_reg >= 0 || nir_uses_fp16) refl.flags |= A830_AIR_REFL_USES_FP16;
+    if (res.meta.uses_bindless)    refl.flags |= A830_AIR_REFL_USES_BINDLESS;
+    if (v->info.double_threadsize) refl.flags |= A830_AIR_REFL_DOUBLE_THREADSIZE;
+    if (v->writes_pos)             refl.flags |= A830_AIR_REFL_WRITES_POSITION;
+    if (has_kill)                  refl.flags |= (A830_AIR_REFL_USES_DISCARD | A830_AIR_REFL_HAS_KILL);
+    if (v->early_preamble)         refl.flags |= A830_AIR_REFL_EARLY_PREAMBLE;
+    if (res.meta.uses_subgroups)   refl.flags |= A830_AIR_REFL_USES_SUBGROUPS;
+    if (v->shared_size > 0 || res.meta.uses_shared_mem) refl.flags |= A830_AIR_REFL_USES_SHARED_MEM;
+    if (v->mergedregs)             refl.flags |= A830_AIR_REFL_MERGED_REGS;
+    if (v->need_pixlod)                         refl.flags |= A830_AIR_REFL_NEED_PIXLOD;
+    if (v->need_full_quad || used_shfl_deriv)   refl.flags |= A830_AIR_REFL_NEED_FULL_QUAD;
+    if (v->no_earlyz)              refl.flags |= A830_AIR_REFL_NO_EARLYZ;
+    if (v->sample_shading)         refl.flags |= A830_AIR_REFL_SAMPLE_SHADING;
+    if (v->dual_src_blend)         refl.flags |= A830_AIR_REFL_DUAL_SRC_BLEND;
+    if (v->writes_smask)           refl.flags |= A830_AIR_REFL_WRITES_SMASK;
+    if (v->writes_psize)           refl.flags |= A830_AIR_REFL_WRITES_PSIZE;
+    if (v->pvtmem_per_wave)        refl.flags |= A830_AIR_REFL_PVTMEM_PER_WAVE;
+    if (v->frag_face)              refl.flags |= A830_AIR_REFL_FRAG_FACE;
+    if (res.meta.uses_simdgroup_matrix) refl.flags |= A830_AIR_REFL_USES_SIMDGROUP_MATRIX;
+    if (entry.stage == AirStage::Compute && (v->cs.force_linear_dispatch || res.meta.uses_subgroups || res.meta.uses_simdgroup_matrix)) refl.flags |= A830_AIR_REFL_CS_FORCE_LINEAR;
+    if (entry.stage == AirStage::Compute && v->cs.round_robin_mode)      refl.flags |= A830_AIR_REFL_CS_ROUND_ROBIN;
+    if (entry.stage == AirStage::Compute && v->has_barrier)              refl.flags |= A830_AIR_REFL_CS_HAS_BARRIER;
 
     sha256_bytes(res.ir3_bytes.data(), res.ir3_bytes.size(), refl.binary_sha256);
 
     // Initialize all hardware regids/locs to unused sentinels (0xFC for regids, 0xFF for VPC locs).
-    constexpr uint32_t kInvalidReg = NM_AIR_INVALID_REGID;
+    constexpr uint32_t kInvalidReg = A830_AIR_INVALID_REGID;
     constexpr uint32_t kInvalidLoc = 0xFFu;
     refl.consts_ubo_idx = -1;
     refl.constant_data_offset = v->info.constant_data_offset;
@@ -2227,7 +2227,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
         for (unsigned i = 0; i < v->inputs_count; ++i) {
             if (!v->inputs[i].sysval && v->inputs[i].half) {
                 ir3_shader_destroy(shader);
-                res.status = NM_AIR_ERR_IR3_COMPILE_FAILED;
+                res.status = A830_AIR_ERR_IR3_COMPILE_FAILED;
                 res.error_detail = "internal compiler error: VS input allocated to 16-bit half register (VFD requires 32-bit full reg)";
                 return res;
             }
@@ -2235,7 +2235,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
         for (unsigned i = 0; i < v->outputs_count; ++i) {
             if (v->outputs[i].half) {
                 ir3_shader_destroy(shader);
-                res.status = NM_AIR_ERR_IR3_COMPILE_FAILED;
+                res.status = A830_AIR_ERR_IR3_COMPILE_FAILED;
                 res.error_detail = "internal compiler error: VS output allocated to 16-bit half register (SP_VS_OUTPUT_REG/VPC requires 32-bit full reg)";
                 return res;
             }
@@ -2270,7 +2270,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
         refl.fs_depth_regid = ir3_find_output_regid(v, FRAG_RESULT_DEPTH);
         refl.fs_smask_out_regid = ir3_find_output_regid(v, FRAG_RESULT_SAMPLE_MASK);
         refl.fs_stencilref_regid = ir3_find_output_regid(v, FRAG_RESULT_STENCIL);
-        if (VALIDREG(refl.fs_depth_regid)) refl.flags |= NM_AIR_REFL_WRITES_DEPTH;
+        if (VALIDREG(refl.fs_depth_regid)) refl.flags |= A830_AIR_REFL_WRITES_DEPTH;
 
         uint32_t fs_alias_comps = 0u;
         for (unsigned i = 0; i < 8u; ++i) {
@@ -2324,12 +2324,12 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
         refl.fs_viewid_loc = ir3_find_input_loc(v, VARYING_SLOT_VIEW_INDEX);
 
         // FS initial texture prefetch state (SP_PS_INITIAL_TEX_LOAD_{CNTL,CMD} + INDEX_CMD)
-        refl.num_sampler_prefetch = std::min<uint32_t>(v->num_sampler_prefetch, NM_AIR_MAX_SAMPLER_PREFETCH);
+        refl.num_sampler_prefetch = std::min<uint32_t>(v->num_sampler_prefetch, A830_AIR_MAX_SAMPLER_PREFETCH);
         refl.prefetch_bary_type = static_cast<uint32_t>(v->prefetch_bary_type);
         refl.prefetch_end_of_quad = (v->prefetch_end_of_quad && !used_shfl_deriv) ? 1u : 0u;
         for (uint32_t i = 0; i < refl.num_sampler_prefetch; ++i) {
             const struct ir3_sampler_prefetch &sp = v->sampler_prefetch[i];
-            NmAirSamplerPrefetch &dst = refl.sampler_prefetch[i];
+            A830AirSamplerPrefetch &dst = refl.sampler_prefetch[i];
             dst.src = sp.src;
             dst.bindless = sp.bindless ? 1u : 0u;
             dst.samp_id = sp.samp_id;
@@ -2350,14 +2350,14 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
         for (unsigned i = 0; i < v->inputs_count; ++i) {
             if (v->inputs[i].sysval && v->inputs[i].bary) {
                 ir3_shader_destroy(shader);
-                res.status = NM_AIR_ERR_IR3_COMPILE_FAILED;
+                res.status = A830_AIR_ERR_IR3_COMPILE_FAILED;
                 res.error_detail = "internal compiler error: FS input slot collided between sysval and barycentric varying";
                 return res;
             }
             if (v->inputs[i].bary && v->inputs[i].flat && v->inputs[i].half &&
                 v->inputs[i].compmask && v->inputs[i].inloc < v->total_in) {
                 ir3_shader_destroy(shader);
-                res.status = NM_AIR_ERR_IR3_COMPILE_FAILED;
+                res.status = A830_AIR_ERR_IR3_COMPILE_FAILED;
                 res.error_detail = "internal compiler error: FS flat varying allocated to 16-bit half register (flat.b requires 32-bit load)";
                 return res;
             }
@@ -2376,7 +2376,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
             }
             if (!any_ij || refl.fs_sysval_regs_count == 0u) {
                 ir3_shader_destroy(shader);
-                res.status = NM_AIR_ERR_IR3_COMPILE_FAILED;
+                res.status = A830_AIR_ERR_IR3_COMPILE_FAILED;
                 res.error_detail = "internal compiler error: FS uses non-flat barycentric varying without valid IJ sysval";
                 return res;
             }
@@ -2386,7 +2386,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
     // Export IR3 hardware input/output registers merged with our AIR metadata.
     res.meta.inputs.clear();
     for (unsigned i = 0; i < v->inputs_count; ++i) {
-        NmAirIoSlot slot{};
+        A830AirIoSlot slot{};
         slot.slot = v->inputs[i].slot;
         slot.regid = v->inputs[i].regid;
         slot.inloc = v->inputs[i].inloc;
@@ -2413,7 +2413,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
 
     res.meta.outputs.clear();
     for (unsigned i = 0; i < v->outputs_count; ++i) {
-        NmAirIoSlot slot{};
+        A830AirIoSlot slot{};
         slot.slot = v->outputs[i].slot;
         slot.regid = v->outputs[i].regid;
         slot.half = v->outputs[i].half ? 1u : 0u;
@@ -2441,7 +2441,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
     if (cs) {
         for (unsigned i = 0; i < cs->ubo_state.num_enabled; ++i) {
             const struct ir3_ubo_range &r = cs->ubo_state.range[i];
-            NmAirUboRange ur{};
+            A830AirUboRange ur{};
             ur.binding = r.ubo.block;
             ur.desc_set = r.ubo.bindless_base;
             ur.bindless = r.ubo.bindless ? 1u : 0u;
@@ -2472,9 +2472,9 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
     }
 
     ir3_shader_destroy(shader);
-    res.status = NM_AIR_OK;
+    res.status = A830_AIR_OK;
     return res;
 #endif
 }
 
-} // namespace nm::air
+} // namespace a830::air

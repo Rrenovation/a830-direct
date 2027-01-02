@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// A830AirCompilerPool.hpp — Lock-striped bounded pool of independent NmAirCompiler handles.
+// A830AirCompilerPool.hpp — Lock-striped bounded pool of independent A830AirCompiler handles.
 // Standalone C++17 + POSIX pthreads header (zero ObjC / XNU / Metal dependencies) so it can
 // be unit-tested and TSan/ASan/UBSan-verified directly on Linux hosts as well as compiled
 // into arm64e NativeAdrenoMetalV2.bundle.
@@ -148,7 +148,7 @@ public:
         if (createFn_ != nullptr) {
             // Serialize Mesa ir3_compiler_create / glsl_type_singleton_init_or_ref across cold
             // slots (Mesa's util_call_once fast-path uses relaxed load on ARM64). Runs strictly
-            // outside `mu_` so warm acquires and concurrent nm_air_compile() never wait on it.
+            // outside `mu_` so warm acquires and concurrent a830_air_compile() never wait on it.
             pthread_mutex_lock(&lifecycleMu_);
             ok = createFn_(chipId, &created, cbCtx_) && (created != nullptr);
             pthread_mutex_unlock(&lifecycleMu_);

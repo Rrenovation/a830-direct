@@ -6,7 +6,7 @@
 #include <cstring>
 #include <tuple>
 
-namespace nm::air {
+namespace a830::air {
 
 namespace {
 
@@ -447,4 +447,4 @@ bool parse_mtlb(const uint8_t *data, size_t size, bool verify_sha256,
     return true;
 }
 
-} // namespace nm::air
+} // namespace a830::air

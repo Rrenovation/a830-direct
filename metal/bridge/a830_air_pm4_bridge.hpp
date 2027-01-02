@@ -12,9 +12,9 @@
 namespace a830::pm4 {
 
 inline A830RenderPipelineBundle buildNmRenderPipelineBundle(
-    uint64_t vsIova, const NmAirReflection &vs,
-    uint64_t fsIova, const NmAirReflection *fs,
-    const NmAirVsFsLinkage *linkage,
+    uint64_t vsIova, const A830AirReflection &vs,
+    uint64_t fsIova, const A830AirReflection *fs,
+    const A830AirVsFsLinkage *linkage,
     uint32_t sampleCount,
     uint32_t colorCount,
     const A830RenderPipelineMrtState *mrtsIn) {
@@ -47,8 +47,8 @@ inline A830RenderPipelineBundle buildNmRenderPipelineBundle(
         pl.ps_output_regid         = fs->fs_mrt_regid[0] & 0xFFu;
         pl.ps_sysval_regs          = fs->fs_sysval_regs_count;
     } else {
-        pl.ps_ij_persp_pixel_regid = NM_AIR_INVALID_REGID;
-        pl.ps_output_regid         = NM_AIR_INVALID_REGID;
+        pl.ps_ij_persp_pixel_regid = A830_AIR_INVALID_REGID;
+        pl.ps_output_regid         = A830_AIR_INVALID_REGID;
     }
 
     if (linkage) {
@@ -88,7 +88,7 @@ inline A830RenderPipelineBundle buildNmRenderPipelineBundle(
         link.viewid_loc       = 0xFFu;
         ext2.clip_dist_03_loc = 0xFFu;
         ext2.clip_dist_47_loc = 0xFFu;
-        if (posReg != NM_AIR_INVALID_REGID) {
+        if (posReg != A830_AIR_INVALID_REGID) {
             pl.pos_loc             = 0u;
             pl.vpc_stride          = 4u;
             pl.vs_out_count        = 1u;
@@ -113,21 +113,21 @@ inline A830RenderPipelineBundle buildNmRenderPipelineBundle(
         link.fs_coord_zw_regid       = fs->fs_coord_zw_regid;
         link.fs_stencilref_regid     = fs->fs_stencilref_regid;
         for (uint32_t i = 0; i < 7u; ++i) link.fs_ij_regid[i] = fs->fs_ij_regid[i];
-        if (fs->flags & NM_AIR_REFL_FRAG_FACE)      link.flags |= A830_LINK_FLAG_FRAG_FACE;
-        if (fs->flags & NM_AIR_REFL_SAMPLE_SHADING) link.flags |= A830_LINK_FLAG_SAMPLE_SHADING;
-        if (fs->flags & NM_AIR_REFL_NEED_PIXLOD)    link.flags |= A830_LINK_FLAG_NEED_PIXLOD;
-        if (fs->flags & NM_AIR_REFL_NEED_FULL_QUAD) link.flags |= A830_LINK_FLAG_NEED_FULL_QUAD;
-        if (fs->flags & NM_AIR_REFL_DUAL_SRC_BLEND) link.flags |= A830_LINK_FLAG_DUAL_SRC_BLEND;
-        if (fs->flags & NM_AIR_REFL_NO_EARLYZ)      link.flags |= A830_LINK_FLAG_FORCE_LATE_Z;
-        if (fs->flags & NM_AIR_REFL_HAS_KILL)       link.flags |= A830_LINK_FLAG_FS_HAS_KILL;
+        if (fs->flags & A830_AIR_REFL_FRAG_FACE)      link.flags |= A830_LINK_FLAG_FRAG_FACE;
+        if (fs->flags & A830_AIR_REFL_SAMPLE_SHADING) link.flags |= A830_LINK_FLAG_SAMPLE_SHADING;
+        if (fs->flags & A830_AIR_REFL_NEED_PIXLOD)    link.flags |= A830_LINK_FLAG_NEED_PIXLOD;
+        if (fs->flags & A830_AIR_REFL_NEED_FULL_QUAD) link.flags |= A830_LINK_FLAG_NEED_FULL_QUAD;
+        if (fs->flags & A830_AIR_REFL_DUAL_SRC_BLEND) link.flags |= A830_LINK_FLAG_DUAL_SRC_BLEND;
+        if (fs->flags & A830_AIR_REFL_NO_EARLYZ)      link.flags |= A830_LINK_FLAG_FORCE_LATE_Z;
+        if (fs->flags & A830_AIR_REFL_HAS_KILL)       link.flags |= A830_LINK_FLAG_FS_HAS_KILL;
     } else {
-        link.fs_face_regid           = NM_AIR_INVALID_REGID;
-        link.fs_sample_id_regid      = NM_AIR_INVALID_REGID;
-        link.fs_sample_mask_in_regid = NM_AIR_INVALID_REGID;
-        link.fs_coord_xy_regid       = NM_AIR_INVALID_REGID;
-        link.fs_coord_zw_regid       = NM_AIR_INVALID_REGID;
-        link.fs_stencilref_regid     = NM_AIR_INVALID_REGID;
-        for (uint32_t i = 0; i < 7u; ++i) link.fs_ij_regid[i] = NM_AIR_INVALID_REGID;
+        link.fs_face_regid           = A830_AIR_INVALID_REGID;
+        link.fs_sample_id_regid      = A830_AIR_INVALID_REGID;
+        link.fs_sample_mask_in_regid = A830_AIR_INVALID_REGID;
+        link.fs_coord_xy_regid       = A830_AIR_INVALID_REGID;
+        link.fs_coord_zw_regid       = A830_AIR_INVALID_REGID;
+        link.fs_stencilref_regid     = A830_AIR_INVALID_REGID;
+        for (uint32_t i = 0; i < 7u; ++i) link.fs_ij_regid[i] = A830_AIR_INVALID_REGID;
     }
 
     pl.cull_mode        = A830_CB_CULL_NONE;
@@ -138,8 +138,8 @@ inline A830RenderPipelineBundle buildNmRenderPipelineBundle(
     pl.mrt0_format      = A830_CB_FMT_BGRA8_UNORM;
 
     mrt.mrt_count     = (colorCount > 8u) ? 8u : colorCount;
-    mrt.fs_depth_regid = fs ? fs->fs_depth_regid : NM_AIR_INVALID_REGID;
-    mrt.fs_smask_regid = fs ? fs->fs_smask_out_regid : NM_AIR_INVALID_REGID;
+    mrt.fs_depth_regid = fs ? fs->fs_depth_regid : A830_AIR_INVALID_REGID;
+    mrt.fs_smask_regid = fs ? fs->fs_smask_out_regid : A830_AIR_INVALID_REGID;
     for (uint32_t i = 0; i < mrt.mrt_count; ++i) {
         if (mrtsIn) {
             mrt.mrts[i] = mrtsIn[i];
@@ -151,7 +151,7 @@ inline A830RenderPipelineBundle buildNmRenderPipelineBundle(
             mrt.mrts[i].ps_output_regid = static_cast<uint8_t>(fs->fs_mrt_regid[i] & 0xFFu);
             mrt.mrts[i].ps_output_half  = ((fs->fs_mrt_half_mask & (1u << i)) != 0u) ? 1u : 0u;
         } else {
-            mrt.mrts[i].ps_output_regid = static_cast<uint8_t>(NM_AIR_INVALID_REGID);
+            mrt.mrts[i].ps_output_regid = static_cast<uint8_t>(A830_AIR_INVALID_REGID);
         }
     }
     if (mrt.mrt_count > 0u) {
@@ -168,7 +168,7 @@ inline A830RenderPipelineBundle buildNmRenderPipelineBundle(
 
     ext2.vs_driver_param_offset_vec4 = vs.vs_driver_param_offset_vec4;
     ext2.vs_driver_param_dwords      = vs.vs_driver_param_dwords;
-    if (vs.flags & NM_AIR_REFL_WRITES_PSIZE) ext2.ext2_flags |= A830_EXT2_FLAG_HAS_PSIZE;
+    if (vs.flags & A830_AIR_REFL_WRITES_PSIZE) ext2.ext2_flags |= A830_EXT2_FLAG_HAS_PSIZE;
     // Wire Mesa ir3 constant-zero MRT aliased_components -> SP_PS_OUTPUT_CONST_MASK (ext2.reserved0).
     // Matches tu_shader.cc:2837-2871 and pm4_a830_cabi.cpp:2191-2210; without this, shaders writing
     // constant 0.0 to MRT channels either skip the MRT or emit uninitialized register values.

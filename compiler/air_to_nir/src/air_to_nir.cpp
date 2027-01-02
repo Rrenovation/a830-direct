@@ -14,9 +14,9 @@
 #include <unordered_set>
 #include <vector>
 
-namespace nm::air {
+namespace a830::air {
 
-#ifdef NM_AIR_HAS_MESA
+#ifdef A830_AIR_HAS_MESA
 
 namespace {
 
@@ -495,7 +495,7 @@ public:
         }
         const AirFunction *entry_fn = cur_mod_->lookup_function(entry_.func_val_id);
         if (!entry_fn || entry_fn->is_declaration) {
-            out.status = NM_AIR_ERR_FUNCTION_NOT_FOUND;
+            out.status = A830_AIR_ERR_FUNCTION_NOT_FOUND;
             out.error_detail = "entry function body missing: " + entry_.func_name;
             return out;
         }
@@ -538,7 +538,7 @@ public:
 
         // Record function constant metadata & enforce required function constants (Contract 7).
         for (const auto &fc : cur_mod_->func_constants) {
-            NmAirFuncConstInfo info{};
+            A830AirFuncConstInfo info{};
             info.index = fc.index;
             info.type = encode_air_fc_type_str(fc.type_name);
             info.required = fc.required ? 1u : 0u;
@@ -547,7 +547,7 @@ public:
             std::snprintf(info.name, sizeof(info.name), "%s", fc.user_name.c_str());
             meta_.func_constants.push_back(info);
             if (fc.required && !supplied) {
-                fail(NM_AIR_ERR_MISSING_REQUIRED_FC,
+                fail(A830_AIR_ERR_MISSING_REQUIRED_FC,
                      "required Metal function constant missing: index=" +
                          std::to_string(fc.index) + " (" + fc.user_name + ")");
                 ralloc_free(b_.shader);
@@ -597,24 +597,24 @@ public:
 
         // Lower entry function body (with return emission -> NIR outputs).
         AirVal ret_dummy;
-        if (!lower_function(*entry_fn, root_vals, true, ret_dummy) || status_ != NM_AIR_OK) {
+        if (!lower_function(*entry_fn, root_vals, true, ret_dummy) || status_ != A830_AIR_OK) {
             ralloc_free(b_.shader);
-            out.status = (status_ != NM_AIR_OK) ? status_ : NM_AIR_ERR_NIR_LOWERING_FAILED;
+            out.status = (status_ != A830_AIR_OK) ? status_ : A830_AIR_ERR_NIR_LOWERING_FAILED;
             out.error_detail = err_;
             return out;
         }
 
         if (!finalize_dynamic_threadgroup_layout()) {
             ralloc_free(b_.shader);
-            out.status = (status_ != NM_AIR_OK) ? status_ : NM_AIR_ERR_NIR_LOWERING_FAILED;
+            out.status = (status_ != A830_AIR_OK) ? status_ : A830_AIR_ERR_NIR_LOWERING_FAILED;
             out.error_detail = err_;
             return out;
         }
 
         if (uses_buffer_va_table_) {
-            NmAirBinding vb{};
-            vb.kind = NM_AIR_BIND_BUFFER_CONSTANT;
-            vb.access = NM_AIR_ACCESS_READ;
+            A830AirBinding vb{};
+            vb.kind = A830_AIR_BIND_BUFFER_CONSTANT;
+            vb.access = A830_AIR_ACCESS_READ;
             vb.metal_index = 31u;
             vb.desc_set = stage_desc_set();
             vb.desc_slot = 31u;
@@ -625,9 +625,9 @@ public:
         }
 
         if (mip_write_tex_index_ >= 0) {
-            NmAirBinding mb{};
-            mb.kind = NM_AIR_BIND_TEX_MIP_TABLE;
-            mb.access = NM_AIR_ACCESS_WRITE;
+            A830AirBinding mb{};
+            mb.kind = A830_AIR_BIND_TEX_MIP_TABLE;
+            mb.access = A830_AIR_ACCESS_WRITE;
             mb.metal_index = static_cast<uint32_t>(mip_write_tex_index_);
             mb.desc_set = stage_desc_set();
             mb.desc_slot = 232u;
@@ -636,7 +636,7 @@ public:
             meta_.bindings.push_back(mb);
         }
 
-        out.status = NM_AIR_OK;
+        out.status = A830_AIR_OK;
         out.nir = b_.shader;
         out.meta = std::move(meta_);
         return out;
@@ -655,7 +655,7 @@ private:
     std::vector<nir_load_const_instr *> dyn_tg_base_lcs_;
     nir_builder b_{};
     LoweredReflectionMeta meta_;
-    NmAirStatus status_ = NM_AIR_OK;
+    A830AirStatus status_ = A830_AIR_OK;
     std::string err_;
     uint32_t next_temp_id_ = 0;
     uint32_t inline_depth_ = 0;
@@ -943,7 +943,7 @@ private:
             lps.null_var = create_temp_var(glsl_bool_type(), "lptr_null");
         }
         if (!collect_ptr_active_bases(p, lps.bases)) {
-            return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "local pointer slot exceeded max distinct storage bases");
+            return fail(A830_AIR_ERR_UNSUPPORTED_OPCODE, "local pointer slot exceeded max distinct storage bases");
         }
         if (p.null_tex_cond || p.is_null_tex || p.kind == PtrKind::Invalid) {
             lps.has_null_state = true;
@@ -999,7 +999,7 @@ private:
                 return true;
             }
         }
-        return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "multi-base pointer PHI/spill received untracked storage base");
+        return fail(A830_AIR_ERR_UNSUPPORTED_OPCODE, "multi-base pointer PHI/spill received untracked storage base");
     }
 
     PointerRef build_selected_ptr_tree_rec(const std::vector<PointerRef> &bases,
@@ -1082,8 +1082,8 @@ private:
         return false;
     }
 
-    bool fail(NmAirStatus st, const std::string &msg) {
-        if (status_ == NM_AIR_OK) {
+    bool fail(A830AirStatus st, const std::string &msg) {
+        if (status_ == A830_AIR_OK) {
             status_ = st;
             err_ = msg;
         }
@@ -1106,7 +1106,7 @@ private:
         const uint64_t dyn_count = static_cast<uint64_t>(dyn_tg_base_lcs_.size());
         if (dyn_count >= 2ULL && opts_.bindless && entry_.stage == AirStage::Compute) {
             if (static_shared > 32768ULL || dyn_count > 32ULL) {
-                return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE,
+                return fail(A830_AIR_ERR_UNSUPPORTED_OPCODE,
                             "dynamic [[threadgroup(N)]] shared memory layout exceeds 32 KiB / 32-slot Adreno limit");
             }
             uses_buffer_va_table_ = true;
@@ -1134,7 +1134,7 @@ private:
         }
         const uint64_t extra_bytes = (dyn_count - 1ULL) * 4096ULL;
         if (static_shared > 32768ULL || extra_bytes > 32768ULL || static_shared + extra_bytes > 32768ULL) {
-            return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE,
+            return fail(A830_AIR_ERR_UNSUPPORTED_OPCODE,
                         "dynamic [[threadgroup(N)]] shared memory layout exceeds 32 KiB Adreno limit");
         }
         for (size_t k = 0; k < dyn_tg_base_lcs_.size(); ++k) {
@@ -1546,7 +1546,7 @@ private:
 
     // Adreno `stib.b.typed` ignores NIR `image_store` src[4] (`lod`) and writes the descriptor's
     // base mip level. When per-mip table emission is enabled (`opts_.enable_tex_mip_table` or
-    // `NM_AIR_ENABLE_TEX_MIP_TABLE=1`), redirect non-zero/dynamic lod writes on a direct bindless
+    // `A830_AIR_ENABLE_TEX_MIP_TABLE=1`), redirect non-zero/dynamic lod writes on a direct bindless
     // texture to the runtime-populated per-mip descriptor table at slots 232..247.
     nir_def *make_tex_mip_write_bindless_handle(const PointerRef &p,
                                                 nir_def *lod,
@@ -1568,7 +1568,7 @@ private:
                 return make_tex_bindless_handle(p);
             }
             if (lod_const >= 16u) {
-                fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,
+                fail(A830_AIR_ERR_UNSUPPORTED_INTRINSIC,
                      "constant lod >= 16 for image write exceeds per-mip descriptor table (slots 232..247)");
                 return nullptr;
             }
@@ -1577,7 +1577,7 @@ private:
             if (mip_write_tex_index_ < 0) {
                 mip_write_tex_index_ = static_cast<int32_t>(p.metal_index);
             } else if (mip_write_tex_index_ != static_cast<int32_t>(p.metal_index)) {
-                fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,
+                fail(A830_AIR_ERR_UNSUPPORTED_INTRINSIC,
                      "multiple distinct textures with non-zero/dynamic lod image writes in one shader");
                 return nullptr;
             }
@@ -1695,12 +1695,12 @@ private:
     void record_binding(uint32_t kind, const AirArgMeta &arg, uint32_t desc_slot) {
         const uint64_t key = (static_cast<uint64_t>(kind) << 32) | desc_slot;
         if (!recorded_bindings_.insert(key).second) return;
-        NmAirBinding b{};
+        A830AirBinding b{};
         b.kind = kind;
         b.metal_index = arg.location_index;
         b.desc_set = stage_desc_set();
         b.desc_slot = desc_slot;
-        b.access = arg.access ? arg.access : static_cast<uint32_t>(NM_AIR_ACCESS_READ);
+        b.access = arg.access ? arg.access : static_cast<uint32_t>(A830_AIR_ACCESS_READ);
         b.address_space = arg.address_space;
         b.tex_dim = arg.tex_dim;
         b.tex_array = arg.tex_array ? 1u : 0u;
@@ -1719,7 +1719,7 @@ private:
         auto alloc_frag_input_base = [&](uint32_t &out_base) -> bool {
             while (explicit_frag_vars.count(next_frag_var)) ++next_frag_var;
             if (next_frag_var >= 32u) {
-                return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,
+                return fail(A830_AIR_ERR_UNSUPPORTED_INTRINSIC,
                             "fragment shader exceeds 32 varying input slots");
             }
             out_base = next_frag_var++;
@@ -1862,7 +1862,7 @@ private:
                 av.ptr.metal_index = arg.location_index;
                 av.ptr.desc_slot = arg.location_index;
                 av.ptr.buffer_size = arg.buffer_size;
-                av.ptr.access = arg.access ? arg.access : static_cast<uint32_t>(NM_AIR_ACCESS_READ);
+                av.ptr.access = arg.access ? arg.access : static_cast<uint32_t>(A830_AIR_ACCESS_READ);
                 av.ptr.address_space = arg.address_space;
                 const bool is_opaque_buf_ptr = (tid < cur_mod_->types.size() && cur_mod_->types[tid].is_opaque_ptr);
                 av.ptr.pointee_tid = (tid < cur_mod_->types.size() && cur_mod_->types[tid].kind == TypeKind::Pointer &&
@@ -1881,7 +1881,7 @@ private:
                      arg.array_length_global_val_id != UINT32_MAX);
                 if (is_buf_array) {
                     if (arg.location_index >= 31u) {
-                        return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE,
+                        return fail(A830_AIR_ERR_UNSUPPORTED_OPCODE,
                                     "buffer array base slot collides with internal VA table slot 31");
                     }
                     uint32_t max_end = 31u;
@@ -1914,7 +1914,7 @@ private:
                     av.ptr.kind = PtrKind::BufferArray;
                     av.ptr.array_length = eff_len;
                     av.ptr.access = arg.access ? arg.access
-                                               : static_cast<uint32_t>(NM_AIR_ACCESS_READ | NM_AIR_ACCESS_WRITE);
+                                               : static_cast<uint32_t>(A830_AIR_ACCESS_READ | A830_AIR_ACCESS_WRITE);
                     for (uint32_t k = 0; k < eff_len; ++k) {
                         AirArgMeta sub_arg = arg;
                         sub_arg.location_index = arg.location_index + k;
@@ -1924,7 +1924,7 @@ private:
                                 b_.shader->info.num_ssbos,
                                 static_cast<uint8_t>(sub_arg.location_index + 1));
                         }
-                        record_binding(NM_AIR_BIND_BUFFER_DEVICE, sub_arg, sub_arg.location_index);
+                        record_binding(A830_AIR_BIND_BUFFER_DEVICE, sub_arg, sub_arg.location_index);
                     }
                 } else if (arg.address_space == 3) {
                     av.ptr.kind = PtrKind::ThreadgroupBuffer;
@@ -1940,15 +1940,15 @@ private:
                         dyn_tg_base_lcs_.push_back(base_lc);
                     }
                     meta_.uses_shared_mem = true;
-                    record_binding(NM_AIR_BIND_BUFFER_THREADGROUP, arg, arg.location_index);
-                } else if (arg.address_space == 2 && !(arg.access & NM_AIR_ACCESS_WRITE) &&
+                    record_binding(A830_AIR_BIND_BUFFER_THREADGROUP, arg, arg.location_index);
+                } else if (arg.address_space == 2 && !(arg.access & A830_AIR_ACCESS_WRITE) &&
                            arg.buffer_size > 0u && arg.buffer_size <= 65536u) {
                     av.ptr.kind = PtrKind::ConstantBuffer;
                     if (!opts_.bindless) {
                         b_.shader->info.num_ubos = std::max(b_.shader->info.num_ubos,
                                                             static_cast<uint8_t>(arg.location_index + 1));
                     }
-                    record_binding(NM_AIR_BIND_BUFFER_CONSTANT, arg, arg.location_index);
+                    record_binding(A830_AIR_BIND_BUFFER_CONSTANT, arg, arg.location_index);
                 } else {
                     if (entry_.stage == AirStage::Compute && opts_.bindless &&
                         arg.location_index < 31u &&
@@ -1971,7 +1971,7 @@ private:
                                                                  static_cast<uint8_t>(arg.location_index + 1));
                         }
                     }
-                    record_binding(NM_AIR_BIND_BUFFER_DEVICE, arg, arg.location_index);
+                    record_binding(A830_AIR_BIND_BUFFER_DEVICE, arg, arg.location_index);
                 }
                 if (tid < cur_mod_->types.size() && cur_mod_->types[tid].kind != TypeKind::Pointer) {
                     PointerRef cb_ptr = av.ptr;
@@ -1990,8 +1990,8 @@ private:
                 av.ptr.tex_dim = arg.tex_dim;
                 av.ptr.tex_array = arg.tex_array;
                 av.ptr.tex_depth = arg.tex_depth;
-                av.ptr.access = arg.access ? arg.access : static_cast<uint32_t>(NM_AIR_ACCESS_READ);
-                record_binding(NM_AIR_BIND_TEXTURE, arg, av.ptr.desc_slot);
+                av.ptr.access = arg.access ? arg.access : static_cast<uint32_t>(A830_AIR_ACCESS_READ);
+                record_binding(A830_AIR_BIND_TEXTURE, arg, av.ptr.desc_slot);
                 break;
             }
             case AirArgKind::Sampler: {
@@ -1999,7 +1999,7 @@ private:
                 av.ptr.kind = PtrKind::Sampler;
                 av.ptr.metal_index = arg.location_index;
                 av.ptr.desc_slot = 160u + arg.location_index;
-                record_binding(NM_AIR_BIND_SAMPLER, arg, av.ptr.desc_slot);
+                record_binding(A830_AIR_BIND_SAMPLER, arg, av.ptr.desc_slot);
                 break;
             }
             case AirArgKind::ArgumentBuffer: {
@@ -2008,7 +2008,7 @@ private:
                 av.ptr.metal_index = arg.location_index;
                 av.ptr.desc_slot = arg.location_index;
                 av.ptr.buffer_size = arg.buffer_size;
-                av.ptr.access = arg.access ? arg.access : static_cast<uint32_t>(NM_AIR_ACCESS_READ);
+                av.ptr.access = arg.access ? arg.access : static_cast<uint32_t>(A830_AIR_ACCESS_READ);
                 av.ptr.address_space = arg.address_space;
                 av.ptr.pointee_tid = (tid < cur_mod_->types.size() && cur_mod_->types[tid].kind == TypeKind::Pointer)
                                          ? cur_mod_->types[tid].elem_type
@@ -2020,7 +2020,7 @@ private:
                     b_.shader->info.num_ubos = std::max(b_.shader->info.num_ubos,
                                                         static_cast<uint8_t>(arg.location_index + 1));
                 }
-                record_binding(NM_AIR_BIND_ARGUMENT_BUFFER, arg, arg.location_index);
+                record_binding(A830_AIR_BIND_ARGUMENT_BUFFER, arg, arg.location_index);
                 break;
             }
             case AirArgKind::VisibleFunctionTable: {
@@ -2030,7 +2030,7 @@ private:
                 av.ptr.vft_location = arg.location_index;
                 av.ptr.desc_slot = arg.location_index;
                 av.ptr.byte_offset = nir_imm_int(&b_, 0);
-                record_binding(NM_AIR_BIND_VISIBLE_FN_TABLE, arg, arg.location_index);
+                record_binding(A830_AIR_BIND_VISIBLE_FN_TABLE, arg, arg.location_index);
                 break;
             }
             case AirArgKind::VertexId:
@@ -2126,7 +2126,7 @@ private:
                 const uint32_t rt_idx = arg.location_index & 7u;
                 const uint32_t fb_slot = 192u + arg.location_index;
                 meta_.fb_fetch_mask |= (1u << rt_idx);
-                record_binding(NM_AIR_BIND_FRAMEBUFFER_FETCH, arg, fb_slot);
+                record_binding(A830_AIR_BIND_FRAMEBUFFER_FETCH, arg, fb_slot);
                 nir_def *fc = nir_load_frag_coord(&b_);
                 nir_def *px = nir_f2i32(&b_, nir_channels(&b_, fc, 0x3));
                 const bool is_ms_fb = !opts_.single_sample &&
@@ -2234,7 +2234,7 @@ private:
                 break;
             case AirArgKind::QuadgroupIndexInThreadgroup:
                 if (entry_.stage != AirStage::Compute) {
-                    return fail(NM_AIR_ERR_UNSUPPORTED_STAGE,
+                    return fail(A830_AIR_ERR_UNSUPPORTED_STAGE,
                                 "air.quadgroup_index_in_threadgroup is only valid in compute shaders");
                 }
                 meta_.uses_subgroups = true;
@@ -2246,7 +2246,7 @@ private:
                 break;
             case AirArgKind::QuadgroupsPerThreadgroup: {
                 if (entry_.stage != AirStage::Compute) {
-                    return fail(NM_AIR_ERR_UNSUPPORTED_STAGE,
+                    return fail(A830_AIR_ERR_UNSUPPORTED_STAGE,
                                 "air.quadgroups_per_threadgroup is only valid in compute shaders");
                 }
                 meta_.uses_subgroups = true;
@@ -2267,7 +2267,7 @@ private:
             }
             case AirArgKind::AmplificationId:
                 if (entry_.stage == AirStage::Compute) {
-                    return fail(NM_AIR_ERR_UNSUPPORTED_STAGE,
+                    return fail(A830_AIR_ERR_UNSUPPORTED_STAGE,
                                 "air.amplification_id is not valid in compute shaders");
                 }
                 // NativeAdrenoMetalV2 exposes maxVertexAmplificationCount = 1 (single view).
@@ -2275,7 +2275,7 @@ private:
                 break;
             case AirArgKind::AmplificationCount:
                 if (entry_.stage == AirStage::Compute) {
-                    return fail(NM_AIR_ERR_UNSUPPORTED_STAGE,
+                    return fail(A830_AIR_ERR_UNSUPPORTED_STAGE,
                                 "air.amplification_count is not valid in compute shaders");
                 }
                 // NativeAdrenoMetalV2 exposes maxVertexAmplificationCount = 1 (single view).
@@ -2325,13 +2325,13 @@ private:
                 uint32_t parsed_locn = 0;
                 if (parse_user_locn_tag(arg.stage_io_tag, parsed_locn)) {
                     if (parsed_locn >= 32u) {
-                        return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,
+                        return fail(A830_AIR_ERR_UNSUPPORTED_INTRINSIC,
                                     "fragment input varying location out of range: " + arg.stage_io_tag);
                     }
                     loc = parsed_locn;
                 } else if (arg.has_location_index) {
                     if (arg.location_index >= 32u) {
-                        return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,
+                        return fail(A830_AIR_ERR_UNSUPPORTED_INTRINSIC,
                                     "fragment input varying location out of range: " +
                                         std::to_string(arg.location_index));
                     }
@@ -2409,20 +2409,20 @@ private:
             }
             case AirArgKind::Imageblock: {
                 if (entry_.stage != AirStage::Compute) {
-                    return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,
+                    return fail(A830_AIR_ERR_UNSUPPORTED_INTRINSIC,
                                 "unsupported AIR imageblock argument in non-compute stage (" + arg.arg_name + ")");
                 }
                 if (arg.imageblock_implicit) {
-                    return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,
+                    return fail(A830_AIR_ERR_UNSUPPORTED_INTRINSIC,
                                 "implicit air.imageblock in compute shader unsupported (" + arg.arg_name + ")");
                 }
                 if (has_imageblock_) {
-                    return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,
+                    return fail(A830_AIR_ERR_UNSUPPORTED_INTRINSIC,
                                 "multiple air.imageblock inputs unsupported (" + arg.arg_name + ")");
                 }
                 const uint32_t data_sz = arg.imageblock_data_size ? arg.imageblock_data_size : arg.type_size;
                 if (data_sz == 0u || data_sz > 32768u) {
-                    return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,
+                    return fail(A830_AIR_ERR_UNSUPPORTED_INTRINSIC,
                                 "air.imageblock_data_size out of range (" + std::to_string(data_sz) + ")");
                 }
                 has_imageblock_ = true;
@@ -2432,12 +2432,12 @@ private:
                     uses_buffer_va_table_ = true;
                     meta_.uses_bindless = true;
                 }
-                NmAirBinding ibb{};
-                ibb.kind = NM_AIR_BIND_IMAGEBLOCK;
+                A830AirBinding ibb{};
+                ibb.kind = A830_AIR_BIND_IMAGEBLOCK;
                 ibb.metal_index = arg.arg_index;
                 ibb.desc_set = stage_desc_set();
                 ibb.desc_slot = 31u;
-                ibb.access = arg.access ? arg.access : static_cast<uint32_t>(NM_AIR_ACCESS_READ | NM_AIR_ACCESS_WRITE);
+                ibb.access = arg.access ? arg.access : static_cast<uint32_t>(A830_AIR_ACCESS_READ | A830_AIR_ACCESS_WRITE);
                 ibb.address_space = 3u;
                 ibb.type_size = data_sz;
                 ibb.buffer_size = data_sz;
@@ -2454,7 +2454,7 @@ private:
                 break;
             }
             default:
-                return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,
+                return fail(A830_AIR_ERR_UNSUPPORTED_INTRINSIC,
                             "unsupported AIR entry argument metadata for arg " +
                                 std::to_string(arg.arg_index) + " (" + arg.arg_name + ")");
         }
@@ -2521,7 +2521,7 @@ private:
 
     AirVal make_zero_val(uint32_t tid) {
         if (!bf16_lowering_enabled() && type_uses_bfloat(tid)) {
-            fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "unsupported LLVM bfloat type (BF16 lowering not implemented)");
+            fail(A830_AIR_ERR_UNSUPPORTED_OPCODE, "unsupported LLVM bfloat type (BF16 lowering not implemented)");
             return AirVal{};
         }
         AirVal av;
@@ -2567,7 +2567,7 @@ private:
         const AirType &t = cur_mod_->types[tid];
         if (t.kind == TypeKind::BFloat16) {
             if (!bf16_lowering_enabled()) {
-                fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "unsupported LLVM bfloat type (BF16 lowering not implemented)");
+                fail(A830_AIR_ERR_UNSUPPORTED_OPCODE, "unsupported LLVM bfloat type (BF16 lowering not implemented)");
                 return nullptr;
             }
             return nir_imm_intN_t(&b_, raw_bits & 0xFFFFu, 16);
@@ -2620,7 +2620,7 @@ private:
             return av;
         }
         if (!bf16_lowering_enabled() && type_uses_bfloat(c.type_id)) {
-            (void)fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "unsupported LLVM bfloat constant (BF16 lowering not implemented)");
+            (void)fail(A830_AIR_ERR_UNSUPPORTED_OPCODE, "unsupported LLVM bfloat constant (BF16 lowering not implemented)");
             return av;
         }
         if (c.kind == ValueKind::ConstDataSeq) {
@@ -2748,14 +2748,14 @@ private:
             } else {
                 stage_idx = static_cast<uint32_t>(meta_.inline_samplers.size());
                 if (stage_idx >= 16u) {
-                    fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,
+                    fail(A830_AIR_ERR_UNSUPPORTED_INTRINSIC,
                          "shader exceeds 16 distinct inline constexpr sampler slots (176..191)");
                     return PointerRef{};
                 }
                 slot = 176u + stage_idx;
                 inline_sampler_slot_by_raw_[raw_key] = slot;
 
-                NmAirInlineSamplerInfo si{};
+                A830AirInlineSamplerInfo si{};
                 si.desc_slot = slot;
                 si.desc_set = stage_desc_set();
                 si.address_s = static_cast<uint32_t>(raw0 & 0x7u);
@@ -2779,7 +2779,7 @@ private:
                 fake_arg.location_index = stage_idx;
                 fake_arg.address_space = 2;
                 fake_arg.arg_name = gv.name;
-                record_binding(NM_AIR_BIND_INLINE_SAMPLER, fake_arg, slot);
+                record_binding(A830_AIR_BIND_INLINE_SAMPLER, fake_arg, slot);
             }
 
             PointerRef pr;
@@ -3122,7 +3122,7 @@ private:
         // Reject out-of-range indices honestly instead of colliding with metal_index + 1!
         if (ab_ptr.metal_index >= 32u || field_id >= 32u) {
             if (record_meta) {
-                return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,
+                return fail(A830_AIR_ERR_UNSUPPORTED_INTRINSIC,
                             "argument buffer '" + ab_ptr.argbuf_name + "' slot out of A740 32-slot-per-argbuf range: buffer(" +
                                 std::to_string(ab_ptr.metal_index) + ") id(" + std::to_string(field_id) + ")");
             }
@@ -3132,7 +3132,7 @@ private:
         out_ptr = PointerRef{};
         out_ptr.metal_index = field_id;
         out_ptr.desc_slot = slot;
-        out_ptr.access = hit->access ? hit->access : static_cast<uint32_t>(NM_AIR_ACCESS_READ);
+        out_ptr.access = hit->access ? hit->access : static_cast<uint32_t>(A830_AIR_ACCESS_READ);
         out_ptr.address_space = hit->address_space;
         out_ptr.buffer_size = hit->buffer_size;
         out_ptr.pointee_tid = (res_ptr_tid < cur_mod_->types.size() && cur_mod_->types[res_ptr_tid].kind == TypeKind::Pointer)
@@ -3152,13 +3152,13 @@ private:
         rec_arg.arg_name = ab_ptr.argbuf_name.empty() ? hit->field_name : (ab_ptr.argbuf_name + "." + hit->field_name);
 
         if (hit->kind == AirArgKind::Buffer) {
-            if (hit->address_space == 2 && !(out_ptr.access & NM_AIR_ACCESS_WRITE) &&
+            if (hit->address_space == 2 && !(out_ptr.access & A830_AIR_ACCESS_WRITE) &&
                 hit->buffer_size > 0u && hit->buffer_size <= 65536u) {
                 out_ptr.kind = PtrKind::ConstantBuffer;
-                if (record_meta) record_binding(NM_AIR_BIND_BUFFER_CONSTANT, rec_arg, slot);
+                if (record_meta) record_binding(A830_AIR_BIND_BUFFER_CONSTANT, rec_arg, slot);
             } else {
                 out_ptr.kind = PtrKind::DeviceBuffer;
-                if (record_meta) record_binding(NM_AIR_BIND_BUFFER_DEVICE, rec_arg, slot);
+                if (record_meta) record_binding(A830_AIR_BIND_BUFFER_DEVICE, rec_arg, slot);
             }
             return true;
         }
@@ -3167,18 +3167,18 @@ private:
             out_ptr.tex_dim = hit->tex_dim;
             out_ptr.tex_array = hit->tex_array;
             out_ptr.tex_depth = hit->tex_depth;
-            if (record_meta) record_binding(NM_AIR_BIND_TEXTURE, rec_arg, slot);
+            if (record_meta) record_binding(A830_AIR_BIND_TEXTURE, rec_arg, slot);
             return true;
         }
         if (hit->kind == AirArgKind::Sampler) {
             out_ptr.kind = PtrKind::Sampler;
-            if (record_meta) record_binding(NM_AIR_BIND_SAMPLER, rec_arg, slot);
+            if (record_meta) record_binding(A830_AIR_BIND_SAMPLER, rec_arg, slot);
             return true;
         }
         if (hit->kind == AirArgKind::VisibleFunctionTable) {
             out_ptr.kind = PtrKind::VisibleFuncTable;
             out_ptr.vft_location = field_id;
-            if (record_meta) record_binding(NM_AIR_BIND_VISIBLE_FN_TABLE, rec_arg, slot);
+            if (record_meta) record_binding(A830_AIR_BIND_VISIBLE_FN_TABLE, rec_arg, slot);
             return true;
         }
         return false;
@@ -3225,7 +3225,7 @@ private:
 
     bool lower_load(const PointerRef &ptr, uint32_t res_tid, uint32_t align, AirVal &out) {
         if (!bf16_lowering_enabled() && type_uses_bfloat(res_tid)) {
-            return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "unsupported LLVM bfloat type (BF16 lowering not implemented)");
+            return fail(A830_AIR_ERR_UNSUPPORTED_OPCODE, "unsupported LLVM bfloat type (BF16 lowering not implemented)");
         }
         out.type_id = res_tid;
         if (ptr.kind == PtrKind::PredicatedOff ||
@@ -3389,7 +3389,7 @@ private:
             fp_p.byte_offset = off;
             AirVal tv, fv;
             if (!lower_load(tp, res_tid, align, tv) || !lower_load(fp_p, res_tid, align, fv)) return false;
-            if (!tv.is_ptr || !fv.is_ptr) return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "Selected pointer load yielded non-pointer");
+            if (!tv.is_ptr || !fv.is_ptr) return fail(A830_AIR_ERR_UNSUPPORTED_OPCODE, "Selected pointer load yielded non-pointer");
             const uint32_t ptid = cur_mod_->types[res_tid].elem_type;
             out.is_ptr = true;
             out.ptr = combine_selected_ptrs(ptr.sel_cond, tv.ptr, fv.ptr, ptid);
@@ -3411,7 +3411,7 @@ private:
                         out.ptr.metal_index = slot;
                         out.ptr.desc_slot = slot;
                         out.ptr.access = ptr.access ? ptr.access
-                                                    : static_cast<uint32_t>(NM_AIR_ACCESS_READ | NM_AIR_ACCESS_WRITE);
+                                                    : static_cast<uint32_t>(A830_AIR_ACCESS_READ | A830_AIR_ACCESS_WRITE);
                         out.ptr.pointee_tid = ptid;
                         out.ptr.byte_offset = nir_imm_int(&b_, 0);
                         return true;
@@ -3432,7 +3432,7 @@ private:
                     ep.metal_index = ptr.metal_index + k;
                     ep.desc_slot = ptr.metal_index + k;
                     ep.access = ptr.access ? ptr.access
-                                           : static_cast<uint32_t>(NM_AIR_ACCESS_READ | NM_AIR_ACCESS_WRITE);
+                                           : static_cast<uint32_t>(A830_AIR_ACCESS_READ | A830_AIR_ACCESS_WRITE);
                     ep.pointee_tid = ptid;
                     elems.push_back(std::move(ep));
                 }
@@ -3451,7 +3451,7 @@ private:
                         out.ptr = std::move(resolved);
                         return true;
                     }
-                    if (status_ != NM_AIR_OK) return false;
+                    if (status_ != A830_AIR_OK) return false;
                 } else {
                     const uint32_t ptid = cur_mod_->types[res_tid].elem_type;
                     std::vector<std::pair<uint64_t, PointerRef>> cands;
@@ -3464,7 +3464,7 @@ private:
                             if (resolve_argbuf_ptr_field(ptr, foff, res_tid, resolved, false) &&
                                 ptr_base_matches_result_ptr_type(resolved, res_tid)) {
                                 if (!resolve_argbuf_ptr_field(ptr, foff, res_tid, resolved, true)) {
-                                    if (status_ != NM_AIR_OK) return false;
+                                    if (status_ != A830_AIR_OK) return false;
                                     continue;
                                 }
                                 cands.push_back({foff, std::move(resolved)});
@@ -3543,7 +3543,7 @@ private:
                 return true;
             }
             if (ptr.kind == PtrKind::ArgumentBuffer) {
-                return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE,
+                return fail(A830_AIR_ERR_UNSUPPORTED_OPCODE,
                             "argument buffer '" + ptr.argbuf_name + "' pointer load failed");
             }
         }
@@ -3551,7 +3551,7 @@ private:
         uint32_t nc = 1, bs = 32;
         bool fp = false;
         if (!get_vec_info(res_tid, nc, bs, fp)) {
-            return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "unsupported load result type");
+            return fail(A830_AIR_ERR_UNSUPPORTED_OPCODE, "unsupported load result type");
         }
         const bool is_half_mem = (cur_mod_->types[res_tid].kind == TypeKind::Half ||
                                   (cur_mod_->types[res_tid].kind == TypeKind::Vector &&
@@ -3572,7 +3572,7 @@ private:
                 return true;
             }
             if (!ptr.local_var || !glsl_type_is_array(ptr.local_var->type)) {
-                return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "mismatched raw load from typed alloca");
+                return fail(A830_AIR_ERR_UNSUPPORTED_OPCODE, "mismatched raw load from typed alloca");
             }
             out.ssa = load_from_word_array(ptr.local_var, off, res_tid);
             // Preserve pointer provenance across SROA/InstCombine i64 handle copies through LocalAlloca.
@@ -3618,7 +3618,7 @@ private:
             const uint32_t elem_bytes = std::max(1u, load_bs / 8u);
             const enum gl_access_qualifier gacc = ptr.is_constant_space
                 ? static_cast<enum gl_access_qualifier>(ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER)
-                : (!(ptr.access & NM_AIR_ACCESS_WRITE)
+                : (!(ptr.access & A830_AIR_ACCESS_WRITE)
                        ? static_cast<enum gl_access_qualifier>(ACCESS_NON_WRITEABLE)
                        : static_cast<enum gl_access_qualifier>(0));
             nir_def *v = nullptr;
@@ -3658,7 +3658,7 @@ private:
             if (sEnable8BitGlobalStore &&
                 entry_.stage == AirStage::Compute &&
                 opts_.bindless &&
-                (ptr.access & NM_AIR_ACCESS_WRITE) &&
+                (ptr.access & A830_AIR_ACCESS_WRITE) &&
                 (load_bs < 16u || eff_align < 2u) &&
                 can_materialize_buffer_va(ptr)) {
                 if (nir_def *addr = materialize_buffer_va(ptr)) {
@@ -3701,7 +3701,7 @@ private:
                 // MSL `constant` memory cannot change during the draw/dispatch, so the load may be
                 // reordered (ir3 can then hoist uniform loads into the preamble and use isam.v).
                 idx.access = static_cast<enum gl_access_qualifier>(ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
-            } else if (!(ptr.access & NM_AIR_ACCESS_WRITE)) {
+            } else if (!(ptr.access & A830_AIR_ACCESS_WRITE)) {
                 idx.access = ACCESS_NON_WRITEABLE;
             }
             idx.align_mul = eff_align;
@@ -3776,7 +3776,7 @@ private:
                        ", t_arr=" + std::to_string(ptr.sel_true && ptr.sel_true->is_resource_array_ptr ? 1 : 0) +
                        ", f_arr=" + std::to_string(ptr.sel_false && ptr.sel_false->is_resource_array_ptr ? 1 : 0);
         }
-        return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE,
+        return fail(A830_AIR_ERR_UNSUPPORTED_OPCODE,
                     "load from invalid/untracked pointer origin (fn=" +
                         (cur_fn_ ? cur_fn_->name : std::string("<none>")) +
                         ", ptr_kind=" + ptr_kind_name(ptr.kind) +
@@ -3846,7 +3846,7 @@ private:
 
     bool lower_store(const PointerRef &ptr, const AirVal &val, uint32_t align) {
         if (!bf16_lowering_enabled() && type_uses_bfloat(val.type_id)) {
-            return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "unsupported LLVM bfloat type (BF16 lowering not implemented)");
+            return fail(A830_AIR_ERR_UNSUPPORTED_OPCODE, "unsupported LLVM bfloat type (BF16 lowering not implemented)");
         }
         if (ptr.kind == PtrKind::PredicatedOff ||
             (ptr.kind == PtrKind::Invalid && ptr.is_null_or_dead_const)) {
@@ -3982,7 +3982,7 @@ private:
                 return true;
             }
         }
-        if (!val.ssa) return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "store of non-SSA value (ptr=" + std::string(ptr_kind_name(ptr.kind)) + ", val_is_ptr=" + std::to_string(val.is_ptr) + ", val_ptr=" + std::string(ptr_kind_name(val.ptr.kind)) + ", val_is_agg=" + std::to_string(val.is_agg) + ", val_tid=" + std::to_string(val.type_id) + ")");
+        if (!val.ssa) return fail(A830_AIR_ERR_UNSUPPORTED_OPCODE, "store of non-SSA value (ptr=" + std::string(ptr_kind_name(ptr.kind)) + ", val_is_ptr=" + std::to_string(val.is_ptr) + ", val_ptr=" + std::string(ptr_kind_name(val.ptr.kind)) + ", val_is_agg=" + std::to_string(val.is_agg) + ", val_tid=" + std::to_string(val.type_id) + ")");
         uint32_t nc = val.ssa->num_components;
         uint32_t bs = val.ssa->bit_size;
         const bool is_half_mem = (val.type_id < cur_mod_->types.size()) &&
@@ -4053,7 +4053,7 @@ private:
                 return true;
             }
             if (!ptr.local_var || !glsl_type_is_array(ptr.local_var->type)) {
-                return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "mismatched raw store to typed alloca");
+                return fail(A830_AIR_ERR_UNSUPPORTED_OPCODE, "mismatched raw store to typed alloca");
             }
             store_to_word_array(ptr.local_var, off, val.ssa, val.type_id);
             return true;
@@ -4172,7 +4172,7 @@ private:
             const bool t_writable = ptr_tree_has_writable_leaf(*ptr.sel_true);
             const bool f_writable = ptr_tree_has_writable_leaf(*ptr.sel_false);
             if (!t_writable && !f_writable) {
-                return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE,
+                return fail(A830_AIR_ERR_UNSUPPORTED_OPCODE,
                             "store to read-only or untracked Selected pointer (fn=" +
                                 (cur_fn_ ? cur_fn_->name : std::string("<none>")) + ")");
             }
@@ -4192,7 +4192,7 @@ private:
             --dynamic_cf_depth_;
             return ok;
         }
-        return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE,
+        return fail(A830_AIR_ERR_UNSUPPORTED_OPCODE,
                     "store to read-only or untracked pointer origin (fn=" +
                         (cur_fn_ ? cur_fn_->name : std::string("<none>")) +
                         ", ptr_kind=" + ptr_kind_name(ptr.kind) +
@@ -4221,7 +4221,7 @@ private:
         if (src.is_ptr && opcode == 9) { // PtrToInt
             uint32_t dnc = 1, dbs = 64;
             bool dfp = false;
-            if (!get_vec_info(dst_tid, dnc, dbs, dfp)) return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "PtrToInt unsupported dst type");
+            if (!get_vec_info(dst_tid, dnc, dbs, dfp)) return fail(A830_AIR_ERR_UNSUPPORTED_OPCODE, "PtrToInt unsupported dst type");
             nir_def *va = (src.ptr.kind == PtrKind::GlobalAddr)
                               ? effective_global_va(src.ptr)
                               : (src.ptr.byte_offset ? nir_u2u64(&b_, src.ptr.byte_offset) : nir_imm_int64(&b_, 0));
@@ -4240,12 +4240,12 @@ private:
             return true;
         }
         if (!src.ssa) {
-            return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "cast on non-SSA value (opcode=" + std::to_string(opcode) + ")");
+            return fail(A830_AIR_ERR_UNSUPPORTED_OPCODE, "cast on non-SSA value (opcode=" + std::to_string(opcode) + ")");
         }
         uint32_t dnc = 1, dbs = 32;
         bool dfp = false;
         if (!get_vec_info(dst_tid, dnc, dbs, dfp)) {
-            return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "cast to unsupported destination type");
+            return fail(A830_AIR_ERR_UNSUPPORTED_OPCODE, "cast to unsupported destination type");
         }
         nir_def *s = src.ssa;
         const uint32_t sbs = s->bit_size;
@@ -4309,9 +4309,9 @@ private:
                     if (sbs == 32 && dbs == 16) { out.ssa = nir_f2f16(&b_, s); return true; }
                     if (sbs == 16 && dbs == 32) { out.ssa = nir_f2f32(&b_, s); return true; }
                 }
-                return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "mismatched bitcast width");
+                return fail(A830_AIR_ERR_UNSUPPORTED_OPCODE, "mismatched bitcast width");
             default:
-                return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "unsupported LLVM cast opcode " + std::to_string(opcode));
+                return fail(A830_AIR_ERR_UNSUPPORTED_OPCODE, "unsupported LLVM cast opcode " + std::to_string(opcode));
         }
     }
 
@@ -4542,7 +4542,7 @@ private:
             return true;
         }
         if (ptr.kind != PtrKind::DeviceBuffer) {
-            return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "atomic RMW on non-device/non-threadgroup pointer");
+            return fail(A830_AIR_ERR_UNSUPPORTED_OPCODE, "atomic RMW on non-device/non-threadgroup pointer");
         }
         nir_def *buf = opts_.bindless ? make_bindless_handle(stage_desc_set(), ptr.desc_slot)
                                       : nir_imm_int(&b_, static_cast<int>(ptr.metal_index));
@@ -4608,11 +4608,11 @@ private:
             return true;
         }
         if (ptr.kind != PtrKind::DeviceBuffer) {
-            return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "atomic cmpxchg on non-device/non-threadgroup pointer");
+            return fail(A830_AIR_ERR_UNSUPPORTED_OPCODE, "atomic cmpxchg on non-device/non-threadgroup pointer");
         }
         for (auto &b : meta_.bindings) {
-            if (b.kind == NM_AIR_BIND_BUFFER_DEVICE && b.desc_slot == ptr.desc_slot) {
-                b.access |= NM_AIR_ACCESS_WRITE;
+            if (b.kind == A830_AIR_BIND_BUFFER_DEVICE && b.desc_slot == ptr.desc_slot) {
+                b.access |= A830_AIR_ACCESS_WRITE;
             }
         }
         nir_def *buf = opts_.bindless ? make_bindless_handle(stage_desc_set(), ptr.desc_slot)
@@ -4628,7 +4628,7 @@ private:
                             const std::vector<AirVal> &args,
                             AirVal &out) {
         if (args.empty() || !args[0].is_ptr) {
-            return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " missing texture handle operand");
+            return fail(A830_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " missing texture handle operand");
         }
 
         // Recursively handle dynamic PtrKind::Selected texture/sampler pointers (from Select or
@@ -4667,7 +4667,7 @@ private:
                 return lower_texture_call(name, inst, next_args, out);
             }
             if (!sp.sel_cond) {
-                return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,
+                return fail(A830_AIR_ERR_UNSUPPORTED_INTRINSIC,
                             name + " selected texture/sampler missing dynamic condition");
             }
             const bool is_void_op = starts_with(name, "air.write_texture_");
@@ -4838,7 +4838,7 @@ private:
         // 1. Write texture -> image_store / bindless_image_store
         if (starts_with(name, "air.write_texture_")) {
             if (args.size() < 3 || !args[1].ssa || !args[2].ssa) {
-                return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " malformed write args");
+                return fail(A830_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " malformed write args");
             }
             // Metal write_texture args:
             //   non-MS    : (tex, coord[, array_idx], color[, lod])
@@ -4940,7 +4940,7 @@ private:
         if (starts_with(name, "air.atomic_fetch_") || starts_with(name, "air.atomic_exchange_explicit_texture_") ||
             starts_with(name, "air.atomic_compare_exchange_weak_explicit_texture_")) {
             if (args.size() < 3 || !args[1].ssa) {
-                return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " malformed texture atomic args");
+                return fail(A830_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " malformed texture atomic args");
             }
             const bool is_cmpxchg = starts_with(name, "air.atomic_compare_exchange_weak_explicit_texture_");
             const bool is_signed = contains(name, ".s.");
@@ -4958,7 +4958,7 @@ private:
             const uint32_t spatial_c = is_array ? (ccomps - 1u) : ccomps;
             if (ccomps == 0u || ccomps > 4u || spatial_c == 0u || spatial_c > 3u ||
                 coord->num_components < spatial_c || coord->num_components > 4u) {
-                return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " invalid texture atomic coord dims");
+                return fail(A830_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " invalid texture atomic coord dims");
             }
             size_t data_idx = 2u;
             if (is_array && args.size() >= 4 && args[2].ssa && args[2].ssa->num_components == 1) {
@@ -5006,13 +5006,13 @@ private:
             nir_def *old_scalar = nullptr;
             if (is_cmpxchg) {
                 if (data_idx + 1u >= args.size() || !args[data_idx].ssa || !args[data_idx + 1u].ssa) {
-                    return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " missing cmpxchg operands");
+                    return fail(A830_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " missing cmpxchg operands");
                 }
                 nir_def *cmp_s = nir_channel(&b_, args[data_idx].ssa, 0);
                 nir_def *val_s = nir_channel(&b_, args[data_idx + 1u].ssa, 0);
                 const enum pipe_format afmt = atomic_pipe_format(cmp_s->bit_size);
                 if (afmt == PIPE_FORMAT_NONE || cmp_s->bit_size != val_s->bit_size) {
-                    return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " unsupported texture atomic bit size");
+                    return fail(A830_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " unsupported texture atomic bit size");
                 }
                 if (opts_.bindless) {
                     struct _nir_bindless_image_atomic_swap_indices aidx{};
@@ -5031,12 +5031,12 @@ private:
                 }
             } else {
                 if (data_idx >= args.size() || !args[data_idx].ssa) {
-                    return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " missing data operand");
+                    return fail(A830_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " missing data operand");
                 }
                 nir_def *val_s = nir_channel(&b_, args[data_idx].ssa, 0);
                 const enum pipe_format afmt = atomic_pipe_format(val_s->bit_size);
                 if (afmt == PIPE_FORMAT_NONE) {
-                    return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " unsupported texture atomic bit size");
+                    return fail(A830_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " unsupported texture atomic bit size");
                 }
                 if (contains(name, "_sub_")) val_s = nir_ineg(&b_, val_s);
                 if (opts_.bindless) {
@@ -5130,7 +5130,7 @@ private:
                 ++ai; // skip i32 depth read mode flag
             }
             if (ai >= args.size() || !args[ai].ssa) {
-                return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " missing coord");
+                return fail(A830_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " missing coord");
             }
             const bool is_ms = (dim == GLSL_SAMPLER_DIM_MS) || contains(name, "2d_ms");
             nir_def *coord = as_u32(args[ai++].ssa);
@@ -5200,7 +5200,7 @@ private:
         if (starts_with(name, "air.sample_texture_") || starts_with(name, "air.sample_depth_") ||
             starts_with(name, "air.sample_compare_") || starts_with(name, "air.gather_")) {
             if (args.size() < 3 || !args[1].is_ptr) {
-                return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " missing sampler");
+                return fail(A830_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " missing sampler");
             }
             const PointerRef &stex_ptr = tex_ptr;
             const PointerRef &smp_ptr = args[1].ptr;
@@ -5221,7 +5221,7 @@ private:
                 ++ai; // skip i32 depth/compare mode flag
             }
             if (ai >= args.size() || !args[ai].ssa) {
-                return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " missing coord");
+                return fail(A830_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " missing coord");
             }
             nir_def *coord = args[ai++].ssa;
             if (coord->bit_size == 16) coord = nir_f2f32(&b_, coord);
@@ -5417,7 +5417,7 @@ private:
             return true;
         }
 
-        return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "unsupported texture intrinsic: " + name);
+        return fail(A830_AIR_ERR_UNSUPPORTED_INTRINSIC, "unsupported texture intrinsic: " + name);
     }
 
     const AirFunction *cur_fn_ = nullptr;
@@ -5474,7 +5474,7 @@ private:
             args.size() >= 3 && args[0].is_ptr && args[1].is_ptr) {
             const AirConstant *len_c = cur_mod_->lookup_constant(cur_fn_, inst.operands[2]);
             if (!len_c || len_c->kind != ValueKind::ConstInt || len_c->int_val > 4096) {
-                return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " with non-constant or >4KB length");
+                return fail(A830_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " with non-constant or >4KB length");
             }
             uint32_t i32_tid = 0;
             for (uint32_t t = 0; t < cur_mod_->types.size(); ++t) {
@@ -5582,7 +5582,7 @@ private:
         if (starts_with(name, "llvm.memset.") && args.size() >= 3 && args[0].is_ptr && args[1].ssa) {
             const AirConstant *len_c = cur_mod_->lookup_constant(cur_fn_, inst.operands[2]);
             if (!len_c || len_c->kind != ValueKind::ConstInt || len_c->int_val > 4096) {
-                return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " with non-constant or >4KB length");
+                return fail(A830_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " with non-constant or >4KB length");
             }
             uint32_t i8_tid = 0;
             for (uint32_t t = 0; t < cur_mod_->types.size(); ++t) {
@@ -5690,7 +5690,7 @@ private:
         if (name == "air.get_imageblock_width" || starts_with(name, "air.get_imageblock_width.") ||
             name == "air.get_imageblock_height" || starts_with(name, "air.get_imageblock_height.")) {
             if (!has_imageblock_) {
-                return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "intrinsic: " + name + " without an air.imageblock input");
+                return fail(A830_AIR_ERR_UNSUPPORTED_INTRINSIC, "intrinsic: " + name + " without an air.imageblock input");
             }
             const bool is_w = starts_with(name, "air.get_imageblock_width");
             const uint32_t fb = is_w
@@ -5707,7 +5707,7 @@ private:
 
         if (name == "air.imageblock_data" || starts_with(name, "air.imageblock_data.")) {
             if (!has_imageblock_) {
-                return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "intrinsic: air.imageblock_data without an air.imageblock input");
+                return fail(A830_AIR_ERR_UNSUPPORTED_INTRINSIC, "intrinsic: air.imageblock_data without an air.imageblock input");
             }
             nir_def *coord = nullptr;
             if (args.size() >= 2 && args[0].is_ptr && args[0].ptr.kind == PtrKind::Imageblock && args[1].ssa) {
@@ -5718,10 +5718,10 @@ private:
                 coord = args[1].ssa;
             }
             if (!coord) {
-                return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "intrinsic: air.imageblock_data without a coordinate");
+                return fail(A830_AIR_ERR_UNSUPPORTED_INTRINSIC, "intrinsic: air.imageblock_data without a coordinate");
             }
             if (coord->num_components < 2u) {
-                return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "intrinsic: air.imageblock_data requires a 2D coordinate");
+                return fail(A830_AIR_ERR_UNSUPPORTED_INTRINSIC, "intrinsic: air.imageblock_data requires a 2D coordinate");
             }
             nir_def *cx = as_u32(nir_channel(&b_, coord, 0));
             nir_def *cy = as_u32(nir_channel(&b_, coord, 1));
@@ -5741,7 +5741,7 @@ private:
             out.ptr = PointerRef{};
             out.ptr.kind = PtrKind::ThreadgroupBuffer;
             out.ptr.address_space = 3u;
-            out.ptr.access = NM_AIR_ACCESS_READ | NM_AIR_ACCESS_WRITE;
+            out.ptr.access = A830_AIR_ACCESS_READ | A830_AIR_ACCESS_WRITE;
             out.ptr.pointee_tid = ret_pointee_tid;
             out.ptr.shared_base = 0u;
             out.ptr.dyn_shared_base = nullptr;
@@ -5752,12 +5752,12 @@ private:
 
         if (starts_with(name, "air.write_imageblock_slice_to_texture_2d")) {
             if (!has_imageblock_) {
-                return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "intrinsic: " + name + " without an air.imageblock input");
+                return fail(A830_AIR_ERR_UNSUPPORTED_INTRINSIC, "intrinsic: " + name + " without an air.imageblock input");
             }
             const bool is_array = starts_with(name, "air.write_imageblock_slice_to_texture_2d_array");
             const size_t min_args = is_array ? 8u : 7u;
             if (args.size() < min_args) {
-                return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,
+                return fail(A830_AIR_ERR_UNSUPPORTED_INTRINSIC,
                             "intrinsic: " + name + " expected at least " + std::to_string(min_args) + " args");
             }
             AirVal tex_arg = args[0];
@@ -5765,7 +5765,7 @@ private:
                 tex_arg = tex_arg.agg[0];
             }
             if (!tex_arg.is_ptr) {
-                return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "intrinsic: " + name + " arg 0 is not a texture (non-ptr)");
+                return fail(A830_AIR_ERR_UNSUPPORTED_INTRINSIC, "intrinsic: " + name + " arg 0 is not a texture (non-ptr)");
             }
             if (tex_arg.ptr.kind == PtrKind::PredicatedOff ||
                 (tex_arg.ptr.kind == PtrKind::Texture && tex_arg.ptr.is_null_tex && !tex_arg.ptr.null_tex_cond)) {
@@ -5799,7 +5799,7 @@ private:
                     return lower_intrinsic_call(name, inst, next_args, out);
                 }
                 if (!tex_arg.ptr.sel_cond) {
-                    return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,
+                    return fail(A830_AIR_ERR_UNSUPPORTED_INTRINSIC,
                                 "intrinsic: " + name + " selected texture missing condition");
                 }
                 std::vector<AirVal> args_t = args;
@@ -5841,16 +5841,16 @@ private:
                 return ok;
             }
             if (tex_arg.ptr.kind != PtrKind::Texture && tex_arg.ptr.kind != PtrKind::GlobalAddr) {
-                return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,
+                return fail(A830_AIR_ERR_UNSUPPORTED_INTRINSIC,
                             "intrinsic: " + name + " arg 0 is not a texture (" +
                                 std::string(ptr_kind_name(tex_arg.ptr.kind)) + ")");
             }
             const PointerRef &tex_ptr = tex_arg.ptr;
             if (!args[1].is_ptr || args[1].ptr.kind != PtrKind::ThreadgroupBuffer) {
-                return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "intrinsic: " + name + " slice argument is not an imageblock pointer");
+                return fail(A830_AIR_ERR_UNSUPPORTED_INTRINSIC, "intrinsic: " + name + " slice argument is not an imageblock pointer");
             }
             if (!args[2].ssa || !args[3].ssa || !args[4].ssa || !args[5].ssa) {
-                return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "intrinsic: " + name + " missing region/origin operands");
+                return fail(A830_AIR_ERR_UNSUPPORTED_INTRINSIC, "intrinsic: " + name + " missing region/origin operands");
             }
 
             // Parse element type suffix after last '.' (e.g. v4f32, v4f16, v2f16, f32, f16, v4i32, v4i16, v4i8, i32, i16, i8)
@@ -5874,11 +5874,11 @@ private:
                     if (bw == 8 || bw == 16 || bw == 32) {
                         elem_bits = static_cast<uint32_t>(bw);
                     } else {
-                        return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,
+                        return fail(A830_AIR_ERR_UNSUPPORTED_INTRINSIC,
                                     "intrinsic: " + name + " unrecognized slice element " + suf);
                     }
                 } else {
-                    return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,
+                    return fail(A830_AIR_ERR_UNSUPPORTED_INTRINSIC,
                                 "intrinsic: " + name + " unrecognized slice element " + suf);
                 }
             }
@@ -6033,7 +6033,7 @@ private:
                 return true;
             }
             if (args.size() < 2 || !args[0].is_ptr || args[0].ptr.kind != PtrKind::VisibleFuncTable || !args[1].ssa) {
-                return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " invalid operands");
+                return fail(A830_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " invalid operands");
             }
             nir_def *vidx = as_u32(args[1].ssa);
             out.is_ptr = true;
@@ -6139,7 +6139,7 @@ private:
         // Conversions
         if (starts_with(name, "air.convert.") && !args.empty() && args[0].ssa) {
             nir_def *r = lower_air_convert(name, args[0].ssa);
-            if (!r) return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "unsupported air.convert variant: " + name);
+            if (!r) return fail(A830_AIR_ERR_UNSUPPORTED_INTRINSIC, "unsupported air.convert variant: " + name);
             out.ssa = r;
             return true;
         }
@@ -6258,7 +6258,7 @@ private:
         if (starts_with(name, "air.store.device_coherent.") && args.size() >= 2) {
             if (args[0].is_ptr) return lower_store(args[0].ptr, args[1], 4);
             if (args[1].is_ptr) return lower_store(args[1].ptr, args[0], 4);
-            return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " missing pointer");
+            return fail(A830_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " missing pointer");
         }
         if (starts_with(name, "air.load.device_coherent.") && !args.empty() && args[0].is_ptr) {
             return lower_load(args[0].ptr, inst.type_id, 4, out);
@@ -6284,7 +6284,7 @@ private:
         if (starts_with(name, "air.atomic.global.") || starts_with(name, "air.atomic.local.")) {
             const bool is_local = starts_with(name, "air.atomic.local.");
             if (args.empty() || !args[0].is_ptr) {
-                return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " missing pointer");
+                return fail(A830_AIR_ERR_UNSUPPORTED_INTRINSIC, name + " missing pointer");
             }
             const PointerRef &ptr = args[0].ptr;
             if (contains(name, ".load.")) {
@@ -6311,7 +6311,7 @@ private:
                     const uint32_t align = (args[2].ssa->bit_size == 64u) ? 8u : 4u;
                     AirVal exp_val;
                     if (!lower_load(args[1].ptr, val_tid, align, exp_val) || !exp_val.ssa) {
-                        return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,
+                        return fail(A830_AIR_ERR_UNSUPPORTED_INTRINSIC,
                                     name + " failed to load expected pointer");
                     }
                     nir_def *old = nullptr;
@@ -6340,7 +6340,7 @@ private:
                 else if (contains(name, ".xor.")) op_str = "xor";
                 else if (contains(name, ".min.")) op_str = "min";
                 else if (contains(name, ".max.")) op_str = "max";
-                else return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "unsupported atomic intrinsic: " + name);
+                else return fail(A830_AIR_ERR_UNSUPPORTED_INTRINSIC, "unsupported atomic intrinsic: " + name);
                 const nir_atomic_op aop = map_atomic_op(op_str, is_s, is_fp);
                 nir_def *old = nullptr;
                 if (!lower_atomic_rmw(ptr, aop, val, is_local, old)) return false;
@@ -7454,7 +7454,7 @@ private:
                 chunk_bytes = 1u;
             }
             if (chunk_tid == 0u) {
-                return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, op + ": missing scalar integer type for async copy");
+                return fail(A830_AIR_ERR_UNSUPPORTED_INTRINSIC, op + ": missing scalar integer type for async copy");
             }
             const uint32_t nchunks = elem_bytes / chunk_bytes;
             const uint32_t copy_bits = chunk_bytes * 8u;
@@ -7742,7 +7742,7 @@ private:
             }
         }
         extra += ")";
-        return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC, "unsupported AIR/LLVM intrinsic: " + name + extra);
+        return fail(A830_AIR_ERR_UNSUPPORTED_INTRINSIC, "unsupported AIR/LLVM intrinsic: " + name + extra);
     }
 
     bool emit_stage_outputs(const AirVal &ret_val) {
@@ -7783,7 +7783,7 @@ private:
             if (om.rt_index_global_val_id != UINT32_MAX) {
                 uint32_t rv = 0;
                 if (!eval_static_global_u32(om.rt_index_global_val_id, rv)) {
-                    return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,
+                    return fail(A830_AIR_ERR_UNSUPPORTED_INTRINSIC,
                                 "unable to evaluate dynamic [[color(expr)]] output index");
                 }
                 om.rt_index = rv;
@@ -7791,7 +7791,7 @@ private:
             if (om.rt_color_idx_global_val_id != UINT32_MAX) {
                 uint32_t cv = 0;
                 if (!eval_static_global_u32(om.rt_color_idx_global_val_id, cv)) {
-                    return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,
+                    return fail(A830_AIR_ERR_UNSUPPORTED_INTRINSIC,
                                 "unable to evaluate dynamic [[index(expr)]] output index");
                 }
                 om.rt_color_idx = cv;
@@ -7862,14 +7862,14 @@ private:
                     uint32_t parsed_locn = 0;
                     if (parse_user_locn_tag(om.stage_io_tag, parsed_locn)) {
                         if (parsed_locn >= 32u) {
-                            return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,
+                            return fail(A830_AIR_ERR_UNSUPPORTED_INTRINSIC,
                                         "vertex output varying location out of range: " + om.stage_io_tag);
                         }
                         vloc = parsed_locn;
                     } else {
                         while (explicit_vvars.count(next_vvar)) ++next_vvar;
                         if (next_vvar >= 32u) {
-                            return fail(NM_AIR_ERR_UNSUPPORTED_INTRINSIC,
+                            return fail(A830_AIR_ERR_UNSUPPORTED_INTRINSIC,
                                         "vertex shader exceeds 32 varying output slots");
                         }
                         vloc = next_vvar++;
@@ -7972,17 +7972,17 @@ private:
                              std::unordered_map<uint32_t, AirVal> &vals) {
         if (!bf16_lowering_enabled()) {
             if (type_uses_bfloat(inst.type_id) || (inst.aux_type_id != 0u && type_uses_bfloat(inst.aux_type_id))) {
-                return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "unsupported LLVM bfloat instruction (BF16 lowering not implemented)");
+                return fail(A830_AIR_ERR_UNSUPPORTED_OPCODE, "unsupported LLVM bfloat instruction (BF16 lowering not implemented)");
             }
             for (uint32_t op_id : inst.operands) {
                 auto vit = vals.find(op_id);
                 if (vit != vals.end()) {
                     if (type_uses_bfloat(vit->second.type_id)) {
-                        return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "unsupported LLVM bfloat operand (BF16 lowering not implemented)");
+                        return fail(A830_AIR_ERR_UNSUPPORTED_OPCODE, "unsupported LLVM bfloat operand (BF16 lowering not implemented)");
                     }
                 } else if (const AirConstant *mc = cur_mod_->lookup_constant(&fn, op_id)) {
                     if (type_uses_bfloat(mc->type_id)) {
-                        return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "unsupported LLVM bfloat constant operand (BF16 lowering not implemented)");
+                        return fail(A830_AIR_ERR_UNSUPPORTED_OPCODE, "unsupported LLVM bfloat constant operand (BF16 lowering not implemented)");
                     }
                 }
             }
@@ -7997,7 +7997,7 @@ private:
                           "%s(opc=%u) missing SSA: lhs(id=%u,ty=%u,ptr=%d,agg=%zu) rhs(id=%u,ty=%u,ptr=%d,agg=%zu)",
                           opn, inst.opcode, lid, lhs.type_id, lhs.is_ptr ? 1 : 0, lhs.agg.size(),
                           rid, rhs.type_id, rhs.is_ptr ? 1 : 0, rhs.agg.size());
-            return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, msg);
+            return fail(A830_AIR_ERR_UNSUPPORTED_OPCODE, msg);
         };
 
         switch (inst.kind) {
@@ -8022,7 +8022,7 @@ private:
                         case 2: res.ssa = nir_fmul(&b_, a, c); break;
                         case 3: case 4: res.ssa = nir_fdiv(&b_, a, c); break;
                         case 5: case 6: res.ssa = nir_frem(&b_, a, c); break;
-                        default: return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "unsupported FP BinOp " + std::to_string(inst.opcode));
+                        default: return fail(A830_AIR_ERR_UNSUPPORTED_OPCODE, "unsupported FP BinOp " + std::to_string(inst.opcode));
                     }
                     if (bf16 && res.ssa) res.ssa = f32_to_bf16(res.ssa);
                 } else {
@@ -8040,7 +8040,7 @@ private:
                         case 10: res.ssa = nir_iand(&b_, a, c); break;
                         case 11: res.ssa = nir_ior(&b_, a, c); break;
                         case 12: res.ssa = nir_ixor(&b_, a, c); break;
-                        default: return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "unsupported Int BinOp " + std::to_string(inst.opcode));
+                        default: return fail(A830_AIR_ERR_UNSUPPORTED_OPCODE, "unsupported Int BinOp " + std::to_string(inst.opcode));
                     }
                 }
                 vals[inst.value_id] = std::move(res);
@@ -8060,7 +8060,7 @@ private:
                     vals[inst.value_id] = std::move(res);
                     return true;
                 }
-                return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "unsupported UnOp " + std::to_string(inst.opcode));
+                return fail(A830_AIR_ERR_UNSUPPORTED_OPCODE, "unsupported UnOp " + std::to_string(inst.opcode));
             }
             case InstKind::Cast: {
                 AirVal sv = get_val(fn, vals, inst.operands[0]);
@@ -8322,7 +8322,7 @@ private:
                         }
                     }
                 }
-                if (!lv.ssa || !rv.ssa) return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "Cmp missing SSA operand");
+                if (!lv.ssa || !rv.ssa) return fail(A830_AIR_ERR_UNSUPPORTED_OPCODE, "Cmp missing SSA operand");
                 nir_def *a = lv.ssa, *c = rv.ssa;
                 if (bf16_lowering_enabled() && inst.opcode <= 15u &&
                     (is_bf16_type(lv.type_id) || is_bf16_type(rv.type_id))) {
@@ -8357,7 +8357,7 @@ private:
                     case 39: res.ssa = nir_ige(&b_, a, c); break;
                     case 40: res.ssa = nir_ilt(&b_, a, c); break;
                     case 41: res.ssa = nir_ige(&b_, c, a); break;
-                    default: return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "unsupported Cmp predicate " + std::to_string(inst.opcode));
+                    default: return fail(A830_AIR_ERR_UNSUPPORTED_OPCODE, "unsupported Cmp predicate " + std::to_string(inst.opcode));
                 }
                 res.ssa = adapt_cmp_result(res.ssa);
                 vals[inst.value_id] = std::move(res);
@@ -8368,7 +8368,7 @@ private:
                 AirVal tv = get_val(fn, vals, inst.operands[1]);
                 AirVal fv = get_val(fn, vals, inst.operands[2]);
                 unwrap_ssa_operand(cv, 0u);
-                if (!cv.ssa) return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "Select missing cond");
+                if (!cv.ssa) return fail(A830_AIR_ERR_UNSUPPORTED_OPCODE, "Select missing cond");
                 if (cv.ssa->bit_size != 1u) cv.ssa = nir_i2b(&b_, cv.ssa);
                 auto select_air_val = [&](auto &self, nir_def *cond, const AirVal &tval,
                                           const AirVal &fval, AirVal &out_v) -> bool {
@@ -8446,7 +8446,7 @@ private:
                         };
                         nir_def *ts = to_u64(tval);
                         nir_def *fs = to_u64(fval);
-                        if (!ts || !fs) return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "Select missing SSA operands");
+                        if (!ts || !fs) return fail(A830_AIR_ERR_UNSUPPORTED_OPCODE, "Select missing SSA operands");
                         out_v.ssa = nir_bcsel(&b_, cond, ts, fs);
                         return true;
                     }
@@ -8468,7 +8468,7 @@ private:
                                       "Select missing SSA operands: t(id=0,ty=%u,ptr=%d,agg=%zu) f(id=0,ty=%u,ptr=%d,agg=%zu)",
                                       tun.type_id, tun.is_ptr ? 1 : 0, tun.agg.size(),
                                       fun.type_id, fun.is_ptr ? 1 : 0, fun.agg.size());
-                        return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, smsg);
+                        return fail(A830_AIR_ERR_UNSUPPORTED_OPCODE, smsg);
                     }
                     nir_def *ts = tun.ssa;
                     nir_def *fs = fun.ssa;
@@ -8493,7 +8493,7 @@ private:
             case InstKind::ExtractElement: {
                 AirVal vv = get_val(fn, vals, inst.operands[0]);
                 AirVal iv = get_val(fn, vals, inst.operands[1]);
-                if (!vv.ssa || !iv.ssa) return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "ExtractElement missing operands");
+                if (!vv.ssa || !iv.ssa) return fail(A830_AIR_ERR_UNSUPPORTED_OPCODE, "ExtractElement missing operands");
                 const AirConstant *ic = cur_mod_->lookup_constant(&fn, inst.operands[1]);
                 if (ic && ic->kind == ValueKind::ConstInt && ic->int_val < vv.ssa->num_components) {
                     res.ssa = nir_channel(&b_, vv.ssa, static_cast<unsigned>(ic->int_val));
@@ -8509,7 +8509,7 @@ private:
                 AirVal vv = get_val(fn, vals, inst.operands[0]);
                 AirVal ev = get_val(fn, vals, inst.operands[1]);
                 AirVal iv = get_val(fn, vals, inst.operands[2]);
-                if (!vv.ssa || !ev.ssa || !iv.ssa) return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "InsertElement missing operands");
+                if (!vv.ssa || !ev.ssa || !iv.ssa) return fail(A830_AIR_ERR_UNSUPPORTED_OPCODE, "InsertElement missing operands");
                 const AirConstant *ic = cur_mod_->lookup_constant(&fn, inst.operands[2]);
                 if (ic && (ic->kind == ValueKind::ConstInt || ic->kind == ValueKind::ConstNull)) {
                     const uint32_t lane = (ic->kind == ValueKind::ConstInt) ? static_cast<uint32_t>(ic->int_val) : 0u;
@@ -8523,7 +8523,7 @@ private:
             case InstKind::ShuffleVector: {
                 AirVal v1 = get_val(fn, vals, inst.operands[0]);
                 AirVal v2 = get_val(fn, vals, inst.operands[1]);
-                if (!v1.ssa) return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "ShuffleVector missing v1");
+                if (!v1.ssa) return fail(A830_AIR_ERR_UNSUPPORTED_OPCODE, "ShuffleVector missing v1");
                 const AirConstant *mc = cur_mod_->lookup_constant(&fn, inst.operands[2]);
                 const uint32_t n1 = v1.ssa->num_components;
                 const uint32_t bs = v1.ssa->bit_size;
@@ -8565,7 +8565,7 @@ private:
                 AirVal cur = get_val(fn, vals, inst.operands[0]);
                 for (uint32_t idx : inst.indices) {
                     if (!cur.is_agg || idx >= cur.agg.size()) {
-                        return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "ExtractValue index out of range");
+                        return fail(A830_AIR_ERR_UNSUPPORTED_OPCODE, "ExtractValue index out of range");
                     }
                     AirVal next = std::move(cur.agg[idx]);
                     cur = std::move(next);
@@ -8581,7 +8581,7 @@ private:
                 for (size_t k = 0; k < inst.indices.size(); ++k) {
                     const uint32_t idx = inst.indices[k];
                     if (!cur->is_agg || idx >= cur->agg.size()) {
-                        return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "InsertValue index out of range");
+                        return fail(A830_AIR_ERR_UNSUPPORTED_OPCODE, "InsertValue index out of range");
                     }
                     cur = &cur->agg[idx];
                 }
@@ -8701,7 +8701,7 @@ private:
             }
             case InstKind::Gep: {
                 AirVal base = get_val(fn, vals, inst.operands[0]);
-                if (!base.is_ptr) return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "GEP on non-pointer");
+                if (!base.is_ptr) return fail(A830_AIR_ERR_UNSUPPORTED_OPCODE, "GEP on non-pointer");
                 std::vector<uint32_t> idxs(inst.operands.begin() + 1, inst.operands.end());
                 if (!compute_gep(fn, vals, base.ptr, inst.aux_type_id, idxs, inst.type_id, res)) return false;
                 vals[inst.value_id] = std::move(res);
@@ -8709,7 +8709,7 @@ private:
             }
             case InstKind::Load: {
                 AirVal pv = get_val(fn, vals, inst.operands[0]);
-                if (!pv.is_ptr) return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "Load from non-pointer");
+                if (!pv.is_ptr) return fail(A830_AIR_ERR_UNSUPPORTED_OPCODE, "Load from non-pointer");
                 if (!lower_load(pv.ptr, inst.type_id, inst.alignment, res)) return false;
                 vals[inst.value_id] = std::move(res);
                 return true;
@@ -8717,7 +8717,7 @@ private:
             case InstKind::Store: {
                 AirVal pv = get_val(fn, vals, inst.operands[0]);
                 AirVal vv = get_val(fn, vals, inst.operands[1]);
-                if (!pv.is_ptr) return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "Store to non-pointer");
+                if (!pv.is_ptr) return fail(A830_AIR_ERR_UNSUPPORTED_OPCODE, "Store to non-pointer");
                 return lower_store(pv.ptr, vv, inst.alignment);
             }
             case InstKind::Fence: {
@@ -8732,10 +8732,10 @@ private:
             case InstKind::AtomicRmw: {
                 AirVal pv = get_val(fn, vals, inst.operands[0]);
                 AirVal vv = get_val(fn, vals, inst.operands[1]);
-                if (!pv.is_ptr || !vv.ssa) return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "AtomicRmw invalid operands");
+                if (!pv.is_ptr || !vv.ssa) return fail(A830_AIR_ERR_UNSUPPORTED_OPCODE, "AtomicRmw invalid operands");
                 if (inst.opcode == 4) {
                     // LLVM AtomicRmw opcode 4 is NAND (not supported natively by A740 NIR atomics) -> Contract 7 reject!
-                    return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "unsupported AtomicRmw NAND opcode (4)");
+                    return fail(A830_AIR_ERR_UNSUPPORTED_OPCODE, "unsupported AtomicRmw NAND opcode (4)");
                 }
                 static constexpr nir_atomic_op kMap[15] = {
                     nir_atomic_op_xchg, nir_atomic_op_iadd, nir_atomic_op_iadd, nir_atomic_op_iand,
@@ -8743,7 +8743,7 @@ private:
                     nir_atomic_op_imin, nir_atomic_op_umax, nir_atomic_op_umin, nir_atomic_op_fadd,
                     nir_atomic_op_fadd, nir_atomic_op_fmax, nir_atomic_op_fmin,
                 };
-                if (inst.opcode >= 15) return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "unsupported AtomicRmw op");
+                if (inst.opcode >= 15) return fail(A830_AIR_ERR_UNSUPPORTED_OPCODE, "unsupported AtomicRmw op");
                 nir_def *val = vv.ssa;
                 if (inst.opcode == 2) val = nir_ineg(&b_, val);
                 else if (inst.opcode == 12) val = nir_fneg(&b_, val);
@@ -8757,7 +8757,7 @@ private:
                 AirVal pv = get_val(fn, vals, inst.operands[0]);
                 AirVal cv = get_val(fn, vals, inst.operands[1]);
                 AirVal nv = get_val(fn, vals, inst.operands[2]);
-                if (!pv.is_ptr || !cv.ssa || !nv.ssa) return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "CmpXchg invalid operands");
+                if (!pv.is_ptr || !cv.ssa || !nv.ssa) return fail(A830_AIR_ERR_UNSUPPORTED_OPCODE, "CmpXchg invalid operands");
                 nir_def *old = nullptr;
                 if (!lower_atomic_cmpxchg(pv.ptr, cv.ssa, nv.ssa, false, old)) return false;
                 res.is_agg = true;
@@ -8785,7 +8785,7 @@ private:
                         inst.value_id == 0 && inst.operands.empty() && fn_ret_is_void) {
                         return true;
                     }
-                    return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE,
+                    return fail(A830_AIR_ERR_UNSUPPORTED_OPCODE,
                                 "unsupported inline assembly call (asm=\"" + callee_c->inline_asm +
                                     "\", constraints=\"" + callee_c->inline_asm_constraints + "\")");
                 }
@@ -8898,7 +8898,7 @@ private:
                         linked_list += linked_names[li];
                     }
                     if (linked_names.size() > show_n) linked_list += ",...";
-                    return fail(NM_AIR_ERR_MISSING_LINKED_FUNCTION,
+                    return fail(A830_AIR_ERR_MISSING_LINKED_FUNCTION,
                                 "unresolved external/linked function: " + callee->name +
                                     " (linked_n=" + std::to_string(linked_names.size()) +
                                     ", linked=[" + linked_list + "]" +
@@ -8917,11 +8917,11 @@ private:
                     return true;
                 }
                 if (!fpv.is_ptr || fpv.ptr.kind != PtrKind::VisibleFuncPtr) {
-                    return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "indirect/unknown function call");
+                    return fail(A830_AIR_ERR_UNSUPPORTED_OPCODE, "indirect/unknown function call");
                 }
                 auto vit = opts_.visible_function_tables.find(fpv.ptr.vft_location);
                 if (vit == opts_.visible_function_tables.end() || vit->second.empty()) {
-                    return fail(NM_AIR_ERR_MISSING_LINKED_FUNCTION,
+                    return fail(A830_AIR_ERR_MISSING_LINKED_FUNCTION,
                                 "unbound visible_function_table at location_index=" +
                                     std::to_string(fpv.ptr.vft_location));
                 }
@@ -8943,7 +8943,7 @@ private:
                     if (!table[ti].stitched_symbol.empty()) {
                         auto sgit = opts_.stitched_functions.find(table[ti].stitched_symbol);
                         if (sgit == opts_.stitched_functions.end()) {
-                            return fail(NM_AIR_ERR_MISSING_LINKED_FUNCTION,
+                            return fail(A830_AIR_ERR_MISSING_LINKED_FUNCTION,
                                         "visible_function_table[" + std::to_string(fpv.ptr.vft_location) + "][" +
                                             std::to_string(ti) + "] missing stitched graph: " + table[ti].stitched_symbol);
                         }
@@ -8953,7 +8953,7 @@ private:
                     const AirModule *tm = table[ti].module.get();
                     const AirFunction *tf = tm ? tm->find_function_by_name(table[ti].entry_name) : nullptr;
                     if (!tm || !tf || tf->is_declaration) {
-                        return fail(NM_AIR_ERR_MISSING_LINKED_FUNCTION,
+                        return fail(A830_AIR_ERR_MISSING_LINKED_FUNCTION,
                                     "visible_function_table[" + std::to_string(fpv.ptr.vft_location) + "][" +
                                         std::to_string(ti) + "] missing definition: " + table[ti].entry_name);
                     }
@@ -9053,7 +9053,7 @@ private:
                 return true;
             }
             default:
-                return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "unsupported LLVM instruction kind");
+                return fail(A830_AIR_ERR_UNSUPPORTED_OPCODE, "unsupported LLVM instruction kind");
         }
     }
 
@@ -9099,7 +9099,7 @@ private:
                             AirVal &out_ret,
                             const std::unordered_map<uint32_t, FuncConstBinding> *callee_fcs) {
         if (inline_depth_ >= 16) {
-            return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "max helper inline depth exceeded: " + target_fn.name);
+            return fail(A830_AIR_ERR_UNSUPPORTED_OPCODE, "max helper inline depth exceeded: " + target_fn.name);
         }
         const AirModule *saved_mod = cur_mod_;
         const AirFunction *saved_fn = cur_fn_;
@@ -9116,7 +9116,7 @@ private:
                     cur_mod_ = saved_mod;
                     cur_fn_ = saved_fn;
                     cur_func_constants_ = saved_fcs;
-                    return fail(NM_AIR_ERR_MISSING_REQUIRED_FC,
+                    return fail(A830_AIR_ERR_MISSING_REQUIRED_FC,
                                 "required Metal function constant missing in linked function '" + target_fn.name +
                                     "': index=" + std::to_string(fc.index) + " (" + fc.user_name + ")");
                 }
@@ -9280,11 +9280,11 @@ private:
                              const AirModule **out_ret_mod,
                              uint32_t *out_ret_tid) {
         if (inline_depth_ >= 16) {
-            return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE,
+            return fail(A830_AIR_ERR_UNSUPPORTED_OPCODE,
                         "max stitch graph inline depth exceeded: " + graph.symbol_name);
         }
         if (graph.nodes.empty() || graph.output_node_index >= graph.nodes.size()) {
-            return fail(NM_AIR_ERR_INVALID_ARGUMENT,
+            return fail(A830_AIR_ERR_INVALID_ARGUMENT,
                         "invalid stitch graph output_node_index: " + graph.symbol_name);
         }
         const size_t nnodes = graph.nodes.size();
@@ -9295,11 +9295,11 @@ private:
 
         std::function<bool(uint32_t)> eval_node = [&](uint32_t ni) -> bool {
             if (ni >= nnodes) {
-                return fail(NM_AIR_ERR_INVALID_ARGUMENT, "stitch node index out of bounds");
+                return fail(A830_AIR_ERR_INVALID_ARGUMENT, "stitch node index out of bounds");
             }
             if (state[ni] == 2u) return true;
             if (state[ni] == 1u) {
-                return fail(NM_AIR_ERR_INVALID_ARGUMENT,
+                return fail(A830_AIR_ERR_INVALID_ARGUMENT,
                             "cycle detected in MTLFunctionStitchingGraph: " + graph.symbol_name);
             }
             state[ni] = 1u;
@@ -9312,7 +9312,7 @@ private:
             for (const StitchArgDef &sa : node.args) {
                 if (sa.is_input) {
                     if (sa.index >= inputs.size()) {
-                        return fail(NM_AIR_ERR_INVALID_ARGUMENT,
+                        return fail(A830_AIR_ERR_INVALID_ARGUMENT,
                                     "stitch input index " + std::to_string(sa.index) +
                                         " out of range in graph: " + graph.symbol_name);
                     }
@@ -9327,7 +9327,7 @@ private:
             const std::unordered_map<uint32_t, FuncConstBinding> *cfcs = nullptr;
             const StitchGraphDef *csub = nullptr;
             if (!resolve_stitch_callee(graph, node.callee_name, cmod, cfn, cfcs, csub)) {
-                return fail(NM_AIR_ERR_MISSING_LINKED_FUNCTION,
+                return fail(A830_AIR_ERR_MISSING_LINKED_FUNCTION,
                             "unresolved stitchable function '" + node.callee_name +
                                 "' in stitched graph: " + graph.symbol_name);
             }
@@ -9373,7 +9373,7 @@ private:
         NirBuildOutput out;
         auto git = opts_.stitched_functions.find(opts_.standalone_stitch_symbol);
         if (git == opts_.stitched_functions.end()) {
-            out.status = NM_AIR_ERR_FUNCTION_NOT_FOUND;
+            out.status = A830_AIR_ERR_FUNCTION_NOT_FOUND;
             out.error_detail = "standalone stitched function not found: " + opts_.standalone_stitch_symbol;
             return out;
         }
@@ -9427,7 +9427,7 @@ private:
         std::function<bool(const StitchGraphDef &, uint32_t, const std::vector<int32_t> &, int)> scan_graph;
         scan_graph = [&](const StitchGraphDef &g, uint32_t start_ni,
                          const std::vector<int32_t> &input_remap, int depth) -> bool {
-            if (depth > 16) return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "max nested stitch scan depth exceeded");
+            if (depth > 16) return fail(A830_AIR_ERR_UNSUPPORTED_OPCODE, "max nested stitch scan depth exceeded");
             std::unordered_set<uint32_t> vis_nodes;
             std::function<bool(uint32_t)> walk = [&](uint32_t ni) -> bool {
                 if (ni >= g.nodes.size()) return false;
@@ -9449,7 +9449,7 @@ private:
                 const std::unordered_map<uint32_t, FuncConstBinding> *cfcs = nullptr;
                 const StitchGraphDef *csub = nullptr;
                 if (!resolve_stitch_callee(g, node.callee_name, cmod, cfn, cfcs, csub)) {
-                    return fail(NM_AIR_ERR_MISSING_LINKED_FUNCTION,
+                    return fail(A830_AIR_ERR_MISSING_LINKED_FUNCTION,
                                 "unresolved stitchable function '" + node.callee_name +
                                     "' in standalone stitched graph: " + g.symbol_name);
                 }
@@ -9708,11 +9708,11 @@ private:
 
             std::function<bool(uint32_t)> exec_spi_node = [&](uint32_t ni) -> bool {
                 if (ni >= nnodes) {
-                    return fail(NM_AIR_ERR_INVALID_ARGUMENT, "GraphSPI node index out of bounds");
+                    return fail(A830_AIR_ERR_INVALID_ARGUMENT, "GraphSPI node index out of bounds");
                 }
                 if (nstate[ni] == 2u) return true;
                 if (nstate[ni] == 1u) {
-                    return fail(NM_AIR_ERR_INVALID_ARGUMENT,
+                    return fail(A830_AIR_ERR_INVALID_ARGUMENT,
                                 "cycle detected in GraphSPI: " + root_graph.symbol_name);
                 }
                 nstate[ni] = 1u;
@@ -9725,7 +9725,7 @@ private:
                 for (const StitchArgDef &sa : node.args) {
                     if (sa.is_input) {
                         if (sa.index >= graph_inputs.size()) {
-                            return fail(NM_AIR_ERR_INVALID_ARGUMENT,
+                            return fail(A830_AIR_ERR_INVALID_ARGUMENT,
                                         "GraphSPI input index out of range: " + root_graph.symbol_name);
                         }
                         nargs.push_back(graph_inputs[sa.index]);
@@ -9736,7 +9736,7 @@ private:
                 }
                 if (node.is_early_return) {
                     if (nargs.empty() || !nargs[0].ssa) {
-                        return fail(NM_AIR_ERR_INVALID_ARGUMENT,
+                        return fail(A830_AIR_ERR_INVALID_ARGUMENT,
                                     "GraphSPI EarlyReturnNode missing boolean condition: " + root_graph.symbol_name);
                     }
                     nir_def *cond = nargs[0].ssa;
@@ -9751,7 +9751,7 @@ private:
                 const std::unordered_map<uint32_t, FuncConstBinding> *cfcs = nullptr;
                 const StitchGraphDef *csub = nullptr;
                 if (!resolve_stitch_callee(root_graph, node.callee_name, cmod, cfn, cfcs, csub)) {
-                    return fail(NM_AIR_ERR_MISSING_LINKED_FUNCTION,
+                    return fail(A830_AIR_ERR_MISSING_LINKED_FUNCTION,
                                 "unresolved GraphSPI callee '" + node.callee_name +
                                     "' in: " + root_graph.symbol_name);
                 }
@@ -9826,13 +9826,13 @@ private:
             }
         }
 
-        if (status_ != NM_AIR_OK || !finalize_dynamic_threadgroup_layout()) {
+        if (status_ != A830_AIR_OK || !finalize_dynamic_threadgroup_layout()) {
             ralloc_free(b_.shader);
-            out.status = (status_ != NM_AIR_OK) ? status_ : NM_AIR_ERR_NIR_LOWERING_FAILED;
+            out.status = (status_ != A830_AIR_OK) ? status_ : A830_AIR_ERR_NIR_LOWERING_FAILED;
             out.error_detail = err_;
             return out;
         }
-        out.status = NM_AIR_OK;
+        out.status = A830_AIR_OK;
         out.nir = b_.shader;
         out.meta = std::move(meta_);
         return out;
@@ -10445,7 +10445,7 @@ private:
             // (e.g. 360 KiB Apple tensorops matmul kernels) to prevent >180s compile timeouts.
             if (alloca_state.callee_calls >= 2048u) {
                 ++alloca_state.cycles_seen;
-                return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE,
+                return fail(A830_AIR_ERR_UNSUPPORTED_OPCODE,
                             "interprocedural pointer prepass exceeded call budget");
             }
             ++alloca_state.callee_calls;
@@ -10516,15 +10516,15 @@ private:
                             if (is_ptr_store) {
                                 PrePtrSummary vsum;
                                 if (!build_vid_summary(val_vid, vsum)) {
-                                    return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "local pointer store exceeds 16 distinct storage bases");
+                                    return fail(A830_AIR_ERR_UNSUPPORTED_OPCODE, "local pointer store exceeds 16 distinct storage bases");
                                 }
                                 bool m = false;
                                 if (!merge_pre_summary(alloca_state.all_summaries[akey], vsum, m)) {
-                                    return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "local alloca exceeds 16 distinct storage bases");
+                                    return fail(A830_AIR_ERR_UNSUPPORTED_OPCODE, "local alloca exceeds 16 distinct storage bases");
                                 }
                                 if (exact_off) {
                                     if (!merge_pre_summary(alloca_state.slot_summaries[akey][dst_bo], vsum, m)) {
-                                        return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "local pointer slot exceeds 16 distinct storage bases");
+                                        return fail(A830_AIR_ERR_UNSUPPORTED_OPCODE, "local pointer slot exceeds 16 distinct storage bases");
                                     }
                                 } else {
                                     if (alloca_state.has_dyn_store.insert(akey).second) m = true;
@@ -10537,12 +10537,12 @@ private:
                                 for (const auto &[path, fsum] : ait->second) {
                                     bool m = false;
                                     if (!merge_pre_summary(alloca_state.all_summaries[akey], fsum, m)) {
-                                        return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "local alloca exceeds 16 distinct storage bases");
+                                        return fail(A830_AIR_ERR_UNSUPPORTED_OPCODE, "local alloca exceeds 16 distinct storage bases");
                                     }
                                     uint64_t fbo = 0u;
                                     if (exact_off && compute_agg_path_byte_offset(vtid, path, fbo)) {
                                         if (!merge_pre_summary(alloca_state.slot_summaries[akey][dst_bo + fbo], fsum, m)) {
-                                            return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "local pointer slot exceeds 16 distinct storage bases");
+                                            return fail(A830_AIR_ERR_UNSUPPORTED_OPCODE, "local pointer slot exceeds 16 distinct storage bases");
                                         }
                                     } else {
                                         if (alloca_state.has_dyn_store.insert(akey).second) m = true;
@@ -10701,7 +10701,7 @@ private:
                             for (const auto &[path, sum] : src_map) {
                                 bool m = false;
                                 if (!merge_pre_summary(dst_map[path], sum, m, filter_synth)) {
-                                    return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "aggregate pointer field exceeds 16 distinct storage bases");
+                                    return fail(A830_AIR_ERR_UNSUPPORTED_OPCODE, "aggregate pointer field exceeds 16 distinct storage bases");
                                 }
                                 if (m) changed = true;
                             }
@@ -10722,7 +10722,7 @@ private:
                             if (itid < cur_mod_->types.size() && cur_mod_->types[itid].kind == TypeKind::Pointer) {
                                 PrePtrSummary isum;
                                 if (!build_vid_summary(ins_vid, isum)) {
-                                    return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "InsertValue pointer exceeds 16 distinct storage bases");
+                                    return fail(A830_AIR_ERR_UNSUPPORTED_OPCODE, "InsertValue pointer exceeds 16 distinct storage bases");
                                 }
                                 if (isum.has_tmpl || !isum.bases.empty() || isum.maybe_null) {
                                     next_map[inst.indices] = std::move(isum);
@@ -10743,7 +10743,7 @@ private:
                                         std::vector<uint32_t> suf(p.begin() + inst.indices.size(), p.end());
                                         bool m = false;
                                         if (!merge_pre_summary(dst_map[suf], s, m)) {
-                                            return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "ExtractValue aggregate exceeds 16 distinct storage bases");
+                                            return fail(A830_AIR_ERR_UNSUPPORTED_OPCODE, "ExtractValue aggregate exceeds 16 distinct storage bases");
                                         }
                                         if (m) changed = true;
                                     }
@@ -10798,7 +10798,7 @@ private:
                                         if (src_s) {
                                             bool m = false;
                                             if (!merge_pre_summary(dst_map[path], *src_s, m)) {
-                                                return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "aggregate LocalAlloca load exceeds 16 distinct storage bases");
+                                                return fail(A830_AIR_ERR_UNSUPPORTED_OPCODE, "aggregate LocalAlloca load exceeds 16 distinct storage bases");
                                             }
                                             if (m) changed = true;
                                         }
@@ -10854,14 +10854,14 @@ private:
                     if (inst.kind == InstKind::Gep && !inst.operands.empty()) {
                         have_cand = lookup_ptr_tmpl(inst.operands[0], cand);
                         if (!lookup_ptr_bases(inst.operands[0], cand_bases)) {
-                            return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "pointer GEP exceeds 16 distinct storage bases");
+                            return fail(A830_AIR_ERR_UNSUPPORTED_OPCODE, "pointer GEP exceeds 16 distinct storage bases");
                         }
                         if (is_vid_maybe_null(inst.operands[0])) maybe_null = true;
                     } else if (inst.kind == InstKind::Cast && !inst.operands.empty() &&
                                (inst.opcode == 11 || inst.opcode == 12 || inst.opcode == 0xFFFFu)) {
                         have_cand = lookup_ptr_tmpl(inst.operands[0], cand);
                         if (!lookup_ptr_bases(inst.operands[0], cand_bases)) {
-                            return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "pointer cast exceeds 16 distinct storage bases");
+                            return fail(A830_AIR_ERR_UNSUPPORTED_OPCODE, "pointer cast exceeds 16 distinct storage bases");
                         }
                         if (is_vid_maybe_null(inst.operands[0])) maybe_null = true;
                     } else if (inst.kind == InstKind::Select && inst.operands.size() >= 3) {
@@ -10870,7 +10870,7 @@ private:
                         bool hf = lookup_ptr_tmpl(inst.operands[2], fp);
                         if (!lookup_ptr_bases(inst.operands[1], cand_bases) ||
                             !lookup_ptr_bases(inst.operands[2], cand_bases)) {
-                            return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "pointer Select exceeds 16 distinct storage bases");
+                            return fail(A830_AIR_ERR_UNSUPPORTED_OPCODE, "pointer Select exceeds 16 distinct storage bases");
                         }
                         if (is_vid_maybe_null(inst.operands[1]) || is_vid_maybe_null(inst.operands[2])) maybe_null = true;
                         if (ht && hf && tp.kind != PtrKind::Invalid && fp.kind != PtrKind::Invalid &&
@@ -10896,7 +10896,7 @@ private:
                                 have_cand = true;
                             }
                             if (!lookup_ptr_bases(inc.val_id, cand_bases)) {
-                                return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "pointer PHI exceeds 16 distinct storage bases");
+                                return fail(A830_AIR_ERR_UNSUPPORTED_OPCODE, "pointer PHI exceeds 16 distinct storage bases");
                             }
                             if (is_vid_maybe_null(inc.val_id)) maybe_null = true;
                         }
@@ -10904,7 +10904,7 @@ private:
                         if (auto sit = an.agg_ptr_fields.find(inst.operands[0]); sit != an.agg_ptr_fields.end()) {
                             if (auto fit = sit->second.find(inst.indices); fit != sit->second.end()) {
                                 if (!merge_summary_into_cand(fit->second)) {
-                                    return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "ExtractValue pointer exceeds 16 distinct storage bases");
+                                    return fail(A830_AIR_ERR_UNSUPPORTED_OPCODE, "ExtractValue pointer exceeds 16 distinct storage bases");
                                 }
                             }
                         }
@@ -10937,7 +10937,7 @@ private:
                                     dp.metal_index = slot;
                                     dp.desc_slot = slot;
                                     dp.access = base_p.access ? base_p.access
-                                                              : static_cast<uint32_t>(NM_AIR_ACCESS_READ | NM_AIR_ACCESS_WRITE);
+                                                              : static_cast<uint32_t>(A830_AIR_ACCESS_READ | A830_AIR_ACCESS_WRITE);
                                     dp.pointee_tid = ptid;
                                     if (is_better_ptr_tmpl(dp, have_cand ? &cand : nullptr)) {
                                         cand = dp;
@@ -10947,13 +10947,13 @@ private:
                                 };
                                 if (is_const_off) {
                                     if (!add_buf_elem(static_cast<uint32_t>(load_bo / 8u))) {
-                                        return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE,
+                                        return fail(A830_AIR_ERR_UNSUPPORTED_OPCODE,
                                                     "buffer array pointer load exceeds max distinct storage bases");
                                     }
                                 } else {
                                     for (uint32_t k = 0; k < base_p.array_length; ++k) {
                                         if (!add_buf_elem(k)) {
-                                            return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE,
+                                            return fail(A830_AIR_ERR_UNSUPPORTED_OPCODE,
                                                         "buffer array pointer load exceeds max distinct storage bases");
                                         }
                                     }
@@ -10975,7 +10975,7 @@ private:
                                             have_cand = true;
                                         }
                                         if (!collect_ptr_active_bases(ep, cand_bases)) {
-                                            return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE,
+                                            return fail(A830_AIR_ERR_UNSUPPORTED_OPCODE,
                                                         "resource array pointer load exceeds max distinct storage bases");
                                         }
                                     }
@@ -10987,7 +10987,7 @@ private:
                                             have_cand = true;
                                         }
                                         if (!collect_ptr_active_bases(ep, cand_bases)) {
-                                            return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE,
+                                            return fail(A830_AIR_ERR_UNSUPPORTED_OPCODE,
                                                         "resource array pointer load exceeds max distinct storage bases");
                                         }
                                     }
@@ -11011,7 +11011,7 @@ private:
                                         have_cand = true;
                                     }
                                     if (!collect_ptr_active_bases(resolved, cand_bases)) {
-                                        return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE,
+                                        return fail(A830_AIR_ERR_UNSUPPORTED_OPCODE,
                                                     "argument buffer pointer load exceeds max distinct storage bases");
                                     }
                                     return true;
@@ -11067,7 +11067,7 @@ private:
                                     }
                                     const PrePtrSummary &use_s = (!filtered.bases.empty() || filtered.has_tmpl) ? filtered : *src_s;
                                     if (!merge_summary_into_cand(use_s)) {
-                                        return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE,
+                                        return fail(A830_AIR_ERR_UNSUPPORTED_OPCODE,
                                                     "LocalAlloca pointer load exceeds max distinct storage bases");
                                     }
                                 }
@@ -11121,13 +11121,13 @@ private:
                                     if (auto bit = sub_an.ptr_multi_bases.find(rvid); bit != sub_an.ptr_multi_bases.end()) {
                                         for (const auto &b : bit->second) {
                                             if (!is_synth_local_alloca(b) && !collect_ptr_active_bases(b, rsum.bases)) {
-                                                return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE,
+                                                return fail(A830_AIR_ERR_UNSUPPORTED_OPCODE,
                                                             "internal call pointer return exceeds 16 distinct storage bases");
                                             }
                                         }
                                     } else if (rsum.has_tmpl && !is_synth_local_alloca(rsum.tmpl)) {
                                         if (!collect_ptr_active_bases(rsum.tmpl, rsum.bases)) {
-                                            return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE,
+                                            return fail(A830_AIR_ERR_UNSUPPORTED_OPCODE,
                                                         "internal call pointer return exceeds 16 distinct storage bases");
                                         }
                                     }
@@ -11143,7 +11143,7 @@ private:
                                         }
                                     }
                                     if (!merge_summary_into_cand(rsum, true)) {
-                                        return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE,
+                                        return fail(A830_AIR_ERR_UNSUPPORTED_OPCODE,
                                                     "internal call pointer return exceeds 16 distinct storage bases");
                                     }
                                 }
@@ -11278,7 +11278,7 @@ private:
                 for (const auto &b : sum.bases) {
                     if (is_synth_local_alloca(b)) continue;
                     if (!collect_ptr_active_bases(b, lps.bases)) {
-                        return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "local pointer slot exceeded max distinct storage bases");
+                        return fail(A830_AIR_ERR_UNSUPPORTED_OPCODE, "local pointer slot exceeded max distinct storage bases");
                     }
                 }
                 if (sum.maybe_null) lps.has_null_state = true;
@@ -11448,7 +11448,7 @@ private:
                 if (inst.kind != InstKind::Phi) continue;
                 SpillSlot ss;
                 if (!create_spill_slot(inst.type_id, "phi", ss)) {
-                    return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE,
+                    return fail(A830_AIR_ERR_UNSUPPORTED_OPCODE,
                                 "unsupported aggregate/value type in PHI node");
                 }
                 attach_multi_base_slot(inst.value_id, ss);
@@ -11479,7 +11479,7 @@ private:
             if (dt < cur_mod_->types.size() && cur_mod_->types[dt].kind == TypeKind::Void) return true;
             SpillSlot ss;
             if (!create_spill_slot(dt, "xbb", ss)) {
-                return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE,
+                return fail(A830_AIR_ERR_UNSUPPORTED_OPCODE,
                             "unsupported aggregate/value type spilled across basic blocks");
             }
             attach_multi_base_slot(vid, ss);
@@ -11539,7 +11539,7 @@ private:
                                     have_ret_tmpl = true;
                                 }
                                 if (!lookup_ptr_bases(rvid, ret_bases)) {
-                                    return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE,
+                                    return fail(A830_AIR_ERR_UNSUPPORTED_OPCODE,
                                                 "helper pointer return exceeds 16 distinct storage bases");
                                 }
                                 if (is_vid_maybe_null(rvid)) ret_slot.has_null_state = true;
@@ -11566,7 +11566,7 @@ private:
                                     for (const auto &[path, sum] : ait->second) {
                                         bool dummy = false;
                                         if (!merge_pre_summary(merged_ret_fields[path], sum, dummy, true)) {
-                                            return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE,
+                                            return fail(A830_AIR_ERR_UNSUPPORTED_OPCODE,
                                                         "helper aggregate pointer return exceeds 16 distinct storage bases");
                                         }
                                     }
@@ -11609,7 +11609,7 @@ private:
                     return true;
                 }
             }
-            return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE, "multi-base pointer PHI/spill received untracked storage base");
+            return fail(A830_AIR_ERR_UNSUPPORTED_OPCODE, "multi-base pointer PHI/spill received untracked storage base");
         };
         auto build_selected_ptr_tree = [&](auto &self,
                                            const std::vector<PointerRef> &bases,
@@ -13615,7 +13615,7 @@ private:
                             return emit_structured_dag(region_set, loop_hdr, region_entry, snodes, bb_to_sn, sn_topo,
                                                        &nat_loops, emit_child_cb, out_all_exits_jumped);
                         }
-                        // Fallback flat topological emitter for oversized (>512 supernode) regions or NM_AIR_STRUCTURED_CFG=0
+                        // Fallback flat topological emitter for oversized (>512 supernode) regions or A830_AIR_STRUCTURED_CFG=0
                         const bool top_level_dag = (loop_hdr == UINT32_MAX);
                         live_bb[region_entry] = 1;
                         for (size_t idx = 0; idx < sn_topo.size(); ++idx) {
@@ -13830,7 +13830,7 @@ private:
                     // Multi-entry irreducible SCC: reject convergent ops (barriers/subgroups/derivatives).
                     for (uint32_t bi : scc_bbs) {
                         if (block_has_convergent_op(bi)) {
-                            return fail(NM_AIR_ERR_UNSUPPORTED_OPCODE,
+                            return fail(A830_AIR_ERR_UNSUPPORTED_OPCODE,
                                         "irreducible CFG SCC containing convergent op (barrier/subgroup/derivative) cannot guarantee reconvergent execution");
                         }
                     }
@@ -13918,6 +13918,6 @@ NirBuildOutput lower_air_to_nir(struct ir3_compiler *compiler,
     return lowerer.run();
 }
 
-#endif // NM_AIR_HAS_MESA
+#endif // A830_AIR_HAS_MESA
 
-} // namespace nm::air
+} // namespace a830::air

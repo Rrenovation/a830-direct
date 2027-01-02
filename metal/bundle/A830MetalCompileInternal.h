@@ -15,12 +15,12 @@
     NSString                        *_name;
     NSString                        *_entryName;
     NSString                        *_label;
-    std::vector<NmAirFuncConstValue> _funcConstants;
+    std::vector<A830AirFuncConstValue> _funcConstants;
     BOOL                             _hasConstantValues;
 }
 - (instancetype)initWithBaseFunction:(id)base
                                 name:(NSString *)name
-                       funcConstants:(std::vector<NmAirFuncConstValue>)fcs
+                       funcConstants:(std::vector<A830AirFuncConstValue>)fcs
                    hasConstantValues:(BOOL)hasVals;
 - (NSString *)name;
 - (NSString *)label;
@@ -109,15 +109,15 @@
 struct A830StitchStorage {
     std::string                      symbolName;
     std::vector<std::string>         calleeNames;
-    std::vector<std::vector<NmAirStitchArg>> nodeArgs;
+    std::vector<std::vector<A830AirStitchArg>> nodeArgs;
     std::vector<std::vector<uint32_t>> nodeDeps;
-    std::vector<NmAirStitchNode>     nodes;
-    std::vector<NmAirStitchInput>    inputs;
+    std::vector<A830AirStitchNode>     nodes;
+    std::vector<A830AirStitchInput>    inputs;
     std::deque<std::string>          fnNames;
     std::deque<std::string>          fnEntryNames;
     std::vector<NSData *>            fnBitcodes;
-    std::deque<std::vector<NmAirFuncConstValue>> fnFcs;
-    std::vector<NmAirLinkedFunction> fns;
+    std::deque<std::vector<A830AirFuncConstValue>> fnFcs;
+    std::vector<A830AirLinkedFunction> fns;
     uint32_t                         outputNodeIndex = 0u;
 };
 
@@ -125,10 +125,10 @@ struct A830LinkedCompileStorage {
     std::deque<std::string>          linkedNames;
     std::deque<std::string>          linkedEntryNames;
     std::vector<NSData *>            linkedBitcodes;
-    std::deque<std::vector<NmAirFuncConstValue>> linkedFcs;
-    std::vector<NmAirLinkedFunction> linked;
+    std::deque<std::vector<A830AirFuncConstValue>> linkedFcs;
+    std::vector<A830AirLinkedFunction> linked;
     std::deque<A830StitchStorage>    stitchKeep;
-    std::vector<NmAirStitchGraph>    stitched;
+    std::vector<A830AirStitchGraph>    stitched;
 };
 
 // Function constant & specialization interfaces (defined in A830MetalFunctionSpecialization.mm).
@@ -136,11 +136,11 @@ A830_INTERNAL void a830ExtractFunctionCompileInputs(id fn,
                                                      NSData * __strong *outBitcode,
                                                      std::string &outEntryName,
                                                      std::string &outPublicName,
-                                                     const NmAirFuncConstValue **outFcs,
+                                                     const A830AirFuncConstValue **outFcs,
                                                      uint32_t *outFcCount);
 A830_INTERNAL void a830ResolveFuncConstants(id baseFn,
                                              id constantValues,
-                                             std::vector<NmAirFuncConstValue> &outFcs,
+                                             std::vector<A830AirFuncConstValue> &outFcs,
                                              bool *outMissingRequired,
                                              std::string *outMissingName,
                                              bool *outUnexpectedSerialized);
@@ -148,15 +148,15 @@ A830_INTERNAL void a830InstallSpecializationHooks(void);
 
 // Stitching / linked-function assembly (defined in A830MetalStitching.mm).
 A830_INTERNAL void a830PopulateLinkedAndStitched(id linkedObj, id<MTLFunction> entryFn,
-                                                 A830LinkedCompileStorage &st, NmAirCompileRequest &req);
+                                                 A830LinkedCompileStorage &st, A830AirCompileRequest &req);
 
 // AIR compiler pool / MetalPackStore cold bridge (implemented in A830MetalPipelines.mm).
 // MetalPackStore handles and the negative compile cache stay private to that TU.
-A830_INTERNAL bool a830AirPoolCreateCb(uint32_t chipId, NmAirCompiler **outCompiler, void *ctx);
-A830_INTERNAL void a830AirPoolDestroyCb(NmAirCompiler *compiler, void *ctx);
+A830_INTERNAL bool a830AirPoolCreateCb(uint32_t chipId, A830AirCompiler **outCompiler, void *ctx);
+A830_INTERNAL void a830AirPoolDestroyCb(A830AirCompiler *compiler, void *ctx);
 A830_INTERNAL dispatch_queue_t a830AirCompileQueue(void);
 A830_INTERNAL void a830GetInitialAirCacheInfo(std::string &outDir, const char **outModeName);
-A830_INTERNAL NmAirStatus a830CompileAirPooled(A830DirectMetalDevice *dev,
-                                               const NmAirCompileRequest *req,
-                                               NmAirCompiledShader *outShader,
+A830_INTERNAL A830AirStatus a830CompileAirPooled(A830DirectMetalDevice *dev,
+                                               const A830AirCompileRequest *req,
+                                               A830AirCompiledShader *outShader,
                                                int *outCacheHit);

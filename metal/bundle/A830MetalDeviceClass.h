@@ -18,7 +18,7 @@
     std::atomic<uint64_t>            _primaryNextFence;
     std::mutex                       _ctxAdoptLock;
     uint64_t                         _registryID;
-    a830_air_pool::AirCompilerPool<NmAirCompiler> _airCompilerPool;
+    a830_air_pool::AirCompilerPool<A830AirCompiler> _airCompilerPool;
     BOOL                             _airCompilerPoolReady;
     std::string                      _airCacheDir;
     std::atomic<uint64_t>            _allocatedBytes;

@@ -3,7 +3,7 @@
 
 #include "air_to_nir/air_to_nir.hpp"
 
-#ifdef NM_AIR_HAS_MESA
+#ifdef A830_AIR_HAS_MESA
 /* Match Mesa 85fda3b36405 release build ABI exactly (prevent PACKED/ENUM_PACKED struct drift!). */
 #ifndef HAVE_FUNC_ATTRIBUTE_PACKED
 #define HAVE_FUNC_ATTRIBUTE_PACKED 1
@@ -37,11 +37,11 @@
 static_assert(sizeof(nir_instr_type) == 1, "ENUM_PACKED mismatch with Mesa libnir.a!");
 #endif
 
-namespace nm::air {
+namespace a830::air {
 
-#ifdef NM_AIR_HAS_MESA
+#ifdef A830_AIR_HAS_MESA
 struct NirBuildOutput {
-    NmAirStatus status = NM_AIR_OK;
+    A830AirStatus status = A830_AIR_OK;
     std::string error_detail;
     nir_shader *nir = nullptr;
     LoweredReflectionMeta meta;
@@ -53,4 +53,4 @@ NirBuildOutput lower_air_to_nir(struct ir3_compiler *compiler,
                                 const LoweringOptions &opts);
 #endif
 
-} // namespace nm::air
+} // namespace a830::air

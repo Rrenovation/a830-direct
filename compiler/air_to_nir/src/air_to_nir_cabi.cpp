@@ -74,10 +74,10 @@ uint32_t last_bit_u32(uint32_t mask) {
 }
 
 constexpr uint32_t kHarvestSemanticFlagsMask =
-    NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS | NM_AIR_FLAG_FS_DESC_SET_1 |
-    NM_AIR_FLAG_RASTER_SAMPLES_2 | NM_AIR_FLAG_RASTER_SAMPLES_4 |
-    NM_AIR_FLAG_SINGLE_SAMPLE | NM_AIR_FLAG_TIER2_ARGBUF |
-    NM_AIR_FLAG_TEX_MIP_TABLE | NM_AIR_FLAG_GFX_BUF_VA_TABLE;
+    A830_AIR_FLAG_ALLOW_FP16 | A830_AIR_FLAG_BINDLESS | A830_AIR_FLAG_FS_DESC_SET_1 |
+    A830_AIR_FLAG_RASTER_SAMPLES_2 | A830_AIR_FLAG_RASTER_SAMPLES_4 |
+    A830_AIR_FLAG_SINGLE_SAMPLE | A830_AIR_FLAG_TIER2_ARGBUF |
+    A830_AIR_FLAG_TEX_MIP_TABLE | A830_AIR_FLAG_GFX_BUF_VA_TABLE;
 
 std::mutex g_fc_harvest_mu;
 std::unordered_set<std::string> g_fc_harvest_seen;
@@ -99,13 +99,13 @@ std::string json_escape_ident(const std::string &s) {
     return out;
 }
 
-// Opt-in specialization logger, active only when NM_AIR_HARVEST_FC_LOG names a file. Appends one JSONL
-// record per distinct successful specialized compile in the format nm_air_precompile --fc-manifest
+// Opt-in specialization logger, active only when A830_AIR_HARVEST_FC_LOG names a file. Appends one JSONL
+// record per distinct successful specialized compile in the format a830_air_precompile --fc-manifest
 // reads: MTLB slice SHA-256, function name, semantic flags, local size and FC bytes. No paths or
 // other host data. Requests with linked/stitched/VFT functions are skipped (a manifest cannot
 // reproduce them).
-[[maybe_unused]] void maybe_log_fc_harvest(const NmAirCompileRequest *req,
-                          const nm::air::MtlbArchive &arc,
+[[maybe_unused]] void maybe_log_fc_harvest(const A830AirCompileRequest *req,
+                          const a830::air::MtlbArchive &arc,
                           const std::string &fn_name) {
     const char *log_path = std::getenv("NM_AIR_HARVEST_FC_LOG");
     if (!log_path || log_path[0] == '\0') return;
@@ -122,11 +122,11 @@ std::string json_escape_ident(const std::string &s) {
         (req->func_constant_count > 0 && req->func_constants != nullptr) ||
         req->local_size_override[0] != 0u || req->local_size_override[1] != 0u ||
         req->local_size_override[2] != 0u ||
-        (req->flags & (NM_AIR_FLAG_RASTER_SAMPLES_2 | NM_AIR_FLAG_RASTER_SAMPLES_4)) != 0u;
+        (req->flags & (A830_AIR_FLAG_RASTER_SAMPLES_2 | A830_AIR_FLAG_RASTER_SAMPLES_4)) != 0u;
     if (!has_special) return;
 
     uint8_t digest[32]{};
-    nm::air::sha256_bytes(req->metallib_bytes + arc.slice_offset, arc.slice_size, digest);
+    a830::air::sha256_bytes(req->metallib_bytes + arc.slice_offset, arc.slice_size, digest);
     static constexpr char kHex[] = "0123456789abcdef";
     char sha_hex[65];
     for (int i = 0; i < 32; ++i) {
@@ -135,7 +135,7 @@ std::string json_escape_ident(const std::string &s) {
     }
     sha_hex[64] = '\0';
 
-    std::map<uint32_t, NmAirFuncConstValue> canon_fcs;
+    std::map<uint32_t, A830AirFuncConstValue> canon_fcs;
     for (uint32_t i = 0; i < req->func_constant_count; ++i) {
         canon_fcs[req->func_constants[i].index] = req->func_constants[i];
     }
@@ -194,9 +194,9 @@ std::string json_escape_ident(const std::string &s) {
 }
 } // namespace
 
-struct NmAirCompiler {
+struct A830AirCompiler {
     uint32_t chip_id = 0;
-#ifdef NM_AIR_HAS_MESA
+#ifdef A830_AIR_HAS_MESA
     struct fd_dev_id dev_id{};
     struct fd_dev_info dev_info{};
     struct fd_dev_info dev_info_gfx{};
@@ -207,31 +207,31 @@ struct NmAirCompiler {
 
 extern "C" {
 
-NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compiler) {
-    if (!out_compiler) return NM_AIR_ERR_INVALID_ARGUMENT;
+A830AirStatus a830_air_compiler_create(uint32_t chip_id, A830AirCompiler **out_compiler) {
+    if (!out_compiler) return A830_AIR_ERR_INVALID_ARGUMENT;
     *out_compiler = nullptr;
-    if (chip_id != NM_AIR_CHIP_ADRENO_830) {
-        return NM_AIR_ERR_UNSUPPORTED_CHIP;
+    if (chip_id != A830_AIR_CHIP_ADRENO_830) {
+        return A830_AIR_ERR_UNSUPPORTED_CHIP;
     }
 
-    auto *ctx = static_cast<NmAirCompiler *>(std::calloc(1, sizeof(NmAirCompiler)));
-    if (!ctx) return NM_AIR_ERR_OUT_OF_MEMORY;
+    auto *ctx = static_cast<A830AirCompiler *>(std::calloc(1, sizeof(A830AirCompiler)));
+    if (!ctx) return A830_AIR_ERR_OUT_OF_MEMORY;
     ctx->chip_id = chip_id;
 
-#ifdef NM_AIR_HAS_MESA
+#ifdef A830_AIR_HAS_MESA
     ctx->dev_id.chip_id = chip_id;
     const struct fd_dev_info *info = fd_dev_info_raw(&ctx->dev_id);
     const unsigned gen = info ? fd_dev_gen(&ctx->dev_id) : 0u;
     if (!info || gen != 8u) {
         std::free(ctx);
-        return NM_AIR_ERR_UNSUPPORTED_CHIP;
+        return A830_AIR_ERR_UNSUPPORTED_CHIP;
     }
     ctx->dev_info = *info;
     ctx->dev_info.props.supports_double_threadsize = false;
     ctx->dev_info.props.has_fs_tex_prefetch = false;
     // Enable Gen8 early preamble on compute shaders (Mesa FD830 a8xx_base default;
     // CS has no HW-VSC binning/culled-draw erratum). Graphics keeps has_early_preamble=false
-    // via dev_info_gfx below. Escape hatch: NM_AIR_A830_NO_EARLY_PREAMBLE=1.
+    // via dev_info_gfx below. Escape hatch: A830_AIR_NO_EARLY_PREAMBLE=1.
     ctx->dev_info.props.has_early_preamble = !a830_early_preamble_disabled();
     ctx->dev_info.props.has_alias_rt = false;
     ctx->dev_info.props.sysmem_vpc_pos_buf_size = 65536;
@@ -256,14 +256,14 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
     ctx->ir3 = ir3_compiler_create(nullptr, &ctx->dev_id, &ctx->dev_info, &opts);
     if (!ctx->ir3) {
         std::free(ctx);
-        return NM_AIR_ERR_IR3_COMPILE_FAILED;
+        return A830_AIR_ERR_IR3_COMPILE_FAILED;
     }
     if (ctx->dev_info_gfx.props.has_early_preamble != ctx->dev_info.props.has_early_preamble) {
         ctx->ir3_gfx = ir3_compiler_create(nullptr, &ctx->dev_id, &ctx->dev_info_gfx, &opts);
         if (!ctx->ir3_gfx) {
             ir3_compiler_destroy(ctx->ir3);
             std::free(ctx);
-            return NM_AIR_ERR_IR3_COMPILE_FAILED;
+            return A830_AIR_ERR_IR3_COMPILE_FAILED;
         }
     }
     // Adreno 830 (Gen8): native Gen8 delay slots {alu=3, non_alu=6, cat3_src2_read=2}.
@@ -288,12 +288,12 @@ NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compile
 #endif
 
     *out_compiler = ctx;
-    return NM_AIR_OK;
+    return A830_AIR_OK;
 }
 
-void nm_air_compiler_destroy(NmAirCompiler *compiler) {
+void a830_air_compiler_destroy(A830AirCompiler *compiler) {
     if (!compiler) return;
-#ifdef NM_AIR_HAS_MESA
+#ifdef A830_AIR_HAS_MESA
     glsl_type_singleton_decref();
     if (compiler->ir3_gfx) ir3_compiler_destroy(compiler->ir3_gfx);
     if (compiler->ir3) ir3_compiler_destroy(compiler->ir3);
@@ -301,16 +301,16 @@ void nm_air_compiler_destroy(NmAirCompiler *compiler) {
     std::free(compiler);
 }
 
-int nm_air_compiler_has_mesa_backend(const NmAirCompiler *compiler) {
+int a830_air_compiler_has_mesa_backend(const A830AirCompiler *compiler) {
     if (!compiler) return 0;
-#ifdef NM_AIR_HAS_MESA
+#ifdef A830_AIR_HAS_MESA
     return compiler->ir3 != nullptr ? 1 : 0;
 #else
     return 0;
 #endif
 }
 
-const char *nm_air_compiler_revision(void) {
+const char *a830_air_compiler_revision(void) {
     static const std::string sRev = []() {
         auto env_on = [](const char *k) -> bool {
             const char *e = std::getenv(k);
@@ -331,51 +331,51 @@ const char *nm_air_compiler_revision(void) {
     return sRev.c_str();
 }
 
-uint32_t nm_air_compiler_chip_id(const NmAirCompiler *compiler) {
+uint32_t a830_air_compiler_chip_id(const A830AirCompiler *compiler) {
     return compiler ? compiler->chip_id : 0u;
 }
 
-NmAirStatus nm_air_metallib_list_functions(const uint8_t *metallib_bytes,
+A830AirStatus a830_air_metallib_list_functions(const uint8_t *metallib_bytes,
                                            size_t metallib_size,
                                            int verify_sha256,
-                                           NmAirFunctionDesc **out_funcs,
+                                           A830AirFunctionDesc **out_funcs,
                                            uint32_t *out_count) {
     if (!metallib_bytes || metallib_size == 0 || !out_funcs || !out_count) {
-        return NM_AIR_ERR_INVALID_ARGUMENT;
+        return A830_AIR_ERR_INVALID_ARGUMENT;
     }
     *out_funcs = nullptr;
     *out_count = 0;
 
-    nm::air::MtlbArchive arc;
+    a830::air::MtlbArchive arc;
     std::string err;
-    if (!nm::air::parse_mtlb(metallib_bytes, metallib_size, verify_sha256 != 0, arc, err)) {
-        return NM_AIR_ERR_INVALID_MTLB;
+    if (!a830::air::parse_mtlb(metallib_bytes, metallib_size, verify_sha256 != 0, arc, err)) {
+        return A830_AIR_ERR_INVALID_MTLB;
     }
 
-    if (arc.functions.empty()) return NM_AIR_OK;
+    if (arc.functions.empty()) return A830_AIR_OK;
 
-    if (arc.functions.size() > SIZE_MAX / sizeof(NmAirFunctionDesc)) {
-        return NM_AIR_ERR_OUT_OF_MEMORY;
+    if (arc.functions.size() > SIZE_MAX / sizeof(A830AirFunctionDesc)) {
+        return A830_AIR_ERR_OUT_OF_MEMORY;
     }
-    const size_t arr_bytes = arc.functions.size() * sizeof(NmAirFunctionDesc);
+    const size_t arr_bytes = arc.functions.size() * sizeof(A830AirFunctionDesc);
     size_t str_bytes = 0;
     for (const auto &f : arc.functions) {
         if (f.name.size() >= SIZE_MAX - str_bytes) {
-            return NM_AIR_ERR_OUT_OF_MEMORY;
+            return A830_AIR_ERR_OUT_OF_MEMORY;
         }
         str_bytes += f.name.size() + 1u;
     }
     if (str_bytes > SIZE_MAX - arr_bytes) {
-        return NM_AIR_ERR_OUT_OF_MEMORY;
+        return A830_AIR_ERR_OUT_OF_MEMORY;
     }
 
     // Store descriptors and their full NUL-terminated UTF-8 names in one allocation so
     // arbitrary-length names (e.g. >255-byte CoreImage fused HDR DAG kernels) are never
-    // truncated and nm_air_metallib_free_functions() still releases everything in one free().
+    // truncated and a830_air_metallib_free_functions() still releases everything in one free().
     auto *raw = static_cast<uint8_t *>(std::calloc(1u, arr_bytes + str_bytes));
-    if (!raw) return NM_AIR_ERR_OUT_OF_MEMORY;
+    if (!raw) return A830_AIR_ERR_OUT_OF_MEMORY;
 
-    auto *arr = reinterpret_cast<NmAirFunctionDesc *>(raw);
+    auto *arr = reinterpret_cast<A830AirFunctionDesc *>(raw);
     char *str_dst = reinterpret_cast<char *>(raw + arr_bytes);
     for (size_t i = 0; i < arc.functions.size(); ++i) {
         const auto &f = arc.functions[i];
@@ -394,65 +394,65 @@ NmAirStatus nm_air_metallib_list_functions(const uint8_t *metallib_bytes,
 
     *out_funcs = arr;
     *out_count = static_cast<uint32_t>(arc.functions.size());
-    return NM_AIR_OK;
+    return A830_AIR_OK;
 }
 
-void nm_air_metallib_free_functions(NmAirFunctionDesc *funcs) {
+void a830_air_metallib_free_functions(A830AirFunctionDesc *funcs) {
     std::free(funcs);
 }
 
-NmAirStatus nm_air_metallib_list_function_constants(const uint8_t *metallib_bytes,
+A830AirStatus a830_air_metallib_list_function_constants(const uint8_t *metallib_bytes,
                                                     size_t metallib_size,
                                                     const char *function_name,
-                                                    NmAirFuncConstInfo **out_fcs,
+                                                    A830AirFuncConstInfo **out_fcs,
                                                     uint32_t *out_count) {
     if (!metallib_bytes || metallib_size == 0 || !out_fcs || !out_count) {
-        return NM_AIR_ERR_INVALID_ARGUMENT;
+        return A830_AIR_ERR_INVALID_ARGUMENT;
     }
     *out_fcs = nullptr;
     *out_count = 0;
 
     const uint8_t *bc_ptr = nullptr;
     size_t bc_size = 0;
-    nm::air::MtlbArchive arc;
+    a830::air::MtlbArchive arc;
     std::string err;
 
-    if (nm::air::parse_mtlb(metallib_bytes, metallib_size, false, arc, err)) {
-        const nm::air::MtlbFunctionEntry *fe = nullptr;
+    if (a830::air::parse_mtlb(metallib_bytes, metallib_size, false, arc, err)) {
+        const a830::air::MtlbFunctionEntry *fe = nullptr;
         if (function_name && function_name[0] != '\0') {
             fe = arc.find_function(function_name);
         } else if (arc.functions.size() == 1) {
             fe = &arc.functions[0];
         }
-        if (!fe) return NM_AIR_ERR_FUNCTION_NOT_FOUND;
+        if (!fe) return A830_AIR_ERR_FUNCTION_NOT_FOUND;
         if (!fe->has_bitcode || !fe->bitcode_ptr || fe->bitcode_size == 0) {
-            return NM_AIR_ERR_INVALID_BITCODE;
+            return A830_AIR_ERR_INVALID_BITCODE;
         }
         bc_ptr = fe->bitcode_ptr;
         bc_size = fe->bitcode_size;
-    } else if (!nm::air::unwrap_bitcode(metallib_bytes, metallib_size, bc_ptr, bc_size, err)) {
-        return NM_AIR_ERR_INVALID_MTLB;
+    } else if (!a830::air::unwrap_bitcode(metallib_bytes, metallib_size, bc_ptr, bc_size, err)) {
+        return A830_AIR_ERR_INVALID_MTLB;
     }
 
-    nm::air::AirModule mod;
-    if (!nm::air::parse_air_bitcode(bc_ptr, bc_size, mod, err)) {
-        return NM_AIR_ERR_INVALID_BITCODE;
+    a830::air::AirModule mod;
+    if (!a830::air::parse_air_bitcode(bc_ptr, bc_size, mod, err)) {
+        return A830_AIR_ERR_INVALID_BITCODE;
     }
-    if (!nm::air::parse_air_metadata(mod, err)) {
-        return NM_AIR_ERR_INVALID_BITCODE;
+    if (!a830::air::parse_air_metadata(mod, err)) {
+        return A830_AIR_ERR_INVALID_BITCODE;
     }
     if (mod.func_constants.empty()) {
-        return NM_AIR_OK;
+        return A830_AIR_OK;
     }
 
-    auto *arr = static_cast<NmAirFuncConstInfo *>(
-        std::calloc(mod.func_constants.size(), sizeof(NmAirFuncConstInfo)));
-    if (!arr) return NM_AIR_ERR_OUT_OF_MEMORY;
+    auto *arr = static_cast<A830AirFuncConstInfo *>(
+        std::calloc(mod.func_constants.size(), sizeof(A830AirFuncConstInfo)));
+    if (!arr) return A830_AIR_ERR_OUT_OF_MEMORY;
 
     for (size_t i = 0; i < mod.func_constants.size(); ++i) {
         const auto &fc = mod.func_constants[i];
         arr[i].index = fc.index;
-        arr[i].type = nm::air::encode_air_fc_type_str(fc.type_name);
+        arr[i].type = a830::air::encode_air_fc_type_str(fc.type_name);
         arr[i].required = fc.required ? 1u : 0u;
         arr[i].specialized = 0u;
         std::snprintf(arr[i].name, sizeof(arr[i].name), "%s", fc.user_name.c_str());
@@ -460,10 +460,10 @@ NmAirStatus nm_air_metallib_list_function_constants(const uint8_t *metallib_byte
 
     *out_fcs = arr;
     *out_count = static_cast<uint32_t>(mod.func_constants.size());
-    return NM_AIR_OK;
+    return A830_AIR_OK;
 }
 
-void nm_air_metallib_free_function_constants(NmAirFuncConstInfo *fcs) {
+void a830_air_metallib_free_function_constants(A830AirFuncConstInfo *fcs) {
     std::free(fcs);
 }
 
@@ -471,7 +471,7 @@ void nm_air_metallib_free_function_constants(NmAirFuncConstInfo *fcs) {
 
 namespace {
 
-// Apple Metal exact enum values for NmAirInspectedReflection.
+// Apple Metal exact enum values for A830AirInspectedReflection.
 constexpr uint32_t kMtlArgBuffer               = 0u;
 constexpr uint32_t kMtlArgThreadgroupMemory    = 1u;
 constexpr uint32_t kMtlArgTexture              = 2u;
@@ -630,19 +630,19 @@ uint32_t parse_mtl_data_type_name(const std::string &raw) {
     return kMtlDataNone;
 }
 
-uint32_t infer_mtl_data_type_from_air_type(const nm::air::AirModule &mod, uint32_t tid) {
+uint32_t infer_mtl_data_type_from_air_type(const a830::air::AirModule &mod, uint32_t tid) {
     if (tid >= mod.types.size()) return kMtlDataNone;
-    const nm::air::AirType &t = mod.types[tid];
+    const a830::air::AirType &t = mod.types[tid];
     switch (t.kind) {
-        case nm::air::TypeKind::Float:  return kMtlDataFloat;
-        case nm::air::TypeKind::Half:   return kMtlDataHalf;
-        case nm::air::TypeKind::Integer:
+        case a830::air::TypeKind::Float:  return kMtlDataFloat;
+        case a830::air::TypeKind::Half:   return kMtlDataHalf;
+        case a830::air::TypeKind::Integer:
             if (t.bit_width == 1u) return kMtlDataBool;
             if (t.bit_width <= 8u) return kMtlDataUChar;
             if (t.bit_width <= 16u) return kMtlDataUShort;
             if (t.bit_width <= 32u) return kMtlDataUInt;
             return kMtlDataULong;
-        case nm::air::TypeKind::Vector: {
+        case a830::air::TypeKind::Vector: {
             const uint32_t elem = infer_mtl_data_type_from_air_type(mod, t.elem_type);
             if (t.count >= 2u && t.count <= 4u &&
                 (elem == kMtlDataFloat || elem == kMtlDataHalf || elem == kMtlDataInt ||
@@ -653,10 +653,10 @@ uint32_t infer_mtl_data_type_from_air_type(const nm::air::AirModule &mod, uint32
             }
             return elem;
         }
-        case nm::air::TypeKind::Struct:  return kMtlDataStruct;
-        case nm::air::TypeKind::Array:   return kMtlDataArray;
-        case nm::air::TypeKind::Pointer: return kMtlDataPointer;
-        case nm::air::TypeKind::Opaque:
+        case a830::air::TypeKind::Struct:  return kMtlDataStruct;
+        case a830::air::TypeKind::Array:   return kMtlDataArray;
+        case a830::air::TypeKind::Pointer: return kMtlDataPointer;
+        case a830::air::TypeKind::Opaque:
             if (t.name.find("texture") != std::string::npos || t.name.find("depth") != std::string::npos) {
                 return kMtlDataTexture;
             }
@@ -668,38 +668,38 @@ uint32_t infer_mtl_data_type_from_air_type(const nm::air::AirModule &mod, uint32
 }
 
 struct ReflArenaBuilder {
-    const nm::air::AirModule &mod;
-    std::vector<NmAirReflTypeNode> types;
-    std::vector<NmAirReflStructMember> members;
+    const a830::air::AirModule &mod;
+    std::vector<A830AirReflTypeNode> types;
+    std::vector<A830AirReflStructMember> members;
 
-    const nm::air::AirMetadata *get_md(uint32_t id) const {
+    const a830::air::AirMetadata *get_md(uint32_t id) const {
         if (id == 0u || id >= mod.metadata.size()) return nullptr;
         return &mod.metadata[id];
     }
     bool md_str(uint32_t id, std::string &out) const {
         const auto *m = get_md(id);
-        if (!m || m->kind != nm::air::MdKind::String) return false;
+        if (!m || m->kind != a830::air::MdKind::String) return false;
         out = m->str;
         return true;
     }
     bool md_u64(uint32_t id, uint64_t &out) const {
         const auto *m = get_md(id);
-        if (!m || m->kind != nm::air::MdKind::Value) return false;
+        if (!m || m->kind != a830::air::MdKind::Value) return false;
         const auto *c = mod.lookup_constant(nullptr, m->val_id);
         if (!c) return false;
-        if (c->kind == nm::air::ValueKind::ConstInt) { out = c->int_val; return true; }
-        if (c->kind == nm::air::ValueKind::ConstNull) { out = 0u; return true; }
+        if (c->kind == a830::air::ValueKind::ConstInt) { out = c->int_val; return true; }
+        if (c->kind == a830::air::ValueKind::ConstNull) { out = 0u; return true; }
         return false;
     }
 
-    uint32_t push_node(const NmAirReflTypeNode &n) {
+    uint32_t push_node(const A830AirReflTypeNode &n) {
         const uint32_t idx = static_cast<uint32_t>(types.size());
         types.push_back(n);
         return idx;
     }
 
-    static NmAirReflTypeNode make_empty_node(uint32_t dt) {
-        NmAirReflTypeNode n{};
+    static A830AirReflTypeNode make_empty_node(uint32_t dt) {
+        A830AirReflTypeNode n{};
         n.data_type = dt;
         n.element_type_idx = kReflNoneIdx;
         return n;
@@ -707,13 +707,13 @@ struct ReflArenaBuilder {
 
     uint32_t build_from_air_type(uint32_t tid, int depth) {
         if (depth > 16 || tid >= mod.types.size()) return kReflNoneIdx;
-        const nm::air::AirType &t = mod.types[tid];
-        if (t.kind == nm::air::TypeKind::Struct) {
-            std::vector<NmAirReflStructMember> local_m;
+        const a830::air::AirType &t = mod.types[tid];
+        if (t.kind == a830::air::TypeKind::Struct) {
+            std::vector<A830AirReflStructMember> local_m;
             local_m.reserve(t.fields.size());
             for (size_t fi = 0; fi < t.fields.size(); ++fi) {
                 const uint32_t ftid = t.fields[fi];
-                NmAirReflStructMember sm{};
+                A830AirReflStructMember sm{};
                 std::snprintf(sm.name, sizeof(sm.name), "field_%zu", fi);
                 sm.offset = mod.struct_field_offset(tid, static_cast<uint32_t>(fi));
                 sm.data_type = infer_mtl_data_type_from_air_type(mod, ftid);
@@ -725,41 +725,41 @@ struct ReflArenaBuilder {
                 }
                 local_m.push_back(sm);
             }
-            NmAirReflTypeNode sn = make_empty_node(kMtlDataStruct);
+            A830AirReflTypeNode sn = make_empty_node(kMtlDataStruct);
             sn.member_start = static_cast<uint32_t>(members.size());
             sn.member_count = static_cast<uint32_t>(local_m.size());
             sn.data_size = mod.type_size_bytes(tid);
             members.insert(members.end(), local_m.begin(), local_m.end());
             return push_node(sn);
         }
-        if (t.kind == nm::air::TypeKind::Array) {
+        if (t.kind == a830::air::TypeKind::Array) {
             const uint32_t elem_idx = build_from_air_type(t.elem_type, depth + 1);
-            NmAirReflTypeNode an = make_empty_node(kMtlDataArray);
+            A830AirReflTypeNode an = make_empty_node(kMtlDataArray);
             an.element_type_idx = elem_idx;
             an.array_length = static_cast<uint32_t>(t.count);
             an.array_stride = mod.type_size_bytes(t.elem_type);
             an.data_size = mod.type_size_bytes(tid);
             return push_node(an);
         }
-        if (t.kind == nm::air::TypeKind::Pointer) {
+        if (t.kind == a830::air::TypeKind::Pointer) {
             const uint32_t elem_idx = t.is_opaque_ptr ? kReflNoneIdx : build_from_air_type(t.elem_type, depth + 1);
-            NmAirReflTypeNode pn = make_empty_node(kMtlDataPointer);
+            A830AirReflTypeNode pn = make_empty_node(kMtlDataPointer);
             pn.element_type_idx = elem_idx;
             pn.alignment = t.is_opaque_ptr ? 1u : std::max<uint32_t>(1u, mod.type_align_bytes(t.elem_type));
             pn.data_size = t.is_opaque_ptr ? 0u : mod.type_size_bytes(t.elem_type);
             pn.access = (t.addr_space == 2u) ? kMtlAccessReadOnly : kMtlAccessReadWrite;
             return push_node(pn);
         }
-        if (t.kind == nm::air::TypeKind::Opaque &&
+        if (t.kind == a830::air::TypeKind::Opaque &&
             (t.name.find("texture") != std::string::npos || t.name.find("depth") != std::string::npos)) {
-            NmAirReflTypeNode tn = make_empty_node(kMtlDataTexture);
+            A830AirReflTypeNode tn = make_empty_node(kMtlDataTexture);
             uint32_t is_ms = 0u;
             parse_tex_info_from_name(t.name, tn.texture_type, tn.texture_data_type, tn.is_depth_texture, is_ms);
             tn.access = kMtlAccessReadOnly;
             return push_node(tn);
         }
         const uint32_t dt = infer_mtl_data_type_from_air_type(mod, tid);
-        NmAirReflTypeNode sn = make_empty_node(dt);
+        A830AirReflTypeNode sn = make_empty_node(dt);
         sn.data_size = mod.type_size_bytes(tid);
         return push_node(sn);
     }
@@ -767,7 +767,7 @@ struct ReflArenaBuilder {
     uint32_t build_from_array_md(uint32_t md_id, uint32_t hint_size, int depth) {
         if (depth > 16) return kReflNoneIdx;
         const auto *amd = get_md(md_id);
-        if (!amd || amd->kind != nm::air::MdKind::Node || amd->operands.empty()) return kReflNoneIdx;
+        if (!amd || amd->kind != a830::air::MdKind::Node || amd->operands.empty()) return kReflNoneIdx;
         const auto &ops = amd->operands;
         uint64_t len = 0u, stride = 0u, arg_stride = 0u;
         std::string elem_tn;
@@ -796,7 +796,7 @@ struct ReflArenaBuilder {
         }
         if (elem_idx == kReflNoneIdx) {
             const uint32_t edt = parse_mtl_data_type_name(elem_tn);
-            NmAirReflTypeNode en = make_empty_node(edt);
+            A830AirReflTypeNode en = make_empty_node(edt);
             en.data_size = static_cast<uint32_t>(stride);
             if (edt == kMtlDataTexture) {
                 uint32_t is_ms = 0u;
@@ -804,7 +804,7 @@ struct ReflArenaBuilder {
             }
             elem_idx = push_node(en);
         }
-        NmAirReflTypeNode an = make_empty_node(kMtlDataArray);
+        A830AirReflTypeNode an = make_empty_node(kMtlDataArray);
         an.element_type_idx = elem_idx;
         an.array_length = static_cast<uint32_t>(len);
         an.array_stride = static_cast<uint32_t>(stride);
@@ -816,9 +816,9 @@ struct ReflArenaBuilder {
     uint32_t build_from_struct_md(uint32_t md_id, uint32_t hint_size, int depth) {
         if (depth > 16) return kReflNoneIdx;
         const auto *sti = get_md(md_id);
-        if (!sti || sti->kind != nm::air::MdKind::Node) return kReflNoneIdx;
+        if (!sti || sti->kind != a830::air::MdKind::Node) return kReflNoneIdx;
         const auto &ops = sti->operands;
-        std::vector<NmAirReflStructMember> local_m;
+        std::vector<A830AirReflStructMember> local_m;
         uint32_t max_end = 0u;
         size_t j = 0u;
         while (j < ops.size()) {
@@ -839,7 +839,7 @@ struct ReflArenaBuilder {
                 md_str(ops[j + 3u], tn) &&
                 md_str(ops[j + 4u], fn)) {
                 j += 5u;
-                NmAirReflStructMember sm{};
+                A830AirReflStructMember sm{};
                 std::snprintf(sm.name, sizeof(sm.name), "%s", fn.c_str());
                 sm.offset = static_cast<uint32_t>(bo);
                 sm.data_type = parse_mtl_data_type_name(tn);
@@ -897,7 +897,7 @@ struct ReflArenaBuilder {
                 uint64_t indirect_first_id = 0u;
                 if (indirect_md != 0u) {
                     const auto *imd = get_md(indirect_md);
-                    if (imd && imd->kind == nm::air::MdKind::Node) {
+                    if (imd && imd->kind == a830::air::MdKind::Node) {
                         for (size_t k = 0u; k < imd->operands.size(); ++k) {
                             std::string ik;
                             if (!md_str(imd->operands[k], ik)) continue;
@@ -951,7 +951,7 @@ struct ReflArenaBuilder {
                 uint32_t elem_type_idx = kReflNoneIdx;
                 if (ind_is_tex || sm.data_type == kMtlDataTexture) {
                     sm.data_type = kMtlDataTexture;
-                    NmAirReflTypeNode tx = make_empty_node(kMtlDataTexture);
+                    A830AirReflTypeNode tx = make_empty_node(kMtlDataTexture);
                     uint32_t is_ms = 0u;
                     parse_tex_info_from_name(tn, tx.texture_type, tx.texture_data_type, tx.is_depth_texture, is_ms);
                     tx.access = ind_access;
@@ -966,11 +966,11 @@ struct ReflArenaBuilder {
                     } else if (child_array_md != 0u) {
                         elem_idx = build_from_array_md(child_array_md, ind_buf_size, depth + 1);
                     } else {
-                        NmAirReflTypeNode en = make_empty_node(parse_mtl_data_type_name(tn));
+                        A830AirReflTypeNode en = make_empty_node(parse_mtl_data_type_name(tn));
                         en.data_size = ind_buf_size;
                         elem_idx = push_node(en);
                     }
-                    NmAirReflTypeNode pn = make_empty_node(kMtlDataPointer);
+                    A830AirReflTypeNode pn = make_empty_node(kMtlDataPointer);
                     pn.element_type_idx = elem_idx;
                     pn.alignment = ind_buf_align;
                     pn.data_size = ind_buf_size;
@@ -986,11 +986,11 @@ struct ReflArenaBuilder {
                 }
                 if (arr_len > 0u && sm.data_type != kMtlDataArray) {
                     if (elem_type_idx == kReflNoneIdx) {
-                        NmAirReflTypeNode en = make_empty_node(sm.data_type);
+                        A830AirReflTypeNode en = make_empty_node(sm.data_type);
                         en.data_size = static_cast<uint32_t>(bs);
                         elem_type_idx = push_node(en);
                     }
-                    NmAirReflTypeNode an = make_empty_node(kMtlDataArray);
+                    A830AirReflTypeNode an = make_empty_node(kMtlDataArray);
                     an.element_type_idx = elem_type_idx;
                     an.array_length = static_cast<uint32_t>(arr_len);
                     an.array_stride = static_cast<uint32_t>(bs);
@@ -1006,7 +1006,7 @@ struct ReflArenaBuilder {
                 ++j;
             }
         }
-        NmAirReflTypeNode sn = make_empty_node(kMtlDataStruct);
+        A830AirReflTypeNode sn = make_empty_node(kMtlDataStruct);
         sn.member_start = static_cast<uint32_t>(members.size());
         sn.member_count = static_cast<uint32_t>(local_m.size());
         sn.data_size = hint_size ? hint_size : max_end;
@@ -1016,28 +1016,28 @@ struct ReflArenaBuilder {
 };
 
 struct ArgBufLayoutBuilder {
-    const nm::air::AirModule &mod;
-    const std::unordered_map<uint32_t, NmAirFuncConstValue> &fc_map;
-    std::vector<NmAirArgBufLayout> layouts;
-    std::vector<NmAirArgBufSlot> slots;
+    const a830::air::AirModule &mod;
+    const std::unordered_map<uint32_t, A830AirFuncConstValue> &fc_map;
+    std::vector<A830AirArgBufLayout> layouts;
+    std::vector<A830AirArgBufSlot> slots;
     std::unordered_set<uint32_t> active_md;
 
-    const nm::air::AirMetadata *get_md(uint32_t id) const {
+    const a830::air::AirMetadata *get_md(uint32_t id) const {
         if (id == 0u || id >= mod.metadata.size()) return nullptr;
         return &mod.metadata[id];
     }
     bool md_str(uint32_t id, std::string &out) const {
         const auto *m = get_md(id);
-        if (!m || m->kind != nm::air::MdKind::String) return false;
+        if (!m || m->kind != a830::air::MdKind::String) return false;
         out = m->str;
         return true;
     }
     bool md_u64_or_fc(uint32_t id, uint64_t &out) const {
         const auto *m = get_md(id);
-        if (!m || m->kind != nm::air::MdKind::Value) return false;
+        if (!m || m->kind != a830::air::MdKind::Value) return false;
         if (const auto *c = mod.lookup_constant(nullptr, m->val_id)) {
-            if (c->kind == nm::air::ValueKind::ConstInt) { out = c->int_val; return true; }
-            if (c->kind == nm::air::ValueKind::ConstNull) { out = 0u; return true; }
+            if (c->kind == a830::air::ValueKind::ConstInt) { out = c->int_val; return true; }
+            if (c->kind == a830::air::ValueKind::ConstNull) { out = 0u; return true; }
         }
         if (auto fcit = mod.global_to_fc_index.find(m->val_id); fcit != mod.global_to_fc_index.end()) {
             auto it = fc_map.find(fcit->second);
@@ -1056,7 +1056,7 @@ struct ArgBufLayoutBuilder {
 
     bool decode_struct(uint32_t md_id,
                        int depth,
-                       std::vector<NmAirArgBufSlot> &out_slots,
+                       std::vector<A830AirArgBufSlot> &out_slots,
                        uint32_t &out_id_span,
                        uint32_t &out_max_end) {
         out_slots.clear();
@@ -1064,7 +1064,7 @@ struct ArgBufLayoutBuilder {
         out_max_end = 0u;
         if (depth > 16) return false;
         const auto *sti = get_md(md_id);
-        if (!sti || sti->kind != nm::air::MdKind::Node) return false;
+        if (!sti || sti->kind != a830::air::MdKind::Node) return false;
         if (!active_md.insert(md_id).second) return false;
         struct ScopeGuard {
             std::unordered_set<uint32_t> &s;
@@ -1123,9 +1123,9 @@ struct ArgBufLayoutBuilder {
             if (has_indirect) {
                 uint64_t first_id64 = 0u;
                 const auto *imd = get_md(indirect_md);
-                if (imd && imd->kind == nm::air::MdKind::Node) {
+                if (imd && imd->kind == a830::air::MdKind::Node) {
                     bool have_kind = false;
-                    uint32_t kind = NM_AIR_ARGBUF_CONSTANT;
+                    uint32_t kind = A830_AIR_ARGBUF_CONSTANT;
                     bool is_argbuf = false;
                     bool have_id = false;
                     uint32_t id = 0u;
@@ -1138,17 +1138,17 @@ struct ArgBufLayoutBuilder {
                         if (!md_str(imd->operands[k], ik)) continue;
                         uint64_t iv = 0u;
                         if (ik == "air.buffer") {
-                            kind = NM_AIR_ARGBUF_BUFFER; have_kind = true;
+                            kind = A830_AIR_ARGBUF_BUFFER; have_kind = true;
                         } else if (ik == "air.indirect_buffer") {
-                            kind = NM_AIR_ARGBUF_BUFFER; have_kind = true; is_argbuf = true;
+                            kind = A830_AIR_ARGBUF_BUFFER; have_kind = true; is_argbuf = true;
                         } else if (ik == "air.texture") {
-                            kind = NM_AIR_ARGBUF_TEXTURE; have_kind = true;
+                            kind = A830_AIR_ARGBUF_TEXTURE; have_kind = true;
                         } else if (ik == "air.sampler") {
-                            kind = NM_AIR_ARGBUF_SAMPLER; have_kind = true;
+                            kind = A830_AIR_ARGBUF_SAMPLER; have_kind = true;
                         } else if (ik == "air.visible_function_table") {
-                            kind = NM_AIR_ARGBUF_VFT; have_kind = true;
+                            kind = A830_AIR_ARGBUF_VFT; have_kind = true;
                         } else if (ik == "air.indirect_constant") {
-                            kind = NM_AIR_ARGBUF_CONSTANT; have_kind = true;
+                            kind = A830_AIR_ARGBUF_CONSTANT; have_kind = true;
                         } else if (ik == "air.location_index" && k + 1u < imd->operands.size() &&
                                    md_u64_or_fc(imd->operands[k + 1u], iv)) {
                             if (iv > UINT32_MAX) return false;
@@ -1180,7 +1180,7 @@ struct ArgBufLayoutBuilder {
                     if (arr_len > 0u && per_slot > 1u) return false;
                     if (bs == 0u || (bs % per_slot) != 0u) return false;
                     const uint32_t elem_size = bs / per_slot;
-                    if (kind != NM_AIR_ARGBUF_CONSTANT && elem_size != 8u) return false;
+                    if (kind != A830_AIR_ARGBUF_CONSTANT && elem_size != 8u) return false;
                     if (outer > UINT32_MAX / per_slot) return false;
                     const uint32_t total_count = outer * per_slot;
                     uint32_t nested_idx = kReflNoneIdx;
@@ -1190,7 +1190,7 @@ struct ArgBufLayoutBuilder {
                         }
                     }
                     for (uint32_t q = 0u; q < total_count; ++q) {
-                        NmAirArgBufSlot slot{};
+                        A830AirArgBufSlot slot{};
                         slot.argument_index = id + q;
                         slot.kind = kind;
                         slot.byte_offset = bo + q * elem_size;
@@ -1203,7 +1203,7 @@ struct ArgBufLayoutBuilder {
                 } else if (md_u64_or_fc(indirect_md, first_id64)) {
                     if (first_id64 > UINT32_MAX || prefix_struct_md == 0u) return false;
                     const uint32_t first_id = static_cast<uint32_t>(first_id64);
-                    std::vector<NmAirArgBufSlot> inner_slots;
+                    std::vector<A830AirArgBufSlot> inner_slots;
                     uint32_t inner_span = 0u, inner_end = 0u;
                     if (!decode_struct(prefix_struct_md, depth + 1, inner_slots, inner_span, inner_end)) {
                         return false;
@@ -1213,7 +1213,7 @@ struct ArgBufLayoutBuilder {
                         const uint32_t elem_off = bo + e * bs;
                         const uint32_t elem_id_base = first_id + e * inner_span;
                         for (const auto &is : inner_slots) {
-                            NmAirArgBufSlot s = is;
+                            A830AirArgBufSlot s = is;
                             s.argument_index += elem_id_base;
                             s.byte_offset += elem_off;
                             out_slots.push_back(s);
@@ -1225,7 +1225,7 @@ struct ArgBufLayoutBuilder {
                     return false;
                 }
             } else if (prefix_struct_md != 0u) {
-                std::vector<NmAirArgBufSlot> inner_slots;
+                std::vector<A830AirArgBufSlot> inner_slots;
                 uint32_t inner_span = 0u, inner_end = 0u;
                 if (!decode_struct(prefix_struct_md, depth + 1, inner_slots, inner_span, inner_end)) {
                     return false;
@@ -1234,7 +1234,7 @@ struct ArgBufLayoutBuilder {
                 if (!inner_slots.empty()) {
                     if (arr_len > 1u) return false;
                     for (const auto &is : inner_slots) {
-                        NmAirArgBufSlot s = is;
+                        A830AirArgBufSlot s = is;
                         s.byte_offset += bo;
                         out_slots.push_back(s);
                     }
@@ -1252,8 +1252,8 @@ struct ArgBufLayoutBuilder {
                       uint32_t &out_layout_idx) {
         if (depth > 16 || struct_md_id == 0u) return false;
         const uint32_t idx = static_cast<uint32_t>(layouts.size());
-        layouts.push_back(NmAirArgBufLayout{encoded_len, std::max<uint32_t>(1u, alignment), 0u, 0u});
-        std::vector<NmAirArgBufSlot> local_slots;
+        layouts.push_back(A830AirArgBufLayout{encoded_len, std::max<uint32_t>(1u, alignment), 0u, 0u});
+        std::vector<A830AirArgBufSlot> local_slots;
         uint32_t span = 0u, max_end = 0u;
         if (!decode_struct(struct_md_id, depth, local_slots, span, max_end)) {
             return false;
@@ -1276,39 +1276,39 @@ struct ArgBufLayoutBuilder {
     }
 };
 
-NmAirStatus parse_metallib_entry(const uint8_t *metallib_bytes,
+A830AirStatus parse_metallib_entry(const uint8_t *metallib_bytes,
                                  size_t metallib_size,
                                  const char *function_name,
-                                 nm::air::AirModule &out_mod,
-                                 const nm::air::AirEntryPointMeta *&out_entry) {
+                                 a830::air::AirModule &out_mod,
+                                 const a830::air::AirEntryPointMeta *&out_entry) {
     out_entry = nullptr;
     const uint8_t *bc_ptr = nullptr;
     size_t bc_size = 0;
-    nm::air::MtlbArchive arc;
+    a830::air::MtlbArchive arc;
     std::string err;
     std::string target_fn = function_name ? function_name : "";
 
-    if (nm::air::parse_mtlb(metallib_bytes, metallib_size, false, arc, err)) {
-        const nm::air::MtlbFunctionEntry *fe = nullptr;
+    if (a830::air::parse_mtlb(metallib_bytes, metallib_size, false, arc, err)) {
+        const a830::air::MtlbFunctionEntry *fe = nullptr;
         if (!target_fn.empty()) {
             fe = arc.find_function(target_fn);
         } else if (arc.functions.size() == 1) {
             fe = &arc.functions[0];
             target_fn = fe->name;
         }
-        if (!fe) return NM_AIR_ERR_FUNCTION_NOT_FOUND;
+        if (!fe) return A830_AIR_ERR_FUNCTION_NOT_FOUND;
         if (!fe->has_bitcode || !fe->bitcode_ptr || fe->bitcode_size == 0) {
-            return NM_AIR_ERR_INVALID_BITCODE;
+            return A830_AIR_ERR_INVALID_BITCODE;
         }
         bc_ptr = fe->bitcode_ptr;
         bc_size = fe->bitcode_size;
-    } else if (!nm::air::unwrap_bitcode(metallib_bytes, metallib_size, bc_ptr, bc_size, err)) {
-        return NM_AIR_ERR_INVALID_MTLB;
+    } else if (!a830::air::unwrap_bitcode(metallib_bytes, metallib_size, bc_ptr, bc_size, err)) {
+        return A830_AIR_ERR_INVALID_MTLB;
     }
 
-    if (!nm::air::parse_air_bitcode(bc_ptr, bc_size, out_mod, err) ||
-        !nm::air::parse_air_metadata(out_mod, err)) {
-        return NM_AIR_ERR_INVALID_BITCODE;
+    if (!a830::air::parse_air_bitcode(bc_ptr, bc_size, out_mod, err) ||
+        !a830::air::parse_air_metadata(out_mod, err)) {
+        return A830_AIR_ERR_INVALID_BITCODE;
     }
 
     if (!target_fn.empty()) {
@@ -1318,11 +1318,11 @@ NmAirStatus parse_metallib_entry(const uint8_t *metallib_bytes,
     } else if (out_mod.entries.size() == 1) {
         out_entry = &out_mod.entries[0];
     }
-    return out_entry ? NM_AIR_OK : NM_AIR_ERR_FUNCTION_NOT_FOUND;
+    return out_entry ? A830_AIR_OK : A830_AIR_ERR_FUNCTION_NOT_FOUND;
 }
 
-bool eval_fc_global_u32(const nm::air::AirModule &mod,
-                        const std::unordered_map<uint32_t, NmAirFuncConstValue> &fc_map,
+bool eval_fc_global_u32(const a830::air::AirModule &mod,
+                        const std::unordered_map<uint32_t, A830AirFuncConstValue> &fc_map,
                         uint32_t gvid,
                         uint32_t &out_v) {
     if (gvid == UINT32_MAX) return false;
@@ -1345,45 +1345,45 @@ bool eval_fc_global_u32(const nm::air::AirModule &mod,
 
 extern "C" {
 
-NmAirStatus nm_air_metallib_inspect_reflection(const uint8_t *metallib_bytes,
+A830AirStatus a830_air_metallib_inspect_reflection(const uint8_t *metallib_bytes,
                                                size_t metallib_size,
                                                const char *function_name,
-                                               const NmAirFuncConstValue *func_constants,
+                                               const A830AirFuncConstValue *func_constants,
                                                uint32_t func_constant_count,
-                                               NmAirInspectedReflection *out_refl) {
+                                               A830AirInspectedReflection *out_refl) {
     if (!metallib_bytes || metallib_size == 0 || !out_refl ||
         (func_constant_count > 0 && !func_constants)) {
-        return NM_AIR_ERR_INVALID_ARGUMENT;
+        return A830_AIR_ERR_INVALID_ARGUMENT;
     }
     std::memset(out_refl, 0, sizeof(*out_refl));
 
-    nm::air::AirModule mod;
-    const nm::air::AirEntryPointMeta *entry = nullptr;
-    const NmAirStatus pst = parse_metallib_entry(metallib_bytes, metallib_size, function_name, mod, entry);
-    if (pst != NM_AIR_OK) return pst;
+    a830::air::AirModule mod;
+    const a830::air::AirEntryPointMeta *entry = nullptr;
+    const A830AirStatus pst = parse_metallib_entry(metallib_bytes, metallib_size, function_name, mod, entry);
+    if (pst != A830_AIR_OK) return pst;
 
-    std::unordered_map<uint32_t, NmAirFuncConstValue> fc_map;
+    std::unordered_map<uint32_t, A830AirFuncConstValue> fc_map;
     for (uint32_t i = 0; i < func_constant_count; ++i) {
         fc_map[func_constants[i].index] = func_constants[i];
     }
 
-    const nm::air::AirFunction *afn = mod.lookup_function(entry->func_val_id);
+    const a830::air::AirFunction *afn = mod.lookup_function(entry->func_val_id);
     if (!afn) afn = mod.find_function_by_name(entry->func_name);
 
     ReflArenaBuilder arena{mod, {}, {}};
-    std::vector<NmAirReflArgument> args_out;
+    std::vector<A830AirReflArgument> args_out;
     args_out.reserve(entry->inputs.size());
 
     for (const auto &raw_a : entry->inputs) {
-        if (raw_a.kind != nm::air::AirArgKind::Buffer &&
-            raw_a.kind != nm::air::AirArgKind::ArgumentBuffer &&
-            raw_a.kind != nm::air::AirArgKind::Texture &&
-            raw_a.kind != nm::air::AirArgKind::Sampler &&
-            raw_a.kind != nm::air::AirArgKind::VisibleFunctionTable) {
+        if (raw_a.kind != a830::air::AirArgKind::Buffer &&
+            raw_a.kind != a830::air::AirArgKind::ArgumentBuffer &&
+            raw_a.kind != a830::air::AirArgKind::Texture &&
+            raw_a.kind != a830::air::AirArgKind::Sampler &&
+            raw_a.kind != a830::air::AirArgKind::VisibleFunctionTable) {
             continue;
         }
 
-        NmAirReflArgument ra{};
+        A830AirReflArgument ra{};
         std::snprintf(ra.name, sizeof(ra.name), "%s", raw_a.arg_name.c_str());
         ra.buffer_type_idx = kReflNoneIdx;
         ra.pointer_type_idx = kReflNoneIdx;
@@ -1406,13 +1406,13 @@ NmAirStatus nm_air_metallib_inspect_reflection(const uint8_t *metallib_bytes,
         uint32_t pointee_tid = UINT32_MAX;
         if (afn && raw_a.arg_index < afn->arg_type_ids.size()) {
             const uint32_t atid = afn->arg_type_ids[raw_a.arg_index];
-            if (atid < mod.types.size() && mod.types[atid].kind == nm::air::TypeKind::Pointer &&
+            if (atid < mod.types.size() && mod.types[atid].kind == a830::air::TypeKind::Pointer &&
                 !mod.types[atid].is_opaque_ptr) {
                 pointee_tid = mod.types[atid].elem_type;
             }
         }
 
-        if (raw_a.kind == nm::air::AirArgKind::Buffer && raw_a.address_space == 3u) {
+        if (raw_a.kind == a830::air::AirArgKind::Buffer && raw_a.address_space == 3u) {
             ra.type = kMtlArgThreadgroupMemory;
             ra.access = raw_a.access ? map_air_access_to_mtl(raw_a.access) : kMtlAccessReadWrite;
             uint32_t align = raw_a.type_align;
@@ -1423,8 +1423,8 @@ NmAirStatus nm_air_metallib_inspect_reflection(const uint8_t *metallib_bytes,
             }
             ra.threadgroup_alignment = std::max<uint32_t>(1u, align);
             ra.threadgroup_data_size = sz;
-        } else if (raw_a.kind == nm::air::AirArgKind::Buffer ||
-                   raw_a.kind == nm::air::AirArgKind::ArgumentBuffer) {
+        } else if (raw_a.kind == a830::air::AirArgKind::Buffer ||
+                   raw_a.kind == a830::air::AirArgKind::ArgumentBuffer) {
             ra.type = kMtlArgBuffer;
             ra.access = (raw_a.address_space == 2u) ? kMtlAccessReadOnly : map_air_access_to_mtl(raw_a.access);
             uint32_t align = raw_a.type_align;
@@ -1441,8 +1441,8 @@ NmAirStatus nm_air_metallib_inspect_reflection(const uint8_t *metallib_bytes,
             } else if (raw_a.array_type_info_md_id != 0u) {
                 pt_idx = arena.build_from_array_md(raw_a.array_type_info_md_id, sz, 0);
             } else if (pointee_tid < mod.types.size() &&
-                       (mod.types[pointee_tid].kind == nm::air::TypeKind::Struct ||
-                        mod.types[pointee_tid].kind == nm::air::TypeKind::Array)) {
+                       (mod.types[pointee_tid].kind == a830::air::TypeKind::Struct ||
+                        mod.types[pointee_tid].kind == a830::air::TypeKind::Array)) {
                 pt_idx = arena.build_from_air_type(pointee_tid, 0);
             }
 
@@ -1456,20 +1456,20 @@ NmAirStatus nm_air_metallib_inspect_reflection(const uint8_t *metallib_bytes,
                     dt = infer_mtl_data_type_from_air_type(mod, pointee_tid);
                 }
                 ra.buffer_data_type = dt;
-                NmAirReflTypeNode en = ReflArenaBuilder::make_empty_node(dt);
+                A830AirReflTypeNode en = ReflArenaBuilder::make_empty_node(dt);
                 en.data_size = sz;
                 pt_idx = arena.push_node(en);
             }
             ra.buffer_data_size = sz;
 
-            NmAirReflTypeNode pn = ReflArenaBuilder::make_empty_node(kMtlDataPointer);
+            A830AirReflTypeNode pn = ReflArenaBuilder::make_empty_node(kMtlDataPointer);
             pn.element_type_idx = pt_idx;
             pn.alignment = ra.buffer_alignment;
             pn.data_size = ra.buffer_data_size;
             pn.access = ra.access;
-            pn.is_argument_buffer = (raw_a.kind == nm::air::AirArgKind::ArgumentBuffer) ? 1u : 0u;
+            pn.is_argument_buffer = (raw_a.kind == a830::air::AirArgKind::ArgumentBuffer) ? 1u : 0u;
             ra.pointer_type_idx = arena.push_node(pn);
-        } else if (raw_a.kind == nm::air::AirArgKind::Texture) {
+        } else if (raw_a.kind == a830::air::AirArgKind::Texture) {
             ra.type = kMtlArgTexture;
             ra.access = map_air_access_to_mtl(raw_a.access);
             if (!raw_a.type_name.empty()) {
@@ -1481,10 +1481,10 @@ NmAirStatus nm_air_metallib_inspect_reflection(const uint8_t *metallib_bytes,
                 ra.is_depth_texture = raw_a.tex_depth ? 1u : 0u;
                 ra.is_multisampled = (raw_a.tex_dim == 6u) ? 1u : 0u;
             }
-        } else if (raw_a.kind == nm::air::AirArgKind::Sampler) {
+        } else if (raw_a.kind == a830::air::AirArgKind::Sampler) {
             ra.type = kMtlArgSampler;
             ra.access = kMtlAccessReadOnly;
-        } else if (raw_a.kind == nm::air::AirArgKind::VisibleFunctionTable) {
+        } else if (raw_a.kind == a830::air::AirArgKind::VisibleFunctionTable) {
             ra.type = kMtlArgVisibleFunctionTable;
             ra.access = kMtlAccessReadOnly;
         }
@@ -1493,10 +1493,10 @@ NmAirStatus nm_air_metallib_inspect_reflection(const uint8_t *metallib_bytes,
     }
 
     switch (entry->stage) {
-        case nm::air::AirStage::Vertex:   out_refl->stage = NM_AIR_STAGE_VERTEX; break;
-        case nm::air::AirStage::Fragment: out_refl->stage = NM_AIR_STAGE_FRAGMENT; break;
-        case nm::air::AirStage::Compute:  out_refl->stage = NM_AIR_STAGE_COMPUTE; break;
-        default:                          out_refl->stage = NM_AIR_STAGE_UNKNOWN; break;
+        case a830::air::AirStage::Vertex:   out_refl->stage = A830_AIR_STAGE_VERTEX; break;
+        case a830::air::AirStage::Fragment: out_refl->stage = A830_AIR_STAGE_FRAGMENT; break;
+        case a830::air::AirStage::Compute:  out_refl->stage = A830_AIR_STAGE_COMPUTE; break;
+        default:                          out_refl->stage = A830_AIR_STAGE_UNKNOWN; break;
     }
 
     bool oom = false;
@@ -1504,13 +1504,13 @@ NmAirStatus nm_air_metallib_inspect_reflection(const uint8_t *metallib_bytes,
     out_refl->types = dup_vec(arena.types, &out_refl->type_count, oom);
     out_refl->members = dup_vec(arena.members, &out_refl->member_count, oom);
     if (oom) {
-        nm_air_free_inspected_reflection(out_refl);
-        return NM_AIR_ERR_OUT_OF_MEMORY;
+        a830_air_free_inspected_reflection(out_refl);
+        return A830_AIR_ERR_OUT_OF_MEMORY;
     }
-    return NM_AIR_OK;
+    return A830_AIR_OK;
 }
 
-void nm_air_free_inspected_reflection(NmAirInspectedReflection *refl) {
+void a830_air_free_inspected_reflection(A830AirInspectedReflection *refl) {
     if (!refl) return;
     std::free(refl->arguments);
     std::free(refl->types);
@@ -1518,36 +1518,36 @@ void nm_air_free_inspected_reflection(NmAirInspectedReflection *refl) {
     std::memset(refl, 0, sizeof(*refl));
 }
 
-NmAirStatus nm_air_metallib_inspect_argument_buffer(const uint8_t *metallib_bytes,
+A830AirStatus a830_air_metallib_inspect_argument_buffer(const uint8_t *metallib_bytes,
                                                     size_t metallib_size,
                                                     const char *function_name,
                                                     uint32_t buffer_index,
-                                                    const NmAirFuncConstValue *func_constants,
+                                                    const A830AirFuncConstValue *func_constants,
                                                     uint32_t func_constant_count,
-                                                    NmAirInspectedArgBuf *out_argbuf) {
+                                                    A830AirInspectedArgBuf *out_argbuf) {
     if (!metallib_bytes || metallib_size == 0 || !out_argbuf ||
         (func_constant_count > 0 && !func_constants)) {
-        return NM_AIR_ERR_INVALID_ARGUMENT;
+        return A830_AIR_ERR_INVALID_ARGUMENT;
     }
     std::memset(out_argbuf, 0, sizeof(*out_argbuf));
 
-    nm::air::AirModule mod;
-    const nm::air::AirEntryPointMeta *entry = nullptr;
-    const NmAirStatus pst = parse_metallib_entry(metallib_bytes, metallib_size, function_name, mod, entry);
-    if (pst != NM_AIR_OK) return pst;
+    a830::air::AirModule mod;
+    const a830::air::AirEntryPointMeta *entry = nullptr;
+    const A830AirStatus pst = parse_metallib_entry(metallib_bytes, metallib_size, function_name, mod, entry);
+    if (pst != A830_AIR_OK) return pst;
 
-    std::unordered_map<uint32_t, NmAirFuncConstValue> fc_map;
+    std::unordered_map<uint32_t, A830AirFuncConstValue> fc_map;
     for (uint32_t i = 0; i < func_constant_count; ++i) {
         fc_map[func_constants[i].index] = func_constants[i];
     }
 
-    const nm::air::AirFunction *afn = mod.lookup_function(entry->func_val_id);
+    const a830::air::AirFunction *afn = mod.lookup_function(entry->func_val_id);
     if (!afn) afn = mod.find_function_by_name(entry->func_name);
 
-    const nm::air::AirArgMeta *found = nullptr;
+    const a830::air::AirArgMeta *found = nullptr;
     for (const auto &raw_a : entry->inputs) {
-        if (raw_a.kind != nm::air::AirArgKind::ArgumentBuffer &&
-            raw_a.kind != nm::air::AirArgKind::Buffer) {
+        if (raw_a.kind != a830::air::AirArgKind::ArgumentBuffer &&
+            raw_a.kind != a830::air::AirArgKind::Buffer) {
             continue;
         }
         uint32_t loc = raw_a.location_index;
@@ -1561,19 +1561,19 @@ NmAirStatus nm_air_metallib_inspect_argument_buffer(const uint8_t *metallib_byte
         }
         if (!active) continue;
         if (found != nullptr) {
-            return NM_AIR_ERR_INVALID_ARGUMENT;
+            return A830_AIR_ERR_INVALID_ARGUMENT;
         }
         found = &raw_a;
     }
-    if (!found || found->kind != nm::air::AirArgKind::ArgumentBuffer ||
+    if (!found || found->kind != a830::air::AirArgKind::ArgumentBuffer ||
         found->struct_type_info_md_id == 0u) {
-        return NM_AIR_ERR_INVALID_ARGUMENT;
+        return A830_AIR_ERR_INVALID_ARGUMENT;
     }
 
     uint32_t pointee_tid = UINT32_MAX;
     if (afn && found->arg_index < afn->arg_type_ids.size()) {
         const uint32_t atid = afn->arg_type_ids[found->arg_index];
-        if (atid < mod.types.size() && mod.types[atid].kind == nm::air::TypeKind::Pointer) {
+        if (atid < mod.types.size() && mod.types[atid].kind == a830::air::TypeKind::Pointer) {
             pointee_tid = mod.types[atid].elem_type;
         }
     }
@@ -1589,30 +1589,30 @@ NmAirStatus nm_air_metallib_inspect_argument_buffer(const uint8_t *metallib_byte
     uint32_t root_idx = kReflNoneIdx;
     if (!builder.build_layout(found->struct_type_info_md_id, sz, align, 0, root_idx) ||
         root_idx != 0u || builder.layouts.empty()) {
-        return NM_AIR_ERR_INVALID_BITCODE;
+        return A830_AIR_ERR_INVALID_BITCODE;
     }
 
     bool oom = false;
     out_argbuf->layouts = dup_vec(builder.layouts, &out_argbuf->layout_count, oom);
     out_argbuf->slots = dup_vec(builder.slots, &out_argbuf->slot_count, oom);
     if (oom) {
-        nm_air_free_inspected_argument_buffer(out_argbuf);
-        return NM_AIR_ERR_OUT_OF_MEMORY;
+        a830_air_free_inspected_argument_buffer(out_argbuf);
+        return A830_AIR_ERR_OUT_OF_MEMORY;
     }
-    return NM_AIR_OK;
+    return A830_AIR_OK;
 }
 
-void nm_air_free_inspected_argument_buffer(NmAirInspectedArgBuf *argbuf) {
+void a830_air_free_inspected_argument_buffer(A830AirInspectedArgBuf *argbuf) {
     if (!argbuf) return;
     std::free(argbuf->layouts);
     std::free(argbuf->slots);
     std::memset(argbuf, 0, sizeof(*argbuf));
 }
 
-NmAirStatus nm_air_compile(NmAirCompiler *compiler,
-                           const NmAirCompileRequest *req,
-                           NmAirCompiledShader *out_shader) {
-    if (!compiler || !req || !out_shader) return NM_AIR_ERR_INVALID_ARGUMENT;
+A830AirStatus a830_air_compile(A830AirCompiler *compiler,
+                           const A830AirCompileRequest *req,
+                           A830AirCompiledShader *out_shader) {
+    if (!compiler || !req || !out_shader) return A830_AIR_ERR_INVALID_ARGUMENT;
     std::memset(out_shader, 0, sizeof(*out_shader));
 
     if ((req->func_constant_count > 0 && !req->func_constants) ||
@@ -1620,7 +1620,7 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
         (req->visible_function_table_count > 0 && !req->visible_function_tables) ||
         (req->stitched_function_count > 0 && !req->stitched_functions)) {
         out_shader->error_detail_utf8 = dup_string("non-zero count with NULL array pointer in NmAirCompileRequest");
-        return NM_AIR_ERR_INVALID_ARGUMENT;
+        return A830_AIR_ERR_INVALID_ARGUMENT;
     }
 
     // Contract 7: missing linked functions MUST fail explicitly.
@@ -1633,7 +1633,7 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
                        : "<unnamed>";
         }
         out_shader->error_detail_utf8 = dup_string(msg);
-        return NM_AIR_ERR_MISSING_LINKED_FUNCTION;
+        return A830_AIR_ERR_MISSING_LINKED_FUNCTION;
     }
 
     auto strip_vis_suffix = [](std::string s) -> std::string {
@@ -1645,25 +1645,25 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
         return s;
     };
 
-    nm::air::LoweringOptions lopts;
-    lopts.allow_fp16 = (req->flags & NM_AIR_FLAG_ALLOW_FP16) != 0;
-    lopts.bindless = (req->flags & NM_AIR_FLAG_BINDLESS) != 0;
-    lopts.fs_desc_set_1 = (req->flags & NM_AIR_FLAG_FS_DESC_SET_1) != 0;
-    lopts.single_sample = (req->flags & NM_AIR_FLAG_SINGLE_SAMPLE) != 0;
-    lopts.tier2_argbuf = (req->flags & NM_AIR_FLAG_TIER2_ARGBUF) != 0;
-    lopts.enable_tex_mip_table = (req->flags & NM_AIR_FLAG_TEX_MIP_TABLE) != 0;
-    lopts.enable_gfx_buf_va_table = (req->flags & NM_AIR_FLAG_GFX_BUF_VA_TABLE) != 0;
-    lopts.capture_disasm = (req->flags & NM_AIR_FLAG_CAPTURE_DISASM) != 0;
-    lopts.capture_nir = (req->flags & NM_AIR_FLAG_CAPTURE_NIR) != 0;
+    a830::air::LoweringOptions lopts;
+    lopts.allow_fp16 = (req->flags & A830_AIR_FLAG_ALLOW_FP16) != 0;
+    lopts.bindless = (req->flags & A830_AIR_FLAG_BINDLESS) != 0;
+    lopts.fs_desc_set_1 = (req->flags & A830_AIR_FLAG_FS_DESC_SET_1) != 0;
+    lopts.single_sample = (req->flags & A830_AIR_FLAG_SINGLE_SAMPLE) != 0;
+    lopts.tier2_argbuf = (req->flags & A830_AIR_FLAG_TIER2_ARGBUF) != 0;
+    lopts.enable_tex_mip_table = (req->flags & A830_AIR_FLAG_TEX_MIP_TABLE) != 0;
+    lopts.enable_gfx_buf_va_table = (req->flags & A830_AIR_FLAG_GFX_BUF_VA_TABLE) != 0;
+    lopts.capture_disasm = (req->flags & A830_AIR_FLAG_CAPTURE_DISASM) != 0;
+    lopts.capture_nir = (req->flags & A830_AIR_FLAG_CAPTURE_NIR) != 0;
     lopts.raster_sample_count = lopts.single_sample
         ? 1u
-        : ((req->flags & NM_AIR_FLAG_RASTER_SAMPLES_4)
+        : ((req->flags & A830_AIR_FLAG_RASTER_SAMPLES_4)
                ? 4u
-               : ((req->flags & NM_AIR_FLAG_RASTER_SAMPLES_2) ? 2u : 1u));
+               : ((req->flags & A830_AIR_FLAG_RASTER_SAMPLES_2) ? 2u : 1u));
     for (int i = 0; i < 3; ++i) lopts.local_size_override[i] = req->local_size_override[i];
     if (req->func_constants && req->func_constant_count > 0) {
         for (uint32_t i = 0; i < req->func_constant_count; ++i) {
-            nm::air::FuncConstBinding fb;
+            a830::air::FuncConstBinding fb;
             fb.index = req->func_constants[i].index;
             fb.type = req->func_constants[i].type;
             fb.size = req->func_constants[i].size;
@@ -1673,23 +1673,23 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
     }
 
     // Parse optional MTLFunctionStitchingGraph, MTLLinkedFunctions, and MTLVisibleFunctionTable bindings!
-    const bool verify_linked_sha = (req->flags & NM_AIR_FLAG_VERIFY_MTLB_SHA) != 0;
+    const bool verify_linked_sha = (req->flags & A830_AIR_FLAG_VERIFY_MTLB_SHA) != 0;
     // Multi-function MTLBs handed in as linked functions; their other functions are searched for
     // [[visible]] references the linked function itself makes (see resolve_sibling_mtlb_functions).
     struct PendingLinkedMtlb {
-        nm::air::MtlbArchive arc;
-        std::shared_ptr<nm::air::AirModule> mod;
-        std::unordered_map<uint32_t, nm::air::FuncConstBinding> fcs;
+        a830::air::MtlbArchive arc;
+        std::shared_ptr<a830::air::AirModule> mod;
+        std::unordered_map<uint32_t, a830::air::FuncConstBinding> fcs;
     };
     std::vector<PendingLinkedMtlb> pending_linked_mtlbs;
-    auto parse_linked_target = [&](const NmAirLinkedFunction &lf,
+    auto parse_linked_target = [&](const A830AirLinkedFunction &lf,
                                    bool allow_stitch_ref,
                                    bool allow_empty_slot,
-                                   nm::air::LinkedFunctionTarget &out_t,
-                                   NmAirStatus &fail_st,
+                                   a830::air::LinkedFunctionTarget &out_t,
+                                   A830AirStatus &fail_st,
                                    std::string &fail_msg) -> bool {
         if (lf.func_constant_count > 0 && !lf.func_constants) {
-            fail_st = NM_AIR_ERR_INVALID_ARGUMENT;
+            fail_st = A830_AIR_ERR_INVALID_ARGUMENT;
             fail_msg = "linked function has non-zero func_constant_count with NULL func_constants";
             return false;
         }
@@ -1707,7 +1707,7 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
         }
         if (lf.func_constants && lf.func_constant_count > 0) {
             for (uint32_t fi = 0; fi < lf.func_constant_count; ++fi) {
-                nm::air::FuncConstBinding fb;
+                a830::air::FuncConstBinding fb;
                 fb.index = lf.func_constants[fi].index;
                 fb.type = lf.func_constants[fi].type;
                 fb.size = lf.func_constants[fi].size;
@@ -1718,23 +1718,23 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
 
         const uint8_t *lbc_ptr = nullptr;
         size_t lbc_size = 0;
-        nm::air::MtlbArchive larc;
+        a830::air::MtlbArchive larc;
         std::string lerr;
         if (lf.metallib_bytes && lf.metallib_size > 0) {
-            if (!nm::air::parse_mtlb(lf.metallib_bytes, lf.metallib_size, false, larc, lerr)) {
-                fail_st = NM_AIR_ERR_INVALID_MTLB;
+            if (!a830::air::parse_mtlb(lf.metallib_bytes, lf.metallib_size, false, larc, lerr)) {
+                fail_st = A830_AIR_ERR_INVALID_MTLB;
                 fail_msg = "invalid linked function MTLB for '" + entry_n + "': " +
                            (lerr.empty() ? "invalid MTLB container" : lerr);
                 return false;
             }
-            const nm::air::MtlbFunctionEntry *lfe = nullptr;
+            const a830::air::MtlbFunctionEntry *lfe = nullptr;
             if (!entry_n.empty()) lfe = larc.find_function(entry_n);
             if (!lfe && !entry_n.empty()) {
-                const std::string want_m = nm::air::extract_itanium_base_name(entry_n);
+                const std::string want_m = a830::air::extract_itanium_base_name(entry_n);
                 const std::string &want = want_m.empty() ? entry_n : want_m;
                 for (const auto &cand : larc.functions) {
                     const std::string cname = strip_vis_suffix(cand.name);
-                    if (cname == want || nm::air::extract_itanium_base_name(cname) == want) {
+                    if (cname == want || a830::air::extract_itanium_base_name(cname) == want) {
                         lfe = &cand;
                         entry_n = cand.name;
                         break;
@@ -1746,15 +1746,15 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
                 entry_n = lfe->name;
             }
             if (!lfe || !lfe->has_bitcode || !lfe->bitcode_ptr || lfe->bitcode_size == 0) {
-                fail_st = NM_AIR_ERR_MISSING_LINKED_FUNCTION;
+                fail_st = A830_AIR_ERR_MISSING_LINKED_FUNCTION;
                 fail_msg = "linked function not found in metallib: " + entry_n;
                 return false;
             }
             if (verify_linked_sha && lfe->wrapper_ptr && lfe->wrapper_size > 0) {
                 uint8_t digest[32];
-                nm::air::sha256_bytes(lfe->wrapper_ptr, lfe->wrapper_size, digest);
+                a830::air::sha256_bytes(lfe->wrapper_ptr, lfe->wrapper_size, digest);
                 if (std::memcmp(digest, lfe->sha256, 32) != 0) {
-                    fail_st = NM_AIR_ERR_INVALID_MTLB;
+                    fail_st = A830_AIR_ERR_INVALID_MTLB;
                     fail_msg = "linked function MTLB SHA-256 mismatch for " + lfe->name;
                     return false;
                 }
@@ -1771,25 +1771,25 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
                 out_t.stitched_symbol = entry_n;
                 return true;
             }
-            fail_st = NM_AIR_ERR_INVALID_ARGUMENT;
+            fail_st = A830_AIR_ERR_INVALID_ARGUMENT;
             fail_msg = "linked function '" + entry_n + "' missing metallib_bytes/bitcode_bytes";
             return false;
         }
-        auto lmod = std::make_shared<nm::air::AirModule>();
-        if (!nm::air::parse_air_bitcode(lbc_ptr, lbc_size, *lmod, lerr) ||
-            !nm::air::parse_air_metadata(*lmod, lerr)) {
-            fail_st = NM_AIR_ERR_INVALID_BITCODE;
+        auto lmod = std::make_shared<a830::air::AirModule>();
+        if (!a830::air::parse_air_bitcode(lbc_ptr, lbc_size, *lmod, lerr) ||
+            !a830::air::parse_air_metadata(*lmod, lerr)) {
+            fail_st = A830_AIR_ERR_INVALID_BITCODE;
             fail_msg = "failed parsing linked function AIR bitcode for '" + entry_n + "': " + lerr;
             return false;
         }
-        const nm::air::AirFunction *lfn = entry_n.empty() ? nullptr : lmod->find_function_by_name(entry_n);
+        const a830::air::AirFunction *lfn = entry_n.empty() ? nullptr : lmod->find_function_by_name(entry_n);
         if ((!lfn || lfn->is_declaration) && !entry_n.empty()) {
-            const std::string want_m = nm::air::extract_itanium_base_name(entry_n);
+            const std::string want_m = a830::air::extract_itanium_base_name(entry_n);
             const std::string &want = want_m.empty() ? entry_n : want_m;
             for (const auto &f : lmod->functions) {
                 if (f.is_declaration || f.section == "air.static_init") continue;
                 const std::string fname = strip_vis_suffix(f.name);
-                if (fname == want || nm::air::extract_itanium_base_name(fname) == want) {
+                if (fname == want || a830::air::extract_itanium_base_name(fname) == want) {
                     lfn = &f;
                     entry_n = f.name;
                     break;
@@ -1809,7 +1809,7 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
             }
         }
         if (!lfn || lfn->is_declaration) {
-            fail_st = NM_AIR_ERR_MISSING_LINKED_FUNCTION;
+            fail_st = A830_AIR_ERR_MISSING_LINKED_FUNCTION;
             fail_msg = "linked function definition missing in AIR module: " + entry_n;
             return false;
         }
@@ -1825,24 +1825,24 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
     // Parse stitched functions FIRST so linked_functions / VFT entries can reference them by symbol_name!
     if (req->stitched_functions && req->stitched_function_count > 0) {
         for (uint32_t si = 0; si < req->stitched_function_count; ++si) {
-            const NmAirStitchGraph &sg = req->stitched_functions[si];
+            const A830AirStitchGraph &sg = req->stitched_functions[si];
             const bool is_void_kernel = (sg.output_node_index == UINT32_MAX);
             if (!sg.symbol_name || !sg.symbol_name[0] || sg.node_count == 0 || !sg.nodes ||
                 (!is_void_kernel && sg.output_node_index >= sg.node_count) ||
                 (sg.function_count > 0 && !sg.functions) ||
                 (sg.input_count > 0 && !sg.inputs)) {
                 out_shader->error_detail_utf8 = dup_string("invalid NmAirStitchGraph descriptor");
-                return NM_AIR_ERR_INVALID_ARGUMENT;
+                return A830_AIR_ERR_INVALID_ARGUMENT;
             }
-            nm::air::StitchGraphDef gd;
+            a830::air::StitchGraphDef gd;
             gd.symbol_name = strip_vis_suffix(sg.symbol_name);
             gd.output_node_index = sg.output_node_index;
             if (sg.input_count > 0) {
                 gd.inputs.reserve(sg.input_count);
                 for (uint32_t ii = 0; ii < sg.input_count; ++ii) {
-                    const NmAirStitchInput &in = sg.inputs[ii];
-                    nm::air::StitchInputDef idef;
-                    idef.kind = static_cast<nm::air::StitchInputKind>(in.kind);
+                    const A830AirStitchInput &in = sg.inputs[ii];
+                    a830::air::StitchInputDef idef;
+                    idef.kind = static_cast<a830::air::StitchInputKind>(in.kind);
                     idef.binding = in.binding;
                     idef.byte_offset = in.byte_offset;
                     idef.dereference = (in.dereference != 0u);
@@ -1851,7 +1851,7 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
             }
             gd.nodes.reserve(sg.node_count);
             for (uint32_t ni = 0; ni < sg.node_count; ++ni) {
-                const NmAirStitchNode &sn = sg.nodes[ni];
+                const A830AirStitchNode &sn = sg.nodes[ni];
                 const bool is_early = (sn.is_early_return != 0u);
                 if ((!is_early && (!sn.callee_name || !sn.callee_name[0])) ||
                     (is_early && sn.arg_count != 1u) ||
@@ -1859,22 +1859,22 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
                     (sn.control_dep_count > 0 && !sn.control_deps)) {
                     out_shader->error_detail_utf8 =
                         dup_string("invalid NmAirStitchNode in stitched function: " + gd.symbol_name);
-                    return NM_AIR_ERR_INVALID_ARGUMENT;
+                    return A830_AIR_ERR_INVALID_ARGUMENT;
                 }
-                nm::air::StitchNodeDef nd;
+                a830::air::StitchNodeDef nd;
                 nd.is_early_return = is_early;
                 if (sn.callee_name && sn.callee_name[0]) {
                     nd.callee_name = strip_vis_suffix(sn.callee_name);
                 }
                 nd.args.reserve(sn.arg_count);
                 for (uint32_t ai = 0; ai < sn.arg_count; ++ai) {
-                    const NmAirStitchArg &sa = sn.args[ai];
+                    const A830AirStitchArg &sa = sn.args[ai];
                     if (sa.is_input == 0 && sa.index >= sg.node_count) {
                         out_shader->error_detail_utf8 =
                             dup_string("out-of-range stitch node reference in: " + gd.symbol_name);
-                        return NM_AIR_ERR_INVALID_ARGUMENT;
+                        return A830_AIR_ERR_INVALID_ARGUMENT;
                     }
-                    nd.args.push_back(nm::air::StitchArgDef{sa.is_input != 0, sa.index});
+                    nd.args.push_back(a830::air::StitchArgDef{sa.is_input != 0, sa.index});
                 }
                 if (sn.control_dep_count > 0) {
                     nd.control_deps.reserve(sn.control_dep_count);
@@ -1882,7 +1882,7 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
                         if (sn.control_deps[di] >= sg.node_count) {
                             out_shader->error_detail_utf8 =
                                 dup_string("out-of-range stitch control dependency in: " + gd.symbol_name);
-                            return NM_AIR_ERR_INVALID_ARGUMENT;
+                            return A830_AIR_ERR_INVALID_ARGUMENT;
                         }
                         nd.control_deps.push_back(sn.control_deps[di]);
                     }
@@ -1890,9 +1890,9 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
                 gd.nodes.push_back(std::move(nd));
             }
             for (uint32_t fi = 0; fi < sg.function_count; ++fi) {
-                const NmAirLinkedFunction &lf = sg.functions[fi];
-                nm::air::LinkedFunctionTarget target;
-                NmAirStatus fst = NM_AIR_OK;
+                const A830AirLinkedFunction &lf = sg.functions[fi];
+                a830::air::LinkedFunctionTarget target;
+                A830AirStatus fst = A830_AIR_OK;
                 std::string fmsg;
                 if (!parse_linked_target(lf, false, false, target, fst, fmsg)) {
                     out_shader->error_detail_utf8 = dup_string(fmsg);
@@ -1908,9 +1908,9 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
 
     if (req->linked_functions && req->linked_function_count > 0) {
         for (uint32_t i = 0; i < req->linked_function_count; ++i) {
-            const NmAirLinkedFunction &lf = req->linked_functions[i];
-            nm::air::LinkedFunctionTarget target;
-            NmAirStatus fst = NM_AIR_OK;
+            const A830AirLinkedFunction &lf = req->linked_functions[i];
+            a830::air::LinkedFunctionTarget target;
+            A830AirStatus fst = A830_AIR_OK;
             std::string fmsg;
             if (!parse_linked_target(lf, true, false, target, fst, fmsg)) {
                 out_shader->error_detail_utf8 = dup_string(fmsg);
@@ -1932,24 +1932,24 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
             };
             const std::string entry_base = strip_vis_suffix(target.entry_name);
             if (entry_base != base) register_fallback(entry_base);
-            register_fallback(nm::air::extract_itanium_base_name(base));
-            register_fallback(nm::air::extract_itanium_base_name(entry_base));
+            register_fallback(a830::air::extract_itanium_base_name(base));
+            register_fallback(a830::air::extract_itanium_base_name(entry_base));
         }
     }
     if (req->visible_function_tables && req->visible_function_table_count > 0) {
         for (uint32_t ti = 0; ti < req->visible_function_table_count; ++ti) {
-            const NmAirVisibleFunctionTable &vft = req->visible_function_tables[ti];
+            const A830AirVisibleFunctionTable &vft = req->visible_function_tables[ti];
             auto &vec = lopts.visible_function_tables[vft.location_index];
             vec.clear();
             if (vft.entry_count > 0 && !vft.entries) {
                 out_shader->error_detail_utf8 = dup_string("visible_function_table has non-zero entry_count with NULL entries");
-                return NM_AIR_ERR_INVALID_ARGUMENT;
+                return A830_AIR_ERR_INVALID_ARGUMENT;
             }
             if (vft.entries && vft.entry_count > 0) {
                 vec.reserve(vft.entry_count);
                 for (uint32_t ei = 0; ei < vft.entry_count; ++ei) {
-                    nm::air::LinkedFunctionTarget target;
-                    NmAirStatus fst = NM_AIR_OK;
+                    a830::air::LinkedFunctionTarget target;
+                    A830AirStatus fst = A830_AIR_OK;
                     std::string fmsg;
                     if (!parse_linked_target(vft.entries[ei], true, true, target, fst, fmsg)) {
                         out_shader->error_detail_utf8 = dup_string(fmsg);
@@ -1964,21 +1964,21 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
     const uint8_t *bc_ptr = nullptr;
     size_t bc_size = 0;
     std::string target_fn = req->function_name ? req->function_name : "";
-    nm::air::MtlbArchive arc;
+    a830::air::MtlbArchive arc;
     std::string err;
-    nm::air::AirModule mod;
-    nm::air::AirEntryPointMeta synthetic_entry;
-    const nm::air::AirEntryPointMeta *entry = nullptr;
+    a830::air::AirModule mod;
+    a830::air::AirEntryPointMeta synthetic_entry;
+    const a830::air::AirEntryPointMeta *entry = nullptr;
 
     if (req->metallib_bytes && req->metallib_size > 0) {
         // Parse index without hashing all unrelated modules, then verify target function's exact SHA-256!
-        const bool verify = (req->flags & NM_AIR_FLAG_VERIFY_MTLB_SHA) != 0;
-        if (!nm::air::parse_mtlb(req->metallib_bytes, req->metallib_size, false, arc, err)) {
+        const bool verify = (req->flags & A830_AIR_FLAG_VERIFY_MTLB_SHA) != 0;
+        if (!a830::air::parse_mtlb(req->metallib_bytes, req->metallib_size, false, arc, err)) {
             out_shader->error_detail_utf8 = dup_string(err.empty() ? "invalid MTLB container" : err);
-            return NM_AIR_ERR_INVALID_MTLB;
+            return A830_AIR_ERR_INVALID_MTLB;
         }
         lopts.mtlb_function_count = static_cast<uint32_t>(arc.functions.size());
-        const nm::air::MtlbFunctionEntry *fe = nullptr;
+        const a830::air::MtlbFunctionEntry *fe = nullptr;
         if (!target_fn.empty()) {
             fe = arc.find_function(target_fn);
         } else if (arc.functions.size() == 1) {
@@ -1987,19 +1987,19 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
         }
         if (!fe) {
             out_shader->error_detail_utf8 = dup_string("function not found in metallib: " + target_fn);
-            return NM_AIR_ERR_FUNCTION_NOT_FOUND;
+            return A830_AIR_ERR_FUNCTION_NOT_FOUND;
         }
         if (!fe->has_bitcode || !fe->bitcode_ptr || fe->bitcode_size == 0) {
             out_shader->error_detail_utf8 = dup_string("metallib function has no AIR bitcode payload: " + fe->name);
-            return NM_AIR_ERR_INVALID_BITCODE;
+            return A830_AIR_ERR_INVALID_BITCODE;
         }
         if (verify && fe->wrapper_ptr && fe->wrapper_size > 0) {
             uint8_t digest[32];
-            nm::air::sha256_bytes(fe->wrapper_ptr, fe->wrapper_size, digest);
+            a830::air::sha256_bytes(fe->wrapper_ptr, fe->wrapper_size, digest);
             if (std::memcmp(digest, fe->sha256, 32) != 0) {
                 out_shader->error_detail_utf8 =
                     dup_string("MTLB module SHA-256 verification failed for " + fe->name);
-                return NM_AIR_ERR_INVALID_MTLB;
+                return A830_AIR_ERR_INVALID_MTLB;
             }
         }
         bc_ptr = fe->bitcode_ptr;
@@ -2016,32 +2016,32 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
         auto sit = lopts.stitched_functions.find(root_sym);
         if (sit == lopts.stitched_functions.end()) {
             out_shader->error_detail_utf8 = dup_string("stitched entry function not found: " + target_fn);
-            return NM_AIR_ERR_FUNCTION_NOT_FOUND;
+            return A830_AIR_ERR_FUNCTION_NOT_FOUND;
         }
         // Infer stage from output node callee (recursing if output node calls another stitched graph).
         // Void GraphSPI compute kernels have output_node_index == UINT32_MAX (or explicit inputs).
-        nm::air::AirStage inferred_stage = nm::air::AirStage::Fragment;
-        const nm::air::StitchGraphDef *cur_g = &sit->second;
+        a830::air::AirStage inferred_stage = a830::air::AirStage::Fragment;
+        const a830::air::StitchGraphDef *cur_g = &sit->second;
         if (cur_g->output_node_index == UINT32_MAX || !cur_g->inputs.empty()) {
-            inferred_stage = nm::air::AirStage::Compute;
+            inferred_stage = a830::air::AirStage::Compute;
         } else {
             for (int depth = 0; depth < 16 && cur_g; ++depth) {
                 if (cur_g->output_node_index >= cur_g->nodes.size()) {
-                    inferred_stage = nm::air::AirStage::Compute;
+                    inferred_stage = a830::air::AirStage::Compute;
                     break;
                 }
                 const std::string &cname = cur_g->nodes[cur_g->output_node_index].callee_name;
-            const nm::air::LinkedFunctionTarget *lt = nullptr;
+            const a830::air::LinkedFunctionTarget *lt = nullptr;
             if (auto it = cur_g->functions.find(cname); it != cur_g->functions.end()) lt = &it->second;
             else if (auto it2 = lopts.linked_functions.find(cname); it2 != lopts.linked_functions.end()) lt = &it2->second;
             if (lt && lt->module) {
-                const nm::air::AirFunction *cfn = lt->module->find_function_by_name(lt->entry_name);
+                const a830::air::AirFunction *cfn = lt->module->find_function_by_name(lt->entry_name);
                 bool matched_ep = false;
                 for (const auto &ep : lt->module->entries) {
                     if (ep.func_name == lt->entry_name &&
-                        (ep.stage == nm::air::AirStage::Vertex ||
-                         ep.stage == nm::air::AirStage::Fragment ||
-                         ep.stage == nm::air::AirStage::Compute)) {
+                        (ep.stage == a830::air::AirStage::Vertex ||
+                         ep.stage == a830::air::AirStage::Fragment ||
+                         ep.stage == a830::air::AirStage::Compute)) {
                         inferred_stage = ep.stage;
                         matched_ep = true;
                         break;
@@ -2050,10 +2050,10 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
                 if (!matched_ep && cfn && cfn->func_type_id < lt->module->types.size()) {
                     const uint32_t ret_tid = lt->module->types[cfn->func_type_id].elem_type;
                     if (ret_tid < lt->module->types.size() &&
-                        lt->module->types[ret_tid].kind == nm::air::TypeKind::Void) {
-                        inferred_stage = nm::air::AirStage::Compute;
+                        lt->module->types[ret_tid].kind == a830::air::TypeKind::Void) {
+                        inferred_stage = a830::air::AirStage::Compute;
                     } else {
-                        inferred_stage = nm::air::AirStage::Fragment;
+                        inferred_stage = a830::air::AirStage::Fragment;
                     }
                 }
                 break;
@@ -2076,17 +2076,17 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
         entry = &synthetic_entry;
     } else {
         out_shader->error_detail_utf8 = dup_string("neither metallib_bytes, bitcode_bytes, nor stitched_functions provided");
-        return NM_AIR_ERR_INVALID_ARGUMENT;
+        return A830_AIR_ERR_INVALID_ARGUMENT;
     }
 
     if (!entry) {
-        if (!nm::air::parse_air_bitcode(bc_ptr, bc_size, mod, err)) {
+        if (!a830::air::parse_air_bitcode(bc_ptr, bc_size, mod, err)) {
             out_shader->error_detail_utf8 = dup_string(err);
-            return NM_AIR_ERR_INVALID_BITCODE;
+            return A830_AIR_ERR_INVALID_BITCODE;
         }
-        if (!nm::air::parse_air_metadata(mod, err)) {
+        if (!a830::air::parse_air_metadata(mod, err)) {
             out_shader->error_detail_utf8 = dup_string(err);
-            return NM_AIR_ERR_INVALID_BITCODE;
+            return A830_AIR_ERR_INVALID_BITCODE;
         }
 
         for (const auto &ep : mod.entries) {
@@ -2100,41 +2100,41 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
         }
         if (!entry) {
             out_shader->error_detail_utf8 = dup_string("AIR entry metadata (!air.vertex/fragment/kernel) not found for: " + target_fn);
-            return NM_AIR_ERR_FUNCTION_NOT_FOUND;
+            return A830_AIR_ERR_FUNCTION_NOT_FOUND;
         }
-        if (entry->stage != nm::air::AirStage::Vertex &&
-            entry->stage != nm::air::AirStage::Fragment &&
-            entry->stage != nm::air::AirStage::Compute) {
+        if (entry->stage != a830::air::AirStage::Vertex &&
+            entry->stage != a830::air::AirStage::Fragment &&
+            entry->stage != a830::air::AirStage::Compute) {
             out_shader->error_detail_utf8 = dup_string("unsupported AIR shader stage for direct pipeline compilation: " + entry->func_name);
-            return NM_AIR_ERR_UNSUPPORTED_STAGE;
+            return A830_AIR_ERR_UNSUPPORTED_STAGE;
         }
     }
 
     // Resolve unresolved non-intrinsic external / *.MTL_VISIBLE_FN_REF declarations against the other
     // functions of the caller's own MTLB (and of any multi-function MTLB passed as a linked function),
     // transitively, without ever overriding explicit req->linked_functions or req->stitched_functions.
-    auto resolve_sibling_mtlb_functions = [&](const nm::air::MtlbArchive &src_arc,
-                                              const nm::air::AirModule &root_mod,
-                                              const std::unordered_map<uint32_t, nm::air::FuncConstBinding> &inherit_fcs,
+    auto resolve_sibling_mtlb_functions = [&](const a830::air::MtlbArchive &src_arc,
+                                              const a830::air::AirModule &root_mod,
+                                              const std::unordered_map<uint32_t, a830::air::FuncConstBinding> &inherit_fcs,
                                               bool verify_sha,
-                                              NmAirStatus &fail_st,
+                                              A830AirStatus &fail_st,
                                               std::string &fail_msg) -> bool {
         if (src_arc.functions.size() <= 1u) return true;
         constexpr size_t kMaxSiblingResolutions = 64u;
-        std::vector<const nm::air::AirModule *> worklist;
+        std::vector<const a830::air::AirModule *> worklist;
         worklist.push_back(&root_mod);
         std::unordered_set<std::string> visited_syms;
         size_t resolved_count = 0u;
 
         for (size_t wi = 0u; wi < worklist.size(); ++wi) {
-            const nm::air::AirModule *cur = worklist[wi];
+            const a830::air::AirModule *cur = worklist[wi];
             for (const auto &fn : cur->functions) {
                 if (!fn.is_declaration || fn.name.empty()) continue;
                 if (fn.name.rfind("air.", 0) == 0 || fn.name.rfind("llvm.", 0) == 0) continue;
 
                 const std::string &lookup = fn.name;
                 const std::string stripped = strip_vis_suffix(lookup);
-                const std::string mangled_base = nm::air::extract_itanium_base_name(stripped);
+                const std::string mangled_base = a830::air::extract_itanium_base_name(stripped);
                 if (lopts.linked_functions.count(lookup) ||
                     lopts.linked_functions.count(stripped) ||
                     lopts.stitched_functions.count(stripped) ||
@@ -2145,14 +2145,14 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
                 }
                 if (!visited_syms.insert(stripped).second) continue;
 
-                const nm::air::MtlbFunctionEntry *sfe = src_arc.find_function(lookup);
+                const a830::air::MtlbFunctionEntry *sfe = src_arc.find_function(lookup);
                 if (!sfe && stripped != lookup) sfe = src_arc.find_function(stripped);
                 if (!sfe && !mangled_base.empty()) sfe = src_arc.find_function(mangled_base);
                 if (!sfe) {
                     const std::string &want = mangled_base.empty() ? stripped : mangled_base;
                     for (const auto &cand : src_arc.functions) {
                         const std::string cname = strip_vis_suffix(cand.name);
-                        if (cname == want || nm::air::extract_itanium_base_name(cname) == want) {
+                        if (cname == want || a830::air::extract_itanium_base_name(cname) == want) {
                             sfe = &cand;
                             break;
                         }
@@ -2163,24 +2163,24 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
                 if (resolved_count >= kMaxSiblingResolutions) break;
                 if (verify_sha && sfe->wrapper_ptr && sfe->wrapper_size > 0) {
                     uint8_t digest[32];
-                    nm::air::sha256_bytes(sfe->wrapper_ptr, sfe->wrapper_size, digest);
+                    a830::air::sha256_bytes(sfe->wrapper_ptr, sfe->wrapper_size, digest);
                     if (std::memcmp(digest, sfe->sha256, 32) != 0) {
-                        fail_st = NM_AIR_ERR_INVALID_MTLB;
+                        fail_st = A830_AIR_ERR_INVALID_MTLB;
                         fail_msg = "sibling MTLB SHA-256 mismatch for " + sfe->name;
                         return false;
                     }
                 }
 
-                auto smod = std::make_shared<nm::air::AirModule>();
+                auto smod = std::make_shared<a830::air::AirModule>();
                 std::string serr;
-                if (!nm::air::parse_air_bitcode(sfe->bitcode_ptr, sfe->bitcode_size, *smod, serr) ||
-                    !nm::air::parse_air_metadata(*smod, serr)) {
-                    fail_st = NM_AIR_ERR_INVALID_BITCODE;
+                if (!a830::air::parse_air_bitcode(sfe->bitcode_ptr, sfe->bitcode_size, *smod, serr) ||
+                    !a830::air::parse_air_metadata(*smod, serr)) {
+                    fail_st = A830_AIR_ERR_INVALID_BITCODE;
                     fail_msg = "failed parsing sibling AIR bitcode for '" + sfe->name + "': " + serr;
                     return false;
                 }
 
-                const nm::air::AirFunction *sfn = smod->find_function_by_name(sfe->name);
+                const a830::air::AirFunction *sfn = smod->find_function_by_name(sfe->name);
                 if (!sfn || sfn->is_declaration) sfn = smod->find_function_by_name(stripped);
                 if ((!sfn || sfn->is_declaration) && stripped != lookup) sfn = smod->find_function_by_name(lookup);
                 if (!sfn || sfn->is_declaration) {
@@ -2193,7 +2193,7 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
                 }
                 if (!sfn || sfn->is_declaration) continue;
 
-                nm::air::LinkedFunctionTarget target;
+                a830::air::LinkedFunctionTarget target;
                 target.module = smod;
                 target.entry_name = sfn->name;
                 target.func_constants = inherit_fcs;
@@ -2204,7 +2204,7 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
                     lopts.linked_functions.try_emplace(mangled_base, target);
                     lopts.linked_functions.try_emplace(mangled_base + ".MTL_VISIBLE_FN_REF", target);
                 }
-                const std::string sfn_base = nm::air::extract_itanium_base_name(strip_vis_suffix(sfn->name));
+                const std::string sfn_base = a830::air::extract_itanium_base_name(strip_vis_suffix(sfn->name));
                 if (!sfn_base.empty()) {
                     lopts.linked_functions.try_emplace(sfn_base, target);
                     lopts.linked_functions.try_emplace(sfn_base + ".MTL_VISIBLE_FN_REF", target);
@@ -2217,7 +2217,7 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
     };
 
     if (req->metallib_bytes && req->metallib_size > 0 && !mod.functions.empty()) {
-        NmAirStatus sst = NM_AIR_OK;
+        A830AirStatus sst = A830_AIR_OK;
         std::string smsg;
         if (!resolve_sibling_mtlb_functions(arc, mod, lopts.func_constants, verify_linked_sha, sst, smsg)) {
             out_shader->error_detail_utf8 = dup_string(smsg);
@@ -2226,7 +2226,7 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
     }
     for (const auto &pm : pending_linked_mtlbs) {
         if (!pm.mod) continue;
-        NmAirStatus sst = NM_AIR_OK;
+        A830AirStatus sst = A830_AIR_OK;
         std::string smsg;
         if (!resolve_sibling_mtlb_functions(pm.arc, *pm.mod, pm.fcs, verify_linked_sha, sst, smsg)) {
             out_shader->error_detail_utf8 = dup_string(smsg);
@@ -2234,18 +2234,18 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
         }
     }
 
-#ifdef NM_AIR_HAS_MESA
+#ifdef A830_AIR_HAS_MESA
     const bool use_gfx_preamble =
         compiler->ir3_gfx != nullptr &&
-        (entry->stage == nm::air::AirStage::Vertex || entry->stage == nm::air::AirStage::Fragment);
+        (entry->stage == a830::air::AirStage::Vertex || entry->stage == a830::air::AirStage::Fragment);
     void *ir3_handle = use_gfx_preamble ? compiler->ir3_gfx : compiler->ir3;
 #else
     void *ir3_handle = nullptr;
 #endif
-    nm::air::LoweringResult res = nm::air::compile_air_entry_to_ir3(
+    a830::air::LoweringResult res = a830::air::compile_air_entry_to_ir3(
         ir3_handle, compiler->chip_id, mod, *entry, lopts);
 
-    if (res.status != NM_AIR_OK) {
+    if (res.status != A830_AIR_OK) {
         out_shader->error_detail_utf8 = dup_string(res.error_detail);
         return res.status;
     }
@@ -2253,7 +2253,7 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
     out_shader->ir3_bytes = static_cast<uint8_t *>(std::malloc(res.ir3_bytes.size()));
     if (!out_shader->ir3_bytes) {
         out_shader->error_detail_utf8 = dup_string("out of memory allocating IR3 binary buffer");
-        return NM_AIR_ERR_OUT_OF_MEMORY;
+        return A830_AIR_ERR_OUT_OF_MEMORY;
     }
     std::memcpy(out_shader->ir3_bytes, res.ir3_bytes.data(), res.ir3_bytes.size());
     out_shader->ir3_byte_count = res.ir3_bytes.size();
@@ -2272,15 +2272,15 @@ NmAirStatus nm_air_compile(NmAirCompiler *compiler,
     out_shader->reflection.imm_words = dup_vec(res.imm_words, &out_shader->reflection.imm_word_count, oom);
     if (oom || (!res.disasm_text.empty() && !out_shader->disasm_utf8) ||
         (!res.nir_text.empty() && !out_shader->nir_utf8)) {
-        nm_air_shader_free(out_shader);
+        a830_air_shader_free(out_shader);
         out_shader->error_detail_utf8 = dup_string("out of memory duplicating shader reflection tables");
-        return NM_AIR_ERR_OUT_OF_MEMORY;
+        return A830_AIR_ERR_OUT_OF_MEMORY;
     }
 
-    return NM_AIR_OK;
+    return A830_AIR_OK;
 }
 
-void nm_air_shader_free(NmAirCompiledShader *shader) {
+void a830_air_shader_free(A830AirCompiledShader *shader) {
     if (!shader) return;
     std::free(shader->ir3_bytes);
     std::free(shader->disasm_utf8);
@@ -2296,12 +2296,12 @@ void nm_air_shader_free(NmAirCompiledShader *shader) {
     std::memset(shader, 0, sizeof(*shader));
 }
 
-NmAirStatus nm_air_link_vs_fs(const NmAirReflection *vs,
-                              const NmAirReflection *fs,
-                              NmAirVsFsLinkage *out_link) {
-    if (!vs || !out_link) return NM_AIR_ERR_INVALID_ARGUMENT;
-    if (vs->stage != NM_AIR_STAGE_VERTEX || (fs && fs->stage != NM_AIR_STAGE_FRAGMENT)) {
-        return NM_AIR_ERR_INVALID_ARGUMENT;
+A830AirStatus a830_air_link_vs_fs(const A830AirReflection *vs,
+                              const A830AirReflection *fs,
+                              A830AirVsFsLinkage *out_link) {
+    if (!vs || !out_link) return A830_AIR_ERR_INVALID_ARGUMENT;
+    if (vs->stage != A830_AIR_STAGE_VERTEX || (fs && fs->stage != A830_AIR_STAGE_FRAGMENT)) {
+        return A830_AIR_ERR_INVALID_ARGUMENT;
     }
     std::memset(out_link, 0, sizeof(*out_link));
     out_link->pos_loc = 0xFFu;
@@ -2320,7 +2320,7 @@ NmAirStatus nm_air_link_vs_fs(const NmAirReflection *vs,
         const uint32_t eff_vs_cl = std::max<uint32_t>(8u, (vs->constlen_vec4s + 3u) & ~3u);
         const uint32_t eff_fs_cl = fs ? std::max<uint32_t>(4u, (fs->constlen_vec4s + 3u) & ~3u) : 0u;
         if (eff_vs_cl + eff_fs_cl > 512u) {
-            return NM_AIR_ERR_IR3_COMPILE_FAILED;
+            return A830_AIR_ERR_IR3_COMPILE_FAILED;
         }
     }
 
@@ -2345,7 +2345,7 @@ NmAirStatus nm_air_link_vs_fs(const NmAirReflection *vs,
             }
         }
         if (loc + ncomp > max_loc) max_loc = loc + ncomp;
-        if ((regid_v & 0xFFu) != NM_AIR_INVALID_REGID) {
+        if ((regid_v & 0xFFu) != A830_AIR_INVALID_REGID) {
             if (cnt >= 32u) {
                 overflow = true;
             } else {
@@ -2377,7 +2377,7 @@ NmAirStatus nm_air_link_vs_fs(const NmAirReflection *vs,
         // Adreno A6XX/A7XX VPC_VARYING_INTERP_MODE / VPC_VARYING_REPLACE_MODE
         // (a6xx.xml:3036-3048, tu_pipeline.cc:688-787): 2 bits per packed varying scalar component.
         constexpr uint32_t kInterpFlat = 1u;
-#ifdef NM_AIR_HAS_MESA
+#ifdef A830_AIR_HAS_MESA
         constexpr uint32_t kInterpZero = 2u;
         constexpr uint32_t kInterpOne  = 3u;
         constexpr uint32_t kPsReplS    = 1u;
@@ -2390,9 +2390,9 @@ NmAirStatus nm_air_link_vs_fs(const NmAirReflection *vs,
         };
 
         for (uint32_t i = 0; i < fs->input_count; ++i) {
-            const NmAirIoSlot &in = fs->inputs[i];
+            const A830AirIoSlot &in = fs->inputs[i];
             if (!in.bary || !in.compmask || in.inloc >= fs->total_in) continue;
-            uint32_t vs_reg = NM_AIR_INVALID_REGID;
+            uint32_t vs_reg = A830_AIR_INVALID_REGID;
             const bool has_user_tag = (std::strncmp(in.name, "user(", 5) == 0);
             const bool has_gen_tag = (std::strncmp(in.name, "generated(", 10) == 0);
             if (vs->outputs && vs->output_count > 0) {
@@ -2404,7 +2404,7 @@ NmAirStatus nm_air_link_vs_fs(const NmAirReflection *vs,
                         }
                     }
                 }
-                if ((vs_reg & 0xFFu) == NM_AIR_INVALID_REGID && !has_user_tag &&
+                if ((vs_reg & 0xFFu) == A830_AIR_INVALID_REGID && !has_user_tag &&
                     !(has_gen_tag && vs_has_gen_tags)) {
                     for (uint32_t k = 0; k < vs->output_count; ++k) {
                         if (vs->outputs[k].slot == in.slot) {
@@ -2415,10 +2415,10 @@ NmAirStatus nm_air_link_vs_fs(const NmAirReflection *vs,
                 }
             }
             // B2-P0.5 / v8: Never fall back to numeric slot or silently link an unmatched explicit user(...)/generated(...) varying!
-            if ((has_user_tag || has_gen_tag) && (vs_reg & 0xFFu) == NM_AIR_INVALID_REGID) {
-                return NM_AIR_ERR_UNSUPPORTED_INTRINSIC;
+            if ((has_user_tag || has_gen_tag) && (vs_reg & 0xFFu) == A830_AIR_INVALID_REGID) {
+                return A830_AIR_ERR_UNSUPPORTED_INTRINSIC;
             }
-#ifdef NM_AIR_HAS_MESA
+#ifdef A830_AIR_HAS_MESA
             if (in.slot == VARYING_SLOT_CLIP_DIST0 && out_link->clip_dist_03_loc == 0xFFu) {
                 out_link->clip_dist_03_loc = in.inloc;
             } else if (in.slot == VARYING_SLOT_CLIP_DIST1 && out_link->clip_dist_47_loc == 0xFFu) {
@@ -2431,7 +2431,7 @@ NmAirStatus nm_air_link_vs_fs(const NmAirReflection *vs,
             // (sparse compmask packs only active components into consecutive VPC locations,
             // matching Mesa tu6_vpc_varying_mode / tu6_emit_vpc_varying_modes).
             const uint32_t cm = in.compmask & 0xFu;
-#ifdef NM_AIR_HAS_MESA
+#ifdef A830_AIR_HAS_MESA
             if (in.slot == VARYING_SLOT_PNTC) {
                 uint32_t cloc = in.inloc;
                 if (cm & 0x1u) set_mode2(out_link->vpc_ps_repl_mode, cloc++, kPsReplS);
@@ -2440,7 +2440,7 @@ NmAirStatus nm_air_link_vs_fs(const NmAirReflection *vs,
                 if (cm & 0x8u) set_mode2(out_link->vpc_interp_mode,  cloc++, kInterpOne);
             } else if (in.slot == VARYING_SLOT_LAYER || in.slot == VARYING_SLOT_VIEWPORT) {
                 // If VS doesn't statically write LAYER/VIEWPORT, FS must read 0 (INTERP_ZERO).
-                if ((vs_reg & 0xFFu) == NM_AIR_INVALID_REGID && (cm & 0x1u)) {
+                if ((vs_reg & 0xFFu) == A830_AIR_INVALID_REGID && (cm & 0x1u)) {
                     set_mode2(out_link->vpc_interp_mode, in.inloc, kInterpZero);
                 } else {
                     set_mode2(out_link->vpc_interp_mode, in.inloc, kInterpFlat);
@@ -2465,30 +2465,30 @@ NmAirStatus nm_air_link_vs_fs(const NmAirReflection *vs,
 
     // 2. Append fixed-function VS outputs in Turnip A7XX order: LAYER, VIEWPORT, POS, PSIZE, CLIP_DIST0/1
     //    (Mesa tu_pipeline.cc:837-886)
-    if ((vs->vs_layer_regid & 0xFFu) != NM_AIR_INVALID_REGID) {
+    if ((vs->vs_layer_regid & 0xFFu) != A830_AIR_INVALID_REGID) {
         out_link->layer_loc = max_loc;
         add_var(vs->vs_layer_regid, 0x1u, max_loc, false);
     }
-    if ((vs->vs_viewport_regid & 0xFFu) != NM_AIR_INVALID_REGID) {
+    if ((vs->vs_viewport_regid & 0xFFu) != A830_AIR_INVALID_REGID) {
         out_link->viewport_loc = max_loc;
         add_var(vs->vs_viewport_regid, 0x1u, max_loc, false);
     }
-    if ((vs->vs_pos_regid & 0xFFu) != NM_AIR_INVALID_REGID) {
+    if ((vs->vs_pos_regid & 0xFFu) != A830_AIR_INVALID_REGID) {
         out_link->pos_loc = max_loc;
         add_var(vs->vs_pos_regid, 0xFu, max_loc, false);
     }
-    if ((vs->vs_psize_regid & 0xFFu) != NM_AIR_INVALID_REGID) {
+    if ((vs->vs_psize_regid & 0xFFu) != A830_AIR_INVALID_REGID) {
         out_link->psize_loc = max_loc;
         add_var(vs->vs_psize_regid, 0x1u, max_loc, false);
     }
     const uint32_t clip_mask = vs->vs_clip_mask & 0xFFu;
     out_link->clip_mask = clip_mask;
-    if (out_link->clip_dist_03_loc == 0xFFu && (vs->vs_clip_dist0_regid & 0xFFu) != NM_AIR_INVALID_REGID) {
+    if (out_link->clip_dist_03_loc == 0xFFu && (vs->vs_clip_dist0_regid & 0xFFu) != A830_AIR_INVALID_REGID) {
         const uint32_t m0 = (clip_mask & 0xFu) ? (clip_mask & 0xFu) : 0xFu;
         out_link->clip_dist_03_loc = max_loc;
         add_var(vs->vs_clip_dist0_regid, m0, max_loc, false);
     }
-    if (out_link->clip_dist_47_loc == 0xFFu && (vs->vs_clip_dist1_regid & 0xFFu) != NM_AIR_INVALID_REGID) {
+    if (out_link->clip_dist_47_loc == 0xFFu && (vs->vs_clip_dist1_regid & 0xFFu) != A830_AIR_INVALID_REGID) {
         const uint32_t m1 = ((clip_mask >> 4) & 0xFu) ? ((clip_mask >> 4) & 0xFu) : 0xFu;
         out_link->clip_dist_47_loc = max_loc;
         add_var(vs->vs_clip_dist1_regid, m1, max_loc, false);
@@ -2496,7 +2496,7 @@ NmAirStatus nm_air_link_vs_fs(const NmAirReflection *vs,
 
     // B2-P0.6: Never silently drop POS or overflow the 32-output SP_VS_OUTPUT_REG / 128-comp VPC table!
     if (overflow || max_loc > 128u) {
-        return NM_AIR_ERR_UNSUPPORTED_INTRINSIC;
+        return A830_AIR_ERR_UNSUPPORTED_INTRINSIC;
     }
 
     // A7XX GPU hang guard: always emit at least 1 dummy output when cnt == 0 (tu_pipeline.cc:905)
@@ -2515,7 +2515,7 @@ NmAirStatus nm_air_link_vs_fs(const NmAirReflection *vs,
         out_link->vs_out_reg[i / 2u] |= (half_word << ((i & 1u) * 16u));
         out_link->vs_vpc_dst[i / 4u] |= (static_cast<uint32_t>(vars[i].loc) << ((i & 3u) * 8u));
     }
-    return NM_AIR_OK;
+    return A830_AIR_OK;
 }
 
 } // extern "C"
@@ -2557,8 +2557,8 @@ uint32_t resolve_pool_worker_count(uint32_t requested, bool &out_use_worker_thre
     return kDefaultCompilerPoolWorkers;
 }
 
-struct NmAirPoolSlot {
-    NmAirCompiler *compiler = nullptr;
+struct A830AirPoolSlot {
+    A830AirCompiler *compiler = nullptr;
     bool busy = false;
     uint64_t last_use_ns = 0;
 
@@ -2568,18 +2568,18 @@ struct NmAirPoolSlot {
     bool thread_started = false;
     bool stop_thread = false;
     bool has_work = false;
-    const NmAirCompileRequest *work_req = nullptr;
-    NmAirCompiledShader *work_out = nullptr;
-    NmAirStatus work_status = NM_AIR_ERR_BACKEND_UNAVAILABLE;
+    const A830AirCompileRequest *work_req = nullptr;
+    A830AirCompiledShader *work_out = nullptr;
+    A830AirStatus work_status = A830_AIR_ERR_BACKEND_UNAVAILABLE;
     pthread_t thread{};
 };
 
-void *nm_air_pool_worker_main(void *arg) {
-    auto *slot = static_cast<NmAirPoolSlot *>(arg);
+void *a830_air_pool_worker_main(void *arg) {
+    auto *slot = static_cast<A830AirPoolSlot *>(arg);
     for (;;) {
-        const NmAirCompileRequest *req = nullptr;
-        NmAirCompiledShader *out = nullptr;
-        NmAirCompiler *comp = nullptr;
+        const A830AirCompileRequest *req = nullptr;
+        A830AirCompiledShader *out = nullptr;
+        A830AirCompiler *comp = nullptr;
         {
             std::unique_lock<std::mutex> lk(slot->worker_mu);
             slot->worker_cv.wait(lk, [&]() { return slot->stop_thread || slot->has_work; });
@@ -2590,7 +2590,7 @@ void *nm_air_pool_worker_main(void *arg) {
             out = slot->work_out;
             comp = slot->compiler;
         }
-        const NmAirStatus st = comp ? nm_air_compile(comp, req, out) : NM_AIR_ERR_BACKEND_UNAVAILABLE;
+        const A830AirStatus st = comp ? a830_air_compile(comp, req, out) : A830_AIR_ERR_BACKEND_UNAVAILABLE;
         {
             std::lock_guard<std::mutex> lk(slot->worker_mu);
             slot->work_status = st;
@@ -2605,43 +2605,43 @@ void *nm_air_pool_worker_main(void *arg) {
 
 } // namespace
 
-struct NmAirCompilerPool {
+struct A830AirCompilerPool {
     uint32_t chip_id = 0;
     uint32_t max_workers = 1;
     bool use_worker_threads = true;
     // Serializes Mesa ir3_compiler_create / destroy (glsl_type_singleton_init_or_ref, fd_dev_info_raw).
-    // Never held during nm_air_compile() so all active slots compile IR3 concurrently.
+    // Never held during a830_air_compile() so all active slots compile IR3 concurrently.
     std::mutex lifecycle_mu;
     std::mutex queue_mu;
     std::condition_variable queue_cv;
-    std::vector<std::unique_ptr<NmAirPoolSlot>> slots;
+    std::vector<std::unique_ptr<A830AirPoolSlot>> slots;
 };
 
 namespace {
 
-NmAirStatus ensure_pool_slot_compiler(NmAirCompilerPool *pool, NmAirPoolSlot &slot) {
+A830AirStatus ensure_pool_slot_compiler(A830AirCompilerPool *pool, A830AirPoolSlot &slot) {
     if (slot.compiler != nullptr) {
-        return NM_AIR_OK;
+        return A830_AIR_OK;
     }
     std::lock_guard<std::mutex> lk(pool->lifecycle_mu);
     if (slot.compiler != nullptr) {
-        return NM_AIR_OK;
+        return A830_AIR_OK;
     }
-    return nm_air_compiler_create(pool->chip_id, &slot.compiler);
+    return a830_air_compiler_create(pool->chip_id, &slot.compiler);
 }
 
-bool dispatch_pool_slot_async(NmAirCompilerPool *pool,
-                              NmAirPoolSlot &slot,
-                              const NmAirCompileRequest *req,
-                              NmAirCompiledShader *out_shader,
-                              NmAirStatus *out_immediate_err) {
-    const NmAirStatus cst = ensure_pool_slot_compiler(pool, slot);
-    if (cst != NM_AIR_OK) {
+bool dispatch_pool_slot_async(A830AirCompilerPool *pool,
+                              A830AirPoolSlot &slot,
+                              const A830AirCompileRequest *req,
+                              A830AirCompiledShader *out_shader,
+                              A830AirStatus *out_immediate_err) {
+    const A830AirStatus cst = ensure_pool_slot_compiler(pool, slot);
+    if (cst != A830_AIR_OK) {
         if (out_immediate_err) *out_immediate_err = cst;
         return false;
     }
     if (!pool->use_worker_threads) {
-        if (out_immediate_err) *out_immediate_err = NM_AIR_OK;
+        if (out_immediate_err) *out_immediate_err = A830_AIR_OK;
         return false;
     }
     std::unique_lock<std::mutex> lk(slot.worker_mu);
@@ -2650,49 +2650,49 @@ bool dispatch_pool_slot_async(NmAirCompilerPool *pool,
         int rc = pthread_attr_init(&attr);
         if (rc == 0) {
             (void)pthread_attr_setstacksize(&attr, kCompilerWorkerStackBytes);
-            rc = pthread_create(&slot.thread, &attr, &nm_air_pool_worker_main, &slot);
+            rc = pthread_create(&slot.thread, &attr, &a830_air_pool_worker_main, &slot);
             (void)pthread_attr_destroy(&attr);
         }
         if (rc != 0) {
-            if (out_immediate_err) *out_immediate_err = NM_AIR_OK;
+            if (out_immediate_err) *out_immediate_err = A830_AIR_OK;
             return false;
         }
         slot.thread_started = true;
     }
     slot.work_req = req;
     slot.work_out = out_shader;
-    slot.work_status = NM_AIR_ERR_BACKEND_UNAVAILABLE;
+    slot.work_status = A830_AIR_ERR_BACKEND_UNAVAILABLE;
     slot.has_work = true;
     slot.worker_cv.notify_one();
-    if (out_immediate_err) *out_immediate_err = NM_AIR_OK;
+    if (out_immediate_err) *out_immediate_err = A830_AIR_OK;
     return true;
 }
 
-NmAirStatus wait_pool_slot_async(NmAirPoolSlot &slot) {
+A830AirStatus wait_pool_slot_async(A830AirPoolSlot &slot) {
     std::unique_lock<std::mutex> lk(slot.worker_mu);
     slot.done_cv.wait(lk, [&]() { return !slot.has_work; });
     return slot.work_status;
 }
 
-NmAirStatus execute_on_pool_slot(NmAirCompilerPool *pool,
-                                 NmAirPoolSlot &slot,
-                                 const NmAirCompileRequest *req,
-                                 NmAirCompiledShader *out_shader) {
-    NmAirStatus imm = NM_AIR_OK;
+A830AirStatus execute_on_pool_slot(A830AirCompilerPool *pool,
+                                 A830AirPoolSlot &slot,
+                                 const A830AirCompileRequest *req,
+                                 A830AirCompiledShader *out_shader) {
+    A830AirStatus imm = A830_AIR_OK;
     if (dispatch_pool_slot_async(pool, slot, req, out_shader, &imm)) {
         return wait_pool_slot_async(slot);
     }
-    if (imm != NM_AIR_OK) {
+    if (imm != A830_AIR_OK) {
         return imm;
     }
-    return slot.compiler ? nm_air_compile(slot.compiler, req, out_shader) : NM_AIR_ERR_BACKEND_UNAVAILABLE;
+    return slot.compiler ? a830_air_compile(slot.compiler, req, out_shader) : A830_AIR_ERR_BACKEND_UNAVAILABLE;
 }
 
-int acquire_one_pool_slot_locked(NmAirCompilerPool *pool) {
+int acquire_one_pool_slot_locked(A830AirCompilerPool *pool) {
     int best_live = -1;
     int best_empty = -1;
     for (size_t i = 0; i < pool->slots.size(); ++i) {
-        NmAirPoolSlot &s = *pool->slots[i];
+        A830AirPoolSlot &s = *pool->slots[i];
         if (s.busy) continue;
         if (s.compiler != nullptr) {
             best_live = static_cast<int>(i);
@@ -2709,35 +2709,35 @@ int acquire_one_pool_slot_locked(NmAirCompilerPool *pool) {
 
 extern "C" {
 
-NmAirStatus nm_air_compiler_pool_create(uint32_t chip_id,
+A830AirStatus a830_air_compiler_pool_create(uint32_t chip_id,
                                         uint32_t max_workers,
-                                        NmAirCompilerPool **out_pool) {
-    if (!out_pool) return NM_AIR_ERR_INVALID_ARGUMENT;
+                                        A830AirCompilerPool **out_pool) {
+    if (!out_pool) return A830_AIR_ERR_INVALID_ARGUMENT;
     *out_pool = nullptr;
-    if (chip_id != NM_AIR_CHIP_ADRENO_830) {
-        return NM_AIR_ERR_UNSUPPORTED_CHIP;
+    if (chip_id != A830_AIR_CHIP_ADRENO_830) {
+        return A830_AIR_ERR_UNSUPPORTED_CHIP;
     }
     bool use_threads = true;
     const uint32_t workers = resolve_pool_worker_count(max_workers, use_threads);
-    std::unique_ptr<NmAirCompilerPool> pool(new (std::nothrow) NmAirCompilerPool());
-    if (!pool) return NM_AIR_ERR_OUT_OF_MEMORY;
+    std::unique_ptr<A830AirCompilerPool> pool(new (std::nothrow) A830AirCompilerPool());
+    if (!pool) return A830_AIR_ERR_OUT_OF_MEMORY;
     pool->chip_id = chip_id;
     pool->max_workers = workers;
     pool->use_worker_threads = use_threads;
     pool->slots.reserve(workers);
     for (uint32_t i = 0; i < workers; ++i) {
-        std::unique_ptr<NmAirPoolSlot> slot(new (std::nothrow) NmAirPoolSlot());
-        if (!slot) return NM_AIR_ERR_OUT_OF_MEMORY;
+        std::unique_ptr<A830AirPoolSlot> slot(new (std::nothrow) A830AirPoolSlot());
+        if (!slot) return A830_AIR_ERR_OUT_OF_MEMORY;
         pool->slots.push_back(std::move(slot));
     }
     *out_pool = pool.release();
-    return NM_AIR_OK;
+    return A830_AIR_OK;
 }
 
-void nm_air_compiler_pool_destroy(NmAirCompilerPool *pool) {
+void a830_air_compiler_pool_destroy(A830AirCompilerPool *pool) {
     if (!pool) return;
     for (auto &slot_ptr : pool->slots) {
-        NmAirPoolSlot &slot = *slot_ptr;
+        A830AirPoolSlot &slot = *slot_ptr;
         bool need_join = false;
         {
             std::lock_guard<std::mutex> lk(slot.worker_mu);
@@ -2756,7 +2756,7 @@ void nm_air_compiler_pool_destroy(NmAirCompilerPool *pool) {
         std::lock_guard<std::mutex> lk(pool->lifecycle_mu);
         for (auto &slot_ptr : pool->slots) {
             if (slot_ptr->compiler) {
-                nm_air_compiler_destroy(slot_ptr->compiler);
+                a830_air_compiler_destroy(slot_ptr->compiler);
                 slot_ptr->compiler = nullptr;
             }
         }
@@ -2764,11 +2764,11 @@ void nm_air_compiler_pool_destroy(NmAirCompilerPool *pool) {
     delete pool;
 }
 
-uint32_t nm_air_compiler_pool_worker_limit(const NmAirCompilerPool *pool) {
+uint32_t a830_air_compiler_pool_worker_limit(const A830AirCompilerPool *pool) {
     return pool ? pool->max_workers : 0u;
 }
 
-uint32_t nm_air_compiler_pool_live_count(NmAirCompilerPool *pool) {
+uint32_t a830_air_compiler_pool_live_count(A830AirCompilerPool *pool) {
     if (!pool) return 0u;
     std::lock_guard<std::mutex> lk(pool->queue_mu);
     uint32_t live = 0u;
@@ -2780,8 +2780,8 @@ uint32_t nm_air_compiler_pool_live_count(NmAirCompilerPool *pool) {
     return live;
 }
 
-NmAirStatus nm_air_compiler_pool_touch(NmAirCompilerPool *pool, uint64_t now_ns) {
-    if (!pool) return NM_AIR_ERR_INVALID_ARGUMENT;
+A830AirStatus a830_air_compiler_pool_touch(A830AirCompilerPool *pool, uint64_t now_ns) {
+    if (!pool) return A830_AIR_ERR_INVALID_ARGUMENT;
     int idx = -1;
     {
         std::unique_lock<std::mutex> lk(pool->queue_mu);
@@ -2792,7 +2792,7 @@ NmAirStatus nm_air_compiler_pool_touch(NmAirCompilerPool *pool, uint64_t now_ns)
         pool->slots[static_cast<size_t>(idx)]->busy = true;
         pool->slots[static_cast<size_t>(idx)]->last_use_ns = now_ns ? now_ns : 1ull;
     }
-    const NmAirStatus st = ensure_pool_slot_compiler(pool, *pool->slots[static_cast<size_t>(idx)]);
+    const A830AirStatus st = ensure_pool_slot_compiler(pool, *pool->slots[static_cast<size_t>(idx)]);
     {
         std::lock_guard<std::mutex> lk(pool->queue_mu);
         pool->slots[static_cast<size_t>(idx)]->last_use_ns = now_ns ? now_ns : 1ull;
@@ -2802,19 +2802,19 @@ NmAirStatus nm_air_compiler_pool_touch(NmAirCompilerPool *pool, uint64_t now_ns)
     return st;
 }
 
-uint32_t nm_air_compiler_pool_trim_idle(NmAirCompilerPool *pool,
+uint32_t a830_air_compiler_pool_trim_idle(A830AirCompilerPool *pool,
                                         uint64_t now_ns,
                                         uint64_t idle_timeout_ns,
                                         uint64_t *out_next_delay_ns) {
     if (out_next_delay_ns) *out_next_delay_ns = 0ull;
     if (!pool) return 0u;
-    std::vector<NmAirCompiler *> to_destroy;
+    std::vector<A830AirCompiler *> to_destroy;
     uint64_t min_remaining = 0ull;
     bool any_remaining = false;
     {
         std::lock_guard<std::mutex> lk(pool->queue_mu);
         for (auto &slot_ptr : pool->slots) {
-            NmAirPoolSlot &s = *slot_ptr;
+            A830AirPoolSlot &s = *slot_ptr;
             if (s.busy) {
                 const uint64_t rem = idle_timeout_ns ? idle_timeout_ns : 1ull;
                 if (!any_remaining || rem < min_remaining) {
@@ -2839,8 +2839,8 @@ uint32_t nm_air_compiler_pool_trim_idle(NmAirCompilerPool *pool,
     }
     if (!to_destroy.empty()) {
         std::lock_guard<std::mutex> lk(pool->lifecycle_mu);
-        for (NmAirCompiler *c : to_destroy) {
-            nm_air_compiler_destroy(c);
+        for (A830AirCompiler *c : to_destroy) {
+            a830_air_compiler_destroy(c);
         }
     }
     if (out_next_delay_ns && any_remaining) {
@@ -2849,11 +2849,11 @@ uint32_t nm_air_compiler_pool_trim_idle(NmAirCompilerPool *pool,
     return static_cast<uint32_t>(to_destroy.size());
 }
 
-NmAirStatus nm_air_compiler_pool_compile(NmAirCompilerPool *pool,
+A830AirStatus a830_air_compiler_pool_compile(A830AirCompilerPool *pool,
                                          uint64_t now_ns,
-                                         const NmAirCompileRequest *req,
-                                         NmAirCompiledShader *out_shader) {
-    if (!pool || !req || !out_shader) return NM_AIR_ERR_INVALID_ARGUMENT;
+                                         const A830AirCompileRequest *req,
+                                         A830AirCompiledShader *out_shader) {
+    if (!pool || !req || !out_shader) return A830_AIR_ERR_INVALID_ARGUMENT;
     int idx = -1;
     {
         std::unique_lock<std::mutex> lk(pool->queue_mu);
@@ -2864,8 +2864,8 @@ NmAirStatus nm_air_compiler_pool_compile(NmAirCompilerPool *pool,
         pool->slots[static_cast<size_t>(idx)]->busy = true;
         pool->slots[static_cast<size_t>(idx)]->last_use_ns = now_ns ? now_ns : 1ull;
     }
-    NmAirPoolSlot &slot = *pool->slots[static_cast<size_t>(idx)];
-    const NmAirStatus st = execute_on_pool_slot(pool, slot, req, out_shader);
+    A830AirPoolSlot &slot = *pool->slots[static_cast<size_t>(idx)];
+    const A830AirStatus st = execute_on_pool_slot(pool, slot, req, out_shader);
     {
         std::lock_guard<std::mutex> lk(pool->queue_mu);
         if (now_ns > slot.last_use_ns) slot.last_use_ns = now_ns;
@@ -2875,16 +2875,16 @@ NmAirStatus nm_air_compiler_pool_compile(NmAirCompilerPool *pool,
     return st;
 }
 
-void nm_air_compiler_pool_compile_pair(NmAirCompilerPool *pool,
+void a830_air_compiler_pool_compile_pair(A830AirCompilerPool *pool,
                                        uint64_t now_ns,
-                                       const NmAirCompileRequest *req_a,
-                                       NmAirCompiledShader *out_a,
-                                       NmAirStatus *out_status_a,
-                                       const NmAirCompileRequest *req_b,
-                                       NmAirCompiledShader *out_b,
-                                       NmAirStatus *out_status_b) {
-    if (out_status_a) *out_status_a = NM_AIR_ERR_INVALID_ARGUMENT;
-    if (out_status_b) *out_status_b = NM_AIR_ERR_INVALID_ARGUMENT;
+                                       const A830AirCompileRequest *req_a,
+                                       A830AirCompiledShader *out_a,
+                                       A830AirStatus *out_status_a,
+                                       const A830AirCompileRequest *req_b,
+                                       A830AirCompiledShader *out_b,
+                                       A830AirStatus *out_status_b) {
+    if (out_status_a) *out_status_a = A830_AIR_ERR_INVALID_ARGUMENT;
+    if (out_status_b) *out_status_b = A830_AIR_ERR_INVALID_ARGUMENT;
     if (!pool || !req_a || !out_a || !req_b || !out_b) return;
 
     int idx_b = -1;
@@ -2907,28 +2907,28 @@ void nm_air_compiler_pool_compile_pair(NmAirCompilerPool *pool,
         }
     }
 
-    NmAirStatus st_a = NM_AIR_ERR_BACKEND_UNAVAILABLE;
-    NmAirStatus st_b = NM_AIR_ERR_BACKEND_UNAVAILABLE;
-    NmAirPoolSlot &slot_b = *pool->slots[static_cast<size_t>(idx_b)];
+    A830AirStatus st_a = A830_AIR_ERR_BACKEND_UNAVAILABLE;
+    A830AirStatus st_b = A830_AIR_ERR_BACKEND_UNAVAILABLE;
+    A830AirPoolSlot &slot_b = *pool->slots[static_cast<size_t>(idx_b)];
     if (idx_a >= 0) {
-        NmAirPoolSlot &slot_a = *pool->slots[static_cast<size_t>(idx_a)];
-        NmAirStatus imm_a = NM_AIR_OK;
-        NmAirStatus imm_b = NM_AIR_OK;
+        A830AirPoolSlot &slot_a = *pool->slots[static_cast<size_t>(idx_a)];
+        A830AirStatus imm_a = A830_AIR_OK;
+        A830AirStatus imm_b = A830_AIR_OK;
         const bool async_a = dispatch_pool_slot_async(pool, slot_a, req_a, out_a, &imm_a);
         const bool async_b = dispatch_pool_slot_async(pool, slot_b, req_b, out_b, &imm_b);
         if (async_b) {
             st_b = wait_pool_slot_async(slot_b);
         } else {
-            st_b = (imm_b != NM_AIR_OK)
+            st_b = (imm_b != A830_AIR_OK)
                 ? imm_b
-                : (slot_b.compiler ? nm_air_compile(slot_b.compiler, req_b, out_b) : NM_AIR_ERR_BACKEND_UNAVAILABLE);
+                : (slot_b.compiler ? a830_air_compile(slot_b.compiler, req_b, out_b) : A830_AIR_ERR_BACKEND_UNAVAILABLE);
         }
         if (async_a) {
             st_a = wait_pool_slot_async(slot_a);
         } else {
-            st_a = (imm_a != NM_AIR_OK)
+            st_a = (imm_a != A830_AIR_OK)
                 ? imm_a
-                : (slot_a.compiler ? nm_air_compile(slot_a.compiler, req_a, out_a) : NM_AIR_ERR_BACKEND_UNAVAILABLE);
+                : (slot_a.compiler ? a830_air_compile(slot_a.compiler, req_a, out_a) : A830_AIR_ERR_BACKEND_UNAVAILABLE);
         }
     } else {
         st_b = execute_on_pool_slot(pool, slot_b, req_b, out_b);
@@ -2940,7 +2940,7 @@ void nm_air_compiler_pool_compile_pair(NmAirCompilerPool *pool,
         if (now_ns > slot_b.last_use_ns) slot_b.last_use_ns = now_ns;
         slot_b.busy = false;
         if (idx_a >= 0) {
-            NmAirPoolSlot &slot_a = *pool->slots[static_cast<size_t>(idx_a)];
+            A830AirPoolSlot &slot_a = *pool->slots[static_cast<size_t>(idx_a)];
             if (now_ns > slot_a.last_use_ns) slot_a.last_use_ns = now_ns;
             slot_a.busy = false;
         }

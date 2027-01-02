@@ -184,13 +184,13 @@ void test_3d_sysmem_and_gmem_batch_emit() {
         float clearRgba[4] = { 0.1f, 0.2f, 0.8f, 1.0f };
         std::memcpy(rp.colors[0].clear_value, clearRgba, sizeof(clearRgba));
 
-        NmAirReflection vs{}, fs{};
+        A830AirReflection vs{}, fs{};
         vs.instrlen_blocks    = 1u;
         vs.constlen_vec4s     = 4u;
         vs.full_reg_footprint = 4u;
         vs.branchstack        = 2u;
         vs.vs_vertex_id_regid = 0u;
-        vs.vs_instance_id_regid = NM_AIR_INVALID_REGID;
+        vs.vs_instance_id_regid = A830_AIR_INVALID_REGID;
         vs.vs_pos_regid       = 0u;
 
         fs.instrlen_blocks    = 1u;
@@ -199,17 +199,17 @@ void test_3d_sysmem_and_gmem_batch_emit() {
         fs.branchstack        = 2u;
         fs.fs_mrt_regid[0]    = 0u;
         fs.fs_mrt_written_mask = 1u;
-        fs.fs_depth_regid     = NM_AIR_INVALID_REGID;
-        fs.fs_smask_out_regid = NM_AIR_INVALID_REGID;
-        fs.fs_face_regid      = NM_AIR_INVALID_REGID;
-        fs.fs_sample_id_regid = NM_AIR_INVALID_REGID;
-        fs.fs_sample_mask_in_regid = NM_AIR_INVALID_REGID;
-        fs.fs_coord_xy_regid  = NM_AIR_INVALID_REGID;
-        fs.fs_coord_zw_regid  = NM_AIR_INVALID_REGID;
-        fs.fs_stencilref_regid = NM_AIR_INVALID_REGID;
-        for (int i = 0; i < 7; ++i) fs.fs_ij_regid[i] = NM_AIR_INVALID_REGID;
+        fs.fs_depth_regid     = A830_AIR_INVALID_REGID;
+        fs.fs_smask_out_regid = A830_AIR_INVALID_REGID;
+        fs.fs_face_regid      = A830_AIR_INVALID_REGID;
+        fs.fs_sample_id_regid = A830_AIR_INVALID_REGID;
+        fs.fs_sample_mask_in_regid = A830_AIR_INVALID_REGID;
+        fs.fs_coord_xy_regid  = A830_AIR_INVALID_REGID;
+        fs.fs_coord_zw_regid  = A830_AIR_INVALID_REGID;
+        fs.fs_stencilref_regid = A830_AIR_INVALID_REGID;
+        for (int i = 0; i < 7; ++i) fs.fs_ij_regid[i] = A830_AIR_INVALID_REGID;
 
-        NmAirVsFsLinkage link{};
+        A830AirVsFsLinkage link{};
         link.stride_in_vpc    = 4u;
         link.pos_loc          = 0u;
         link.psize_loc        = 0xFFu;
@@ -340,13 +340,13 @@ void test_gfx_bindless_uche_dirty_clean() {
         rp.colors[0].store_action = A830_STORE_ACTION_STORE;
         rp.colors[0].sample_count = 1u;
 
-        NmAirReflection vs{}, fs{};
+        A830AirReflection vs{}, fs{};
         vs.instrlen_blocks      = 1u;
         vs.constlen_vec4s       = 4u;
         vs.full_reg_footprint   = 4u;
         vs.branchstack          = 2u;
         vs.vs_vertex_id_regid   = 0u;
-        vs.vs_instance_id_regid = NM_AIR_INVALID_REGID;
+        vs.vs_instance_id_regid = A830_AIR_INVALID_REGID;
         vs.vs_pos_regid         = 0u;
 
         fs.instrlen_blocks         = 1u;
@@ -355,17 +355,17 @@ void test_gfx_bindless_uche_dirty_clean() {
         fs.branchstack             = 2u;
         fs.fs_mrt_regid[0]         = 0u;
         fs.fs_mrt_written_mask     = 1u;
-        fs.fs_depth_regid          = NM_AIR_INVALID_REGID;
-        fs.fs_smask_out_regid      = NM_AIR_INVALID_REGID;
-        fs.fs_face_regid           = NM_AIR_INVALID_REGID;
-        fs.fs_sample_id_regid      = NM_AIR_INVALID_REGID;
-        fs.fs_sample_mask_in_regid = NM_AIR_INVALID_REGID;
-        fs.fs_coord_xy_regid       = NM_AIR_INVALID_REGID;
-        fs.fs_coord_zw_regid       = NM_AIR_INVALID_REGID;
-        fs.fs_stencilref_regid     = NM_AIR_INVALID_REGID;
-        for (int i = 0; i < 7; ++i) fs.fs_ij_regid[i] = NM_AIR_INVALID_REGID;
+        fs.fs_depth_regid          = A830_AIR_INVALID_REGID;
+        fs.fs_smask_out_regid      = A830_AIR_INVALID_REGID;
+        fs.fs_face_regid           = A830_AIR_INVALID_REGID;
+        fs.fs_sample_id_regid      = A830_AIR_INVALID_REGID;
+        fs.fs_sample_mask_in_regid = A830_AIR_INVALID_REGID;
+        fs.fs_coord_xy_regid       = A830_AIR_INVALID_REGID;
+        fs.fs_coord_zw_regid       = A830_AIR_INVALID_REGID;
+        fs.fs_stencilref_regid     = A830_AIR_INVALID_REGID;
+        for (int i = 0; i < 7; ++i) fs.fs_ij_regid[i] = A830_AIR_INVALID_REGID;
 
-        NmAirVsFsLinkage link{};
+        A830AirVsFsLinkage link{};
         link.stride_in_vpc    = 4u;
         link.pos_loc          = 0u;
         link.psize_loc        = 0xFFu;
@@ -671,20 +671,20 @@ void test_partial_render_area_and_viewport_scissor() {
         rp.colors[0].store_action = A830_STORE_ACTION_STORE;
         rp.colors[0].sample_count = 1u;
 
-        NmAirReflection vs{}, fs{};
+        A830AirReflection vs{}, fs{};
         vs.instrlen_blocks = 1u; vs.constlen_vec4s = 4u; vs.full_reg_footprint = 4u;
         vs.branchstack = 2u; vs.vs_vertex_id_regid = 0u;
-        vs.vs_instance_id_regid = NM_AIR_INVALID_REGID; vs.vs_pos_regid = 0u;
+        vs.vs_instance_id_regid = A830_AIR_INVALID_REGID; vs.vs_pos_regid = 0u;
         fs.instrlen_blocks = 1u; fs.constlen_vec4s = 4u; fs.full_reg_footprint = 4u;
         fs.branchstack = 2u; fs.fs_mrt_regid[0] = 0u; fs.fs_mrt_written_mask = 1u;
-        fs.fs_depth_regid = NM_AIR_INVALID_REGID; fs.fs_smask_out_regid = NM_AIR_INVALID_REGID;
-        fs.fs_face_regid = NM_AIR_INVALID_REGID; fs.fs_sample_id_regid = NM_AIR_INVALID_REGID;
-        fs.fs_sample_mask_in_regid = NM_AIR_INVALID_REGID;
-        fs.fs_coord_xy_regid = NM_AIR_INVALID_REGID; fs.fs_coord_zw_regid = NM_AIR_INVALID_REGID;
-        fs.fs_stencilref_regid = NM_AIR_INVALID_REGID;
-        for (int k = 0; k < 7; ++k) fs.fs_ij_regid[k] = NM_AIR_INVALID_REGID;
+        fs.fs_depth_regid = A830_AIR_INVALID_REGID; fs.fs_smask_out_regid = A830_AIR_INVALID_REGID;
+        fs.fs_face_regid = A830_AIR_INVALID_REGID; fs.fs_sample_id_regid = A830_AIR_INVALID_REGID;
+        fs.fs_sample_mask_in_regid = A830_AIR_INVALID_REGID;
+        fs.fs_coord_xy_regid = A830_AIR_INVALID_REGID; fs.fs_coord_zw_regid = A830_AIR_INVALID_REGID;
+        fs.fs_stencilref_regid = A830_AIR_INVALID_REGID;
+        for (int k = 0; k < 7; ++k) fs.fs_ij_regid[k] = A830_AIR_INVALID_REGID;
 
-        NmAirVsFsLinkage link{};
+        A830AirVsFsLinkage link{};
         link.stride_in_vpc = 4u; link.pos_loc = 0u;
         link.psize_loc = 0xFFu; link.layer_loc = 0xFFu; link.viewport_loc = 0xFFu;
         link.primid_loc = 0xFFu; link.viewid_loc = 0xFFu;
@@ -922,19 +922,19 @@ void test_k90_1206x2622_4tile_gmem_ib2_fbfetch() {
     rp.colors[1].sample_count = 1u;
     rp.colors[1].flags        = A830_ATT_FLAG_MEMORYLESS;
 
-    NmAirReflection vs{}, fs{};
+    A830AirReflection vs{}, fs{};
     vs.instrlen_blocks = 1u; vs.constlen_vec4s = 4u; vs.full_reg_footprint = 4u; vs.branchstack = 2u;
-    vs.vs_vertex_id_regid = 0u; vs.vs_instance_id_regid = NM_AIR_INVALID_REGID; vs.vs_pos_regid = 0u;
+    vs.vs_vertex_id_regid = 0u; vs.vs_instance_id_regid = A830_AIR_INVALID_REGID; vs.vs_pos_regid = 0u;
     fs.instrlen_blocks = 1u; fs.constlen_vec4s = 4u; fs.full_reg_footprint = 4u; fs.branchstack = 2u;
     fs.fs_mrt_regid[0] = 0u; fs.fs_mrt_regid[1] = 4u;
     fs.fs_mrt_written_mask = 3u; fs.fb_fetch_mask = 1u;
-    fs.fs_depth_regid = NM_AIR_INVALID_REGID; fs.fs_smask_out_regid = NM_AIR_INVALID_REGID;
-    fs.fs_face_regid = NM_AIR_INVALID_REGID; fs.fs_sample_id_regid = NM_AIR_INVALID_REGID;
-    fs.fs_sample_mask_in_regid = NM_AIR_INVALID_REGID; fs.fs_coord_xy_regid = NM_AIR_INVALID_REGID;
-    fs.fs_coord_zw_regid = NM_AIR_INVALID_REGID; fs.fs_stencilref_regid = NM_AIR_INVALID_REGID;
-    for (int i = 0; i < 7; ++i) fs.fs_ij_regid[i] = NM_AIR_INVALID_REGID;
+    fs.fs_depth_regid = A830_AIR_INVALID_REGID; fs.fs_smask_out_regid = A830_AIR_INVALID_REGID;
+    fs.fs_face_regid = A830_AIR_INVALID_REGID; fs.fs_sample_id_regid = A830_AIR_INVALID_REGID;
+    fs.fs_sample_mask_in_regid = A830_AIR_INVALID_REGID; fs.fs_coord_xy_regid = A830_AIR_INVALID_REGID;
+    fs.fs_coord_zw_regid = A830_AIR_INVALID_REGID; fs.fs_stencilref_regid = A830_AIR_INVALID_REGID;
+    for (int i = 0; i < 7; ++i) fs.fs_ij_regid[i] = A830_AIR_INVALID_REGID;
 
-    NmAirVsFsLinkage link{};
+    A830AirVsFsLinkage link{};
     link.stride_in_vpc = 4u; link.pos_loc = 0u;
     link.psize_loc = link.layer_loc = link.viewport_loc = link.primid_loc = link.viewid_loc = 0xFFu;
     link.clip_dist_03_loc = link.clip_dist_47_loc = 0xFFu;

@@ -2112,8 +2112,8 @@ void narrow_readonly_buffer_bindings(nir_shader *nir, LoweredReflectionMeta &met
 
     // Conservative bailout if argument buffers or aliased desc_slot != metal_index device buffers exist.
     for (const auto &b : meta.bindings) {
-        if (b.kind == NM_AIR_BIND_ARGUMENT_BUFFER) return;
-        if (b.kind == NM_AIR_BIND_BUFFER_DEVICE && b.metal_index != b.desc_slot) return;
+        if (b.kind == A830_AIR_BIND_ARGUMENT_BUFFER) return;
+        if (b.kind == A830_AIR_BIND_BUFFER_DEVICE && b.metal_index != b.desc_slot) return;
     }
 
     bool has_unknown_write = false;
@@ -2167,11 +2167,11 @@ void narrow_readonly_buffer_bindings(nir_shader *nir, LoweredReflectionMeta &met
     }
 
     for (auto &b : meta.bindings) {
-        if (b.kind == NM_AIR_BIND_BUFFER_DEVICE &&
-            (b.access & NM_AIR_ACCESS_WRITE) != 0u &&
+        if (b.kind == A830_AIR_BIND_BUFFER_DEVICE &&
+            (b.access & A830_AIR_ACCESS_WRITE) != 0u &&
             b.desc_slot < 64u &&
             (written_slots & (1ULL << b.desc_slot)) == 0ULL) {
-            b.access &= ~static_cast<uint32_t>(NM_AIR_ACCESS_WRITE);
+            b.access &= ~static_cast<uint32_t>(A830_AIR_ACCESS_WRITE);
         }
     }
 }
@@ -2190,16 +2190,16 @@ void promote_const_offset_ro_ssbo_to_ubo(nir_shader *nir, LoweredReflectionMeta 
     uint64_t disqualified_slots = 0ULL;
 
     for (const auto &b : meta.bindings) {
-        if (b.kind == NM_AIR_BIND_ARGUMENT_BUFFER) {
+        if (b.kind == A830_AIR_BIND_ARGUMENT_BUFFER) {
             if (b.metal_index < 31u) {
                 disqualified_slots |= (1ULL << b.metal_index);
                 continue;
             }
             return;
         }
-        const bool is_buf = (b.kind == NM_AIR_BIND_BUFFER_DEVICE ||
-                             b.kind == NM_AIR_BIND_BUFFER_CONSTANT ||
-                             b.kind == NM_AIR_BIND_VISIBLE_FN_TABLE);
+        const bool is_buf = (b.kind == A830_AIR_BIND_BUFFER_DEVICE ||
+                             b.kind == A830_AIR_BIND_BUFFER_CONSTANT ||
+                             b.kind == A830_AIR_BIND_VISIBLE_FN_TABLE);
         if (!is_buf) continue;
         if (b.metal_index < 31u) {
             const uint64_t bit = (1ULL << b.metal_index);
@@ -2209,9 +2209,9 @@ void promote_const_offset_ro_ssbo_to_ubo(nir_shader *nir, LoweredReflectionMeta 
                 continue;
             }
             seen_slots |= bit;
-            if (b.kind == NM_AIR_BIND_BUFFER_DEVICE &&
+            if (b.kind == A830_AIR_BIND_BUFFER_DEVICE &&
                 b.metal_index == b.desc_slot &&
-                (b.access & NM_AIR_ACCESS_WRITE) == 0u) {
+                (b.access & A830_AIR_ACCESS_WRITE) == 0u) {
                 candidate_slots |= bit;
             } else {
                 disqualified_slots |= bit;
@@ -2341,14 +2341,14 @@ void promote_const_offset_ro_ssbo_to_ubo(nir_shader *nir, LoweredReflectionMeta 
 
     if (changed) {
         for (auto &b : meta.bindings) {
-            if (b.kind == NM_AIR_BIND_BUFFER_DEVICE &&
+            if (b.kind == A830_AIR_BIND_BUFFER_DEVICE &&
                 b.metal_index < 31u &&
                 (promote_mask & (1ULL << b.metal_index)) != 0ULL) {
                 uint32_t range = (max_end[b.metal_index] + 15u) & ~15u;
                 if (range < 16u) range = 16u;
                 if (range > 4096u) range = 4096u;
-                b.kind = NM_AIR_BIND_BUFFER_CONSTANT;
-                b.access &= ~static_cast<uint32_t>(NM_AIR_ACCESS_WRITE);
+                b.kind = A830_AIR_BIND_BUFFER_CONSTANT;
+                b.access &= ~static_cast<uint32_t>(A830_AIR_ACCESS_WRITE);
                 if (b.buffer_size == 0u) {
                     b.buffer_size = range;
                 }

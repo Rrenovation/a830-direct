@@ -46,7 +46,7 @@ static A830FuncConstBox *a830GetOrCreateFcBox(id obj, bool createIfMissing) {
 }
 - (instancetype)initWithBaseFunction:(id)base
                                 name:(NSString *)name
-                       funcConstants:(std::vector<NmAirFuncConstValue>)fcs
+                       funcConstants:(std::vector<A830AirFuncConstValue>)fcs
                    hasConstantValues:(BOOL)hasVals {
     self = [super init];
     if (!self) return nil;
@@ -78,7 +78,7 @@ A830_INTERNAL void a830ExtractFunctionCompileInputs(id fn,
                                              NSData * __strong *outBitcode,
                                              std::string &outEntryName,
                                              std::string &outPublicName,
-                                             const NmAirFuncConstValue **outFcs,
+                                             const A830AirFuncConstValue **outFcs,
                                              uint32_t *outFcCount) {
     if (outBitcode) *outBitcode = nil;
     outEntryName.clear();
@@ -110,7 +110,7 @@ A830_INTERNAL void a830ExtractFunctionCompileInputs(id fn,
 
 A830_INTERNAL void a830ResolveFuncConstants(id baseFn,
                                      id constantValues,
-                                     std::vector<NmAirFuncConstValue> &outFcs,
+                                     std::vector<A830AirFuncConstValue> &outFcs,
                                      bool *outMissingRequired,
                                      std::string *outMissingName,
                                      bool *outUnexpectedSerialized) {
@@ -138,7 +138,7 @@ A830_INTERNAL void a830ResolveFuncConstants(id baseFn,
         // 1. Primary authoritative path: query Apple's own MTLFunctionConstantValuesInternal
         //    reader for every declared MTLFunctionConstant so values set before bundle +load
         //    or via any private Apple API are never missed.
-        std::unordered_map<uint32_t, NmAirFuncConstValue> merged;
+        std::unordered_map<uint32_t, A830AirFuncConstValue> merged;
         if ([declDict isKindOfClass:[NSDictionary class]] &&
             [constantValues respondsToSelector:@selector(constantValueWithFunctionConstant:)]) {
             for (id key in declDict) {
@@ -155,7 +155,7 @@ A830_INTERNAL void a830ResolveFuncConstants(id baseFn,
                     ((NSUInteger (*)(id, SEL))objc_msgSend)(fcObj, @selector(type)));
                 uint32_t nmType = 0u, packed = 0u, stride = 0u;
                 if (a830::mtlDataTypeToNmAirFc(mtlType, &nmType, &packed, &stride)) {
-                    NmAirFuncConstValue v{};
+                    A830AirFuncConstValue v{};
                     v.index = idx;
                     v.type  = nmType;
                     v.size  = packed;
@@ -167,7 +167,7 @@ A830_INTERNAL void a830ResolveFuncConstants(id baseFn,
         // 2. Merge any extra bindings captured by our setter hooks (e.g. undeclared indices).
         A830FuncConstBox *box = a830GetOrCreateFcBox(constantValues, false);
         if (box) {
-            std::vector<NmAirFuncConstValue> boxFcs;
+            std::vector<A830AirFuncConstValue> boxFcs;
             {
                 std::lock_guard<std::mutex> g(box->_lock);
                 box->_map.resolve(nameToIndex, boxFcs);
@@ -184,7 +184,7 @@ A830_INTERNAL void a830ResolveFuncConstants(id baseFn,
             outFcs.push_back(val);
         }
         std::sort(outFcs.begin(), outFcs.end(),
-                  [](const NmAirFuncConstValue &a, const NmAirFuncConstValue &b) {
+                  [](const A830AirFuncConstValue &a, const A830AirFuncConstValue &b) {
                       return a.index < b.index;
                   });
         // Detect if constantValues still carries serialized entries not resolved above.
@@ -380,7 +380,7 @@ id a830SpecializeFromLibrary(id lib,
         return nil;
     }
 
-    std::vector<NmAirFuncConstValue> fcs;
+    std::vector<A830AirFuncConstValue> fcs;
     bool missingReq = false;
     bool unexpectedSer = false;
     std::string missingName;

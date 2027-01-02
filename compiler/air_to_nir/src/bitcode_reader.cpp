@@ -7,7 +7,7 @@
 #include <limits>
 #include <unordered_map>
 
-namespace nm::air {
+namespace a830::air {
 
 namespace {
 
@@ -2141,4 +2141,4 @@ bool parse_air_bitcode(const uint8_t *data, size_t size, AirModule &out, std::st
     return true;
 }
 
-} // namespace nm::air
+} // namespace a830::air

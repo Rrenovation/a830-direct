@@ -55,14 +55,14 @@ export IOS_SDK IOS_MIN_VER DARWIN_LLD
 if [ "$CLEAN_MESA" = 1 ]; then
   rm -rf "$REPO_ROOT/build/mesa-ir3-host" "$REPO_ROOT/build/mesa-work-host" \
          "$REPO_ROOT/build/mesa-ir3-ios-arm64e" "$REPO_ROOT/build/mesa-work-ios-arm64e" \
-         "$REPO_ROOT/build/nm-air-host" "$REPO_ROOT/build/nm-air-ios-arm64e"
+         "$REPO_ROOT/build/a830-air-host" "$REPO_ROOT/build/a830-air-ios-arm64e"
 fi
 if [ "$CLEAN_AIR" = 1 ]; then
-  rm -rf "$REPO_ROOT/build/nm-air-host" "$REPO_ROOT/build/nm-air-ios-arm64e"
+  rm -rf "$REPO_ROOT/build/a830-air-host" "$REPO_ROOT/build/a830-air-ios-arm64e"
 fi
 
-NM_AIR_DIR="$REPO_ROOT/compiler/air_to_nir"
-NM_AIR_UNITS=(
+A830_AIR_DIR="$REPO_ROOT/compiler/air_to_nir"
+A830_AIR_UNITS=(
   air_cache.cpp
   air_metadata.cpp
   air_to_nir.cpp
@@ -72,7 +72,7 @@ NM_AIR_UNITS=(
   mtlb_parser.cpp
 )
 
-build_nm_air_archive() {
+build_a830_air_archive() {
   local mode="$1"      # host | ios
   local cxx="$2"
   local ar="$3"
@@ -81,18 +81,18 @@ build_nm_air_archive() {
   shift 5
   local extra_flags=("$@")
 
-  local archive="$out_dir/liba830_nm_air_static.a"
+  local archive="$out_dir/liba830_air_static.a"
   mkdir -p "$out_dir"
   local need_rebuild=0
   if [ ! -f "$archive" ]; then
     need_rebuild=1
   else
-    for u in "${NM_AIR_UNITS[@]}"; do
-      if [ "$NM_AIR_DIR/src/$u" -nt "$archive" ]; then need_rebuild=1; break; fi
+    for u in "${A830_AIR_UNITS[@]}"; do
+      if [ "$A830_AIR_DIR/src/$u" -nt "$archive" ]; then need_rebuild=1; break; fi
     done
-    if [ "$NM_AIR_DIR/gen8/src/air_to_nir_gen8_errata.cpp" -nt "$archive" ] || \
-       [ "$NM_AIR_DIR/src/A830AirDigest.hpp" -nt "$archive" ] || \
-       [ "$NM_AIR_DIR/src/a830_ir3_opt.inc" -nt "$archive" ]; then
+    if [ "$A830_AIR_DIR/gen8/src/air_to_nir_gen8_errata.cpp" -nt "$archive" ] || \
+       [ "$A830_AIR_DIR/src/A830AirDigest.hpp" -nt "$archive" ] || \
+       [ "$A830_AIR_DIR/src/a830_ir3_opt.inc" -nt "$archive" ]; then
       need_rebuild=1
     fi
   fi
@@ -102,35 +102,35 @@ build_nm_air_archive() {
     return 0
   fi
 
-  echo "    Compiling pure C++20 Gen8 nm_air (${mode}, JOBS=${JOBS})..."
+  echo "    Compiling pure C++20 Gen8 a830_air (${mode}, JOBS=${JOBS})..."
   local mesa_flags
   mesa_flags="$(tr '\n' ' ' < "$cflags_file")"
   local pids=()
   local objs=()
-  for u in "${NM_AIR_UNITS[@]}"; do
+  for u in "${A830_AIR_UNITS[@]}"; do
     local obj="$out_dir/${u%.cpp}.o"
     objs+=("$obj")
     "$cxx" "${extra_flags[@]}" -std=c++20 -O2 -fPIC \
-      -DNM_AIR_HAS_MESA=1 -DNDEBUG -DBUILDING_MESA -DMESA_SYSTEM_HAS_KMS_DRM=0 \
+      -DA830_AIR_HAS_MESA=1 -DNDEBUG -DBUILDING_MESA -DMESA_SYSTEM_HAS_KMS_DRM=0 \
       -DHAVE_FUNC_ATTRIBUTE_PACKED=1 -DUTIL_ARCH_LITTLE_ENDIAN=1 -DUTIL_ARCH_BIG_ENDIAN=0 \
       -DHAVE_PTHREAD=1 -DHAVE_TIMESPEC_GET=1 -DHAVE_STRUCT_TIMESPEC=1 \
-      -I"$NM_AIR_DIR/include" -I"$NM_AIR_DIR/src" -I"$NM_AIR_DIR/gen8/include" \
+      -I"$A830_AIR_DIR/include" -I"$A830_AIR_DIR/src" -I"$A830_AIR_DIR/gen8/include" \
       $mesa_flags \
-      -c "$NM_AIR_DIR/src/$u" -o "$obj" &
+      -c "$A830_AIR_DIR/src/$u" -o "$obj" &
     pids+=("$!")
   done
   local errata_obj="$out_dir/air_to_nir_gen8_errata.o"
   objs+=("$errata_obj")
   "$cxx" "${extra_flags[@]}" -std=c++20 -O2 -fPIC -DNDEBUG \
-    -I"$NM_AIR_DIR/gen8/include" \
-    -c "$NM_AIR_DIR/gen8/src/air_to_nir_gen8_errata.cpp" -o "$errata_obj" &
+    -I"$A830_AIR_DIR/gen8/include" \
+    -c "$A830_AIR_DIR/gen8/src/air_to_nir_gen8_errata.cpp" -o "$errata_obj" &
   pids+=("$!")
 
   local rc=0
   for p in "${pids[@]}"; do
     wait "$p" || rc=1
   done
-  [ "$rc" = 0 ] || { echo "ERROR: nm_air ${mode} compilation failed!" >&2; exit 1; }
+  [ "$rc" = 0 ] || { echo "ERROR: a830_air ${mode} compilation failed!" >&2; exit 1; }
 
   rm -f "$archive"
   "$ar" rcs "$archive" "${objs[@]}"
@@ -212,10 +212,10 @@ fi
 mkdir -p "$OUT_DIR"
 
 if [ "$SKIP_HOST" = 0 ]; then
-  echo "==> [2/5] Building & running Host Linux Adreno 830v2 static ir3 + Gen8 nm_air + pm4-a830 tests..."
-  build_nm_air_archive host clang++ llvm-ar \
+  echo "==> [2/5] Building & running Host Linux Adreno 830v2 static ir3 + Gen8 a830_air + pm4-a830 tests..."
+  build_a830_air_archive host clang++ llvm-ar \
     "$REPO_ROOT/build/mesa-ir3-host/mesa_ir3_cflags.txt" \
-    "$REPO_ROOT/build/nm-air-host"
+    "$REPO_ROOT/build/a830-air-host"
   build_nm_pm4_archive host clang clang++ llvm-ar \
     "$REPO_ROOT/build/a830-pm4-host" -DA830_PM4_HOST_TEST
 
@@ -227,14 +227,14 @@ if [ "$SKIP_HOST" = 0 ]; then
     -Icompiler/mesa-ir3 \
     -c compiler/mesa-ir3/a830_ir3_smoke_tool.c -o "$OUT_DIR/a830_ir3_smoke_tool_host.o"
   clang++ -std=c++20 -O2 -Wall -Wextra -Werror \
-    -Iabi -Imetal/pm4 -I"$NM_AIR_DIR/include" -I"$NM_AIR_DIR/gen8/include" \
+    -Iabi -Imetal/pm4 -I"$A830_AIR_DIR/include" -I"$A830_AIR_DIR/gen8/include" \
     -c tests/test_air_compiler_gen8.cpp -o "$OUT_DIR/test_air_compiler_gen8_host.o"
   clang++ -std=c++20 -O2 -Wall -Wextra -Werror \
-    -Iabi -Imetal/pm4 -Imetal/bridge -I"$NM_AIR_DIR/include" \
+    -Iabi -Imetal/pm4 -Imetal/bridge -I"$A830_AIR_DIR/include" \
     -I"$A830_PM4_DIR/include" \
     -c tests/test_pm4_encoder_a830.cpp -o "$OUT_DIR/test_pm4_encoder_a830_host.o"
   clang++ -std=c++20 -O2 -Wall -Wextra -Werror \
-    -Iabi -Imetal/pm4 -Imetal/bridge -I"$NM_AIR_DIR/include" \
+    -Iabi -Imetal/pm4 -Imetal/bridge -I"$A830_AIR_DIR/include" \
     -I"$A830_PM4_DIR/include" \
     -c tests/test_pm4_ubwc5_compositor.cpp -o "$OUT_DIR/test_pm4_ubwc5_compositor_host.o"
   clang++ -std=c++20 -O2 -Wall -Wextra -Werror \
@@ -249,7 +249,7 @@ if [ "$SKIP_HOST" = 0 ]; then
     -o "$OUT_DIR/a830-ir3-smoke-host"
   clang++ -O2 -fuse-ld=lld \
     "$OUT_DIR/test_air_compiler_gen8_host.o" \
-    "$REPO_ROOT/build/nm-air-host/liba830_nm_air_static.a" \
+    "$REPO_ROOT/build/a830-air-host/liba830_air_static.a" \
     "$REPO_ROOT/build/mesa-ir3-host/lib/liba830_ir3_static.a" \
     -lz -lm -lpthread \
     -o "$OUT_DIR/test-air-compiler-gen8-host"
@@ -283,9 +283,9 @@ IOS_CFLAGS="$(tr '\n' ' ' < "$REPO_ROOT/build/mesa-ir3-ios-arm64e/mesa_ir3_cflag
 IOS_BASE_FLAGS=(-target "arm64e-apple-ios${IOS_MIN_VER}" -isysroot "$IOS_SDK")
 IOS_LINK_FLAGS=("${IOS_BASE_FLAGS[@]}" -fuse-ld=lld "--ld-path=$DARWIN_LLD")
 
-build_nm_air_archive ios "$IOS_CXX" llvm-ar \
+build_a830_air_archive ios "$IOS_CXX" llvm-ar \
   "$REPO_ROOT/build/mesa-ir3-ios-arm64e/mesa_ir3_cflags.txt" \
-  "$REPO_ROOT/build/nm-air-ios-arm64e" \
+  "$REPO_ROOT/build/a830-air-ios-arm64e" \
   "${IOS_BASE_FLAGS[@]}"
 build_nm_pm4_archive ios "$IOS_CC" "$IOS_CXX" llvm-ar \
   "$REPO_ROOT/build/a830-pm4-ios-arm64e" \
@@ -349,7 +349,7 @@ for SRC_NAME in "${BUNDLE_SOURCES[@]}"; do
   "$IOS_CXX" "${IOS_BASE_FLAGS[@]}" \
     -x objective-c++ -fobjc-arc -std=c++20 -O3 -fPIC -Wall -Wextra -Wno-unused-parameter -Werror \
     -Iabi -Imetal/pm4 -Imetal/bridge -Imetal/runtime -Icompiler/mesa-ir3 \
-    -I"$NM_AIR_DIR/include" -I"$NM_AIR_DIR/gen8/include" \
+    -I"$A830_AIR_DIR/include" -I"$A830_AIR_DIR/gen8/include" \
     -I"$A830_PM4_DIR/include" \
     -c "metal/bundle/$SRC_NAME" -o "$OBJ_PATH" &
   BUNDLE_PIDS+=("$!")
@@ -367,7 +367,7 @@ fi
   -bundle -fobjc-arc \
   "${BUNDLE_OBJS[@]}" \
   "$OUT_DIR/a830_ir3_mesa_bridge_ios.o" \
-  "$REPO_ROOT/build/nm-air-ios-arm64e/liba830_nm_air_static.a" \
+  "$REPO_ROOT/build/a830-air-ios-arm64e/liba830_air_static.a" \
   "$REPO_ROOT/build/a830-pm4-ios-arm64e/liba830_pm4_static.a" \
   "$REPO_ROOT/build/mesa-ir3-ios-arm64e/lib/liba830_ir3_static.a" \
   -framework Foundation -framework CoreFoundation -framework Metal -framework IOSurface \

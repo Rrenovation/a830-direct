@@ -2,8 +2,8 @@
 /* Zero-m2v Apple AIR -> Mesa NIR -> Adreno 740 IR3 Compiler C ABI.
  * Zero libLLVM, zero metal2vulkan, zero Vulkan/Turnip runtime linkage.
  * Safe for inclusion from C11, C++20, ObjC++, and Rust bindgen/FFI. */
-#ifndef NATIVE_METAL_AIR_TO_NIR_CABI_H
-#define NATIVE_METAL_AIR_TO_NIR_CABI_H
+#ifndef A830_AIR_TO_NIR_CABI_H
+#define A830_AIR_TO_NIR_CABI_H
 
 #include <stddef.h>
 #include <stdint.h>
@@ -12,142 +12,142 @@
 extern "C" {
 #endif
 
-#define NM_AIR_CHIP_ADRENO_740      UINT32_C(0x43050a01)
-#define NM_AIR_CHIP_ADRENO_750      UINT32_C(0x43051401)
-#define NM_AIR_CHIP_ADRENO_830      UINT32_C(0x44050001)
-#define NM_AIR_CABI_VERSION         UINT32_C(5) /* v5: NmAirFuncConstValue 32-byte data[32] for 64-bit/bfloat FCs */
-#define NM_AIR_MAX_SAMPLER_PREFETCH UINT32_C(4)
-#define NM_AIR_INVALID_REGID        UINT32_C(0xFC)
+#define A830_AIR_CHIP_ADRENO_740      UINT32_C(0x43050a01)
+#define A830_AIR_CHIP_ADRENO_750      UINT32_C(0x43051401)
+#define A830_AIR_CHIP_ADRENO_830      UINT32_C(0x44050001)
+#define A830_AIR_CABI_VERSION         UINT32_C(5) /* v5: A830AirFuncConstValue 32-byte data[32] for 64-bit/bfloat FCs */
+#define A830_AIR_MAX_SAMPLER_PREFETCH UINT32_C(4)
+#define A830_AIR_INVALID_REGID        UINT32_C(0xFC)
 
-typedef struct NmAirCompiler     NmAirCompiler;
-typedef struct NmAirCompilerPool NmAirCompilerPool;
+typedef struct A830AirCompiler     A830AirCompiler;
+typedef struct A830AirCompilerPool A830AirCompilerPool;
 
-typedef enum NmAirShaderStage {
-    NM_AIR_STAGE_VERTEX   = 0,
-    NM_AIR_STAGE_FRAGMENT = 1,
-    NM_AIR_STAGE_COMPUTE  = 2,
-    NM_AIR_STAGE_VISIBLE  = 4,
-    NM_AIR_STAGE_EXTERN   = 5,
-    NM_AIR_STAGE_UNKNOWN  = 255,
-} NmAirShaderStage;
+typedef enum A830AirShaderStage {
+    A830_AIR_STAGE_VERTEX   = 0,
+    A830_AIR_STAGE_FRAGMENT = 1,
+    A830_AIR_STAGE_COMPUTE  = 2,
+    A830_AIR_STAGE_VISIBLE  = 4,
+    A830_AIR_STAGE_EXTERN   = 5,
+    A830_AIR_STAGE_UNKNOWN  = 255,
+} A830AirShaderStage;
 
-typedef enum NmAirStatus {
-    NM_AIR_OK                           = 0,
-    NM_AIR_ERR_INVALID_ARGUMENT         = -1,
-    NM_AIR_ERR_UNSUPPORTED_CHIP         = -2,
-    NM_AIR_ERR_INVALID_MTLB             = -3,
-    NM_AIR_ERR_FUNCTION_NOT_FOUND       = -4,
-    NM_AIR_ERR_INVALID_BITCODE          = -5,
-    NM_AIR_ERR_UNSUPPORTED_STAGE        = -6,
-    NM_AIR_ERR_UNSUPPORTED_OPCODE       = -7,
-    NM_AIR_ERR_UNSUPPORTED_INTRINSIC    = -8,
-    NM_AIR_ERR_MISSING_LINKED_FUNCTION  = -9,
-    NM_AIR_ERR_MISSING_REQUIRED_FC      = -10,
-    NM_AIR_ERR_NIR_LOWERING_FAILED      = -11,
-    NM_AIR_ERR_NIR_VALIDATION_FAILED    = -12,
-    NM_AIR_ERR_IR3_COMPILE_FAILED       = -13,
-    NM_AIR_ERR_BACKEND_UNAVAILABLE      = -14,
-    NM_AIR_ERR_OUT_OF_MEMORY            = -15,
-} NmAirStatus;
+typedef enum A830AirStatus {
+    A830_AIR_OK                           = 0,
+    A830_AIR_ERR_INVALID_ARGUMENT         = -1,
+    A830_AIR_ERR_UNSUPPORTED_CHIP         = -2,
+    A830_AIR_ERR_INVALID_MTLB             = -3,
+    A830_AIR_ERR_FUNCTION_NOT_FOUND       = -4,
+    A830_AIR_ERR_INVALID_BITCODE          = -5,
+    A830_AIR_ERR_UNSUPPORTED_STAGE        = -6,
+    A830_AIR_ERR_UNSUPPORTED_OPCODE       = -7,
+    A830_AIR_ERR_UNSUPPORTED_INTRINSIC    = -8,
+    A830_AIR_ERR_MISSING_LINKED_FUNCTION  = -9,
+    A830_AIR_ERR_MISSING_REQUIRED_FC      = -10,
+    A830_AIR_ERR_NIR_LOWERING_FAILED      = -11,
+    A830_AIR_ERR_NIR_VALIDATION_FAILED    = -12,
+    A830_AIR_ERR_IR3_COMPILE_FAILED       = -13,
+    A830_AIR_ERR_BACKEND_UNAVAILABLE      = -14,
+    A830_AIR_ERR_OUT_OF_MEMORY            = -15,
+} A830AirStatus;
 
-enum NmAirCompileFlags {
-    NM_AIR_FLAG_ALLOW_FP16      = 1u << 0, /* Preserve native 16-bit half ALU (mad.f16) */
-    NM_AIR_FLAG_BINDLESS        = 1u << 1, /* Emit A740 bindless_resource_ir3 descriptors */
-    NM_AIR_FLAG_CAPTURE_DISASM  = 1u << 2, /* Capture IR3 disassembly string */
-    NM_AIR_FLAG_CAPTURE_NIR     = 1u << 3, /* Capture lowered NIR text */
-    NM_AIR_FLAG_VERIFY_MTLB_SHA = 1u << 4, /* Verify MTLB per-module SHA-256 hash */
-    NM_AIR_FLAG_FS_DESC_SET_1   = 1u << 5, /* Emit Fragment bindless resources in desc_set=1 (SP_BINDLESS_BASE[1]) for VS/FS isolation */
-    NM_AIR_FLAG_RASTER_SAMPLES_2 = 1u << 6, /* Render pipeline rasterSampleCount == 2 (air.get_num_samples) */
-    NM_AIR_FLAG_RASTER_SAMPLES_4 = 1u << 7, /* Render pipeline rasterSampleCount == 4 (air.get_num_samples) */
-    NM_AIR_FLAG_SINGLE_SAMPLE    = 1u << 8,  /* Lower texture2d_ms/MS fb-fetch/sample queries to 1x 2D */
-    NM_AIR_FLAG_TIER2_ARGBUF     = 1u << 9,  /* Lower air.indirect_buffer pointers as Tier-2 64-bit GlobalAddr / desc_set 2&3 */
-    NM_AIR_FLAG_TEX_MIP_TABLE    = 1u << 10, /* Redirect non-zero/dynamic LOD image writes to per-mip table slots 232..247 */
-    NM_AIR_FLAG_GFX_BUF_VA_TABLE = 1u << 11, /* Populate __nm_buf_va_table (UBO slot 31) on VS/FS graphics encoders */
+enum A830AirCompileFlags {
+    A830_AIR_FLAG_ALLOW_FP16      = 1u << 0, /* Preserve native 16-bit half ALU (mad.f16) */
+    A830_AIR_FLAG_BINDLESS        = 1u << 1, /* Emit A740 bindless_resource_ir3 descriptors */
+    A830_AIR_FLAG_CAPTURE_DISASM  = 1u << 2, /* Capture IR3 disassembly string */
+    A830_AIR_FLAG_CAPTURE_NIR     = 1u << 3, /* Capture lowered NIR text */
+    A830_AIR_FLAG_VERIFY_MTLB_SHA = 1u << 4, /* Verify MTLB per-module SHA-256 hash */
+    A830_AIR_FLAG_FS_DESC_SET_1   = 1u << 5, /* Emit Fragment bindless resources in desc_set=1 (SP_BINDLESS_BASE[1]) for VS/FS isolation */
+    A830_AIR_FLAG_RASTER_SAMPLES_2 = 1u << 6, /* Render pipeline rasterSampleCount == 2 (air.get_num_samples) */
+    A830_AIR_FLAG_RASTER_SAMPLES_4 = 1u << 7, /* Render pipeline rasterSampleCount == 4 (air.get_num_samples) */
+    A830_AIR_FLAG_SINGLE_SAMPLE    = 1u << 8,  /* Lower texture2d_ms/MS fb-fetch/sample queries to 1x 2D */
+    A830_AIR_FLAG_TIER2_ARGBUF     = 1u << 9,  /* Lower air.indirect_buffer pointers as Tier-2 64-bit GlobalAddr / desc_set 2&3 */
+    A830_AIR_FLAG_TEX_MIP_TABLE    = 1u << 10, /* Redirect non-zero/dynamic LOD image writes to per-mip table slots 232..247 */
+    A830_AIR_FLAG_GFX_BUF_VA_TABLE = 1u << 11, /* Populate __nm_buf_va_table (UBO slot 31) on VS/FS graphics encoders */
 };
 
-enum NmAirReflectionFlags {
-    NM_AIR_REFL_USES_FP16         = 1u << 0,
-    NM_AIR_REFL_USES_BINDLESS     = 1u << 1,
-    NM_AIR_REFL_DOUBLE_THREADSIZE = 1u << 2,
-    NM_AIR_REFL_WRITES_POSITION   = 1u << 3,
-    NM_AIR_REFL_USES_DISCARD      = 1u << 4,
-    NM_AIR_REFL_EARLY_PREAMBLE    = 1u << 5,
-    NM_AIR_REFL_USES_SUBGROUPS    = 1u << 6,
-    NM_AIR_REFL_USES_SHARED_MEM   = 1u << 7,
-    NM_AIR_REFL_MERGED_REGS       = 1u << 8,  /* SP_*_CNTL_0.MERGEDREGS */
-    NM_AIR_REFL_NEED_PIXLOD       = 1u << 9,  /* SP_PS_CNTL_0.PIXLODENABLE */
-    NM_AIR_REFL_NEED_FULL_QUAD    = 1u << 10, /* SP_PS_CNTL_0.LODPIXMASK */
-    NM_AIR_REFL_NO_EARLYZ         = 1u << 11, /* Prevents early-Z */
-    NM_AIR_REFL_HAS_KILL          = 1u << 12, /* Shader executes kill/discard */
-    NM_AIR_REFL_SAMPLE_SHADING    = 1u << 13, /* RB_PS_SAMPLEFREQ_CNTL */
-    NM_AIR_REFL_DUAL_SRC_BLEND    = 1u << 14, /* SP_PS_OUTPUT_CNTL.DUAL_COLOR_IN_ENABLE */
-    NM_AIR_REFL_WRITES_DEPTH      = 1u << 15, /* Writes FRAG_RESULT_DEPTH */
-    NM_AIR_REFL_WRITES_SMASK      = 1u << 16, /* Writes FRAG_RESULT_SAMPLE_MASK */
-    NM_AIR_REFL_WRITES_PSIZE      = 1u << 17, /* Writes VARYING_SLOT_PSIZ */
-    NM_AIR_REFL_PVTMEM_PER_WAVE   = 1u << 18, /* SP_*_PVT_MEM_SIZE.PERWAVEMEMLAYOUT */
-    NM_AIR_REFL_FRAG_FACE         = 1u << 19, /* GRAS_CL_INTERP_CNTL / RB_PS_INPUT_CNTL.FACENESS */
-    NM_AIR_REFL_CS_FORCE_LINEAR       = 1u << 20, /* SP_CS_WIE_CNTL_1.WORKITEMRASTORDER_LINEAR */
-    NM_AIR_REFL_CS_ROUND_ROBIN        = 1u << 21, /* SP_CS_CNTL_0.COMPUTERRMODEEN */
-    NM_AIR_REFL_CS_HAS_BARRIER        = 1u << 22, /* v->has_barrier: all WG waves must be concurrent */
-    NM_AIR_REFL_USES_SIMDGROUP_MATRIX = 1u << 23, /* Uses simdgroup_matrix_8x8 / async_copy (virtual 32-lane simdgroup) */
+enum A830AirReflectionFlags {
+    A830_AIR_REFL_USES_FP16         = 1u << 0,
+    A830_AIR_REFL_USES_BINDLESS     = 1u << 1,
+    A830_AIR_REFL_DOUBLE_THREADSIZE = 1u << 2,
+    A830_AIR_REFL_WRITES_POSITION   = 1u << 3,
+    A830_AIR_REFL_USES_DISCARD      = 1u << 4,
+    A830_AIR_REFL_EARLY_PREAMBLE    = 1u << 5,
+    A830_AIR_REFL_USES_SUBGROUPS    = 1u << 6,
+    A830_AIR_REFL_USES_SHARED_MEM   = 1u << 7,
+    A830_AIR_REFL_MERGED_REGS       = 1u << 8,  /* SP_*_CNTL_0.MERGEDREGS */
+    A830_AIR_REFL_NEED_PIXLOD       = 1u << 9,  /* SP_PS_CNTL_0.PIXLODENABLE */
+    A830_AIR_REFL_NEED_FULL_QUAD    = 1u << 10, /* SP_PS_CNTL_0.LODPIXMASK */
+    A830_AIR_REFL_NO_EARLYZ         = 1u << 11, /* Prevents early-Z */
+    A830_AIR_REFL_HAS_KILL          = 1u << 12, /* Shader executes kill/discard */
+    A830_AIR_REFL_SAMPLE_SHADING    = 1u << 13, /* RB_PS_SAMPLEFREQ_CNTL */
+    A830_AIR_REFL_DUAL_SRC_BLEND    = 1u << 14, /* SP_PS_OUTPUT_CNTL.DUAL_COLOR_IN_ENABLE */
+    A830_AIR_REFL_WRITES_DEPTH      = 1u << 15, /* Writes FRAG_RESULT_DEPTH */
+    A830_AIR_REFL_WRITES_SMASK      = 1u << 16, /* Writes FRAG_RESULT_SAMPLE_MASK */
+    A830_AIR_REFL_WRITES_PSIZE      = 1u << 17, /* Writes VARYING_SLOT_PSIZ */
+    A830_AIR_REFL_PVTMEM_PER_WAVE   = 1u << 18, /* SP_*_PVT_MEM_SIZE.PERWAVEMEMLAYOUT */
+    A830_AIR_REFL_FRAG_FACE         = 1u << 19, /* GRAS_CL_INTERP_CNTL / RB_PS_INPUT_CNTL.FACENESS */
+    A830_AIR_REFL_CS_FORCE_LINEAR       = 1u << 20, /* SP_CS_WIE_CNTL_1.WORKITEMRASTORDER_LINEAR */
+    A830_AIR_REFL_CS_ROUND_ROBIN        = 1u << 21, /* SP_CS_CNTL_0.COMPUTERRMODEEN */
+    A830_AIR_REFL_CS_HAS_BARRIER        = 1u << 22, /* v->has_barrier: all WG waves must be concurrent */
+    A830_AIR_REFL_USES_SIMDGROUP_MATRIX = 1u << 23, /* Uses simdgroup_matrix_8x8 / async_copy (virtual 32-lane simdgroup) */
 };
 
-typedef enum NmAirBindingKind {
-    NM_AIR_BIND_BUFFER_DEVICE      = 1,
-    NM_AIR_BIND_BUFFER_CONSTANT    = 2,
-    NM_AIR_BIND_BUFFER_THREADGROUP = 3,
-    NM_AIR_BIND_TEXTURE            = 4,
-    NM_AIR_BIND_SAMPLER            = 5,
-    NM_AIR_BIND_INLINE_SAMPLER     = 6,
-    NM_AIR_BIND_FRAMEBUFFER_FETCH  = 7,
-    NM_AIR_BIND_ARGUMENT_BUFFER    = 8,  /* Metal [[buffer(B)]] argument buffer (POD UBO at slot B; resource fields at 256+B*32+id) */
-    NM_AIR_BIND_VISIBLE_FN_TABLE   = 9,  /* Metal visible_function_table at [[buffer(N)]] */
-    NM_AIR_BIND_ARGBUF_TP_PTR      = 10, /* Promoted read-only Tier-2 argbuf 64-bit buffer ptr -> TP L1 descriptor (slots 200..231) */
-    NM_AIR_BIND_TEX_MIP_TABLE      = 11, /* Per-mip image-store descriptor table (slots 232..247); metal_index=T, buffer_size=slot_count */
-    NM_AIR_BIND_IMAGEBLOCK         = 12, /* Explicit compute imageblock<T, layout_explicit> backed by SLM (type_size = pixel bytes) */
-} NmAirBindingKind;
+typedef enum A830AirBindingKind {
+    A830_AIR_BIND_BUFFER_DEVICE      = 1,
+    A830_AIR_BIND_BUFFER_CONSTANT    = 2,
+    A830_AIR_BIND_BUFFER_THREADGROUP = 3,
+    A830_AIR_BIND_TEXTURE            = 4,
+    A830_AIR_BIND_SAMPLER            = 5,
+    A830_AIR_BIND_INLINE_SAMPLER     = 6,
+    A830_AIR_BIND_FRAMEBUFFER_FETCH  = 7,
+    A830_AIR_BIND_ARGUMENT_BUFFER    = 8,  /* Metal [[buffer(B)]] argument buffer (POD UBO at slot B; resource fields at 256+B*32+id) */
+    A830_AIR_BIND_VISIBLE_FN_TABLE   = 9,  /* Metal visible_function_table at [[buffer(N)]] */
+    A830_AIR_BIND_ARGBUF_TP_PTR      = 10, /* Promoted read-only Tier-2 argbuf 64-bit buffer ptr -> TP L1 descriptor (slots 200..231) */
+    A830_AIR_BIND_TEX_MIP_TABLE      = 11, /* Per-mip image-store descriptor table (slots 232..247); metal_index=T, buffer_size=slot_count */
+    A830_AIR_BIND_IMAGEBLOCK         = 12, /* Explicit compute imageblock<T, layout_explicit> backed by SLM (type_size = pixel bytes) */
+} A830AirBindingKind;
 
-typedef enum NmAirAccessFlags {
-    NM_AIR_ACCESS_READ  = 1u << 0,
-    NM_AIR_ACCESS_WRITE = 1u << 1,
-} NmAirAccessFlags;
+typedef enum A830AirAccessFlags {
+    A830_AIR_ACCESS_READ  = 1u << 0,
+    A830_AIR_ACCESS_WRITE = 1u << 1,
+} A830AirAccessFlags;
 
-typedef enum NmAirFuncConstType {
-    NM_AIR_FC_BOOL   = 1,
-    NM_AIR_FC_INT8   = 2,
-    NM_AIR_FC_UINT8  = 3,
-    NM_AIR_FC_INT16  = 4,
-    NM_AIR_FC_UINT16 = 5,
-    NM_AIR_FC_INT32  = 6,
-    NM_AIR_FC_UINT32 = 7,
-    NM_AIR_FC_FLOAT  = 8,
-    NM_AIR_FC_HALF   = 9,
-    NM_AIR_FC_INT64  = 10,
-    NM_AIR_FC_UINT64 = 11,
-    NM_AIR_FC_BFLOAT = 12,
-} NmAirFuncConstType;
+typedef enum A830AirFuncConstType {
+    A830_AIR_FC_BOOL   = 1,
+    A830_AIR_FC_INT8   = 2,
+    A830_AIR_FC_UINT8  = 3,
+    A830_AIR_FC_INT16  = 4,
+    A830_AIR_FC_UINT16 = 5,
+    A830_AIR_FC_INT32  = 6,
+    A830_AIR_FC_UINT32 = 7,
+    A830_AIR_FC_FLOAT  = 8,
+    A830_AIR_FC_HALF   = 9,
+    A830_AIR_FC_INT64  = 10,
+    A830_AIR_FC_UINT64 = 11,
+    A830_AIR_FC_BFLOAT = 12,
+} A830AirFuncConstType;
 
-/* Encode/decode optional vector width (2..4) in NmAirFuncConstInfo.type / NmAirFuncConstValue.type
+/* Encode/decode optional vector width (2..4) in A830AirFuncConstInfo.type / A830AirFuncConstValue.type
  * while preserving exact scalar values (bits 8..15 == 0 means scalar / 1 component). */
-#define NM_AIR_FC_MAKE_TYPE(base, comps) \
+#define A830_AIR_FC_MAKE_TYPE(base, comps) \
     (((uint32_t)(base) & 0xFFu) | (((uint32_t)(comps) > 1u) ? (((uint32_t)(comps) & 0xFFu) << 8) : 0u))
-#define NM_AIR_FC_TYPE_BASE(t) \
+#define A830_AIR_FC_TYPE_BASE(t) \
     ((uint32_t)(t) & 0xFFu)
-#define NM_AIR_FC_TYPE_COMPONENTS(t) \
+#define A830_AIR_FC_TYPE_COMPONENTS(t) \
     ((((uint32_t)(t) >> 8) & 0xFFu) ? (((uint32_t)(t) >> 8) & 0xFFu) : 1u)
 
-typedef struct NmAirFuncConstValue {
+typedef struct A830AirFuncConstValue {
     uint32_t index;
-    uint32_t type;    /* NM_AIR_FC_MAKE_TYPE(NmAirFuncConstType, 1..4) */
+    uint32_t type;    /* A830_AIR_FC_MAKE_TYPE(A830AirFuncConstType, 1..4) */
     uint32_t size;    /* bytes (1, 2, 4, 8, or up to 32 for 64-bit vector) */
     uint8_t  data[32];
-} NmAirFuncConstValue;
+} A830AirFuncConstValue;
 
-typedef struct NmAirLinkedFunction {
+typedef struct A830AirLinkedFunction {
     /* Symbol referenced by caller (e.g. "custom_blend" or "custom_blend.MTL_VISIBLE_FN_REF"). */
     const char    *symbol_name;
     /* Provide EITHER metallib_bytes (+ entry_name) OR bitcode_bytes directly
-     * (or both NULL when a VFT entry references a NmAirStitchGraph by symbol_name). */
+     * (or both NULL when a VFT entry references a A830AirStitchGraph by symbol_name). */
     const uint8_t *metallib_bytes;
     size_t         metallib_size;
     const uint8_t *bitcode_bytes;
@@ -155,59 +155,59 @@ typedef struct NmAirLinkedFunction {
     /* Optional function name inside metallib/bitcode (defaults to symbol_name if NULL/empty). */
     const char    *entry_name;
     /* Optional per-linked-function Metal function constants (zero-init safe). */
-    const NmAirFuncConstValue *func_constants;
+    const A830AirFuncConstValue *func_constants;
     uint32_t                   func_constant_count;
-} NmAirLinkedFunction;
+} A830AirLinkedFunction;
 
-typedef struct NmAirVisibleFunctionTable {
+typedef struct A830AirVisibleFunctionTable {
     uint32_t                   location_index; /* Metal visible_function_table [[buffer(N)]] index */
-    const NmAirLinkedFunction *entries;        /* Table slots 0..entry_count-1 */
+    const A830AirLinkedFunction *entries;        /* Table slots 0..entry_count-1 */
     uint32_t                   entry_count;
-} NmAirVisibleFunctionTable;
+} A830AirVisibleFunctionTable;
 
 /* Flat POD representation of Apple Metal MTLFunctionStitchingGraph / GraphSPI (in-process lowering). */
-typedef enum NmAirStitchInputKind {
-    NM_AIR_STITCH_INPUT_NONE            = 0,
-    NM_AIR_STITCH_INPUT_TEXTURE         = 1,
-    NM_AIR_STITCH_INPUT_SAMPLER         = 2,
-    NM_AIR_STITCH_INPUT_BUFFER_ADDRESS  = 3,
-    NM_AIR_STITCH_INPUT_THREAD_POSITION = 4,
-} NmAirStitchInputKind;
+typedef enum A830AirStitchInputKind {
+    A830_AIR_STITCH_INPUT_NONE            = 0,
+    A830_AIR_STITCH_INPUT_TEXTURE         = 1,
+    A830_AIR_STITCH_INPUT_SAMPLER         = 2,
+    A830_AIR_STITCH_INPUT_BUFFER_ADDRESS  = 3,
+    A830_AIR_STITCH_INPUT_THREAD_POSITION = 4,
+} A830AirStitchInputKind;
 
-typedef struct NmAirStitchInput {
-    uint32_t kind;        /* NmAirStitchInputKind */
+typedef struct A830AirStitchInput {
+    uint32_t kind;        /* A830AirStitchInputKind */
     uint32_t binding;     /* Metal [[texture(N)]] / [[sampler(N)]] / [[buffer(N)]] bindIndex */
     uint64_t byte_offset; /* Byte offset for BUFFER_ADDRESS */
     uint32_t dereference; /* 1 if BUFFER_ADDRESS should be dereferenced when callee takes value */
     uint32_t reserved;
-} NmAirStitchInput;
+} A830AirStitchInput;
 
-typedef struct NmAirStitchArg {
+typedef struct A830AirStitchArg {
     uint32_t is_input; /* 1 = stitched graph input param `index`; 0 = output of nodes[index] */
     uint32_t index;
-} NmAirStitchArg;
+} A830AirStitchArg;
 
-typedef struct NmAirStitchNode {
+typedef struct A830AirStitchNode {
     const char           *callee_name;       /* NULL allowed when is_early_return != 0 */
-    const NmAirStitchArg *args;
+    const A830AirStitchArg *args;
     uint32_t              arg_count;
     uint32_t              is_early_return;   /* 1 = MTLFunctionStitchingEarlyReturnNode (args[0] = bool cond) */
     const uint32_t       *control_deps;      /* Optional node indices that must execute before this node */
     uint32_t              control_dep_count;
-} NmAirStitchNode;
+} A830AirStitchNode;
 
-typedef struct NmAirStitchGraph {
+typedef struct A830AirStitchGraph {
     const char                *symbol_name;
-    const NmAirStitchNode     *nodes;
+    const A830AirStitchNode     *nodes;
     uint32_t                   node_count;
     uint32_t                   output_node_index; /* UINT32_MAX for void GraphSPI compute kernels */
-    const NmAirLinkedFunction *functions;
+    const A830AirLinkedFunction *functions;
     uint32_t                   function_count;
-    const NmAirStitchInput    *inputs;            /* Optional GraphSPI explicit resource/builtin inputs */
+    const A830AirStitchInput    *inputs;            /* Optional GraphSPI explicit resource/builtin inputs */
     uint32_t                   input_count;
-} NmAirStitchGraph;
+} A830AirStitchGraph;
 
-typedef struct NmAirCompileRequest {
+typedef struct A830AirCompileRequest {
     /* Provide EITHER metallib_bytes (+ function_name) OR bitcode_bytes directly
      * (or both NULL with stitched_functions for a standalone stitched entry function). */
     const uint8_t *metallib_bytes;
@@ -215,28 +215,28 @@ typedef struct NmAirCompileRequest {
     const uint8_t *bitcode_bytes;
     size_t         bitcode_size;
     const char    *function_name;  /* Optional if bitcode/stitched_functions has a single entry point */
-    uint32_t       flags;          /* NmAirCompileFlags */
+    uint32_t       flags;          /* A830AirCompileFlags */
     uint32_t       local_size_override[3]; /* Optional CS workgroup size if non-zero */
 
-    const NmAirFuncConstValue *func_constants;
+    const A830AirFuncConstValue *func_constants;
     uint32_t                   func_constant_count;
 
     const char *const *missing_linked_functions;
     uint32_t           missing_linked_function_count;
 
     /* Optional MTLLinkedFunctions direct visible function bindings (zero-init safe). */
-    const NmAirLinkedFunction       *linked_functions;
+    const A830AirLinkedFunction       *linked_functions;
     uint32_t                         linked_function_count;
 
     /* Optional MTLVisibleFunctionTable bindings (zero-init safe). */
-    const NmAirVisibleFunctionTable *visible_function_tables;
+    const A830AirVisibleFunctionTable *visible_function_tables;
     uint32_t                         visible_function_table_count;
 
     /* Optional MTLFunctionStitchingGraph stitched functions (zero-init safe).
      * Supports linked stitched callees (direct or VFT) and standalone stitched entry functions. */
-    const NmAirStitchGraph          *stitched_functions;
+    const A830AirStitchGraph          *stitched_functions;
     uint32_t                         stitched_function_count;
-} NmAirCompileRequest;
+} A830AirCompileRequest;
 
 /* Deterministic A740 bindless descriptor slot map (desc_set = 0):
  *   0..31         : direct [[buffer(0..31)]] (device / constant / argument-buffer POD UBO)
@@ -245,21 +245,21 @@ typedef struct NmAirCompileRequest {
  *   176..191      : inline constexpr samplers (!air.sampler_states)
  *   192..199      : framebuffer fetch [[color(0..7)]]
  *   256 + B*32+F  : argument buffer [[buffer(B)]] resource field [[id(F)]] */
-typedef struct NmAirBinding {
-    uint32_t kind;          /* NmAirBindingKind */
+typedef struct A830AirBinding {
+    uint32_t kind;          /* A830AirBindingKind */
     uint32_t metal_index;   /* Metal [[buffer(N)]] / [[texture(N)]] / [[sampler(N)]] */
     uint32_t desc_set;      /* A740 bindless descriptor set (0) */
     uint32_t desc_slot;     /* A740 descriptor slot in set */
-    uint32_t access;        /* NmAirAccessFlags */
+    uint32_t access;        /* A830AirAccessFlags */
     uint32_t address_space; /* LLVM addrspace (1=device, 2=constant, 3=threadgroup) */
     uint32_t tex_dim;       /* 1=1D, 2=2D, 3=3D, 4=Cube, 5=Buffer, 6=2DMS */
     uint32_t tex_array;     /* 1 if array texture */
     uint32_t type_size;     /* Element/struct byte size from AIR metadata */
     uint32_t buffer_size;   /* Known buffer byte size (0 if unbounded) */
     char     name[64];
-} NmAirBinding;
+} A830AirBinding;
 
-typedef struct NmAirIoSlot {
+typedef struct A830AirIoSlot {
     uint32_t location;           /* Metal attribute/varying/color index */
     uint32_t slot;               /* Mesa gl_vert_attrib / gl_varying_slot / gl_frag_result */
     uint32_t regid;              /* IR3 hardware register ID */
@@ -272,9 +272,9 @@ typedef struct NmAirIoSlot {
     uint32_t flat;               /* FS input: 1 if flat varying */
     uint32_t aliased_components; /* FS output: aliased component mask */
     char     name[64];
-} NmAirIoSlot;
+} A830AirIoSlot;
 
-typedef struct NmAirSamplerPrefetch {
+typedef struct A830AirSamplerPrefetch {
     uint8_t  src;              /* VPC inloc for prefetch coordinates */
     uint8_t  bindless;         /* 1 if bindless descriptor indexing */
     uint8_t  samp_id;          /* Bindful sampler ID or bindless base */
@@ -285,9 +285,9 @@ typedef struct NmAirSamplerPrefetch {
     uint8_t  wrmask;           /* Component write mask */
     uint8_t  half_precision;   /* 1 if half-precision destination */
     uint8_t  tex_opc;          /* 0 = TEX_PREFETCH_SAM (OPC_SAM) */
-} NmAirSamplerPrefetch;
+} A830AirSamplerPrefetch;
 
-typedef struct NmAirInlineSamplerInfo {
+typedef struct A830AirInlineSamplerInfo {
     uint32_t desc_slot;           /* 176..191 in desc_set 0 */
     uint32_t desc_set;            /* 0 */
     uint32_t address_s;           /* 0=clamp_to_border/zero, 1=clamp_to_edge, 2=repeat, 3=mirrored_repeat */
@@ -304,9 +304,9 @@ typedef struct NmAirInlineSamplerInfo {
     float    lod_max;
     uint64_t raw_state[2];        /* Raw Apple AIR [2 x i64] sampler_state words */
     char     global_name[64];
-} NmAirInlineSamplerInfo;
+} A830AirInlineSamplerInfo;
 
-typedef struct NmAirVsFsLinkage {
+typedef struct A830AirVsFsLinkage {
     uint32_t stride_in_vpc;      /* VPC_VS_CNTL / PC_VS_CNTL STRIDE_IN_VPC */
     uint32_t num_nonpos_var;     /* VPC_PS_CNTL.NUMNONPOSVAR */
     uint32_t pos_loc;            /* VPC_VS_CNTL.POSITIONLOC (0xFF if none) */
@@ -326,28 +326,28 @@ typedef struct NmAirVsFsLinkage {
     uint32_t clip_mask;          /* VPC_VS_CLIP_CULL_CNTL.CLIP_MASK / PC_VS_CNTL.CLIP_MASK (bits 0..7) */
     uint32_t clip_dist_03_loc;   /* VPC_VS_CLIP_CULL_CNTL.CLIP_DIST_03_LOC (0xFF if unused) */
     uint32_t clip_dist_47_loc;   /* VPC_VS_CLIP_CULL_CNTL.CLIP_DIST_47_LOC (0xFF if unused) */
-} NmAirVsFsLinkage;
+} A830AirVsFsLinkage;
 
-typedef struct NmAirFuncConstInfo {
+typedef struct A830AirFuncConstInfo {
     uint32_t index;
-    uint32_t type;          /* NmAirFuncConstType */
+    uint32_t type;          /* A830AirFuncConstType */
     uint32_t required;      /* 1 if required */
     uint32_t specialized;   /* 1 if value was supplied */
     char     name[64];
-} NmAirFuncConstInfo;
+} A830AirFuncConstInfo;
 
-typedef struct NmAirUboRange {
+typedef struct A830AirUboRange {
     uint32_t binding;
     uint32_t desc_set;
     uint32_t bindless;
     uint32_t start_bytes;
     uint32_t end_bytes;
     uint32_t dst_offset_bytes;
-} NmAirUboRange;
+} A830AirUboRange;
 
-typedef struct NmAirReflection {
+typedef struct A830AirReflection {
     uint32_t chip_id;
-    uint32_t stage;              /* NmAirShaderStage */
+    uint32_t stage;              /* A830AirShaderStage */
     uint32_t sizedwords;
     uint32_t binary_bytes;
     uint32_t constlen_vec4s;
@@ -362,7 +362,7 @@ typedef struct NmAirReflection {
     uint32_t subgroup_size;
     uint32_t max_waves;          /* v->info.max_waves (per-SP concurrent wave limit, 0 if unknown) */
     uint32_t local_size[3];
-    uint32_t flags;              /* NmAirReflectionFlags */
+    uint32_t flags;              /* A830AirReflectionFlags */
     uint8_t  binary_sha256[32];
 
     /* Hardware input/resource summary counts (matches ir3_shader_variant). */
@@ -416,20 +416,20 @@ typedef struct NmAirReflection {
     uint32_t             num_sampler_prefetch;
     uint32_t             prefetch_bary_type;   /* enum ir3_bary */
     uint32_t             prefetch_end_of_quad; /* SP_PS_INITIAL_TEX_LOAD_CNTL.ENDOFQUAD */
-    NmAirSamplerPrefetch sampler_prefetch[NM_AIR_MAX_SAMPLER_PREFETCH];
+    A830AirSamplerPrefetch sampler_prefetch[A830_AIR_MAX_SAMPLER_PREFETCH];
 
-    /* Reflection tables (owned by NmAirCompiledShader, freed by nm_air_shader_free). */
-    NmAirBinding           *bindings;
+    /* Reflection tables (owned by A830AirCompiledShader, freed by a830_air_shader_free). */
+    A830AirBinding           *bindings;
     uint32_t                binding_count;
-    NmAirIoSlot            *inputs;
+    A830AirIoSlot            *inputs;
     uint32_t                input_count;
-    NmAirIoSlot            *outputs;
+    A830AirIoSlot            *outputs;
     uint32_t                output_count;
-    NmAirFuncConstInfo     *func_constants;
+    A830AirFuncConstInfo     *func_constants;
     uint32_t                func_constant_count;
-    NmAirUboRange          *ubo_ranges;
+    A830AirUboRange          *ubo_ranges;
     uint32_t                ubo_range_count;
-    NmAirInlineSamplerInfo *inline_samplers;
+    A830AirInlineSamplerInfo *inline_samplers;
     uint32_t                inline_sampler_count;
 
     /* Constant immediate words emitted by IR3 (uploaded via CP_LOAD_STATE6_* on A740 a7xx_gen2). */
@@ -443,9 +443,9 @@ typedef struct NmAirReflection {
     uint32_t            vs_clip_dist0_regid;         /* VARYING_SLOT_CLIP_DIST0 output regid (0xFC if unused) */
     uint32_t            vs_clip_dist1_regid;         /* VARYING_SLOT_CLIP_DIST1 output regid (0xFC if unused) */
     uint32_t            vs_clip_mask;                /* 8-bit clip distance write mask (bits 0..7) */
-} NmAirReflection;
+} A830AirReflection;
 
-typedef struct NmAirCompiledShader {
+typedef struct A830AirCompiledShader {
     uint8_t        *ir3_bytes;
     size_t          ir3_byte_count;
     char           *disasm_utf8;
@@ -453,40 +453,40 @@ typedef struct NmAirCompiledShader {
     char           *nir_utf8;
     size_t          nir_bytes;
     char           *error_detail_utf8; /* Populated with exact failing intrinsic/op on error */
-    NmAirReflection reflection;
-} NmAirCompiledShader;
+    A830AirReflection reflection;
+} A830AirCompiledShader;
 
-typedef struct NmAirFunctionDesc {
-    const char *name;       /* NUL-terminated UTF-8 name owned by the array (freed by nm_air_metallib_free_functions) */
-    uint32_t stage;         /* NmAirShaderStage */
+typedef struct A830AirFunctionDesc {
+    const char *name;       /* NUL-terminated UTF-8 name owned by the array (freed by a830_air_metallib_free_functions) */
+    uint32_t stage;         /* A830AirShaderStage */
     uint32_t air_major;
     uint32_t air_minor;
     uint32_t lang_major;
     uint32_t lang_minor;
     uint64_t bitcode_size;
     uint8_t  sha256[32];
-} NmAirFunctionDesc;
+} A830AirFunctionDesc;
 
-NmAirStatus nm_air_compiler_create(uint32_t chip_id, NmAirCompiler **out_compiler);
-void        nm_air_compiler_destroy(NmAirCompiler *compiler);
-int         nm_air_compiler_has_mesa_backend(const NmAirCompiler *compiler);
-const char *nm_air_compiler_revision(void);
+A830AirStatus a830_air_compiler_create(uint32_t chip_id, A830AirCompiler **out_compiler);
+void        a830_air_compiler_destroy(A830AirCompiler *compiler);
+int         a830_air_compiler_has_mesa_backend(const A830AirCompiler *compiler);
+const char *a830_air_compiler_revision(void);
 
-NmAirStatus nm_air_metallib_list_functions(const uint8_t *metallib_bytes,
+A830AirStatus a830_air_metallib_list_functions(const uint8_t *metallib_bytes,
                                            size_t metallib_size,
                                            int verify_sha256,
-                                           NmAirFunctionDesc **out_funcs,
+                                           A830AirFunctionDesc **out_funcs,
                                            uint32_t *out_count);
-void        nm_air_metallib_free_functions(NmAirFunctionDesc *funcs);
+void        a830_air_metallib_free_functions(A830AirFunctionDesc *funcs);
 
 /* Fast metadata-only query of a function's !air.function_constants (index, name, encoded scalar/vector
- * type via NM_AIR_FC_MAKE_TYPE, required). Accepts MTLB/FAT-MTLB or raw/wrapped AIR bitcode. */
-NmAirStatus nm_air_metallib_list_function_constants(const uint8_t *metallib_bytes,
+ * type via A830_AIR_FC_MAKE_TYPE, required). Accepts MTLB/FAT-MTLB or raw/wrapped AIR bitcode. */
+A830AirStatus a830_air_metallib_list_function_constants(const uint8_t *metallib_bytes,
                                                     size_t metallib_size,
                                                     const char *function_name,
-                                                    NmAirFuncConstInfo **out_fcs,
+                                                    A830AirFuncConstInfo **out_fcs,
                                                     uint32_t *out_count);
-void        nm_air_metallib_free_function_constants(NmAirFuncConstInfo *fcs);
+void        a830_air_metallib_free_function_constants(A830AirFuncConstInfo *fcs);
 
 /* On-demand metadata-only reflection inspection for MTLRenderPipelineReflection /
  * MTLComputePipelineReflection / MTLFunction reflection.
@@ -499,7 +499,7 @@ void        nm_air_metallib_free_function_constants(NmAirFuncConstInfo *fcs);
  *   MTLDataType: None=0, Struct=1, Array=2, Float=3..Float4x4=15, Half=16..Half4x4=28,
  *                Int=29..UInt4=36, Short=37..UShort4=44, Char=45..UChar4=52, Bool=53..Bool4=56,
  *                Texture=58, Sampler=59, Pointer=60, Long=103..ULong4=110, VisibleFunctionTable=115 */
-typedef struct NmAirReflTypeNode {
+typedef struct A830AirReflTypeNode {
     uint32_t data_type;          /* MTLDataType */
     uint32_t element_type_idx;   /* Pointer/Array element node index in types[] (UINT32_MAX if none) */
     uint32_t member_start;       /* Struct: first index in members[] */
@@ -514,17 +514,17 @@ typedef struct NmAirReflTypeNode {
     uint32_t texture_type;       /* Texture: MTLTextureType */
     uint32_t texture_data_type;  /* Texture: MTLDataType (Float=3, Half=16, Int=29, UInt=33) */
     uint32_t is_depth_texture;   /* Texture: 1 if depth */
-} NmAirReflTypeNode;
+} A830AirReflTypeNode;
 
-typedef struct NmAirReflStructMember {
+typedef struct A830AirReflStructMember {
     char     name[128];
     uint32_t offset;             /* Byte offset within enclosing struct */
     uint32_t data_type;          /* MTLDataType */
     uint32_t type_idx;           /* Node index in types[] for Struct/Array/Pointer/Texture (UINT32_MAX if none) */
     uint32_t argument_index;     /* [[id(N)]] index (UINT32_MAX if none) */
-} NmAirReflStructMember;
+} A830AirReflStructMember;
 
-typedef struct NmAirReflArgument {
+typedef struct A830AirReflArgument {
     char     name[128];
     uint32_t type;               /* MTLArgumentType / MTLBindingType */
     uint32_t access;             /* MTLBindingAccess (0=RO, 1=RW, 2=WO) */
@@ -542,109 +542,109 @@ typedef struct NmAirReflArgument {
     uint32_t texture_data_type;  /* MTLDataType */
     uint32_t is_depth_texture;
     uint32_t is_multisampled;
-} NmAirReflArgument;
+} A830AirReflArgument;
 
-typedef struct NmAirInspectedReflection {
-    uint32_t                stage;        /* NmAirShaderStage */
-    NmAirReflArgument      *arguments;
+typedef struct A830AirInspectedReflection {
+    uint32_t                stage;        /* A830AirShaderStage */
+    A830AirReflArgument      *arguments;
     uint32_t                argument_count;
-    NmAirReflTypeNode      *types;
+    A830AirReflTypeNode      *types;
     uint32_t                type_count;
-    NmAirReflStructMember  *members;
+    A830AirReflStructMember  *members;
     uint32_t                member_count;
-} NmAirInspectedReflection;
+} A830AirInspectedReflection;
 
-NmAirStatus nm_air_metallib_inspect_reflection(const uint8_t *metallib_bytes,
+A830AirStatus a830_air_metallib_inspect_reflection(const uint8_t *metallib_bytes,
                                                size_t metallib_size,
                                                const char *function_name,
-                                               const NmAirFuncConstValue *func_constants,
+                                               const A830AirFuncConstValue *func_constants,
                                                uint32_t func_constant_count,
-                                               NmAirInspectedReflection *out_refl);
-void        nm_air_free_inspected_reflection(NmAirInspectedReflection *refl);
+                                               A830AirInspectedReflection *out_refl);
+void        a830_air_free_inspected_reflection(A830AirInspectedReflection *refl);
 
 /* On-demand metadata-only argument-buffer layout inspection for
  * -[MTLFunction newArgumentEncoderWithBufferIndex:] and
  * -[MTLArgumentEncoder newArgumentEncoderForBufferAtIndex:]. */
-typedef enum NmAirArgBufFieldKind {
-    NM_AIR_ARGBUF_CONSTANT = 0,
-    NM_AIR_ARGBUF_BUFFER   = 1,
-    NM_AIR_ARGBUF_TEXTURE  = 2,
-    NM_AIR_ARGBUF_SAMPLER  = 3,
-    NM_AIR_ARGBUF_VFT      = 4,
-} NmAirArgBufFieldKind;
+typedef enum A830AirArgBufFieldKind {
+    A830_AIR_ARGBUF_CONSTANT = 0,
+    A830_AIR_ARGBUF_BUFFER   = 1,
+    A830_AIR_ARGBUF_TEXTURE  = 2,
+    A830_AIR_ARGBUF_SAMPLER  = 3,
+    A830_AIR_ARGBUF_VFT      = 4,
+} A830AirArgBufFieldKind;
 
-typedef struct NmAirArgBufSlot {
+typedef struct A830AirArgBufSlot {
     uint32_t argument_index;  /* Flattened Metal [[id(N)]] index */
-    uint32_t kind;            /* NmAirArgBufFieldKind */
+    uint32_t kind;            /* A830AirArgBufFieldKind */
     uint32_t byte_offset;     /* Byte offset from start of this argument buffer */
     uint32_t byte_size;       /* Byte size (8 for resource handles; exact size for constants) */
     uint32_t nested_layout;   /* Index into layouts[] for nested air.indirect_buffer, or UINT32_MAX */
-} NmAirArgBufSlot;
+} A830AirArgBufSlot;
 
-typedef struct NmAirArgBufLayout {
+typedef struct A830AirArgBufLayout {
     uint32_t encoded_length;
     uint32_t alignment;
     uint32_t slot_start;
     uint32_t slot_count;
-} NmAirArgBufLayout;
+} A830AirArgBufLayout;
 
-typedef struct NmAirInspectedArgBuf {
-    NmAirArgBufLayout *layouts; /* layouts[0] is the root argument buffer */
+typedef struct A830AirInspectedArgBuf {
+    A830AirArgBufLayout *layouts; /* layouts[0] is the root argument buffer */
     uint32_t           layout_count;
-    NmAirArgBufSlot   *slots;
+    A830AirArgBufSlot   *slots;
     uint32_t           slot_count;
-} NmAirInspectedArgBuf;
+} A830AirInspectedArgBuf;
 
-NmAirStatus nm_air_metallib_inspect_argument_buffer(const uint8_t *metallib_bytes,
+A830AirStatus a830_air_metallib_inspect_argument_buffer(const uint8_t *metallib_bytes,
                                                     size_t metallib_size,
                                                     const char *function_name,
                                                     uint32_t buffer_index,
-                                                    const NmAirFuncConstValue *func_constants,
+                                                    const A830AirFuncConstValue *func_constants,
                                                     uint32_t func_constant_count,
-                                                    NmAirInspectedArgBuf *out_argbuf);
-void        nm_air_free_inspected_argument_buffer(NmAirInspectedArgBuf *argbuf);
+                                                    A830AirInspectedArgBuf *out_argbuf);
+void        a830_air_free_inspected_argument_buffer(A830AirInspectedArgBuf *argbuf);
 
-NmAirStatus nm_air_compile(NmAirCompiler *compiler,
-                           const NmAirCompileRequest *req,
-                           NmAirCompiledShader *out_shader);
+A830AirStatus a830_air_compile(A830AirCompiler *compiler,
+                           const A830AirCompileRequest *req,
+                           A830AirCompiledShader *out_shader);
 
 /* Bounded multi-slot AIR -> NIR -> IR3 compiler pool with 16 MiB stack persistent worker threads
  * and deadlock-free VS || FS dual-stage parallel compilation.
  * Runtime rollback switch: NM_V2_COMPILER_POOL=0 forces 1-slot inline serial execution on the caller thread;
  * NATIVE_METAL_AIR_COMPILER_WORKERS=1..8 configures slot count (default 4 when max_workers == 0). */
-NmAirStatus nm_air_compiler_pool_create(uint32_t chip_id,
+A830AirStatus a830_air_compiler_pool_create(uint32_t chip_id,
                                         uint32_t max_workers,
-                                        NmAirCompilerPool **out_pool);
-void        nm_air_compiler_pool_destroy(NmAirCompilerPool *pool);
-uint32_t    nm_air_compiler_pool_worker_limit(const NmAirCompilerPool *pool);
-uint32_t    nm_air_compiler_pool_live_count(NmAirCompilerPool *pool);
-NmAirStatus nm_air_compiler_pool_touch(NmAirCompilerPool *pool, uint64_t now_ns);
-uint32_t    nm_air_compiler_pool_trim_idle(NmAirCompilerPool *pool,
+                                        A830AirCompilerPool **out_pool);
+void        a830_air_compiler_pool_destroy(A830AirCompilerPool *pool);
+uint32_t    a830_air_compiler_pool_worker_limit(const A830AirCompilerPool *pool);
+uint32_t    a830_air_compiler_pool_live_count(A830AirCompilerPool *pool);
+A830AirStatus a830_air_compiler_pool_touch(A830AirCompilerPool *pool, uint64_t now_ns);
+uint32_t    a830_air_compiler_pool_trim_idle(A830AirCompilerPool *pool,
                                            uint64_t now_ns,
                                            uint64_t idle_timeout_ns,
                                            uint64_t *out_next_delay_ns);
-NmAirStatus nm_air_compiler_pool_compile(NmAirCompilerPool *pool,
+A830AirStatus a830_air_compiler_pool_compile(A830AirCompilerPool *pool,
                                          uint64_t now_ns,
-                                         const NmAirCompileRequest *req,
-                                         NmAirCompiledShader *out_shader);
-void        nm_air_compiler_pool_compile_pair(NmAirCompilerPool *pool,
+                                         const A830AirCompileRequest *req,
+                                         A830AirCompiledShader *out_shader);
+void        a830_air_compiler_pool_compile_pair(A830AirCompilerPool *pool,
                                               uint64_t now_ns,
-                                              const NmAirCompileRequest *req_a,
-                                              NmAirCompiledShader *out_a,
-                                              NmAirStatus *out_status_a,
-                                              const NmAirCompileRequest *req_b,
-                                              NmAirCompiledShader *out_b,
-                                              NmAirStatus *out_status_b);
+                                              const A830AirCompileRequest *req_a,
+                                              A830AirCompiledShader *out_a,
+                                              A830AirStatus *out_status_a,
+                                              const A830AirCompileRequest *req_b,
+                                              A830AirCompiledShader *out_b,
+                                              A830AirStatus *out_status_b);
 
-void        nm_air_shader_free(NmAirCompiledShader *shader);
+void        a830_air_shader_free(A830AirCompiledShader *shader);
 
 /* Pure-C A740 VS -> VPC -> FS linkage helper matching Mesa ir3_link_shaders + tu_pipeline.cc. */
-NmAirStatus nm_air_link_vs_fs(const NmAirReflection *vs,
-                              const NmAirReflection *fs,
-                              NmAirVsFsLinkage *out_link);
+A830AirStatus a830_air_link_vs_fs(const A830AirReflection *vs,
+                              const A830AirReflection *fs,
+                              A830AirVsFsLinkage *out_link);
 
 #ifdef __cplusplus
 }
 #endif
 
-#endif /* NATIVE_METAL_AIR_TO_NIR_CABI_H */
+#endif /* A830_AIR_TO_NIR_CABI_H */

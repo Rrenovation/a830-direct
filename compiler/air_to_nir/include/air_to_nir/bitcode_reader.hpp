@@ -7,7 +7,7 @@
 #include <cstdint>
 #include <string>
 
-namespace nm::air {
+namespace a830::air {
 
 // Self-contained zero-LLVM-dependency Apple AIR LLVM Bitcode Reader.
 // Decodes LLVM Bitstream (BC 0xC0 0xDE or 0x0B17C0DE wrapper) into AirModule,
@@ -18,4 +18,4 @@ bool parse_air_bitcode(const uint8_t *data, size_t size, AirModule &out, std::st
 // air.static_init global->FC mappings into mod.entries / mod.func_constants.
 bool parse_air_metadata(AirModule &mod, std::string &err);
 
-} // namespace nm::air
+} // namespace a830::air

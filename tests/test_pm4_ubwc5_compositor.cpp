@@ -236,18 +236,18 @@ static Pm4ScanStats scanPm4Stream(const uint32_t *words, uint32_t count) {
 }
 
 static a830::pm4::A830RenderPipelineBundle makeDummyPipe() {
-    NmAirReflection vs{}, fs{};
+    A830AirReflection vs{}, fs{};
     vs.instrlen_blocks = 1u; vs.constlen_vec4s = 4u; vs.full_reg_footprint = 4u; vs.branchstack = 2u;
-    vs.vs_vertex_id_regid = 0u; vs.vs_instance_id_regid = NM_AIR_INVALID_REGID; vs.vs_pos_regid = 0u;
+    vs.vs_vertex_id_regid = 0u; vs.vs_instance_id_regid = A830_AIR_INVALID_REGID; vs.vs_pos_regid = 0u;
     fs.instrlen_blocks = 1u; fs.constlen_vec4s = 4u; fs.full_reg_footprint = 4u; fs.branchstack = 2u;
     fs.fs_mrt_regid[0] = 0u; fs.fs_mrt_written_mask = 1u;
-    fs.fs_depth_regid = NM_AIR_INVALID_REGID; fs.fs_smask_out_regid = NM_AIR_INVALID_REGID;
-    fs.fs_face_regid = NM_AIR_INVALID_REGID; fs.fs_sample_id_regid = NM_AIR_INVALID_REGID;
-    fs.fs_sample_mask_in_regid = NM_AIR_INVALID_REGID; fs.fs_coord_xy_regid = NM_AIR_INVALID_REGID;
-    fs.fs_coord_zw_regid = NM_AIR_INVALID_REGID; fs.fs_stencilref_regid = NM_AIR_INVALID_REGID;
-    for (int k = 0; k < 7; ++k) fs.fs_ij_regid[k] = NM_AIR_INVALID_REGID;
+    fs.fs_depth_regid = A830_AIR_INVALID_REGID; fs.fs_smask_out_regid = A830_AIR_INVALID_REGID;
+    fs.fs_face_regid = A830_AIR_INVALID_REGID; fs.fs_sample_id_regid = A830_AIR_INVALID_REGID;
+    fs.fs_sample_mask_in_regid = A830_AIR_INVALID_REGID; fs.fs_coord_xy_regid = A830_AIR_INVALID_REGID;
+    fs.fs_coord_zw_regid = A830_AIR_INVALID_REGID; fs.fs_stencilref_regid = A830_AIR_INVALID_REGID;
+    for (int k = 0; k < 7; ++k) fs.fs_ij_regid[k] = A830_AIR_INVALID_REGID;
 
-    NmAirVsFsLinkage link{};
+    A830AirVsFsLinkage link{};
     link.stride_in_vpc = 4u; link.pos_loc = 0u;
     link.psize_loc = link.layer_loc = link.viewport_loc = link.primid_loc = link.viewid_loc = 0xFFu;
     link.clip_dist_03_loc = link.clip_dist_47_loc = 0xFFu;
@@ -870,20 +870,20 @@ static void test_phase11_gmem_sds_subpass_slice_fence_and_12mb_tiling() {
     //   - SUBPASS_SLICE_FENCE emitted STRICTLY BEFORE Draw #2's CP_SET_DRAW_STATE
     //   - ZERO CP_SET_DRAW_STATE(DISABLE_ALL) inside IB2; 1x DISABLE_ALL in IB1 after tiles!
     auto makeFbPipe = [](uint64_t vsVa, uint64_t fsVa, uint32_t colorCnt) {
-        NmAirReflection vs{}, fs{};
+        A830AirReflection vs{}, fs{};
         vs.instrlen_blocks = 1u; vs.constlen_vec4s = 4u; vs.full_reg_footprint = 4u; vs.branchstack = 2u;
-        vs.vs_vertex_id_regid = 0u; vs.vs_instance_id_regid = NM_AIR_INVALID_REGID; vs.vs_pos_regid = 0u;
+        vs.vs_vertex_id_regid = 0u; vs.vs_instance_id_regid = A830_AIR_INVALID_REGID; vs.vs_pos_regid = 0u;
         fs.instrlen_blocks = 1u; fs.constlen_vec4s = 4u; fs.full_reg_footprint = 4u; fs.branchstack = 2u;
         for (uint32_t i = 0u; i < colorCnt; ++i) fs.fs_mrt_regid[i] = i * 4u;
         fs.fs_mrt_written_mask = (1u << colorCnt) - 1u;
         fs.fb_fetch_mask = 1u;
-        fs.fs_depth_regid = NM_AIR_INVALID_REGID; fs.fs_smask_out_regid = NM_AIR_INVALID_REGID;
-        fs.fs_face_regid = NM_AIR_INVALID_REGID; fs.fs_sample_id_regid = NM_AIR_INVALID_REGID;
-        fs.fs_sample_mask_in_regid = NM_AIR_INVALID_REGID; fs.fs_coord_xy_regid = NM_AIR_INVALID_REGID;
-        fs.fs_coord_zw_regid = NM_AIR_INVALID_REGID; fs.fs_stencilref_regid = NM_AIR_INVALID_REGID;
-        for (int k = 0; k < 7; ++k) fs.fs_ij_regid[k] = NM_AIR_INVALID_REGID;
+        fs.fs_depth_regid = A830_AIR_INVALID_REGID; fs.fs_smask_out_regid = A830_AIR_INVALID_REGID;
+        fs.fs_face_regid = A830_AIR_INVALID_REGID; fs.fs_sample_id_regid = A830_AIR_INVALID_REGID;
+        fs.fs_sample_mask_in_regid = A830_AIR_INVALID_REGID; fs.fs_coord_xy_regid = A830_AIR_INVALID_REGID;
+        fs.fs_coord_zw_regid = A830_AIR_INVALID_REGID; fs.fs_stencilref_regid = A830_AIR_INVALID_REGID;
+        for (int k = 0; k < 7; ++k) fs.fs_ij_regid[k] = A830_AIR_INVALID_REGID;
 
-        NmAirVsFsLinkage link{};
+        A830AirVsFsLinkage link{};
         link.stride_in_vpc = 4u; link.pos_loc = 0u;
         link.psize_loc = link.layer_loc = link.viewport_loc = link.primid_loc = link.viewid_loc = 0xFFu;
         link.clip_dist_03_loc = link.clip_dist_47_loc = 0xFFu;
@@ -1105,11 +1105,11 @@ static void test_phase11_gmem_sds_subpass_slice_fence_and_12mb_tiling() {
     // 3. VS-only (depth/stencil, fs == nullptr) pipeline linkage invariant:
     //    must never emit SP_VS_OUTPUT_REG(0) == 0 or VPC_VS_CNTL.POSITIONLOC == 0xFF!
     {
-        NmAirReflection vsOnly{};
-        vsOnly.stage = NM_AIR_STAGE_VERTEX;
+        A830AirReflection vsOnly{};
+        vsOnly.stage = A830_AIR_STAGE_VERTEX;
         vsOnly.instrlen_blocks = 2u; vsOnly.constlen_vec4s = 8u;
         vsOnly.full_reg_footprint = 4u; vsOnly.branchstack = 2u;
-        vsOnly.vs_vertex_id_regid = 0u; vsOnly.vs_instance_id_regid = NM_AIR_INVALID_REGID;
+        vsOnly.vs_vertex_id_regid = 0u; vsOnly.vs_instance_id_regid = A830_AIR_INVALID_REGID;
         vsOnly.vs_pos_regid = 6u; // r1.z..r2.y
         const auto vsOnlyPipe = a830::pm4::buildNmRenderPipelineBundle(
             0x86000000ULL, vsOnly, 0ULL, nullptr, nullptr, 1u, 1u, nullptr);
@@ -1510,17 +1510,17 @@ static void test_format_table_and_backing_planner() {
         rp.colors[0].sample_count = 1u;
         bb.beginRenderPass(rp);
 
-        NmAirReflection vs{}, fs{};
+        A830AirReflection vs{}, fs{};
         vs.instrlen_blocks = 1u; vs.constlen_vec4s = 4u; vs.full_reg_footprint = 4u; vs.branchstack = 2u;
-        vs.vs_vertex_id_regid = NM_AIR_INVALID_REGID; vs.vs_instance_id_regid = NM_AIR_INVALID_REGID; vs.vs_pos_regid = 0u;
+        vs.vs_vertex_id_regid = A830_AIR_INVALID_REGID; vs.vs_instance_id_regid = A830_AIR_INVALID_REGID; vs.vs_pos_regid = 0u;
         fs.instrlen_blocks = 1u; fs.constlen_vec4s = 4u; fs.full_reg_footprint = 4u; fs.branchstack = 2u;
         fs.fs_mrt_regid[0] = 0u; fs.fs_mrt_written_mask = 1u;
-        fs.fs_depth_regid = NM_AIR_INVALID_REGID; fs.fs_smask_out_regid = NM_AIR_INVALID_REGID;
-        fs.fs_face_regid = NM_AIR_INVALID_REGID; fs.fs_sample_id_regid = NM_AIR_INVALID_REGID;
-        fs.fs_sample_mask_in_regid = NM_AIR_INVALID_REGID; fs.fs_coord_xy_regid = NM_AIR_INVALID_REGID;
-        fs.fs_coord_zw_regid = NM_AIR_INVALID_REGID; fs.fs_stencilref_regid = NM_AIR_INVALID_REGID;
-        for (int k = 0; k < 7; ++k) fs.fs_ij_regid[k] = NM_AIR_INVALID_REGID;
-        NmAirVsFsLinkage link{};
+        fs.fs_depth_regid = A830_AIR_INVALID_REGID; fs.fs_smask_out_regid = A830_AIR_INVALID_REGID;
+        fs.fs_face_regid = A830_AIR_INVALID_REGID; fs.fs_sample_id_regid = A830_AIR_INVALID_REGID;
+        fs.fs_sample_mask_in_regid = A830_AIR_INVALID_REGID; fs.fs_coord_xy_regid = A830_AIR_INVALID_REGID;
+        fs.fs_coord_zw_regid = A830_AIR_INVALID_REGID; fs.fs_stencilref_regid = A830_AIR_INVALID_REGID;
+        for (int k = 0; k < 7; ++k) fs.fs_ij_regid[k] = A830_AIR_INVALID_REGID;
+        A830AirVsFsLinkage link{};
         link.stride_in_vpc = 4u; link.pos_loc = 0u;
         link.psize_loc = link.layer_loc = link.viewport_loc = link.primid_loc = link.viewid_loc = 0xFFu;
         link.clip_dist_03_loc = link.clip_dist_47_loc = 0xFFu;

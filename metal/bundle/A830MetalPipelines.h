@@ -30,7 +30,7 @@
     uint32_t                      _constantDataSize;
     uint32_t                      _immConstOffsetVec4;
     std::vector<uint32_t>         _immWords;
-    std::vector<NmAirBinding>     _bindings;
+    std::vector<A830AirBinding>     _bindings;
     std::vector<A830PrebakedInlineSampler> _prebakedSamplers;
     std::vector<uint32_t>         _dynTgIndices;
     uint32_t                      _maxDescSlot;
@@ -65,11 +65,11 @@
     uint32_t                      _sdsDwords;
     a830::pm4::PrebakedPsoHeader  _psoHeader;
     a830::pm4::A830RenderPipelineBundle _pipeBundle;
-    NmAirVsFsLinkage              _linkage;
-    std::vector<NmAirBinding>     _vsBindings;
-    std::vector<NmAirBinding>     _fsBindings;
-    std::vector<NmAirInlineSamplerInfo> _vsInlineSamplers;
-    std::vector<NmAirInlineSamplerInfo> _fsInlineSamplers;
+    A830AirVsFsLinkage              _linkage;
+    std::vector<A830AirBinding>     _vsBindings;
+    std::vector<A830AirBinding>     _fsBindings;
+    std::vector<A830AirInlineSamplerInfo> _vsInlineSamplers;
+    std::vector<A830AirInlineSamplerInfo> _fsInlineSamplers;
     std::vector<A830PrebakedInlineSampler> _vsPrebakedSamplers;
     std::vector<A830PrebakedInlineSampler> _fsPrebakedSamplers;
     std::vector<A830VfdBindingSpec>     _vfdBindings;

@@ -9,7 +9,7 @@
 #include <unordered_map>
 #include <vector>
 
-namespace nm::air {
+namespace a830::air {
 
 struct FuncConstBinding {
     uint32_t index = 0;
@@ -121,11 +121,11 @@ inline std::string extract_itanium_base_name(const std::string &sym) {
 }
 
 struct LoweredReflectionMeta {
-    std::vector<NmAirBinding> bindings;
-    std::vector<NmAirIoSlot> inputs;
-    std::vector<NmAirIoSlot> outputs;
-    std::vector<NmAirFuncConstInfo> func_constants;
-    std::vector<NmAirInlineSamplerInfo> inline_samplers;
+    std::vector<A830AirBinding> bindings;
+    std::vector<A830AirIoSlot> inputs;
+    std::vector<A830AirIoSlot> outputs;
+    std::vector<A830AirFuncConstInfo> func_constants;
+    std::vector<A830AirInlineSamplerInfo> inline_samplers;
     std::unordered_map<uint32_t, uint32_t> output_compmask_by_slot;
     std::unordered_map<uint32_t, std::string> input_name_by_slot;
     std::unordered_map<uint32_t, std::string> output_name_by_slot;
@@ -141,19 +141,19 @@ struct LoweredReflectionMeta {
 };
 
 struct LoweringResult {
-    NmAirStatus status = NM_AIR_OK;
+    A830AirStatus status = A830_AIR_OK;
     std::string error_detail;
     std::string nir_text;
     std::string disasm_text;
     std::vector<uint8_t> ir3_bytes;
-    NmAirReflection reflection{};
+    A830AirReflection reflection{};
     LoweredReflectionMeta meta;
-    std::vector<NmAirUboRange> ubo_ranges;
+    std::vector<A830AirUboRange> ubo_ranges;
     std::vector<uint32_t> imm_words;
 };
 
 // Encodes Apple AIR !air.function_constants type strings (e.g. "bool", "uchar4", "uint4",
-// "half2", "packed_float3") into NM_AIR_FC_MAKE_TYPE(base, comps).
+// "half2", "packed_float3") into A830_AIR_FC_MAKE_TYPE(base, comps).
 inline uint32_t encode_air_fc_type_str(const std::string &raw) {
     std::string s = raw;
     if (s.rfind("packed_", 0) == 0) s.erase(0, 7);
@@ -162,20 +162,20 @@ inline uint32_t encode_air_fc_type_str(const std::string &raw) {
         comps = static_cast<uint32_t>(s.back() - '0');
         s.pop_back();
     }
-    uint32_t base = NM_AIR_FC_FLOAT;
-    if (s == "bool") base = NM_AIR_FC_BOOL;
-    else if (s == "char" || s == "int8_t") base = NM_AIR_FC_INT8;
-    else if (s == "uchar" || s == "uint8_t") base = NM_AIR_FC_UINT8;
-    else if (s == "short" || s == "int16_t") base = NM_AIR_FC_INT16;
-    else if (s == "ushort" || s == "uint16_t") base = NM_AIR_FC_UINT16;
-    else if (s == "int" || s == "int32_t") base = NM_AIR_FC_INT32;
-    else if (s == "uint" || s == "uint32_t") base = NM_AIR_FC_UINT32;
-    else if (s == "long" || s == "int64_t") base = NM_AIR_FC_INT64;
-    else if (s == "ulong" || s == "uint64_t") base = NM_AIR_FC_UINT64;
-    else if (s == "bfloat") base = NM_AIR_FC_BFLOAT;
-    else if (s == "half") base = NM_AIR_FC_HALF;
-    else if (s == "float") base = NM_AIR_FC_FLOAT;
-    return NM_AIR_FC_MAKE_TYPE(base, comps);
+    uint32_t base = A830_AIR_FC_FLOAT;
+    if (s == "bool") base = A830_AIR_FC_BOOL;
+    else if (s == "char" || s == "int8_t") base = A830_AIR_FC_INT8;
+    else if (s == "uchar" || s == "uint8_t") base = A830_AIR_FC_UINT8;
+    else if (s == "short" || s == "int16_t") base = A830_AIR_FC_INT16;
+    else if (s == "ushort" || s == "uint16_t") base = A830_AIR_FC_UINT16;
+    else if (s == "int" || s == "int32_t") base = A830_AIR_FC_INT32;
+    else if (s == "uint" || s == "uint32_t") base = A830_AIR_FC_UINT32;
+    else if (s == "long" || s == "int64_t") base = A830_AIR_FC_INT64;
+    else if (s == "ulong" || s == "uint64_t") base = A830_AIR_FC_UINT64;
+    else if (s == "bfloat") base = A830_AIR_FC_BFLOAT;
+    else if (s == "half") base = A830_AIR_FC_HALF;
+    else if (s == "float") base = A830_AIR_FC_FLOAT;
+    return A830_AIR_FC_MAKE_TYPE(base, comps);
 }
 
 // Mesa freedreno/ir3/ir3_spill.c:compute_next_distance() allocates
@@ -209,11 +209,11 @@ inline bool ir3_spill_matrix_exceeds_budget(uint64_t num_blocks,
 }
 
 // Compiles a parsed AirModule entry function all the way through Mesa NIR -> A830 Gen8 IR3.
-// When NM_AIR_HAS_MESA is not defined, returns NM_AIR_ERR_BACKEND_UNAVAILABLE honestly.
+// When A830_AIR_HAS_MESA is not defined, returns A830_AIR_ERR_BACKEND_UNAVAILABLE honestly.
 LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
                                         uint32_t chip_id,
                                         const AirModule &mod,
                                         const AirEntryPointMeta &entry,
                                         const LoweringOptions &opts);
 
-} // namespace nm::air
+} // namespace a830::air

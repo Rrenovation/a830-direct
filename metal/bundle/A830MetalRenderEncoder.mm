@@ -1135,7 +1135,7 @@ static inline void a830MapRenderBarrier(MTLBarrierScope scope,
     BOOL packOk = YES;
     auto packStageBindless = [&](uint32_t descSet,
                                  BOOL hasBindless,
-                                 const std::vector<NmAirBinding> &bindings,
+                                 const std::vector<A830AirBinding> &bindings,
                                  const std::vector<A830PrebakedInlineSampler> &prebakedSmps,
                                  uint32_t maxSlot,
                                  const uint64_t bufIovas[32],
@@ -1160,9 +1160,9 @@ static inline void a830MapRenderBarrier(MTLBarrierScope scope,
         bool hasUcheWrite = false;
 
         for (const auto &b : bindings) {
-            if (b.kind == NM_AIR_BIND_FRAMEBUFFER_FETCH || b.desc_set != descSet || b.desc_slot >= numSlots) continue;
+            if (b.kind == A830_AIR_BIND_FRAMEBUFFER_FETCH || b.desc_set != descSet || b.desc_slot >= numSlots) continue;
             uint32_t *dstDw = slots + b.desc_slot * 16u;
-            if (b.kind == NM_AIR_BIND_BUFFER_CONSTANT && b.metal_index < 32u) {
+            if (b.kind == A830_AIR_BIND_BUFFER_CONSTANT && b.metal_index < 32u) {
                 uint64_t va = bufIovas[b.metal_index];
                 uint64_t sz = bufSizes[b.metal_index];
                 if (va) {
@@ -1191,7 +1191,7 @@ static inline void a830MapRenderBarrier(MTLBarrierScope scope,
                 } else {
                     std::memset(dstDw, 0, sizeof(uint32_t) * 16u);
                 }
-            } else if (b.kind == NM_AIR_BIND_BUFFER_DEVICE && b.metal_index < 32u) {
+            } else if (b.kind == A830_AIR_BIND_BUFFER_DEVICE && b.metal_index < 32u) {
                 const uint64_t va = bufIovas[b.metal_index];
                 uint64_t sz = bufSizes[b.metal_index];
                 if (va) {
@@ -1206,7 +1206,7 @@ static inline void a830MapRenderBarrier(MTLBarrierScope scope,
                 } else {
                     std::memset(dstDw, 0, sizeof(uint32_t) * 16u);
                 }
-            } else if (b.kind == NM_AIR_BIND_TEXTURE && b.metal_index < 32u) {
+            } else if (b.kind == A830_AIR_BIND_TEXTURE && b.metal_index < 32u) {
                 A830DirectMetalTexture *t = textures[b.metal_index];
                 if (t) {
                     if (![t a830NeedsCpuSync] && t->_hwTexDescValid && t->_hwTexDescLayoutGen == t->_backing->_layoutGen) {
@@ -1221,10 +1221,10 @@ static inline void a830MapRenderBarrier(MTLBarrierScope scope,
                 } else {
                     std::memcpy(dstDw, nullTexDw, sizeof(uint32_t) * 16u);
                 }
-            } else if (b.kind == NM_AIR_BIND_SAMPLER && b.metal_index < 16u) {
+            } else if (b.kind == A830_AIR_BIND_SAMPLER && b.metal_index < 16u) {
                 A830DirectMetalSampler *s = samplers[b.metal_index];
                 std::memcpy(dstDw, s ? s->_hwDesc : defSmpDw, sizeof(uint32_t) * 16u);
-            } else if (b.kind == NM_AIR_BIND_TEX_MIP_TABLE) {
+            } else if (b.kind == A830_AIR_BIND_TEX_MIP_TABLE) {
                 A830DirectMetalTexture *t = textures[b.metal_index];
                 if (t) {
                     [t a830NoteGpuWriteOnCommandBuffer:_cmdBuf];

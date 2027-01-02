@@ -312,7 +312,7 @@
             for (const auto &b : _pipeline->_bindings) {
                 if (b.desc_set != 0u || b.desc_slot >= numSlots) continue;
                 uint32_t *dstDw = slots + b.desc_slot * 16u;
-                if (b.kind == NM_AIR_BIND_BUFFER_CONSTANT && b.metal_index < 32u) {
+                if (b.kind == A830_AIR_BIND_BUFFER_CONSTANT && b.metal_index < 32u) {
                     uint64_t va = _bufferIovas[b.metal_index];
                     uint64_t sz = _bufferSizes[b.metal_index];
                     if (va) {
@@ -339,7 +339,7 @@
                     } else {
                         std::memset(dstDw, 0, sizeof(uint32_t) * 16u);
                     }
-                } else if (b.kind == NM_AIR_BIND_BUFFER_DEVICE && b.metal_index < 32u) {
+                } else if (b.kind == A830_AIR_BIND_BUFFER_DEVICE && b.metal_index < 32u) {
                     const uint64_t va = _bufferIovas[b.metal_index];
                     uint64_t sz = _bufferSizes[b.metal_index];
                     if (va) {
@@ -353,7 +353,7 @@
                     } else {
                         std::memset(dstDw, 0, sizeof(uint32_t) * 16u);
                     }
-                } else if (b.kind == NM_AIR_BIND_TEXTURE && b.metal_index < 32u) {
+                } else if (b.kind == A830_AIR_BIND_TEXTURE && b.metal_index < 32u) {
                     A830DirectMetalTexture *t = _csTextures[b.metal_index];
                     if (!t) {
                         std::memcpy(dstDw, a830NullTextureDesc(), sizeof(uint32_t) * 16u);
@@ -366,10 +366,10 @@
                                     (unsigned long)t->_pixelFormat);
                         return;
                     }
-                } else if (b.kind == NM_AIR_BIND_SAMPLER && b.metal_index < 16u) {
+                } else if (b.kind == A830_AIR_BIND_SAMPLER && b.metal_index < 16u) {
                     A830DirectMetalSampler *s = _csSamplers[b.metal_index];
                     std::memcpy(dstDw, s ? s->_hwDesc : a830DefaultSamplerDesc(), sizeof(uint32_t) * 16u);
-                } else if (b.kind == NM_AIR_BIND_TEX_MIP_TABLE) {
+                } else if (b.kind == A830_AIR_BIND_TEX_MIP_TABLE) {
                     A830DirectMetalTexture *t = _csTextures[b.metal_index];
                     const uint32_t *const nullTexDw = a830NullTextureDesc();
                     const uint32_t validMips = t ? std::min<uint32_t>(b.buffer_size, static_cast<uint32_t>(t->_mipmapLevelCount)) : 0u;

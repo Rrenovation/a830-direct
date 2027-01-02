@@ -7,7 +7,7 @@
 #include <unordered_map>
 #include <vector>
 
-namespace nm::air {
+namespace a830::air {
 
 enum class TypeKind : uint8_t {
     Void,
@@ -401,4 +401,4 @@ struct AirModule {
     const AirFunction *find_function_by_name(const std::string &name) const;
 };
 
-} // namespace nm::air
+} // namespace a830::air

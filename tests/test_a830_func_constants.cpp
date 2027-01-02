@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: MIT
 //
 // test_a830_func_constants.cpp -- Host Linux ASan/UBSan tests for
-// a830_func_constants.hpp (MTLDataType -> NmAirFuncConstValue mapping,
+// a830_func_constants.hpp (MTLDataType -> A830AirFuncConstValue mapping,
 // SIMD3 range stride, name-vs-index precedence, and non-UTF8 diag sanitization).
 
 #include "a830_func_constants.hpp"
@@ -12,7 +12,7 @@
 #include <cstring>
 
 int main() {
-    // 1. Exhaustive MTLDataType -> NmAirFuncConstType + packed size + SIMD3 stride checks
+    // 1. Exhaustive MTLDataType -> A830AirFuncConstType + packed size + SIMD3 stride checks
     {
         struct Case {
             uint64_t mtlType;
@@ -22,33 +22,33 @@ int main() {
             uint32_t expectedStride;
         };
         const Case cases[] = {
-            { 3u,   NM_AIR_FC_FLOAT,  1u, 4u,  4u  },
-            { 4u,   NM_AIR_FC_FLOAT,  2u, 8u,  8u  },
-            { 5u,   NM_AIR_FC_FLOAT,  3u, 12u, 16u }, // simd_float3 stride 16B, packed 12B
-            { 6u,   NM_AIR_FC_FLOAT,  4u, 16u, 16u },
-            { 16u,  NM_AIR_FC_HALF,   1u, 2u,  2u  },
-            { 18u,  NM_AIR_FC_HALF,   3u, 6u,  8u  }, // simd_half3 stride 8B, packed 6B
-            { 29u,  NM_AIR_FC_INT32,  1u, 4u,  4u  },
-            { 33u,  NM_AIR_FC_UINT32, 1u, 4u,  4u  },
-            { 36u,  NM_AIR_FC_UINT32, 4u, 16u, 16u },
-            { 37u,  NM_AIR_FC_INT16,  1u, 2u,  2u  },
-            { 41u,  NM_AIR_FC_UINT16, 1u, 2u,  2u  },
-            { 45u,  NM_AIR_FC_INT8,   1u, 1u,  1u  },
-            { 49u,  NM_AIR_FC_UINT8,  1u, 1u,  1u  },
-            { 53u,  NM_AIR_FC_BOOL,   1u, 1u,  1u  },
-            { 55u,  NM_AIR_FC_BOOL,   3u, 3u,  4u  }, // simd_bool3 stride 4B, packed 3B
-            { 81u,  NM_AIR_FC_INT64,  1u, 8u,  8u  },
-            { 83u,  NM_AIR_FC_INT64,  3u, 24u, 32u }, // simd_long3 stride 32B, packed 24B
-            { 88u,  NM_AIR_FC_UINT64, 4u, 32u, 32u },
-            { 121u, NM_AIR_FC_BFLOAT, 1u, 2u,  2u  },
-            { 123u, NM_AIR_FC_BFLOAT, 3u, 6u,  8u  },
-            { 124u, NM_AIR_FC_BFLOAT, 4u, 8u,  8u  },
+            { 3u,   A830_AIR_FC_FLOAT,  1u, 4u,  4u  },
+            { 4u,   A830_AIR_FC_FLOAT,  2u, 8u,  8u  },
+            { 5u,   A830_AIR_FC_FLOAT,  3u, 12u, 16u }, // simd_float3 stride 16B, packed 12B
+            { 6u,   A830_AIR_FC_FLOAT,  4u, 16u, 16u },
+            { 16u,  A830_AIR_FC_HALF,   1u, 2u,  2u  },
+            { 18u,  A830_AIR_FC_HALF,   3u, 6u,  8u  }, // simd_half3 stride 8B, packed 6B
+            { 29u,  A830_AIR_FC_INT32,  1u, 4u,  4u  },
+            { 33u,  A830_AIR_FC_UINT32, 1u, 4u,  4u  },
+            { 36u,  A830_AIR_FC_UINT32, 4u, 16u, 16u },
+            { 37u,  A830_AIR_FC_INT16,  1u, 2u,  2u  },
+            { 41u,  A830_AIR_FC_UINT16, 1u, 2u,  2u  },
+            { 45u,  A830_AIR_FC_INT8,   1u, 1u,  1u  },
+            { 49u,  A830_AIR_FC_UINT8,  1u, 1u,  1u  },
+            { 53u,  A830_AIR_FC_BOOL,   1u, 1u,  1u  },
+            { 55u,  A830_AIR_FC_BOOL,   3u, 3u,  4u  }, // simd_bool3 stride 4B, packed 3B
+            { 81u,  A830_AIR_FC_INT64,  1u, 8u,  8u  },
+            { 83u,  A830_AIR_FC_INT64,  3u, 24u, 32u }, // simd_long3 stride 32B, packed 24B
+            { 88u,  A830_AIR_FC_UINT64, 4u, 32u, 32u },
+            { 121u, A830_AIR_FC_BFLOAT, 1u, 2u,  2u  },
+            { 123u, A830_AIR_FC_BFLOAT, 3u, 6u,  8u  },
+            { 124u, A830_AIR_FC_BFLOAT, 4u, 8u,  8u  },
         };
         for (const auto &c : cases) {
             uint32_t nmType = 0u, packed = 0u, stride = 0u;
             assert(a830::mtlDataTypeToNmAirFc(c.mtlType, &nmType, &packed, &stride));
-            assert(NM_AIR_FC_TYPE_BASE(nmType) == c.expectedBase);
-            assert(NM_AIR_FC_TYPE_COMPONENTS(nmType) == c.expectedComps);
+            assert(A830_AIR_FC_TYPE_BASE(nmType) == c.expectedBase);
+            assert(A830_AIR_FC_TYPE_COMPONENTS(nmType) == c.expectedComps);
             assert(packed == c.expectedPacked);
             assert(stride == c.expectedStride);
         }
@@ -79,7 +79,7 @@ int main() {
             { "k", 3u },
             { "f", 7u },
         };
-        std::vector<NmAirFuncConstValue> resolved;
+        std::vector<A830AirFuncConstValue> resolved;
         m.resolve(decl, resolved);
         assert(resolved.size() == 3u);
         assert(resolved[0].index == 1u && resolved[0].size == 1u && resolved[0].data[0] == 1u);
@@ -107,7 +107,7 @@ int main() {
             { 4.0f, 5.0f, 6.0f, 888.0f },
         };
         assert(m.setRange(arr, 5u /* Float3 */, 10u, 2u));
-        std::vector<NmAirFuncConstValue> resolved;
+        std::vector<A830AirFuncConstValue> resolved;
         m.resolve({}, resolved);
         assert(resolved.size() == 2u);
         assert(resolved[0].index == 10u && resolved[0].size == 12u);

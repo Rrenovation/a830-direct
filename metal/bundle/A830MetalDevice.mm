@@ -426,8 +426,8 @@ static void a830FreeIsoEvictItems(io_connect_t conn, uint32_t ctxHandle, A830Iso
     // + Seatbelt-sandbox-safe zero-mmap flock MetalPackStore (reused verbatim from Snapdragon-Hackintosh).
     const char *workersEnv = std::getenv("A830_AIR_COMPILER_WORKERS");
     const uint32_t poolWorkers = (workersEnv && workersEnv[0] != '\0')
-        ? a830_air_pool::AirCompilerPool<NmAirCompiler>::parseWorkerCount(workersEnv)
-        : (tightMemBudget ? 1u : a830_air_pool::AirCompilerPool<NmAirCompiler>::kDefaultWorkers);
+        ? a830_air_pool::AirCompilerPool<A830AirCompiler>::parseWorkerCount(workersEnv)
+        : (tightMemBudget ? 1u : a830_air_pool::AirCompilerPool<A830AirCompiler>::kDefaultWorkers);
     _airCompilerPoolReady = _airCompilerPool.init(poolWorkers, &a830AirPoolCreateCb, &a830AirPoolDestroyCb, nullptr) ? YES : NO;
 
     // Universal OS memory-pressure handler (WARN/CRITICAL purges BO pool, idle IOSurface cache & AIR workers)

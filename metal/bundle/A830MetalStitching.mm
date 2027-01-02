@@ -96,7 +96,7 @@
         return nil;
     }
     if (desc.constantValues || (desc.specializedName && desc.specializedName.length > 0)) {
-        std::vector<NmAirFuncConstValue> fcs;
+        std::vector<A830AirFuncConstValue> fcs;
         a830ResolveFuncConstants(fn, desc.constantValues, fcs, nullptr, nullptr, nullptr);
         NSString *eff = (desc.specializedName && desc.specializedName.length > 0) ? desc.specializedName : desc.name;
         if (!fcs.empty() || ![eff isEqualToString:fn.name]) {
@@ -132,7 +132,7 @@
         return nil;
     }
     if (vals) {
-        std::vector<NmAirFuncConstValue> fcs;
+        std::vector<A830AirFuncConstValue> fcs;
         a830ResolveFuncConstants(fn, vals, fcs, nullptr, nullptr, nullptr);
         if (!fcs.empty()) {
             return reinterpret_cast<id<MTLFunction>>(
@@ -205,7 +205,7 @@ static bool a830AppendStitchGraph(A830DirectMetalStitchedFunction *sf, A830Linke
             auto &avec = ss.nodeArgs[k];
             avec.reserve(dn.args.size());
             for (const auto &a : dn.args) {
-                avec.push_back(NmAirStitchArg{ a.isInput ? 1u : 0u, a.index });
+                avec.push_back(A830AirStitchArg{ a.isInput ? 1u : 0u, a.index });
             }
             ss.nodes[k].callee_name = ss.calleeNames.back().c_str();
             ss.nodes[k].args        = avec.empty() ? nullptr : avec.data();
@@ -272,21 +272,21 @@ static bool a830AppendStitchGraph(A830DirectMetalStitchedFunction *sf, A830Linke
             for (id arg in args) {
                 NSUInteger at = [list indexOfObjectIdenticalTo:arg];
                 if (at != NSNotFound) {
-                    avec.push_back(NmAirStitchArg{ 0u, static_cast<uint32_t>(at) });
+                    avec.push_back(A830AirStitchArg{ 0u, static_cast<uint32_t>(at) });
                 } else if (!isKernelSpi && [arg respondsToSelector:@selector(argumentIndex)]) {
                     const NSUInteger idx = ((NSUInteger (*)(id, SEL))objc_msgSend)(arg, @selector(argumentIndex));
-                    avec.push_back(NmAirStitchArg{ 1u, static_cast<uint32_t>(idx) });
+                    avec.push_back(A830AirStitchArg{ 1u, static_cast<uint32_t>(idx) });
                 } else if (isKernelSpi && !isEarly) {
                     NSUInteger idx = [spiInputObjs indexOfObjectIdenticalTo:arg];
                     if (idx == NSNotFound) {
-                        NmAirStitchInput inp{};
+                        A830AirStitchInput inp{};
                         if (inTexCls && [arg isKindOfClass:inTexCls]) {
-                            inp.kind = NM_AIR_STITCH_INPUT_TEXTURE;
+                            inp.kind = A830_AIR_STITCH_INPUT_TEXTURE;
                         } else if (inSmpCls && [arg isKindOfClass:inSmpCls]) {
-                            inp.kind = NM_AIR_STITCH_INPUT_SAMPLER;
+                            inp.kind = A830_AIR_STITCH_INPUT_SAMPLER;
                         } else if ((inBufCls && [arg isKindOfClass:inBufCls]) ||
                                    (inBufRawCls && [arg isKindOfClass:inBufRawCls])) {
-                            inp.kind = NM_AIR_STITCH_INPUT_BUFFER_ADDRESS;
+                            inp.kind = A830_AIR_STITCH_INPUT_BUFFER_ADDRESS;
                             if ([arg respondsToSelector:sel_getUid("byteOffset")]) {
                                 inp.byte_offset = ((NSUInteger (*)(id, SEL))objc_msgSend)(arg, sel_getUid("byteOffset"));
                             }
@@ -294,24 +294,24 @@ static bool a830AppendStitchGraph(A830DirectMetalStitchedFunction *sf, A830Linke
                                 inp.dereference = ((BOOL (*)(id, SEL))objc_msgSend)(arg, sel_getUid("dereference")) ? 1u : 0u;
                             }
                         } else if (inTidCls && [arg isKindOfClass:inTidCls]) {
-                            inp.kind = NM_AIR_STITCH_INPUT_THREAD_POSITION;
+                            inp.kind = A830_AIR_STITCH_INPUT_THREAD_POSITION;
                         } else if ([arg respondsToSelector:@selector(argumentIndex)]) {
                             // Fallback for mixed input nodes if any
                             const NSUInteger aidx = ((NSUInteger (*)(id, SEL))objc_msgSend)(arg, @selector(argumentIndex));
-                            avec.push_back(NmAirStitchArg{ 1u, static_cast<uint32_t>(aidx) });
+                            avec.push_back(A830AirStitchArg{ 1u, static_cast<uint32_t>(aidx) });
                             continue;
                         } else {
                             st.stitchKeep.pop_back();
                             return false;
                         }
-                        if (inp.kind != NM_AIR_STITCH_INPUT_THREAD_POSITION) {
+                        if (inp.kind != A830_AIR_STITCH_INPUT_THREAD_POSITION) {
                             inp.binding = static_cast<uint32_t>(((NSUInteger (*)(id, SEL))objc_msgSend)(arg, sel_getUid("bindIndex")));
                         }
                         idx = spiInputObjs.count;
                         [spiInputObjs addObject:arg];
                         ss.inputs.push_back(inp);
                     }
-                    avec.push_back(NmAirStitchArg{ 1u, static_cast<uint32_t>(idx) });
+                    avec.push_back(A830AirStitchArg{ 1u, static_cast<uint32_t>(idx) });
                 } else {
                     st.stitchKeep.pop_back();
                     return false;
@@ -331,7 +331,7 @@ static bool a830AppendStitchGraph(A830DirectMetalStitchedFunction *sf, A830Linke
                     dvec.push_back(static_cast<uint32_t>(dat));
                 }
             }
-            ss.nodes[k] = NmAirStitchNode{};
+            ss.nodes[k] = A830AirStitchNode{};
             ss.nodes[k].callee_name       = isEarly ? nullptr : ss.calleeNames.back().c_str();
             ss.nodes[k].args              = avec.empty() ? nullptr : avec.data();
             ss.nodes[k].arg_count         = static_cast<uint32_t>(avec.size());
@@ -351,14 +351,14 @@ static bool a830AppendStitchGraph(A830DirectMetalStitchedFunction *sf, A830Linke
             }
             NSData *bc = nil;
             std::string entryName, pubName;
-            const NmAirFuncConstValue *fcs = nullptr;
+            const A830AirFuncConstValue *fcs = nullptr;
             uint32_t fcCount = 0u;
             a830ExtractFunctionCompileInputs(fn, &bc, entryName, pubName, &fcs, &fcCount);
             if (!bc || bc.length < 4 || pubName.empty()) continue;
             ss.fnNames.push_back(std::move(pubName));
             ss.fnEntryNames.push_back(entryName.empty() ? ss.fnNames.back() : std::move(entryName));
             ss.fnBitcodes.push_back(bc);
-            NmAirLinkedFunction lf{};
+            A830AirLinkedFunction lf{};
             lf.symbol_name   = ss.fnNames.back().c_str();
             lf.bitcode_bytes = reinterpret_cast<const uint8_t *>(bc.bytes);
             lf.bitcode_size  = bc.length;
@@ -371,7 +371,7 @@ static bool a830AppendStitchGraph(A830DirectMetalStitchedFunction *sf, A830Linke
             ss.fns.push_back(lf);
         }
     }
-    NmAirStitchGraph sg{};
+    A830AirStitchGraph sg{};
     sg.symbol_name       = ss.symbolName.c_str();
     sg.nodes             = ss.nodes.data();
     sg.node_count        = static_cast<uint32_t>(ss.nodes.size());
@@ -385,7 +385,7 @@ static bool a830AppendStitchGraph(A830DirectMetalStitchedFunction *sf, A830Linke
 }
 
 A830_INTERNAL void a830PopulateLinkedAndStitched(id linkedObj, id<MTLFunction> entryFn,
-                                          A830LinkedCompileStorage &st, NmAirCompileRequest &req) {
+                                          A830LinkedCompileStorage &st, A830AirCompileRequest &req) {
     if (entryFn && [entryFn isMemberOfClass:[A830DirectMetalStitchedFunction class]]) {
         if (!a830AppendStitchGraph(reinterpret_cast<A830DirectMetalStitchedFunction *>(entryFn), st)) {
             A830DirectMetalStitchedFunction *sf = reinterpret_cast<A830DirectMetalStitchedFunction *>(entryFn);
@@ -419,7 +419,7 @@ A830_INTERNAL void a830PopulateLinkedAndStitched(id linkedObj, id<MTLFunction> e
                 A830DirectMetalStitchedFunction *sf = reinterpret_cast<A830DirectMetalStitchedFunction *>(fn);
                 if (a830AppendStitchGraph(sf, st)) {
                     st.linkedNames.emplace_back([sf->_name UTF8String]);
-                    NmAirLinkedFunction lf{};
+                    A830AirLinkedFunction lf{};
                     lf.symbol_name = st.linkedNames.back().c_str();
                     lf.entry_name  = lf.symbol_name;
                     st.linked.push_back(lf);
@@ -428,14 +428,14 @@ A830_INTERNAL void a830PopulateLinkedAndStitched(id linkedObj, id<MTLFunction> e
             }
             NSData *bc = nil;
             std::string entryName, pubName;
-            const NmAirFuncConstValue *fcs = nullptr;
+            const A830AirFuncConstValue *fcs = nullptr;
             uint32_t fcCount = 0u;
             a830ExtractFunctionCompileInputs(fn, &bc, entryName, pubName, &fcs, &fcCount);
             if (!bc || bc.length < 4 || pubName.empty()) continue;
             st.linkedNames.push_back(std::move(pubName));
             st.linkedEntryNames.push_back(entryName.empty() ? st.linkedNames.back() : std::move(entryName));
             st.linkedBitcodes.push_back(bc);
-            NmAirLinkedFunction lf{};
+            A830AirLinkedFunction lf{};
             lf.symbol_name   = st.linkedNames.back().c_str();
             lf.bitcode_bytes = reinterpret_cast<const uint8_t *>(bc.bytes);
             lf.bitcode_size  = bc.length;

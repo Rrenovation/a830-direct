@@ -34,10 +34,10 @@ namespace {
 constexpr uint32_t kCacheMagic = 0x43414D4Eu; // "NMAC" LE
 constexpr size_t kMaxCacheFileBytes = 64u * 1024u * 1024u;
 constexpr uint32_t kSemanticCompileFlagsMask =
-    NM_AIR_FLAG_ALLOW_FP16 | NM_AIR_FLAG_BINDLESS | NM_AIR_FLAG_FS_DESC_SET_1 |
-    NM_AIR_FLAG_RASTER_SAMPLES_2 | NM_AIR_FLAG_RASTER_SAMPLES_4 |
-    NM_AIR_FLAG_SINGLE_SAMPLE | NM_AIR_FLAG_TIER2_ARGBUF |
-    NM_AIR_FLAG_TEX_MIP_TABLE | NM_AIR_FLAG_GFX_BUF_VA_TABLE;
+    A830_AIR_FLAG_ALLOW_FP16 | A830_AIR_FLAG_BINDLESS | A830_AIR_FLAG_FS_DESC_SET_1 |
+    A830_AIR_FLAG_RASTER_SAMPLES_2 | A830_AIR_FLAG_RASTER_SAMPLES_4 |
+    A830_AIR_FLAG_SINGLE_SAMPLE | A830_AIR_FLAG_TIER2_ARGBUF |
+    A830_AIR_FLAG_TEX_MIP_TABLE | A830_AIR_FLAG_GFX_BUF_VA_TABLE;
 
 std::atomic<uint64_t> g_tmp_seq{1};
 
@@ -158,10 +158,10 @@ std::string strip_vis_suffix(std::string s) {
 }
 
 bool append_canon_fcs(std::vector<uint8_t> &buf,
-                      const NmAirFuncConstValue *fcs,
+                      const A830AirFuncConstValue *fcs,
                       uint32_t count) {
     if (count > 0 && !fcs) return false;
-    std::map<uint32_t, NmAirFuncConstValue> fc_map;
+    std::map<uint32_t, A830AirFuncConstValue> fc_map;
     for (uint32_t i = 0; i < count; ++i) {
         fc_map[fcs[i].index] = fcs[i];
     }
@@ -180,7 +180,7 @@ bool append_canon_fcs(std::vector<uint8_t> &buf,
 
 // Content hash of one MTLB function entry: the HASH tag when the archive carries one, else SHA-256 of
 // the bitcode.
-void mtlb_entry_fast_hash(const nm::air::MtlbFunctionEntry &fe, uint8_t out_hash[32]) {
+void mtlb_entry_fast_hash(const a830::air::MtlbFunctionEntry &fe, uint8_t out_hash[32]) {
     bool has_hdr_hash = false;
     for (size_t i = 0; i < 32u; ++i) {
         if (fe.sha256[i] != 0u) {
@@ -191,34 +191,34 @@ void mtlb_entry_fast_hash(const nm::air::MtlbFunctionEntry &fe, uint8_t out_hash
     if (has_hdr_hash) {
         std::memcpy(out_hash, fe.sha256, 32u);
     } else if (fe.bitcode_ptr && fe.bitcode_size > 0) {
-        nm::air::sha256_bytes(fe.bitcode_ptr, fe.bitcode_size, out_hash);
+        a830::air::sha256_bytes(fe.bitcode_ptr, fe.bitcode_size, out_hash);
     } else {
         std::memset(out_hash, 0, 32u);
     }
 }
 
-void hash_linked_func(const NmAirLinkedFunction &lf, uint8_t out_hash[32], std::string &out_entry) {
+void hash_linked_func(const A830AirLinkedFunction &lf, uint8_t out_hash[32], std::string &out_entry) {
     std::memset(out_hash, 0, 32);
     std::string sym = lf.symbol_name ? lf.symbol_name : "";
     out_entry = strip_vis_suffix((lf.entry_name && lf.entry_name[0]) ? std::string(lf.entry_name) : sym);
     if (lf.metallib_bytes && lf.metallib_size > 0) {
-        nm::air::MtlbArchive arc;
+        a830::air::MtlbArchive arc;
         std::string err;
-        if (nm::air::parse_mtlb(lf.metallib_bytes, lf.metallib_size, false, arc, err)) {
-            const nm::air::MtlbFunctionEntry *fe = out_entry.empty() ? nullptr : arc.find_function(out_entry);
+        if (a830::air::parse_mtlb(lf.metallib_bytes, lf.metallib_size, false, arc, err)) {
+            const a830::air::MtlbFunctionEntry *fe = out_entry.empty() ? nullptr : arc.find_function(out_entry);
             if (!fe && arc.functions.size() == 1) {
                 fe = &arc.functions[0];
                 out_entry = fe->name;
             }
             if (fe && fe->has_bitcode && fe->bitcode_ptr && fe->bitcode_size > 0) {
                 if (arc.functions.size() <= 1u) {
-                    nm::air::sha256_bytes(fe->bitcode_ptr, fe->bitcode_size, out_hash);
+                    a830::air::sha256_bytes(fe->bitcode_ptr, fe->bitcode_size, out_hash);
                     return;
                 }
-                // nm_air_compile may resolve the linked function's own [[visible]] references against
+                // a830_air_compile may resolve the linked function's own [[visible]] references against
                 // the other functions of this MTLB, so they are part of its identity.
                 uint8_t primary_hash[32]{};
-                nm::air::sha256_bytes(fe->bitcode_ptr, fe->bitcode_size, primary_hash);
+                a830::air::sha256_bytes(fe->bitcode_ptr, fe->bitcode_size, primary_hash);
                 std::map<std::string, std::array<uint8_t, 32>> sibs;
                 for (const auto &sfe : arc.functions) {
                     if (&sfe == fe || !sfe.has_bitcode || !sfe.bitcode_ptr || sfe.bitcode_size == 0) continue;
@@ -234,13 +234,13 @@ void hash_linked_func(const NmAirLinkedFunction &lf, uint8_t out_hash[32], std::
                     put_lstr(hbuf, sn);
                     put_bytes(hbuf, sh.data(), 32u);
                 }
-                nm::air::sha256_bytes(hbuf.data(), hbuf.size(), out_hash);
+                a830::air::sha256_bytes(hbuf.data(), hbuf.size(), out_hash);
                 return;
             }
         }
-        nm::air::sha256_bytes(lf.metallib_bytes, lf.metallib_size, out_hash);
+        a830::air::sha256_bytes(lf.metallib_bytes, lf.metallib_size, out_hash);
     } else if (lf.bitcode_bytes && lf.bitcode_size > 0) {
-        nm::air::sha256_bytes(lf.bitcode_bytes, lf.bitcode_size, out_hash);
+        a830::air::sha256_bytes(lf.bitcode_bytes, lf.bitcode_size, out_hash);
     }
 }
 
@@ -313,7 +313,7 @@ bool is_metal_sandbox_cache_dir(const char *cache_dir) {
     return cache_dir && std::strstr(cache_dir, "/com.apple.metal/") != nullptr;
 }
 
-uint64_t key_prefix_u64(const NmAirCacheKey &key) {
+uint64_t key_prefix_u64(const A830AirCacheKey &key) {
     uint64_t v = 0;
     for (int i = 0; i < 8; ++i) {
         v |= static_cast<uint64_t>(key.bytes[i]) << (i * 8);
@@ -321,7 +321,7 @@ uint64_t key_prefix_u64(const NmAirCacheKey &key) {
     return v;
 }
 
-std::string cache_subdir_path(const char *cache_dir, const NmAirCacheKey &key) {
+std::string cache_subdir_path(const char *cache_dir, const A830AirCacheKey &key) {
     std::string dir(cache_dir);
     while (dir.size() > 1 && dir.back() == '/') dir.pop_back();
     if (is_metal_sandbox_cache_dir(cache_dir)) {
@@ -334,7 +334,7 @@ std::string cache_subdir_path(const char *cache_dir, const NmAirCacheKey &key) {
     return dir;
 }
 
-std::string cache_entry_path(const char *cache_dir, const NmAirCacheKey &key) {
+std::string cache_entry_path(const char *cache_dir, const A830AirCacheKey &key) {
     std::string p = cache_subdir_path(cache_dir, key);
     if (is_metal_sandbox_cache_dir(cache_dir)) {
         char fname[64];
@@ -349,7 +349,7 @@ std::string cache_entry_path(const char *cache_dir, const NmAirCacheKey &key) {
     return p;
 }
 
-bool valid_hex_key(const NmAirCacheKey *key) {
+bool valid_hex_key(const A830AirCacheKey *key) {
     if (!key) return false;
     for (int i = 0; i < 64; ++i) {
         const char c = key->hex[i];
@@ -359,7 +359,7 @@ bool valid_hex_key(const NmAirCacheKey *key) {
     return key->hex[64] == '\0';
 }
 
-void serialize_reflection_scalars(std::vector<uint8_t> &b, const NmAirReflection &r) {
+void serialize_reflection_scalars(std::vector<uint8_t> &b, const A830AirReflection &r) {
     put_u32(b, r.chip_id);
     put_u32(b, r.stage);
     put_u32(b, r.sizedwords);
@@ -424,7 +424,7 @@ void serialize_reflection_scalars(std::vector<uint8_t> &b, const NmAirReflection
     put_u32(b, r.num_sampler_prefetch);
     put_u32(b, r.prefetch_bary_type);
     put_u32(b, r.prefetch_end_of_quad);
-    for (uint32_t i = 0; i < NM_AIR_MAX_SAMPLER_PREFETCH; ++i) {
+    for (uint32_t i = 0; i < A830_AIR_MAX_SAMPLER_PREFETCH; ++i) {
         const auto &sp = r.sampler_prefetch[i];
         put_u8(b, sp.src);
         put_u8(b, sp.bindless);
@@ -445,7 +445,7 @@ void serialize_reflection_scalars(std::vector<uint8_t> &b, const NmAirReflection
     put_u32(b, r.vs_clip_mask);
 }
 
-bool deserialize_reflection_scalars(Reader &rd, NmAirReflection &r) {
+bool deserialize_reflection_scalars(Reader &rd, A830AirReflection &r) {
     bool ok = rd.get_u32(r.chip_id) && rd.get_u32(r.stage) && rd.get_u32(r.sizedwords) &&
               rd.get_u32(r.binary_bytes) && rd.get_u32(r.constlen_vec4s) && rd.get_u32(r.instrlen_blocks) &&
               rd.get_i32(r.max_full_reg) && rd.get_i32(r.max_half_reg) &&
@@ -484,8 +484,8 @@ bool deserialize_reflection_scalars(Reader &rd, NmAirReflection &r) {
 
     ok = ok && rd.get_u32(r.num_sampler_prefetch) && rd.get_u32(r.prefetch_bary_type) &&
          rd.get_u32(r.prefetch_end_of_quad);
-    if (r.num_sampler_prefetch > NM_AIR_MAX_SAMPLER_PREFETCH) return false;
-    for (uint32_t i = 0; i < NM_AIR_MAX_SAMPLER_PREFETCH && ok; ++i) {
+    if (r.num_sampler_prefetch > A830_AIR_MAX_SAMPLER_PREFETCH) return false;
+    for (uint32_t i = 0; i < A830_AIR_MAX_SAMPLER_PREFETCH && ok; ++i) {
         auto &sp = r.sampler_prefetch[i];
         ok = rd.get_u8(sp.src) && rd.get_u8(sp.bindless) && rd.get_u8(sp.samp_id) &&
              rd.get_u8(sp.tex_id) && rd.get_u16(sp.samp_bindless_id) && rd.get_u16(sp.tex_bindless_id) &&
@@ -503,55 +503,55 @@ bool deserialize_reflection_scalars(Reader &rd, NmAirReflection &r) {
 
 extern "C" {
 
-NmAirStatus nm_air_cache_compute_key(uint32_t chip_id,
-                                     const NmAirCompileRequest *req,
-                                     NmAirCacheKey *out_key) {
-    if (!req || !out_key) return NM_AIR_ERR_INVALID_ARGUMENT;
+A830AirStatus a830_air_cache_compute_key(uint32_t chip_id,
+                                     const A830AirCompileRequest *req,
+                                     A830AirCacheKey *out_key) {
+    if (!req || !out_key) return A830_AIR_ERR_INVALID_ARGUMENT;
     std::memset(out_key, 0, sizeof(*out_key));
     if ((req->func_constant_count > 0 && !req->func_constants) ||
         (req->linked_function_count > 0 && !req->linked_functions) ||
         (req->visible_function_table_count > 0 && !req->visible_function_tables) ||
         (req->stitched_function_count > 0 && !req->stitched_functions)) {
-        return NM_AIR_ERR_INVALID_ARGUMENT;
+        return A830_AIR_ERR_INVALID_ARGUMENT;
     }
 
     std::string target_fn = req->function_name ? req->function_name : "";
     uint8_t payload_hash[32]{};
     bool is_standalone_stitch = false;
-    nm::air::MtlbArchive primary_arc;
-    const nm::air::MtlbFunctionEntry *primary_fe = nullptr;
+    a830::air::MtlbArchive primary_arc;
+    const a830::air::MtlbFunctionEntry *primary_fe = nullptr;
     if (req->metallib_bytes && req->metallib_size > 0) {
         std::string err;
-        if (!nm::air::parse_mtlb(req->metallib_bytes, req->metallib_size, false, primary_arc, err)) {
-            return NM_AIR_ERR_INVALID_MTLB;
+        if (!a830::air::parse_mtlb(req->metallib_bytes, req->metallib_size, false, primary_arc, err)) {
+            return A830_AIR_ERR_INVALID_MTLB;
         }
-        const nm::air::MtlbFunctionEntry *fe = nullptr;
+        const a830::air::MtlbFunctionEntry *fe = nullptr;
         if (!target_fn.empty()) fe = primary_arc.find_function(target_fn);
         else if (primary_arc.functions.size() == 1) {
             fe = &primary_arc.functions[0];
             target_fn = fe->name;
         }
-        if (!fe) return NM_AIR_ERR_FUNCTION_NOT_FOUND;
+        if (!fe) return A830_AIR_ERR_FUNCTION_NOT_FOUND;
         if (!fe->has_bitcode || !fe->bitcode_ptr || fe->bitcode_size == 0) {
-            return NM_AIR_ERR_INVALID_BITCODE;
+            return A830_AIR_ERR_INVALID_BITCODE;
         }
-        if ((req->flags & NM_AIR_FLAG_VERIFY_MTLB_SHA) != 0 && fe->wrapper_ptr && fe->wrapper_size > 0) {
+        if ((req->flags & A830_AIR_FLAG_VERIFY_MTLB_SHA) != 0 && fe->wrapper_ptr && fe->wrapper_size > 0) {
             uint8_t digest[32]{};
-            nm::air::sha256_bytes(fe->wrapper_ptr, fe->wrapper_size, digest);
+            a830::air::sha256_bytes(fe->wrapper_ptr, fe->wrapper_size, digest);
             if (std::memcmp(digest, fe->sha256, 32) != 0) {
-                return NM_AIR_ERR_INVALID_MTLB;
+                return A830_AIR_ERR_INVALID_MTLB;
             }
         }
         primary_fe = fe;
-        nm::air::sha256_bytes(fe->bitcode_ptr, fe->bitcode_size, payload_hash);
+        a830::air::sha256_bytes(fe->bitcode_ptr, fe->bitcode_size, payload_hash);
     } else if (req->bitcode_bytes && req->bitcode_size > 0) {
-        nm::air::sha256_bytes(req->bitcode_bytes, req->bitcode_size, payload_hash);
+        a830::air::sha256_bytes(req->bitcode_bytes, req->bitcode_size, payload_hash);
     } else if (req->stitched_functions && req->stitched_function_count > 0) {
         is_standalone_stitch = true;
         std::string root_sym = strip_vis_suffix(target_fn);
         if (root_sym.empty() && req->stitched_function_count == 1u) {
             if (!req->stitched_functions[0].symbol_name || !req->stitched_functions[0].symbol_name[0]) {
-                return NM_AIR_ERR_INVALID_ARGUMENT;
+                return A830_AIR_ERR_INVALID_ARGUMENT;
             }
             root_sym = strip_vis_suffix(req->stitched_functions[0].symbol_name);
         }
@@ -563,22 +563,22 @@ NmAirStatus nm_air_cache_compute_key(uint32_t chip_id,
                 break;
             }
         }
-        if (!found) return NM_AIR_ERR_FUNCTION_NOT_FOUND;
+        if (!found) return A830_AIR_ERR_FUNCTION_NOT_FOUND;
         target_fn = root_sym;
         static constexpr char kStitchTag[] = "NM-STITCHED-ENTRY-V1";
-        nm::air::sha256_bytes(reinterpret_cast<const uint8_t *>(kStitchTag), sizeof(kStitchTag) - 1u, payload_hash);
+        a830::air::sha256_bytes(reinterpret_cast<const uint8_t *>(kStitchTag), sizeof(kStitchTag) - 1u, payload_hash);
     } else {
-        return NM_AIR_ERR_INVALID_ARGUMENT;
+        return A830_AIR_ERR_INVALID_ARGUMENT;
     }
 
     std::vector<uint8_t> buf;
     buf.reserve(512);
     static constexpr char kDomain[] = "NMAIRCACHE-V1";
     put_bytes(buf, kDomain, sizeof(kDomain));
-    put_u32(buf, NM_AIR_CACHE_FORMAT_VERSION);
-    put_u32(buf, NM_AIR_CABI_VERSION);
+    put_u32(buf, A830_AIR_CACHE_FORMAT_VERSION);
+    put_u32(buf, A830_AIR_CABI_VERSION);
     put_u32(buf, chip_id);
-    put_lstr(buf, nm_air_compiler_revision());
+    put_lstr(buf, a830_air_compiler_revision());
     const char *ir3_dbg = std::getenv("IR3_SHADER_DEBUG");
     put_lstr(buf, ir3_dbg ? ir3_dbg : "");
     put_u32(buf, req->flags & kSemanticCompileFlagsMask);
@@ -589,14 +589,14 @@ NmAirStatus nm_air_cache_compute_key(uint32_t chip_id,
 
     // Canonicalize top-level function constants (sorted by index; last value wins if duplicated).
     if (!append_canon_fcs(buf, req->func_constants, req->func_constant_count)) {
-        return NM_AIR_ERR_INVALID_ARGUMENT;
+        return A830_AIR_ERR_INVALID_ARGUMENT;
     }
 
     // Canonicalize linked functions by stripped base symbol name (including per-linked-function FCs!).
     struct LinkedCanon {
         std::string entry;
         uint8_t hash[32]{};
-        const NmAirFuncConstValue *fcs = nullptr;
+        const A830AirFuncConstValue *fcs = nullptr;
         uint32_t fc_count = 0;
     };
     std::map<std::string, LinkedCanon> lf_map;
@@ -604,7 +604,7 @@ NmAirStatus nm_air_cache_compute_key(uint32_t chip_id,
         for (uint32_t i = 0; i < req->linked_function_count; ++i) {
             const auto &lf = req->linked_functions[i];
             if (lf.func_constant_count > 0 && !lf.func_constants) {
-                return NM_AIR_ERR_INVALID_ARGUMENT;
+                return A830_AIR_ERR_INVALID_ARGUMENT;
             }
             LinkedCanon lc;
             hash_linked_func(lf, lc.hash, lc.entry);
@@ -621,7 +621,7 @@ NmAirStatus nm_air_cache_compute_key(uint32_t chip_id,
         put_lstr(buf, lc.entry);
         put_bytes(buf, lc.hash, 32);
         if (!append_canon_fcs(buf, lc.fcs, lc.fc_count)) {
-            return NM_AIR_ERR_INVALID_ARGUMENT;
+            return A830_AIR_ERR_INVALID_ARGUMENT;
         }
     }
 
@@ -631,7 +631,7 @@ NmAirStatus nm_air_cache_compute_key(uint32_t chip_id,
         vft_order.resize(req->visible_function_table_count);
         for (uint32_t i = 0; i < req->visible_function_table_count; ++i) {
             if (req->visible_function_tables[i].entry_count > 0 && !req->visible_function_tables[i].entries) {
-                return NM_AIR_ERR_INVALID_ARGUMENT;
+                return A830_AIR_ERR_INVALID_ARGUMENT;
             }
             vft_order[i] = i;
         }
@@ -647,11 +647,11 @@ NmAirStatus nm_air_cache_compute_key(uint32_t chip_id,
         for (uint32_t ei = 0; ei < vft.entry_count; ++ei) {
             uint8_t eh[32]{};
             std::string en;
-            const NmAirFuncConstValue *efcs = nullptr;
+            const A830AirFuncConstValue *efcs = nullptr;
             uint32_t efcc = 0;
             if (vft.entries) {
                 if (vft.entries[ei].func_constant_count > 0 && !vft.entries[ei].func_constants) {
-                    return NM_AIR_ERR_INVALID_ARGUMENT;
+                    return A830_AIR_ERR_INVALID_ARGUMENT;
                 }
                 hash_linked_func(vft.entries[ei], eh, en);
                 efcs = vft.entries[ei].func_constants;
@@ -660,13 +660,13 @@ NmAirStatus nm_air_cache_compute_key(uint32_t chip_id,
             put_lstr(buf, en);
             put_bytes(buf, eh, 32);
             if (!append_canon_fcs(buf, efcs, efcc)) {
-                return NM_AIR_ERR_INVALID_ARGUMENT;
+                return A830_AIR_ERR_INVALID_ARGUMENT;
             }
         }
     }
 
-    // Canonicalize stitched function graphs (sorted by stripped symbol_name; last-wins matching nm_air_compile).
-    std::map<std::string, const NmAirStitchGraph *> sg_map;
+    // Canonicalize stitched function graphs (sorted by stripped symbol_name; last-wins matching a830_air_compile).
+    std::map<std::string, const A830AirStitchGraph *> sg_map;
     if (req->stitched_functions && req->stitched_function_count > 0) {
         for (uint32_t si = 0; si < req->stitched_function_count; ++si) {
             const auto &sg = req->stitched_functions[si];
@@ -675,14 +675,14 @@ NmAirStatus nm_air_cache_compute_key(uint32_t chip_id,
                 (!is_void_kernel && sg.output_node_index >= sg.node_count) ||
                 (sg.function_count > 0 && !sg.functions) ||
                 (sg.input_count > 0 && !sg.inputs)) {
-                return NM_AIR_ERR_INVALID_ARGUMENT;
+                return A830_AIR_ERR_INVALID_ARGUMENT;
             }
             sg_map[strip_vis_suffix(sg.symbol_name)] = &sg;
         }
     }
     put_u32(buf, static_cast<uint32_t>(sg_map.size()));
     for (const auto &[sym, sg_ptr] : sg_map) {
-        const NmAirStitchGraph &sg = *sg_ptr;
+        const A830AirStitchGraph &sg = *sg_ptr;
         put_lstr(buf, sym);
         put_u32(buf, sg.output_node_index);
         put_u32(buf, sg.input_count);
@@ -701,7 +701,7 @@ NmAirStatus nm_air_cache_compute_key(uint32_t chip_id,
                 (is_early && sn.arg_count != 1u) ||
                 (sn.arg_count > 0 && !sn.args) ||
                 (sn.control_dep_count > 0 && !sn.control_deps)) {
-                return NM_AIR_ERR_INVALID_ARGUMENT;
+                return A830_AIR_ERR_INVALID_ARGUMENT;
             }
             put_u32(buf, is_early ? 1u : 0u);
             put_lstr(buf, (sn.callee_name && sn.callee_name[0]) ? strip_vis_suffix(sn.callee_name) : std::string{});
@@ -709,7 +709,7 @@ NmAirStatus nm_air_cache_compute_key(uint32_t chip_id,
             for (uint32_t ai = 0; ai < sn.arg_count; ++ai) {
                 const auto &sa = sn.args[ai];
                 if (sa.is_input == 0 && sa.index >= sg.node_count) {
-                    return NM_AIR_ERR_INVALID_ARGUMENT;
+                    return A830_AIR_ERR_INVALID_ARGUMENT;
                 }
                 put_u32(buf, sa.is_input ? 1u : 0u);
                 put_u32(buf, sa.index);
@@ -717,7 +717,7 @@ NmAirStatus nm_air_cache_compute_key(uint32_t chip_id,
             put_u32(buf, sn.control_dep_count);
             for (uint32_t di = 0; di < sn.control_dep_count; ++di) {
                 if (sn.control_deps[di] >= sg.node_count) {
-                    return NM_AIR_ERR_INVALID_ARGUMENT;
+                    return A830_AIR_ERR_INVALID_ARGUMENT;
                 }
                 put_u32(buf, sn.control_deps[di]);
             }
@@ -726,7 +726,7 @@ NmAirStatus nm_air_cache_compute_key(uint32_t chip_id,
         for (uint32_t fi = 0; fi < sg.function_count; ++fi) {
             const auto &lf = sg.functions[fi];
             if (lf.func_constant_count > 0 && !lf.func_constants) {
-                return NM_AIR_ERR_INVALID_ARGUMENT;
+                return A830_AIR_ERR_INVALID_ARGUMENT;
             }
             LinkedCanon lc;
             hash_linked_func(lf, lc.hash, lc.entry);
@@ -742,14 +742,14 @@ NmAirStatus nm_air_cache_compute_key(uint32_t chip_id,
             put_lstr(buf, lc.entry);
             put_bytes(buf, lc.hash, 32);
             if (!append_canon_fcs(buf, lc.fcs, lc.fc_count)) {
-                return NM_AIR_ERR_INVALID_ARGUMENT;
+                return A830_AIR_ERR_INVALID_ARGUMENT;
             }
         }
     }
 
     // The other functions of the caller's MTLB (excluding itself and any symbol explicitly provided by
     // req->linked_functions / req->stitched_functions) can be resolved as [[visible]] functions by
-    // nm_air_compile, so they are part of the key, sorted by name.
+    // a830_air_compile, so they are part of the key, sorted by name.
     std::map<std::string, std::array<uint8_t, 32>> sibling_map;
     if (primary_fe && primary_arc.functions.size() > 1u) {
         for (const auto &sfe : primary_arc.functions) {
@@ -769,25 +769,25 @@ NmAirStatus nm_air_cache_compute_key(uint32_t chip_id,
         put_bytes(buf, sh.data(), 32u);
     }
 
-    nm::air::sha256_bytes(buf.data(), buf.size(), out_key->bytes);
+    a830::air::sha256_bytes(buf.data(), buf.size(), out_key->bytes);
     static constexpr char kHex[] = "0123456789abcdef";
     for (size_t i = 0; i < 32; ++i) {
         out_key->hex[i * 2] = kHex[(out_key->bytes[i] >> 4) & 0xFu];
         out_key->hex[i * 2 + 1] = kHex[out_key->bytes[i] & 0xFu];
     }
     out_key->hex[64] = '\0';
-    return NM_AIR_OK;
+    return A830_AIR_OK;
 }
 
-static NmAirCacheStatus encode_cache_blob(const NmAirCacheKey *key,
-                                          const NmAirCompiledShader *shader,
+static A830AirCacheStatus encode_cache_blob(const A830AirCacheKey *key,
+                                          const A830AirCompiledShader *shader,
                                           std::vector<uint8_t> &file_buf) {
     if (!valid_hex_key(key) || !shader ||
         !shader->ir3_bytes || shader->ir3_byte_count == 0) {
-        return NM_AIR_CACHE_ERR_INVALID;
+        return A830_AIR_CACHE_ERR_INVALID;
     }
 
-    const NmAirReflection &r = shader->reflection;
+    const A830AirReflection &r = shader->reflection;
     if (r.binary_bytes != shader->ir3_byte_count ||
         r.binding_count > 4096u || r.input_count > 1024u || r.output_count > 1024u ||
         r.func_constant_count > 4096u || r.ubo_range_count > 4096u ||
@@ -799,9 +799,9 @@ static NmAirCacheStatus encode_cache_blob(const NmAirCacheKey *key,
         (r.ubo_range_count > 0 && !r.ubo_ranges) ||
         (r.inline_sampler_count > 0 && !r.inline_samplers) ||
         (r.imm_word_count > 0 && !r.imm_words)) {
-        return NM_AIR_CACHE_ERR_INVALID;
+        return A830_AIR_CACHE_ERR_INVALID;
     }
-    const std::string rev = nm_air_compiler_revision();
+    const std::string rev = a830_air_compiler_revision();
 
     // Build payload first so we can SHA-256 checksum it cleanly
     std::vector<uint8_t> payload;
@@ -897,13 +897,13 @@ static NmAirCacheStatus encode_cache_blob(const NmAirCacheKey *key,
 
     // Build fixed 128-byte header; v3 authenticates header[0..96) || payload under file_sha
     if (payload.size() > kMaxCacheFileBytes - 128u) {
-        return NM_AIR_CACHE_ERR_INVALID;
+        return A830_AIR_CACHE_ERR_INVALID;
     }
     file_buf.clear();
     file_buf.reserve(128 + payload.size());
     put_u32(file_buf, kCacheMagic);
-    put_u32(file_buf, NM_AIR_CACHE_FORMAT_VERSION);
-    put_u32(file_buf, NM_AIR_CABI_VERSION);
+    put_u32(file_buf, A830_AIR_CACHE_FORMAT_VERSION);
+    put_u32(file_buf, A830_AIR_CABI_VERSION);
     put_u32(file_buf, r.chip_id);
     put_u32(file_buf, static_cast<uint32_t>(payload.size()));
     put_u32(file_buf, static_cast<uint32_t>(rev.size()));
@@ -918,7 +918,7 @@ static NmAirCacheStatus encode_cache_blob(const NmAirCacheKey *key,
     put_u32(file_buf, 0u); // reserved0
     put_u32(file_buf, 0u); // reserved1
     put_bytes(file_buf, key->bytes, 32);
-    if (file_buf.size() != 96) return NM_AIR_CACHE_ERR_INVALID;
+    if (file_buf.size() != 96) return A830_AIR_CACHE_ERR_INVALID;
 
     uint8_t file_sha[32]{};
     if (!a830_air::digest(file_buf.data(), 96, payload.data(), payload.size(), file_sha)) {
@@ -926,43 +926,43 @@ static NmAirCacheStatus encode_cache_blob(const NmAirCacheKey *key,
         auth_buf.reserve(96 + payload.size());
         put_bytes(auth_buf, file_buf.data(), 96);
         put_bytes(auth_buf, payload.data(), payload.size());
-        nm::air::sha256_bytes(auth_buf.data(), auth_buf.size(), file_sha);
+        a830::air::sha256_bytes(auth_buf.data(), auth_buf.size(), file_sha);
     }
 
     put_bytes(file_buf, file_sha, 32);
     // Header must be exactly 128 bytes
-    if (file_buf.size() != 128) return NM_AIR_CACHE_ERR_INVALID;
+    if (file_buf.size() != 128) return A830_AIR_CACHE_ERR_INVALID;
     put_bytes(file_buf, payload.data(), payload.size());
-    return NM_AIR_CACHE_STORED;
+    return A830_AIR_CACHE_STORED;
 }
 
-NmAirCacheStatus nm_air_cache_encode_blob(const NmAirCacheKey *key,
-                                          const NmAirCompiledShader *shader,
+A830AirCacheStatus a830_air_cache_encode_blob(const A830AirCacheKey *key,
+                                          const A830AirCompiledShader *shader,
                                           uint8_t **out_bytes,
                                           size_t *out_size) {
-    if (!out_bytes || !out_size) return NM_AIR_CACHE_ERR_INVALID;
+    if (!out_bytes || !out_size) return A830_AIR_CACHE_ERR_INVALID;
     *out_bytes = nullptr;
     *out_size = 0;
     std::vector<uint8_t> file_buf;
-    const NmAirCacheStatus st = encode_cache_blob(key, shader, file_buf);
-    if (st != NM_AIR_CACHE_STORED) return st;
+    const A830AirCacheStatus st = encode_cache_blob(key, shader, file_buf);
+    if (st != A830_AIR_CACHE_STORED) return st;
     auto *copy = static_cast<uint8_t *>(std::malloc(file_buf.size()));
-    if (!copy) return NM_AIR_CACHE_ERR_OOM;
+    if (!copy) return A830_AIR_CACHE_ERR_OOM;
     std::memcpy(copy, file_buf.data(), file_buf.size());
     *out_bytes = copy;
     *out_size = file_buf.size();
-    return NM_AIR_CACHE_STORED;
+    return A830_AIR_CACHE_STORED;
 }
 
-NmAirCacheStatus nm_air_cache_store(const char *cache_dir,
-                                    const NmAirCacheKey *key,
-                                    const NmAirCompiledShader *shader) {
+A830AirCacheStatus a830_air_cache_store(const char *cache_dir,
+                                    const A830AirCacheKey *key,
+                                    const A830AirCompiledShader *shader) {
     if (!cache_dir || !cache_dir[0]) {
-        return NM_AIR_CACHE_ERR_INVALID;
+        return A830_AIR_CACHE_ERR_INVALID;
     }
     std::vector<uint8_t> file_buf;
-    const NmAirCacheStatus enc_st = encode_cache_blob(key, shader, file_buf);
-    if (enc_st != NM_AIR_CACHE_STORED) return enc_st;
+    const A830AirCacheStatus enc_st = encode_cache_blob(key, shader, file_buf);
+    if (enc_st != A830_AIR_CACHE_STORED) return enc_st;
 
     const bool metal_sandbox = is_metal_sandbox_cache_dir(cache_dir);
     if (metal_sandbox && flatpack_cache_enabled()) {
@@ -970,16 +970,16 @@ NmAirCacheStatus nm_air_cache_store(const char *cache_dir,
         while (dir.size() > 1 && dir.back() == '/') dir.pop_back();
         const std::string fp_path = dir + "/functions0.data";
         const int fd = ::open(fp_path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
-        if (fd < 0) return NM_AIR_CACHE_ERR_IO;
+        if (fd < 0) return A830_AIR_CACHE_ERR_IO;
         if (::flock(fd, LOCK_EX) != 0) {
             (void)::close(fd);
-            return NM_AIR_CACHE_ERR_IO;
+            return A830_AIR_CACHE_ERR_IO;
         }
         struct stat st{};
         if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
             (void)::flock(fd, LOCK_UN);
             (void)::close(fd);
-            return NM_AIR_CACHE_ERR_IO;
+            return A830_AIR_CACHE_ERR_IO;
         }
         static constexpr size_t kFlatPackHeaderBytes = 16u;
         static constexpr size_t kFlatPackRecHdrBytes = 40u;
@@ -1053,7 +1053,7 @@ NmAirCacheStatus nm_air_cache_store(const char *cache_dir,
             if (!pwrite_exact(fd, hdr, kFlatPackHeaderBytes, 0ull)) {
                 (void)::flock(fd, LOCK_UN);
                 (void)::close(fd);
-                return NM_AIR_CACHE_ERR_IO;
+                return A830_AIR_CACHE_ERR_IO;
             }
             valid_end = kFlatPackHeaderBytes;
         } else if (valid_end < file_size) {
@@ -1064,14 +1064,14 @@ NmAirCacheStatus nm_air_cache_store(const char *cache_dir,
         if (already_present) {
             (void)::flock(fd, LOCK_UN);
             (void)::close(fd);
-            return NM_AIR_CACHE_STORED;
+            return A830_AIR_CACHE_STORED;
         }
 
         const uint64_t aligned_blob = (static_cast<uint64_t>(file_buf.size()) + 7ull) & ~7ull;
         if (valid_end + kFlatPackRecHdrBytes + aligned_blob > kFlatPackMaxBytes) {
             (void)::flock(fd, LOCK_UN);
             (void)::close(fd);
-            return NM_AIR_CACHE_ERR_IO;
+            return A830_AIR_CACHE_ERR_IO;
         }
 
         std::vector<uint8_t> rec;
@@ -1085,11 +1085,11 @@ NmAirCacheStatus nm_air_cache_store(const char *cache_dir,
         const bool ok = pwrite_exact(fd, rec.data(), rec.size(), valid_end) && fsync_fd(fd);
         (void)::flock(fd, LOCK_UN);
         const bool closed = (::close(fd) == 0);
-        return (ok && closed) ? NM_AIR_CACHE_STORED : NM_AIR_CACHE_ERR_IO;
+        return (ok && closed) ? A830_AIR_CACHE_STORED : A830_AIR_CACHE_ERR_IO;
     }
 
     const std::string sub = cache_subdir_path(cache_dir, *key);
-    if (!metal_sandbox && !mkdir_p(sub)) return NM_AIR_CACHE_ERR_IO;
+    if (!metal_sandbox && !mkdir_p(sub)) return A830_AIR_CACHE_ERR_IO;
 
     const std::string final_path = cache_entry_path(cache_dir, *key);
     std::string tmp_path;
@@ -1112,10 +1112,10 @@ NmAirCacheStatus nm_air_cache_store(const char *cache_dir,
             (void)::unlink(tmp_path.c_str());
             fd = ::open(tmp_path.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0644);
         } else {
-            return NM_AIR_CACHE_HIT;
+            return A830_AIR_CACHE_HIT;
         }
     }
-    if (fd < 0) return NM_AIR_CACHE_ERR_IO;
+    if (fd < 0) return A830_AIR_CACHE_ERR_IO;
     // Ensure shared system cache entries written by _windowserver remain world-readable even under umask 0077.
     if (!metal_sandbox) {
         struct stat fstb{};
@@ -1129,12 +1129,12 @@ NmAirCacheStatus nm_air_cache_store(const char *cache_dir,
     const bool closed = (::close(fd) == 0);
     if (!synced || !closed) {
         (void)::unlink(tmp_path.c_str());
-        return NM_AIR_CACHE_ERR_IO;
+        return A830_AIR_CACHE_ERR_IO;
     }
 
     if (::rename(tmp_path.c_str(), final_path.c_str()) != 0) {
         (void)::unlink(tmp_path.c_str());
-        return NM_AIR_CACHE_ERR_IO;
+        return A830_AIR_CACHE_ERR_IO;
     }
 
     if (strict_fsync_enabled()) {
@@ -1144,16 +1144,16 @@ NmAirCacheStatus nm_air_cache_store(const char *cache_dir,
             (void)::close(dfd);
         }
     }
-    return NM_AIR_CACHE_STORED;
+    return A830_AIR_CACHE_STORED;
 }
 
-static NmAirCacheStatus decode_cache_blob(const uint8_t *raw_data,
+static A830AirCacheStatus decode_cache_blob(const uint8_t *raw_data,
                                           size_t raw_size,
                                           uint32_t chip_id,
-                                          const NmAirCacheKey *key,
-                                          NmAirCompiledShader *out_shader) {
+                                          const A830AirCacheKey *key,
+                                          A830AirCompiledShader *out_shader) {
     if (!raw_data || raw_size < 128 || raw_size > kMaxCacheFileBytes) {
-        return NM_AIR_CACHE_ERR_CORRUPT;
+        return A830_AIR_CACHE_ERR_CORRUPT;
     }
     Reader rd{raw_data, raw_size, 0};
     uint32_t magic = 0, fmt_ver = 0, cabi_ver = 0, file_chip = 0;
@@ -1168,14 +1168,14 @@ static NmAirCacheStatus decode_cache_blob(const uint8_t *raw_data,
         rd.get_u32(n_ubo) && rd.get_u32(n_ismp) && rd.get_u32(n_imm) &&
         rd.get_u32(rsv0) && rd.get_u32(rsv1) &&
         rd.get_bytes(file_key, 32) && rd.get_bytes(file_sha, 32);
-    if (!hdr_ok || magic != kCacheMagic || rd.pos != 128) return NM_AIR_CACHE_ERR_CORRUPT;
-    if (fmt_ver != NM_AIR_CACHE_FORMAT_VERSION || cabi_ver != NM_AIR_CABI_VERSION || file_chip != chip_id) {
-        return NM_AIR_CACHE_ERR_MISMATCH;
+    if (!hdr_ok || magic != kCacheMagic || rd.pos != 128) return A830_AIR_CACHE_ERR_CORRUPT;
+    if (fmt_ver != A830_AIR_CACHE_FORMAT_VERSION || cabi_ver != A830_AIR_CABI_VERSION || file_chip != chip_id) {
+        return A830_AIR_CACHE_ERR_MISMATCH;
     }
-    if (std::memcmp(file_key, key->bytes, 32) != 0) return NM_AIR_CACHE_ERR_MISMATCH;
-    if (rsv0 != 0u || rsv1 != 0u) return NM_AIR_CACHE_ERR_CORRUPT;
+    if (std::memcmp(file_key, key->bytes, 32) != 0) return A830_AIR_CACHE_ERR_MISMATCH;
+    if (rsv0 != 0u || rsv1 != 0u) return A830_AIR_CACHE_ERR_CORRUPT;
     if (payload_bytes != raw_size - 128u || ir3_len == 0 || ir3_len > payload_bytes || rev_len > 256u) {
-        return NM_AIR_CACHE_ERR_CORRUPT;
+        return A830_AIR_CACHE_ERR_CORRUPT;
     }
 
     uint8_t calc_sha[32]{};
@@ -1184,46 +1184,46 @@ static NmAirCacheStatus decode_cache_blob(const uint8_t *raw_data,
         auth_buf.reserve(96 + payload_bytes);
         put_bytes(auth_buf, raw_data, 96);
         put_bytes(auth_buf, raw_data + 128, payload_bytes);
-        nm::air::sha256_bytes(auth_buf.data(), auth_buf.size(), calc_sha);
+        a830::air::sha256_bytes(auth_buf.data(), auth_buf.size(), calc_sha);
     }
-    if (std::memcmp(calc_sha, file_sha, 32) != 0) return NM_AIR_CACHE_ERR_CORRUPT;
+    if (std::memcmp(calc_sha, file_sha, 32) != 0) return A830_AIR_CACHE_ERR_CORRUPT;
 
-    const std::string expected_rev = nm_air_compiler_revision();
+    const std::string expected_rev = a830_air_compiler_revision();
     std::string file_rev(rev_len, '\0');
-    if (!rd.get_bytes(file_rev.data(), rev_len)) return NM_AIR_CACHE_ERR_CORRUPT;
-    if (file_rev != expected_rev) return NM_AIR_CACHE_ERR_MISMATCH;
+    if (!rd.get_bytes(file_rev.data(), rev_len)) return A830_AIR_CACHE_ERR_CORRUPT;
+    if (file_rev != expected_rev) return A830_AIR_CACHE_ERR_MISMATCH;
 
-    NmAirReflection &r = out_shader->reflection;
+    A830AirReflection &r = out_shader->reflection;
     if (!deserialize_reflection_scalars(rd, r) || r.binary_bytes != ir3_len || r.chip_id != chip_id) {
-        nm_air_shader_free(out_shader);
-        return NM_AIR_CACHE_ERR_CORRUPT;
+        a830_air_shader_free(out_shader);
+        return A830_AIR_CACHE_ERR_CORRUPT;
     }
 
     out_shader->ir3_bytes = static_cast<uint8_t *>(std::malloc(ir3_len));
     if (!out_shader->ir3_bytes) {
-        nm_air_shader_free(out_shader);
-        return NM_AIR_CACHE_ERR_OOM;
+        a830_air_shader_free(out_shader);
+        return A830_AIR_CACHE_ERR_OOM;
     }
     out_shader->ir3_byte_count = ir3_len;
     if (!rd.get_bytes(out_shader->ir3_bytes, ir3_len)) {
-        nm_air_shader_free(out_shader);
-        return NM_AIR_CACHE_ERR_CORRUPT;
+        a830_air_shader_free(out_shader);
+        return A830_AIR_CACHE_ERR_CORRUPT;
     }
 
-    auto alloc_arr = [&]<typename T>(T *&ptr, uint32_t cnt, uint32_t max_cnt) -> NmAirCacheStatus {
-        if (cnt > max_cnt) return NM_AIR_CACHE_ERR_CORRUPT;
-        if (cnt == 0) { ptr = nullptr; return NM_AIR_CACHE_HIT; }
+    auto alloc_arr = [&]<typename T>(T *&ptr, uint32_t cnt, uint32_t max_cnt) -> A830AirCacheStatus {
+        if (cnt > max_cnt) return A830_AIR_CACHE_ERR_CORRUPT;
+        if (cnt == 0) { ptr = nullptr; return A830_AIR_CACHE_HIT; }
         ptr = static_cast<T *>(std::calloc(cnt, sizeof(T)));
-        return ptr ? NM_AIR_CACHE_HIT : NM_AIR_CACHE_ERR_OOM;
+        return ptr ? A830_AIR_CACHE_HIT : A830_AIR_CACHE_ERR_OOM;
     };
 
-    auto fail_load = [&](NmAirCacheStatus st_code) -> NmAirCacheStatus {
-        nm_air_shader_free(out_shader);
+    auto fail_load = [&](A830AirCacheStatus st_code) -> A830AirCacheStatus {
+        a830_air_shader_free(out_shader);
         return st_code;
     };
 
-    NmAirCacheStatus ast = NM_AIR_CACHE_HIT;
-    if ((ast = alloc_arr(r.bindings, n_bind, 4096u)) != NM_AIR_CACHE_HIT) return fail_load(ast);
+    A830AirCacheStatus ast = A830_AIR_CACHE_HIT;
+    if ((ast = alloc_arr(r.bindings, n_bind, 4096u)) != A830_AIR_CACHE_HIT) return fail_load(ast);
     r.binding_count = n_bind;
     for (uint32_t i = 0; i < n_bind; ++i) {
         auto &x = r.bindings[i];
@@ -1231,11 +1231,11 @@ static NmAirCacheStatus decode_cache_blob(const uint8_t *raw_data,
               rd.get_u32(x.desc_slot) && rd.get_u32(x.access) && rd.get_u32(x.address_space) &&
               rd.get_u32(x.tex_dim) && rd.get_u32(x.tex_array) && rd.get_u32(x.type_size) &&
               rd.get_u32(x.buffer_size) && rd.get_fixed_str(x.name, sizeof(x.name)))) {
-            return fail_load(NM_AIR_CACHE_ERR_CORRUPT);
+            return fail_load(A830_AIR_CACHE_ERR_CORRUPT);
         }
     }
 
-    if ((ast = alloc_arr(r.inputs, n_in, 1024u)) != NM_AIR_CACHE_HIT) return fail_load(ast);
+    if ((ast = alloc_arr(r.inputs, n_in, 1024u)) != A830_AIR_CACHE_HIT) return fail_load(ast);
     r.input_count = n_in;
     for (uint32_t i = 0; i < n_in; ++i) {
         auto &x = r.inputs[i];
@@ -1244,11 +1244,11 @@ static NmAirCacheStatus decode_cache_blob(const uint8_t *raw_data,
               rd.get_u32(x.sysval) && rd.get_u32(x.interp_mode) && rd.get_u32(x.bary) &&
               rd.get_u32(x.flat) && rd.get_u32(x.aliased_components) &&
               rd.get_fixed_str(x.name, sizeof(x.name)))) {
-            return fail_load(NM_AIR_CACHE_ERR_CORRUPT);
+            return fail_load(A830_AIR_CACHE_ERR_CORRUPT);
         }
     }
 
-    if ((ast = alloc_arr(r.outputs, n_out, 1024u)) != NM_AIR_CACHE_HIT) return fail_load(ast);
+    if ((ast = alloc_arr(r.outputs, n_out, 1024u)) != A830_AIR_CACHE_HIT) return fail_load(ast);
     r.output_count = n_out;
     for (uint32_t i = 0; i < n_out; ++i) {
         auto &x = r.outputs[i];
@@ -1257,31 +1257,31 @@ static NmAirCacheStatus decode_cache_blob(const uint8_t *raw_data,
               rd.get_u32(x.sysval) && rd.get_u32(x.interp_mode) && rd.get_u32(x.bary) &&
               rd.get_u32(x.flat) && rd.get_u32(x.aliased_components) &&
               rd.get_fixed_str(x.name, sizeof(x.name)))) {
-            return fail_load(NM_AIR_CACHE_ERR_CORRUPT);
+            return fail_load(A830_AIR_CACHE_ERR_CORRUPT);
         }
     }
 
-    if ((ast = alloc_arr(r.func_constants, n_fc, 4096u)) != NM_AIR_CACHE_HIT) return fail_load(ast);
+    if ((ast = alloc_arr(r.func_constants, n_fc, 4096u)) != A830_AIR_CACHE_HIT) return fail_load(ast);
     r.func_constant_count = n_fc;
     for (uint32_t i = 0; i < n_fc; ++i) {
         auto &x = r.func_constants[i];
         if (!(rd.get_u32(x.index) && rd.get_u32(x.type) && rd.get_u32(x.required) &&
               rd.get_u32(x.specialized) && rd.get_fixed_str(x.name, sizeof(x.name)))) {
-            return fail_load(NM_AIR_CACHE_ERR_CORRUPT);
+            return fail_load(A830_AIR_CACHE_ERR_CORRUPT);
         }
     }
 
-    if ((ast = alloc_arr(r.ubo_ranges, n_ubo, 4096u)) != NM_AIR_CACHE_HIT) return fail_load(ast);
+    if ((ast = alloc_arr(r.ubo_ranges, n_ubo, 4096u)) != A830_AIR_CACHE_HIT) return fail_load(ast);
     r.ubo_range_count = n_ubo;
     for (uint32_t i = 0; i < n_ubo; ++i) {
         auto &x = r.ubo_ranges[i];
         if (!(rd.get_u32(x.binding) && rd.get_u32(x.desc_set) && rd.get_u32(x.bindless) &&
               rd.get_u32(x.start_bytes) && rd.get_u32(x.end_bytes) && rd.get_u32(x.dst_offset_bytes))) {
-            return fail_load(NM_AIR_CACHE_ERR_CORRUPT);
+            return fail_load(A830_AIR_CACHE_ERR_CORRUPT);
         }
     }
 
-    if ((ast = alloc_arr(r.inline_samplers, n_ismp, 256u)) != NM_AIR_CACHE_HIT) return fail_load(ast);
+    if ((ast = alloc_arr(r.inline_samplers, n_ismp, 256u)) != A830_AIR_CACHE_HIT) return fail_load(ast);
     r.inline_sampler_count = n_ismp;
     for (uint32_t i = 0; i < n_ismp; ++i) {
         auto &x = r.inline_samplers[i];
@@ -1293,18 +1293,18 @@ static NmAirCacheStatus decode_cache_blob(const uint8_t *raw_data,
               rd.get_f32(x.lod_min) && rd.get_f32(x.lod_max) &&
               rd.get_u64(x.raw_state[0]) && rd.get_u64(x.raw_state[1]) &&
               rd.get_fixed_str(x.global_name, sizeof(x.global_name)))) {
-            return fail_load(NM_AIR_CACHE_ERR_CORRUPT);
+            return fail_load(A830_AIR_CACHE_ERR_CORRUPT);
         }
     }
 
-    if ((ast = alloc_arr(r.imm_words, n_imm, 65536u)) != NM_AIR_CACHE_HIT) return fail_load(ast);
+    if ((ast = alloc_arr(r.imm_words, n_imm, 65536u)) != A830_AIR_CACHE_HIT) return fail_load(ast);
     r.imm_word_count = n_imm;
     for (uint32_t i = 0; i < n_imm; ++i) {
-        if (!rd.get_u32(r.imm_words[i])) return fail_load(NM_AIR_CACHE_ERR_CORRUPT);
+        if (!rd.get_u32(r.imm_words[i])) return fail_load(A830_AIR_CACHE_ERR_CORRUPT);
     }
 
-    if (rd.pos != raw_size) return fail_load(NM_AIR_CACHE_ERR_CORRUPT);
-    return NM_AIR_CACHE_HIT;
+    if (rd.pos != raw_size) return fail_load(A830_AIR_CACHE_ERR_CORRUPT);
+    return A830_AIR_CACHE_HIT;
 }
 
 namespace {
@@ -1324,23 +1324,23 @@ struct FlatPackCachedIndex {
     std::unordered_map<std::array<uint8_t, 32>, std::pair<uint64_t, uint32_t>, FlatPackKeyHash> map;
 };
 
-NmAirCacheStatus load_from_flatpack_file(const std::string &fp_path,
+A830AirCacheStatus load_from_flatpack_file(const std::string &fp_path,
                                          uint32_t chip_id,
-                                         const NmAirCacheKey *key,
-                                         NmAirCompiledShader *out_shader) {
+                                         const A830AirCacheKey *key,
+                                         A830AirCompiledShader *out_shader) {
     const int fd = ::open(fp_path.c_str(), O_RDONLY | O_CLOEXEC);
     if (fd < 0) {
-        return (errno == ENOENT) ? NM_AIR_CACHE_MISS : NM_AIR_CACHE_ERR_IO;
+        return (errno == ENOENT) ? A830_AIR_CACHE_MISS : A830_AIR_CACHE_ERR_IO;
     }
     if (::flock(fd, LOCK_SH) != 0) {
         (void)::close(fd);
-        return NM_AIR_CACHE_ERR_IO;
+        return A830_AIR_CACHE_ERR_IO;
     }
     struct stat st{};
     if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
         (void)::flock(fd, LOCK_UN);
         (void)::close(fd);
-        return NM_AIR_CACHE_ERR_IO;
+        return A830_AIR_CACHE_ERR_IO;
     }
 
     static constexpr size_t kFlatPackHeaderBytes = 16u;
@@ -1368,7 +1368,7 @@ NmAirCacheStatus load_from_flatpack_file(const std::string &fp_path,
     if (file_size < kFlatPackHeaderBytes) {
         (void)::flock(fd, LOCK_UN);
         (void)::close(fd);
-        return (file_size == 0ull) ? NM_AIR_CACHE_MISS : NM_AIR_CACHE_ERR_CORRUPT;
+        return (file_size == 0ull) ? A830_AIR_CACHE_MISS : A830_AIR_CACHE_ERR_CORRUPT;
     }
 
     uint64_t match_off = 0ull;
@@ -1395,7 +1395,7 @@ NmAirCacheStatus load_from_flatpack_file(const std::string &fp_path,
                 rd32(hdr + 8) != 1u || rd32(hdr + 12) != 0u) {
                 (void)::flock(fd, LOCK_UN);
                 (void)::close(fd);
-                return NM_AIR_CACHE_ERR_CORRUPT;
+                return A830_AIR_CACHE_ERR_CORRUPT;
             }
             idx.valid_end = kFlatPackHeaderBytes;
         }
@@ -1427,46 +1427,46 @@ NmAirCacheStatus load_from_flatpack_file(const std::string &fp_path,
     if (!found) {
         (void)::flock(fd, LOCK_UN);
         (void)::close(fd);
-        return NM_AIR_CACHE_MISS;
+        return A830_AIR_CACHE_MISS;
     }
 
     std::vector<uint8_t> raw(match_len);
     const bool read_ok = pread_exact(fd, raw.data(), match_len, match_off);
     (void)::flock(fd, LOCK_UN);
     (void)::close(fd);
-    if (!read_ok) return NM_AIR_CACHE_ERR_IO;
+    if (!read_ok) return A830_AIR_CACHE_ERR_IO;
     return decode_cache_blob(raw.data(), raw.size(), chip_id, key, out_shader);
 }
 
 } // namespace
 
-NmAirCacheStatus nm_air_cache_decode_blob(const uint8_t *blob,
+A830AirCacheStatus a830_air_cache_decode_blob(const uint8_t *blob,
                                           size_t blob_size,
                                           uint32_t chip_id,
-                                          const NmAirCacheKey *key,
-                                          NmAirCompiledShader *out_shader) {
+                                          const A830AirCacheKey *key,
+                                          A830AirCompiledShader *out_shader) {
     if (!blob || blob_size < 128 || !valid_hex_key(key) || !out_shader) {
-        return NM_AIR_CACHE_ERR_INVALID;
+        return A830_AIR_CACHE_ERR_INVALID;
     }
     std::memset(out_shader, 0, sizeof(*out_shader));
     return decode_cache_blob(blob, blob_size, chip_id, key, out_shader);
 }
 
-NmAirCacheStatus nm_air_cache_load(const char *cache_dir,
+A830AirCacheStatus a830_air_cache_load(const char *cache_dir,
                                    uint32_t chip_id,
-                                   const NmAirCacheKey *key,
-                                   NmAirCompiledShader *out_shader) {
+                                   const A830AirCacheKey *key,
+                                   A830AirCompiledShader *out_shader) {
     if (!cache_dir || !cache_dir[0] || !valid_hex_key(key) || !out_shader) {
-        return NM_AIR_CACHE_ERR_INVALID;
+        return A830_AIR_CACHE_ERR_INVALID;
     }
     std::memset(out_shader, 0, sizeof(*out_shader));
 
     if (flatpack_cache_enabled()) {
         std::string dir(cache_dir);
         while (dir.size() > 1 && dir.back() == '/') dir.pop_back();
-        const NmAirCacheStatus fp_st =
+        const A830AirCacheStatus fp_st =
             load_from_flatpack_file(dir + "/functions0.data", chip_id, key, out_shader);
-        if (fp_st == NM_AIR_CACHE_HIT || fp_st < 0) {
+        if (fp_st == A830_AIR_CACHE_HIT || fp_st < 0) {
             return fp_st;
         }
     }
@@ -1474,16 +1474,16 @@ NmAirCacheStatus nm_air_cache_load(const char *cache_dir,
     const std::string final_path = cache_entry_path(cache_dir, *key);
     const int fd = ::open(final_path.c_str(), O_RDONLY);
     if (fd < 0) {
-        return (errno == ENOENT) ? NM_AIR_CACHE_MISS : NM_AIR_CACHE_ERR_IO;
+        return (errno == ENOENT) ? A830_AIR_CACHE_MISS : A830_AIR_CACHE_ERR_IO;
     }
     struct stat st{};
     if (::fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
         (void)::close(fd);
-        return NM_AIR_CACHE_ERR_IO;
+        return A830_AIR_CACHE_ERR_IO;
     }
     if (st.st_size < 128 || static_cast<size_t>(st.st_size) > kMaxCacheFileBytes) {
         (void)::close(fd);
-        return NM_AIR_CACHE_ERR_CORRUPT;
+        return A830_AIR_CACHE_ERR_CORRUPT;
     }
     std::vector<uint8_t> raw(static_cast<size_t>(st.st_size));
     size_t got = 0;
@@ -1492,13 +1492,13 @@ NmAirCacheStatus nm_air_cache_load(const char *cache_dir,
         if (n < 0) {
             if (errno == EINTR) continue;
             (void)::close(fd);
-            return NM_AIR_CACHE_ERR_IO;
+            return A830_AIR_CACHE_ERR_IO;
         }
         if (n == 0) break;
         got += static_cast<size_t>(n);
     }
     (void)::close(fd);
-    if (got != raw.size()) return NM_AIR_CACHE_ERR_CORRUPT;
+    if (got != raw.size()) return A830_AIR_CACHE_ERR_CORRUPT;
     return decode_cache_blob(raw.data(), raw.size(), chip_id, key, out_shader);
 }
 
@@ -1543,20 +1543,20 @@ static uint64_t rd_le64(const uint8_t *p) {
     return uint64_t(rd_le32(p)) | (uint64_t(rd_le32(p + 4)) << 32);
 }
 
-static NmAirCacheStatus pread_all(int fd, uint8_t *dst, size_t len, uint64_t off) {
+static A830AirCacheStatus pread_all(int fd, uint8_t *dst, size_t len, uint64_t off) {
     size_t got = 0;
     while (got < len) {
         const ssize_t n = ::pread(fd, dst + got, len - got, static_cast<off_t>(off + got));
         if (n < 0) {
             if (errno == EINTR) continue;
-            return NM_AIR_CACHE_ERR_IO;
+            return A830_AIR_CACHE_ERR_IO;
         }
         if (n == 0) {
-            return NM_AIR_CACHE_ERR_CORRUPT;
+            return A830_AIR_CACHE_ERR_CORRUPT;
         }
         got += static_cast<size_t>(n);
     }
-    return NM_AIR_CACHE_HIT;
+    return A830_AIR_CACHE_HIT;
 }
 
 struct ScopedFd {
@@ -1576,7 +1576,7 @@ struct ScopedFd {
 
 static constexpr size_t kMaxCachedPacks = 8u;
 
-static NmAirCacheStatus get_mapped_pack(const char *pack_path,
+static A830AirCacheStatus get_mapped_pack(const char *pack_path,
                                         bool allow_mmap,
                                         std::shared_ptr<const MappedAirPack> &out_pack) {
     static std::mutex s_pack_mu;
@@ -1585,20 +1585,20 @@ static NmAirCacheStatus get_mapped_pack(const char *pack_path,
     for (const auto &p : s_packs) {
         if (p->path == pack_path && (allow_mmap || p->fd >= 0)) {
             out_pack = p;
-            return NM_AIR_CACHE_HIT;
+            return A830_AIR_CACHE_HIT;
         }
     }
     ScopedFd fd_guard(::open(pack_path, O_RDONLY | O_CLOEXEC));
     if (fd_guard.fd < 0) {
-        return (errno == ENOENT) ? NM_AIR_CACHE_MISS : NM_AIR_CACHE_ERR_IO;
+        return (errno == ENOENT) ? A830_AIR_CACHE_MISS : A830_AIR_CACHE_ERR_IO;
     }
     struct stat st{};
     if (::fstat(fd_guard.fd, &st) != 0 || !S_ISREG(st.st_mode)) {
-        return NM_AIR_CACHE_ERR_IO;
+        return A830_AIR_CACHE_ERR_IO;
     }
     if (st.st_size < static_cast<off_t>(kPackHeaderBytes) ||
         static_cast<uint64_t>(st.st_size) > kPackMaxFileBytes) {
-        return NM_AIR_CACHE_ERR_CORRUPT;
+        return A830_AIR_CACHE_ERR_CORRUPT;
     }
     const size_t file_size = static_cast<size_t>(st.st_size);
     // Only mmap when the already-open fd resides on a read-only mount (MNT_RDONLY / ST_RDONLY),
@@ -1626,26 +1626,26 @@ static NmAirCacheStatus get_mapped_pack(const char *pack_path,
         (void)::fcntl(fd_guard.fd, F_RDAHEAD, 0);
 #endif
         uint8_t hdr[kPackHeaderBytes]{};
-        const NmAirCacheStatus hst = pread_all(fd_guard.fd, hdr, kPackHeaderBytes, 0u);
-        if (hst != NM_AIR_CACHE_HIT) {
+        const A830AirCacheStatus hst = pread_all(fd_guard.fd, hdr, kPackHeaderBytes, 0u);
+        if (hst != A830_AIR_CACHE_HIT) {
             return hst;
         }
         if (std::memcmp(hdr, "NMAIRPK1", 8) != 0) {
-            return NM_AIR_CACHE_ERR_CORRUPT;
+            return A830_AIR_CACHE_ERR_CORRUPT;
         }
         const uint32_t count = rd_le32(hdr + 8);
         const uint32_t rsv = rd_le32(hdr + 12);
         if (rsv != 0u || count > kPackMaxEntries ||
             static_cast<uint64_t>(count) * kPackEntryBytes > file_size - kPackHeaderBytes) {
-            return NM_AIR_CACHE_ERR_CORRUPT;
+            return A830_AIR_CACHE_ERR_CORRUPT;
         }
         const size_t index_bytes = kPackHeaderBytes + static_cast<size_t>(count) * kPackEntryBytes;
         auto idx_buf = std::make_unique<std::vector<uint8_t>>(index_bytes);
         std::memcpy(idx_buf->data(), hdr, kPackHeaderBytes);
         if (count > 0u) {
-            const NmAirCacheStatus ist = pread_all(
+            const A830AirCacheStatus ist = pread_all(
                 fd_guard.fd, idx_buf->data() + kPackHeaderBytes, index_bytes - kPackHeaderBytes, kPackHeaderBytes);
-            if (ist != NM_AIR_CACHE_HIT) {
+            if (ist != A830_AIR_CACHE_HIT) {
                 return ist;
             }
         }
@@ -1657,19 +1657,19 @@ static NmAirCacheStatus get_mapped_pack(const char *pack_path,
     } else {
         void *mapped = ::mmap(nullptr, file_size, PROT_READ, MAP_PRIVATE, fd_guard.fd, 0);
         if (mapped == MAP_FAILED) {
-            return NM_AIR_CACHE_ERR_IO;
+            return A830_AIR_CACHE_ERR_IO;
         }
         const uint8_t *base = static_cast<const uint8_t *>(mapped);
         if (std::memcmp(base, "NMAIRPK1", 8) != 0) {
             (void)::munmap(mapped, file_size);
-            return NM_AIR_CACHE_ERR_CORRUPT;
+            return A830_AIR_CACHE_ERR_CORRUPT;
         }
         const uint32_t count = rd_le32(base + 8);
         const uint32_t rsv = rd_le32(base + 12);
         if (rsv != 0u || count > kPackMaxEntries ||
             static_cast<uint64_t>(count) * kPackEntryBytes > file_size - kPackHeaderBytes) {
             (void)::munmap(mapped, file_size);
-            return NM_AIR_CACHE_ERR_CORRUPT;
+            return A830_AIR_CACHE_ERR_CORRUPT;
         }
         entry->index_base = base;
         entry->mapped_base = base;
@@ -1686,23 +1686,23 @@ static NmAirCacheStatus get_mapped_pack(const char *pack_path,
     }
     s_packs.push_back(entry);
     out_pack = std::move(entry);
-    return NM_AIR_CACHE_HIT;
+    return A830_AIR_CACHE_HIT;
 }
 } // namespace
 
-NmAirCacheStatus nm_air_cache_load_pack_ex(const char *pack_path,
+A830AirCacheStatus a830_air_cache_load_pack_ex(const char *pack_path,
                                            uint32_t chip_id,
-                                           const NmAirCacheKey *key,
+                                           const A830AirCacheKey *key,
                                            int allow_mmap,
-                                           NmAirCompiledShader *out_shader) {
+                                           A830AirCompiledShader *out_shader) {
     if (!pack_path || !pack_path[0] || !valid_hex_key(key) || !out_shader) {
-        return NM_AIR_CACHE_ERR_INVALID;
+        return A830_AIR_CACHE_ERR_INVALID;
     }
     std::memset(out_shader, 0, sizeof(*out_shader));
     std::shared_ptr<const MappedAirPack> pack;
-    NmAirCacheStatus pst = get_mapped_pack(pack_path, allow_mmap != 0, pack);
-    if (pst != NM_AIR_CACHE_HIT) return pst;
-    if (!pack || pack->count == 0u) return NM_AIR_CACHE_MISS;
+    A830AirCacheStatus pst = get_mapped_pack(pack_path, allow_mmap != 0, pack);
+    if (pst != A830_AIR_CACHE_HIT) return pst;
+    if (!pack || pack->count == 0u) return A830_AIR_CACHE_MISS;
 
     const size_t file_size = pack->file_size;
     const uint32_t count = pack->count;
@@ -1711,7 +1711,7 @@ NmAirCacheStatus nm_air_cache_load_pack_ex(const char *pack_path,
     while (lo < hi) {
         const uint32_t mid = lo + (hi - lo) / 2u;
         const uint8_t *ent = pack->index_base + kPackHeaderBytes + static_cast<size_t>(mid) * kPackEntryBytes;
-        const int cmp = std::memcmp(ent, key->bytes, NM_AIR_CACHE_KEY_BYTES);
+        const int cmp = std::memcmp(ent, key->bytes, A830_AIR_CACHE_KEY_BYTES);
         if (cmp < 0) {
             lo = mid + 1u;
         } else if (cmp > 0) {
@@ -1721,7 +1721,7 @@ NmAirCacheStatus nm_air_cache_load_pack_ex(const char *pack_path,
             const uint64_t sz = rd_le64(ent + 40);
             if (off < table_end || sz < 128u || sz > kMaxCacheFileBytes ||
                 off > file_size || sz > file_size - off) {
-                return NM_AIR_CACHE_ERR_CORRUPT;
+                return A830_AIR_CACHE_ERR_CORRUPT;
             }
             // Read/copy matched blob once into a local snapshot so SHA-256 verification and
             // deserialization operate on immutable bytes with zero TOCTOU or SIGBUS risk.
@@ -1729,57 +1729,57 @@ NmAirCacheStatus nm_air_cache_load_pack_ex(const char *pack_path,
             if (pack->mapped_base != nullptr) {
                 std::memcpy(blob_copy.data(), pack->mapped_base + off, static_cast<size_t>(sz));
             } else if (pack->fd >= 0) {
-                const NmAirCacheStatus rst = pread_all(pack->fd, blob_copy.data(), static_cast<size_t>(sz), off);
-                if (rst != NM_AIR_CACHE_HIT) return rst;
+                const A830AirCacheStatus rst = pread_all(pack->fd, blob_copy.data(), static_cast<size_t>(sz), off);
+                if (rst != A830_AIR_CACHE_HIT) return rst;
             } else {
-                return NM_AIR_CACHE_ERR_IO;
+                return A830_AIR_CACHE_ERR_IO;
             }
             return decode_cache_blob(blob_copy.data(), blob_copy.size(), chip_id, key, out_shader);
         }
     }
-    return NM_AIR_CACHE_MISS;
+    return A830_AIR_CACHE_MISS;
 }
 
-NmAirCacheStatus nm_air_cache_load_pack(const char *pack_path,
+A830AirCacheStatus a830_air_cache_load_pack(const char *pack_path,
                                         uint32_t chip_id,
-                                        const NmAirCacheKey *key,
-                                        NmAirCompiledShader *out_shader) {
-    return nm_air_cache_load_pack_ex(pack_path, chip_id, key, 0, out_shader);
+                                        const A830AirCacheKey *key,
+                                        A830AirCompiledShader *out_shader) {
+    return a830_air_cache_load_pack_ex(pack_path, chip_id, key, 0, out_shader);
 }
 
-NmAirStatus nm_air_compile_cached(NmAirCompiler *compiler,
+A830AirStatus a830_air_compile_cached(A830AirCompiler *compiler,
                                   const char *cache_dir,
-                                  const NmAirCompileRequest *req,
-                                  NmAirCompiledShader *out_shader,
+                                  const A830AirCompileRequest *req,
+                                  A830AirCompiledShader *out_shader,
                                   int *out_cache_hit) {
     if (out_cache_hit) *out_cache_hit = 0;
-    if (!compiler || !req || !out_shader) return NM_AIR_ERR_INVALID_ARGUMENT;
+    if (!compiler || !req || !out_shader) return A830_AIR_ERR_INVALID_ARGUMENT;
 
     const bool can_use_cache = (cache_dir && cache_dir[0] != '\0') &&
                                (req->missing_linked_function_count == 0);
-    const bool want_debug_text = (req->flags & (NM_AIR_FLAG_CAPTURE_DISASM | NM_AIR_FLAG_CAPTURE_NIR)) != 0;
+    const bool want_debug_text = (req->flags & (A830_AIR_FLAG_CAPTURE_DISASM | A830_AIR_FLAG_CAPTURE_NIR)) != 0;
 
-    extern uint32_t nm_air_compiler_chip_id(const NmAirCompiler *compiler);
-    const uint32_t chip_id = nm_air_compiler_chip_id(compiler);
-    const uint32_t eff_chip = chip_id ? chip_id : NM_AIR_CHIP_ADRENO_830;
+    extern uint32_t a830_air_compiler_chip_id(const A830AirCompiler *compiler);
+    const uint32_t chip_id = a830_air_compiler_chip_id(compiler);
+    const uint32_t eff_chip = chip_id ? chip_id : A830_AIR_CHIP_ADRENO_830;
 
-    NmAirCacheKey key{};
+    A830AirCacheKey key{};
     bool have_key = false;
     if (can_use_cache) {
-        if (nm_air_cache_compute_key(eff_chip, req, &key) == NM_AIR_OK) {
+        if (a830_air_cache_compute_key(eff_chip, req, &key) == A830_AIR_OK) {
             have_key = true;
             if (!want_debug_text) {
-                if (nm_air_cache_load(cache_dir, eff_chip, &key, out_shader) == NM_AIR_CACHE_HIT) {
+                if (a830_air_cache_load(cache_dir, eff_chip, &key, out_shader) == A830_AIR_CACHE_HIT) {
                     if (out_cache_hit) *out_cache_hit = 1;
-                    return NM_AIR_OK;
+                    return A830_AIR_OK;
                 }
             }
         }
     }
 
-    NmAirStatus st = nm_air_compile(compiler, req, out_shader);
-    if (st == NM_AIR_OK && have_key) {
-        (void)nm_air_cache_store(cache_dir, &key, out_shader);
+    A830AirStatus st = a830_air_compile(compiler, req, out_shader);
+    if (st == A830_AIR_OK && have_key) {
+        (void)a830_air_cache_store(cache_dir, &key, out_shader);
     }
     return st;
 }
