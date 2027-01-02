@@ -258,6 +258,8 @@ bool AirToNirLowerer::lower_intrinsic_call(const std::string &name,
             nir_def *tbl = make_bindless_handle(stage_desc_set(), 31u);
             nir_def *off = nir_imm_int(&b_, static_cast<int>(slot_off_bytes));
             struct _nir_load_ubo_indices uidx{};
+            uidx.access = static_cast<enum gl_access_qualifier>(
+                ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER | ACCESS_CAN_SPECULATE);
             uidx.align_mul = 4u;
             uidx.align_offset = 0u;
             uidx.range_base = 0u;
@@ -1237,61 +1239,64 @@ bool AirToNirLowerer::lower_intrinsic_call(const std::string &name,
         return true;
     }
     if ((starts_with(op, "air.powr.") || starts_with(op, "air.fast_powr.") || starts_with(op, "air.native_powr.")) && a0() && a1()) {
-        /* fix9 (4 Carbon Q3 + B1a/B1b): FP32 per-channel powr with x <= 0 guard */
+        /* Gen8 native half SFU (ir3.h:1586): hlog2/hexp2 exist natively; keep half powr in 16-bit
+         * when allow_fp16 is set so zero cov.f16f32/cov.f32f16 round-trips are emitted. */
         nir_def *x = a0(), *y = a1();
         const uint32_t bs = x->bit_size;
         const unsigned nc = x->num_components;
-        nir_def *x32 = (bs == 32u) ? x : nir_f2f32(&b_, x);
-        nir_def *y32 = (y->bit_size == 32u) ? y : nir_f2f32(&b_, y);
-        nir_def *zero32 = nir_imm_float(&b_, 0.0f);
-        nir_def *one32 = nir_imm_float(&b_, 1.0f);
+        const uint32_t cbs = (opts_.allow_fp16 && bs == 16u && y->bit_size == 16u) ? 16u : 32u;
+        nir_def *xc_all = (bs == cbs) ? x : nir_f2fN(&b_, x, cbs);
+        nir_def *yc_all = (y->bit_size == cbs) ? y : nir_f2fN(&b_, y, cbs);
+        nir_def *zero_c = nir_imm_floatN_t(&b_, 0.0, cbs);
+        nir_def *one_c = nir_imm_floatN_t(&b_, 1.0, cbs);
         nir_def *ch[16];
         const unsigned n = (nc > 0u && nc <= 16u) ? nc : 1u;
         for (unsigned c = 0u; c < n; ++c) {
-            nir_def *xc = (n == 1u) ? x32 : nir_channel(&b_, x32, c);
-            nir_def *yc = (y32->num_components == 1u) ? y32 : nir_channel(&b_, y32, (y32->num_components > c) ? c : 0u);
-            nir_def *le_zero = nir_fge(&b_, zero32, xc);
-            nir_def *y_zero = nir_feq(&b_, yc, zero32);
-            nir_def *safe_x = nir_bcsel(&b_, le_zero, one32, xc);
+            nir_def *xc = (n == 1u) ? xc_all : nir_channel(&b_, xc_all, c);
+            nir_def *yc = (yc_all->num_components == 1u) ? yc_all : nir_channel(&b_, yc_all, (yc_all->num_components > c) ? c : 0u);
+            nir_def *le_zero = nir_fge(&b_, zero_c, xc);
+            nir_def *y_zero = nir_feq(&b_, yc, zero_c);
+            nir_def *safe_x = nir_bcsel(&b_, le_zero, one_c, xc);
             nir_def *pow_v = nir_fexp2(&b_, nir_fmul(&b_, yc, nir_flog2(&b_, safe_x)));
-            ch[c] = nir_bcsel(&b_, le_zero, nir_bcsel(&b_, y_zero, one32, zero32), pow_v);
+            ch[c] = nir_bcsel(&b_, le_zero, nir_bcsel(&b_, y_zero, one_c, zero_c), pow_v);
         }
-        nir_def *res32 = (n == 1u) ? ch[0] : nir_vec(&b_, ch, n);
-        out.ssa = (bs == 16u) ? nir_f2f16(&b_, res32) : ((bs == 32u) ? res32 : nir_f2f64(&b_, res32));
+        nir_def *res_c = (n == 1u) ? ch[0] : nir_vec(&b_, ch, n);
+        out.ssa = (bs == cbs) ? res_c : nir_f2fN(&b_, res_c, bs);
         return true;
     }
     if ((starts_with(op, "air.pow.") || starts_with(op, "air.fast_pow.") ||
          starts_with(op, "llvm.pow.")) && a0() && a1()) {
-        /* fix9 (4 Carbon Q3 + B1a/B1b): FP32 per-channel pow with x == 0 guard + neg int sign */
+        /* Gen8 native half SFU (ir3.h:1586): keep half pow in 16-bit (hlog2/hmul/hexp2) when allow_fp16 is set. */
         nir_def *x = a0(), *y = a1();
         const uint32_t bs = x->bit_size;
         const unsigned nc = x->num_components;
-        nir_def *x32 = (bs == 32u) ? x : nir_f2f32(&b_, x);
-        nir_def *y32 = (y->bit_size == 32u) ? y : nir_f2f32(&b_, y);
-        nir_def *zero32 = nir_imm_float(&b_, 0.0f);
-        nir_def *one32 = nir_imm_float(&b_, 1.0f);
-        nir_def *half32 = nir_imm_float(&b_, 0.5f);
-        nir_def *nan32 = nir_imm_float(&b_, std::numeric_limits<float>::quiet_NaN());
+        const uint32_t cbs = (opts_.allow_fp16 && bs == 16u && y->bit_size == 16u) ? 16u : 32u;
+        nir_def *xc_all = (bs == cbs) ? x : nir_f2fN(&b_, x, cbs);
+        nir_def *yc_all = (y->bit_size == cbs) ? y : nir_f2fN(&b_, y, cbs);
+        nir_def *zero_c = nir_imm_floatN_t(&b_, 0.0, cbs);
+        nir_def *one_c = nir_imm_floatN_t(&b_, 1.0, cbs);
+        nir_def *half_c = nir_imm_floatN_t(&b_, 0.5, cbs);
+        nir_def *nan_c = nir_imm_floatN_t(&b_, std::numeric_limits<double>::quiet_NaN(), cbs);
         nir_def *ch[16];
         const unsigned n = (nc > 0u && nc <= 16u) ? nc : 1u;
         for (unsigned c = 0u; c < n; ++c) {
-            nir_def *xc = (n == 1u) ? x32 : nir_channel(&b_, x32, c);
-            nir_def *yc = (y32->num_components == 1u) ? y32 : nir_channel(&b_, y32, (y32->num_components > c) ? c : 0u);
+            nir_def *xc = (n == 1u) ? xc_all : nir_channel(&b_, xc_all, c);
+            nir_def *yc = (yc_all->num_components == 1u) ? yc_all : nir_channel(&b_, yc_all, (yc_all->num_components > c) ? c : 0u);
             nir_def *abs_x = nir_fabs(&b_, xc);
-            nir_def *x_zero = nir_feq(&b_, abs_x, zero32);
-            nir_def *y_zero = nir_feq(&b_, yc, zero32);
-            nir_def *safe_abs_x = nir_bcsel(&b_, x_zero, one32, abs_x);
+            nir_def *x_zero = nir_feq(&b_, abs_x, zero_c);
+            nir_def *y_zero = nir_feq(&b_, yc, zero_c);
+            nir_def *safe_abs_x = nir_bcsel(&b_, x_zero, one_c, abs_x);
             nir_def *raw_mag = nir_fexp2(&b_, nir_fmul(&b_, yc, nir_flog2(&b_, safe_abs_x)));
-            nir_def *mag = nir_bcsel(&b_, x_zero, nir_bcsel(&b_, y_zero, one32, zero32), raw_mag);
-            nir_def *is_neg = nir_flt(&b_, xc, zero32);
+            nir_def *mag = nir_bcsel(&b_, x_zero, nir_bcsel(&b_, y_zero, one_c, zero_c), raw_mag);
+            nir_def *is_neg = nir_flt(&b_, xc, zero_c);
             nir_def *is_int = nir_feq(&b_, yc, nir_ftrunc(&b_, yc));
-            nir_def *half_y = nir_fmul(&b_, yc, half32);
+            nir_def *half_y = nir_fmul(&b_, yc, half_c);
             nir_def *is_odd = nir_fneu(&b_, half_y, nir_ftrunc(&b_, half_y));
-            nir_def *neg_res = nir_bcsel(&b_, is_int, nir_bcsel(&b_, is_odd, nir_fneg(&b_, mag), mag), nan32);
+            nir_def *neg_res = nir_bcsel(&b_, is_int, nir_bcsel(&b_, is_odd, nir_fneg(&b_, mag), mag), nan_c);
             ch[c] = nir_bcsel(&b_, is_neg, neg_res, mag);
         }
-        nir_def *res32 = (n == 1u) ? ch[0] : nir_vec(&b_, ch, n);
-        out.ssa = (bs == 16u) ? nir_f2f16(&b_, res32) : ((bs == 32u) ? res32 : nir_f2f64(&b_, res32));
+        nir_def *res_c = (n == 1u) ? ch[0] : nir_vec(&b_, ch, n);
+        out.ssa = (bs == cbs) ? res_c : nir_f2fN(&b_, res_c, bs);
         return true;
     }
     if (starts_with(op, "air.fmod.") && a0() && a1()) {

@@ -25,13 +25,21 @@ namespace {
 
 bool a830_early_preamble_disabled() {
     static const bool sDisabled = []() {
-        const char *e = std::getenv("NM_AIR_A830_NO_EARLY_PREAMBLE");
+        const char *e = std::getenv("A830_AIR_NO_EARLY_PREAMBLE");
         return e && e[0] != '\0' && e[0] != '0';
     }();
     return sDisabled;
 }
 
-constexpr const char *kRevisionPrefix = "air-to-nir-v38-a740noep-a750r3-up84-a830w3";
+bool a830_tex_prefetch_disabled() {
+    static const bool sDisabled = []() {
+        const char *e = std::getenv("A830_AIR_NO_TEX_PREFETCH");
+        return e && e[0] != '\0' && e[0] != '0';
+    }();
+    return sDisabled;
+}
+
+constexpr const char *kRevisionPrefix = "air-to-nir-v39-a830ep-a750r3-up84-a830w3";
 constexpr const char *kRevisionMesaSuffix = "+mesa-26.3.3-a830direct";
 
 char *dup_string(const std::string &s, size_t *out_len = nullptr) {
@@ -199,9 +207,7 @@ struct A830AirCompiler {
 #ifdef A830_AIR_HAS_MESA
     struct fd_dev_id dev_id{};
     struct fd_dev_info dev_info{};
-    struct fd_dev_info dev_info_gfx{};
     struct ir3_compiler *ir3 = nullptr;
-    struct ir3_compiler *ir3_gfx = nullptr;
 #endif
 };
 
@@ -228,20 +234,18 @@ A830AirStatus a830_air_compiler_create(uint32_t chip_id, A830AirCompiler **out_c
     }
     ctx->dev_info = *info;
     ctx->dev_info.props.supports_double_threadsize = false;
-    ctx->dev_info.props.has_fs_tex_prefetch = false;
-    // Enable Gen8 early preamble on compute shaders (Mesa FD830 a8xx_base default;
-    // CS has no HW-VSC binning/culled-draw erratum). Graphics keeps has_early_preamble=false
-    // via dev_info_gfx below. Escape hatch: A830_AIR_NO_EARLY_PREAMBLE=1.
+    // Mesa ir3_context.c:124 reads has_fs_tex_prefetch only for MESA_SHADER_FRAGMENT,
+    // so a single ctx->ir3 serves VS, FS, and CS identically.
+    ctx->dev_info.props.has_fs_tex_prefetch = !a830_tex_prefetch_disabled();
+    // Enable Gen8 early preamble for VS, FS, and CS (Adreno 830 inherits a7xx_base
+    // has_early_preamble=True in freedreno_devices.py:265,1554).
+    // Escape hatch: A830_AIR_NO_EARLY_PREAMBLE=1.
     ctx->dev_info.props.has_early_preamble = !a830_early_preamble_disabled();
     ctx->dev_info.props.has_alias_rt = false;
     ctx->dev_info.props.sysmem_vpc_pos_buf_size = 65536;
     ctx->dev_info.cs_shared_mem_size = 32768;
     // Compute shaders upload CS driver params via ST6_CONSTANTS (wgoffsetConstid).
     ctx->dev_info.props.load_shader_consts_via_preamble = false;
-
-    ctx->dev_info_gfx = ctx->dev_info;
-    // Keep A830 VS/FS on wave-0 preambles to avoid HW-VSC culled-draw early-preamble hazard.
-    ctx->dev_info_gfx.props.has_early_preamble = false;
 
     struct ir3_compiler_options opts{};
     opts.disable_cache = true;
@@ -258,32 +262,19 @@ A830AirStatus a830_air_compiler_create(uint32_t chip_id, A830AirCompiler **out_c
         std::free(ctx);
         return A830_AIR_ERR_IR3_COMPILE_FAILED;
     }
-    if (ctx->dev_info_gfx.props.has_early_preamble != ctx->dev_info.props.has_early_preamble) {
-        ctx->ir3_gfx = ir3_compiler_create(nullptr, &ctx->dev_id, &ctx->dev_info_gfx, &opts);
-        if (!ctx->ir3_gfx) {
-            ir3_compiler_destroy(ctx->ir3);
-            std::free(ctx);
-            return A830_AIR_ERR_IR3_COMPILE_FAILED;
-        }
-    }
     // Adreno 830 (Gen8): native Gen8 delay slots {alu=3, non_alu=6, cat3_src2_read=2}.
     // Mesa ir3 emit_predicated_branch() hardcodes REG_P0_X across predt/predf pairs and trips
     // ir3_ra_validate abort() on loop-invariant predicates; keep has_predication=false.
     // Partition the shared graphics constant file statically (128 + 384 = 512) and keep every
     // Gen8 stage limit 4-vec4 aligned & <= 508 so Mesa's align(v->constlen, 4) never exceeds 511.
-    auto configure_gen8 = [](struct ir3_compiler *c) {
-        if (!c) return;
-        c->delay_slots.alu_to_alu = 3;
-        c->delay_slots.non_alu = 6;
-        c->delay_slots.cat3_src2_read = 2;
-        c->has_predication = false;
-        c->max_const_geom = 128;
-        c->max_const_frag = 384;
-        c->max_const_compute = 508;
-        c->max_const_pipeline = 512;
-    };
-    configure_gen8(ctx->ir3);
-    configure_gen8(ctx->ir3_gfx);
+    ctx->ir3->delay_slots.alu_to_alu = 3;
+    ctx->ir3->delay_slots.non_alu = 6;
+    ctx->ir3->delay_slots.cat3_src2_read = 2;
+    ctx->ir3->has_predication = false;
+    ctx->ir3->max_const_geom = 128;
+    ctx->ir3->max_const_frag = 384;
+    ctx->ir3->max_const_compute = 508;
+    ctx->ir3->max_const_pipeline = 512;
     glsl_type_singleton_init_or_ref();
 #endif
 
@@ -295,7 +286,6 @@ void a830_air_compiler_destroy(A830AirCompiler *compiler) {
     if (!compiler) return;
 #ifdef A830_AIR_HAS_MESA
     glsl_type_singleton_decref();
-    if (compiler->ir3_gfx) ir3_compiler_destroy(compiler->ir3_gfx);
     if (compiler->ir3) ir3_compiler_destroy(compiler->ir3);
 #endif
     std::free(compiler);
@@ -318,6 +308,7 @@ const char *a830_air_compiler_revision(void) {
         };
         std::string r = kRevisionPrefix;
         if (a830_early_preamble_disabled()) r += "-noep";
+        if (a830_tex_prefetch_disabled()) r += "-noprefetch";
         if (env_on("NM_AIR_FORCE_FINE_DERIV")) r += "-finederiv";
         if (env_on("NM_AIR_NO_SHFL_DERIV")) r += "-noshflderiv";
         if (env_on("NM_AIR_NO_WIDEN_F16_DIV")) r += "-nof16div";
@@ -2235,10 +2226,7 @@ A830AirStatus a830_air_compile(A830AirCompiler *compiler,
     }
 
 #ifdef A830_AIR_HAS_MESA
-    const bool use_gfx_preamble =
-        compiler->ir3_gfx != nullptr &&
-        (entry->stage == a830::air::AirStage::Vertex || entry->stage == a830::air::AirStage::Fragment);
-    void *ir3_handle = use_gfx_preamble ? compiler->ir3_gfx : compiler->ir3;
+    void *ir3_handle = compiler->ir3;
 #else
     void *ir3_handle = nullptr;
 #endif

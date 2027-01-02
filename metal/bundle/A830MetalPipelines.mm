@@ -30,7 +30,7 @@ static a830::pm4::A830RenderPipelineBundle a830BuildRenderPipelineBundle(
     pl.vs_full_regs       = vs.full_reg_footprint;
     pl.vs_half_regs       = vs.half_reg_footprint;
     pl.vs_branchstack     = vs.branchstack;
-    pl.vs_flags           = 0u;
+    pl.vs_flags           = ((vs.flags & A830_AIR_REFL_EARLY_PREAMBLE) != 0u) ? 1u : 0u;
     pl.vfd_vertex_regid   = vs.vs_vertex_id_regid;
     pl.vfd_instance_regid = vs.vs_instance_id_regid;
 
@@ -41,7 +41,8 @@ static a830::pm4::A830RenderPipelineBundle a830BuildRenderPipelineBundle(
         pl.fs_full_regs            = fs->full_reg_footprint;
         pl.fs_half_regs            = fs->half_reg_footprint;
         pl.fs_branchstack          = fs->branchstack;
-        pl.fs_flags                = ((fs->fs_mrt_half_mask & 1u) ? (1u << 2) : 0u) |
+        pl.fs_flags                = (((fs->flags & A830_AIR_REFL_EARLY_PREAMBLE) != 0u) ? 1u : 0u) |
+                                     ((fs->fs_mrt_half_mask & 1u) ? (1u << 2) : 0u) |
                                      ((fs->fb_fetch_mask & 0xFFu) << 8);
         pl.ps_ij_persp_pixel_regid = fs->fs_ij_regid[0];
         pl.ps_output_regid         = fs->fs_mrt_regid[0] & 0xFFu;
@@ -1331,6 +1332,8 @@ static NSArray *a830BuildReflectionBindings(const A830AirReflection &r) {
     }
 
     if (_boConn && _boCtxHandle) {
+        A830FsPrefetchPayload fsPrefetch{};
+        const A830FsPrefetchPayload *fsPrefetchPtr = nullptr;
         if (hasVs && a830AllocBo(_boConn, _boCtxHandle, vsShader.ir3_byte_count, A830_BO_CPU_MAP, pso->_vsBo)) {
             std::memcpy(pso->_vsBo.cpuPtr, vsShader.ir3_bytes, vsShader.ir3_byte_count);
             pso->_vsIr3Bytes = static_cast<uint32_t>(vsShader.ir3_byte_count);
@@ -1540,6 +1543,46 @@ static NSArray *a830BuildReflectionBindings(const A830AirReflection &r) {
                                         &pso->_vsIr3,
                                         &pso->_fsIr3,
                                         &pso->_psoDrawTemplate);
+            if (hasFs && fsShader.reflection.num_sampler_prefetch > 0u) {
+                static_assert(A830_AIR_MAX_SAMPLER_PREFETCH == A830_MAX_SAMPLER_PREFETCH,
+                              "AIR and PM4 sampler prefetch capacities must match");
+                const auto &fr = fsShader.reflection;
+                A830EmitStatus pfSt = A830_EMIT_ERR_INVALID_ARGUMENT;
+                if (fr.num_sampler_prefetch <= A830_MAX_SAMPLER_PREFETCH) {
+                    fsPrefetch.count = fr.num_sampler_prefetch;
+                    fsPrefetch.end_of_quad = fr.prefetch_end_of_quad ? 1u : 0u;
+                    for (uint32_t i = 0u; i < fr.num_sampler_prefetch; ++i) {
+                        const A830AirSamplerPrefetch &src = fr.sampler_prefetch[i];
+                        A830FsPrefetchCmd &dst = fsPrefetch.cmds[i];
+                        dst.samp_bindless_id = src.samp_bindless_id;
+                        dst.tex_bindless_id  = src.tex_bindless_id;
+                        dst.src              = src.src;
+                        dst.samp_id          = src.samp_id;
+                        dst.tex_id           = src.tex_id;
+                        dst.dst              = src.dst;
+                        dst.wrmask           = src.wrmask;
+                        dst.half_precision   = src.half_precision;
+                        dst.bindless         = src.bindless;
+                        dst.cmd              = src.tex_opc;
+                    }
+                    pfSt = a830_pso_apply_fs_prefetch(&pso->_fsIr3, &pso->_psoDrawTemplate, &fsPrefetch);
+                }
+                if (pfSt != A830_EMIT_OK) {
+                    a830NoteErrorOnce("fs-prefetch", static_cast<NSInteger>(pfSt),
+                                      "FS sampler prefetch FAIL fs=%s st=%d count=%u",
+                                      fsFn.name ? [fsFn.name UTF8String] : "(null)",
+                                      static_cast<int>(pfSt), fr.num_sampler_prefetch);
+                    a830_air_shader_free(&vsShader);
+                    a830_air_shader_free(&fsShader);
+                    if (error) {
+                        *error = [NSError errorWithDomain:@"A830DirectMetal"
+                                                     code:static_cast<NSInteger>(pfSt)
+                                                 userInfo:@{NSLocalizedDescriptionKey: @"a830_pso_apply_fs_prefetch failed"}];
+                    }
+                    return nil;
+                }
+                fsPrefetchPtr = &fsPrefetch;
+            }
             // Pre-bake all immutable PSO draw-template fields once at creation time (zero per-draw work).
             if (pso->_vsImmWords.size() >= 4u) {
                 const uint32_t cnt = static_cast<uint32_t>(pso->_vsImmWords.size() / 4u);
@@ -1624,10 +1667,11 @@ static NSArray *a830BuildReflectionBindings(const A830AirReflection &r) {
         if (a830AllocBo(_boConn, _boCtxHandle, 4096ULL, A830_BO_CPU_MAP | A830_BO_IB1, pso->_pm4Bo)) {
             uint32_t sdsWords = 0u;
             if (pso->_hasRealShaders &&
-                a830_pm4_compile_pso_draw_state(&pso->_pipeBundle.pl,
+                a830_pm4_compile_pso_draw_state_ex(&pso->_pipeBundle.pl,
                                                    &pso->_pipeBundle.mrt,
                                                    &pso->_pipeBundle.link,
                                                    &pso->_pipeBundle.ext2,
+                                                   fsPrefetchPtr,
                                                    reinterpret_cast<uint32_t *>(pso->_pm4Bo.cpuPtr),
                                                    1024u,
                                                    &sdsWords) == A830_EMIT_OK &&

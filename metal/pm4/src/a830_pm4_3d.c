@@ -566,7 +566,8 @@ static a830_status_t emit_pso_sp_regs_a830(a830_pm4_stream_t *stream,
     uint32_t vs_merged = pso ? 1u : (vs->merged_regs ? 1u : 0u);
     emit_reg_fast(&p, A830_REG_A6XX_SP_VS_CNTL_0,
                   a830_gen8_sp_vs_cntl_0(vs_half_fp, vs_full_fp,
-                                         shader_branchstack_hw(vs), vs_merged, 0u));
+                                         shader_branchstack_hw(vs), vs_merged,
+                                         vs->early_preamble ? 1u : 0u));
     emit_reg_fast(&p, A830_REG_A6XX_SP_VS_INSTR_SIZE, vs_instrlen);
     emit_reg_fast(&p, A830_REG_A6XX_SP_VS_PROGRAM_COUNTER_OFFSET, 0u);
     emit_reg64_fast(&p, A830_REG_A6XX_SP_VS_BASE, vs_iova);
@@ -605,7 +606,8 @@ static a830_status_t emit_pso_sp_regs_a830(a830_pm4_stream_t *stream,
                       a830_gen8_sp_ps_cntl_0(fs_half_fp, fs_full_fp,
                                              shader_branchstack_hw(fs), fs->double_threadsize,
                                              has_varyings ? 1u : 0u,
-                                             fs_full_quad, fs_pixlod, 0u, fs_merged));
+                                             fs_full_quad, fs_pixlod,
+                                             fs->early_preamble ? 1u : 0u, fs_merged));
         emit_reg_fast(&p, A830_REG_RB_PS_CNTL,
                       (fs_pixlod ? 1u : 0u) | (fs_full_quad ? (1u << 1) : 0u));
         emit_reg_fast(&p, A830_REG_A6XX_SP_PS_INSTR_SIZE, fs_instrlen);
@@ -629,11 +631,57 @@ static a830_status_t emit_pso_sp_regs_a830(a830_pm4_stream_t *stream,
     return A830_OK;
 }
 
+/* Emit SP_PS_INITIAL_TEX_LOAD_{CNTL,CMD} + INDEX_CMD (Mesa tu_shader.cc:2628-2655).
+ * Upstream compiler/PSO validation guarantees count <= A830_MAX_SAMPLER_PREFETCH (max 11 dw). */
+static inline void emit_fs_initial_tex_prefetch_fast(uint32_t **pp,
+                                                     const a830_ir3_shader_t *fs,
+                                                     const a830_pso_draw_template_t *cabi,
+                                                     uint32_t ij0,
+                                                     bool any_ij_valid) {
+    const a830_fs_prefetch_cmd_t *pf = NULL;
+    uint32_t count = 0u;
+    uint32_t eoq = 0u;
+    if (cabi && cabi->fs_prefetch_count > 0u) {
+        pf = cabi->fs_prefetch;
+        count = cabi->fs_prefetch_count;
+        eoq = cabi->prefetch_eoq ? 1u : 0u;
+    } else if (fs && fs->fs_prefetch_count > 0u) {
+        pf = fs->fs_prefetch;
+        count = fs->fs_prefetch_count;
+        eoq = fs->fs_prefetch_end_of_quad ? 1u : 0u;
+    }
+#ifdef A830_PM4_HOST_TEST
+    if (count > A830_MAX_SAMPLER_PREFETCH) {
+        fprintf(stderr, "PM4 emit_fs_initial_tex_prefetch_fast invalid count=%u\n", count);
+        abort();
+    }
+#endif
+    const uint32_t ij_write_dis = (count > 0u) ? ((ij0 == 0xFCu) ? 1u : 0u)
+                                               : (any_ij_valid ? 0u : 1u);
+    uint32_t load_vals[1u + A830_MAX_SAMPLER_PREFETCH];
+    load_vals[0] = a830_gen8_sp_ps_initial_tex_load_cntl(count, ij_write_dis, eoq);
+    for (uint32_t i = 0u; i < count; ++i) {
+        const uint32_t cmd = (pf[i].tex_opc == 0u) ? A830_TEX_PREFETCH_SAM : pf[i].tex_opc;
+        load_vals[1u + i] = a830_gen8_sp_ps_initial_tex_load_cmd(
+            pf[i].src, pf[i].samp_id, pf[i].tex_id, pf[i].dst,
+            pf[i].wrmask, pf[i].half_precision, pf[i].bindless, cmd);
+    }
+    emit_pkt4_fast(pp, A830_REG_A6XX_SP_PS_INITIAL_TEX_LOAD_CNTL, load_vals, 1u + count);
+    if (count > 0u) {
+        uint32_t idx_vals[A830_MAX_SAMPLER_PREFETCH];
+        for (uint32_t i = 0u; i < count; ++i) {
+            idx_vals[i] = a830_gen8_sp_ps_initial_tex_index_cmd(
+                pf[i].samp_bindless_id, pf[i].tex_bindless_id);
+        }
+        emit_pkt4_fast(pp, A830_REG_A7XX_SP_PS_INITIAL_TEX_INDEX_CMD(0), idx_vals, count);
+    }
+}
+
 static a830_status_t emit_pso_linkage_mrt_a830(a830_pm4_stream_t *stream,
                                                const a830_ir3_shader_t *fs,
                                                const a830_pso_draw_template_t *cabi) {
     pm4_block_t blk;
-    a830_status_t st = a830_pm4_begin_block(stream, 144u, &blk);
+    a830_status_t st = a830_pm4_begin_block(stream, 156u, &blk);
     if (st != A830_OK) return st;
     uint32_t *p = blk.p;
 
@@ -716,8 +764,7 @@ static a830_status_t emit_pso_linkage_mrt_a830(a830_pm4_stream_t *stream,
     bool any_ij_valid = (ij0 != 0xFCu) || (ij1 != 0xFCu) || (ij2 != 0xFCu) ||
                         (ij3 != 0xFCu) || (ij4 != 0xFCu) || (ij5 != 0xFCu) ||
                         (ij6 != 0xFCu);
-    emit_reg_fast(&p, A830_REG_A6XX_SP_PS_INITIAL_TEX_LOAD_CNTL,
-                  a830_gen8_sp_ps_initial_tex_load_cntl(0u, any_ij_valid ? 0u : 1u, 0u));
+    emit_fs_initial_tex_prefetch_fast(&p, fs, cabi, ij0, any_ij_valid);
     emit_reg_fast(&p, A830_REG_A7XX_SP_LB_PARAM_LIMIT, 0x7u);
     emit_reg_fast(&p, A830_REG_RB_LB_PARAM_LIMIT, 0x7u);
 
@@ -1676,10 +1723,13 @@ static a830_status_t emit_draw_core(a830_pm4_stream_t *stream,
                         (ij_persp_centroid != 0xFCu) || (ij_persp_center_rhw != 0xFCu) ||
                         (ij_linear_pixel != 0xFCu) || (ij_linear_centroid != 0xFCu) ||
                         (ij_linear_sample != 0xFCu);
-    st = a830_pm4_emit_reg(stream, A830_REG_A6XX_SP_PS_INITIAL_TEX_LOAD_CNTL,
-                           a830_gen8_sp_ps_initial_tex_load_cntl(
-                               0u, any_ij_valid ? 0u : 1u, 0u));
-    if (st != A830_OK) return st;
+    {
+        pm4_block_t pf_blk;
+        st = a830_pm4_begin_block(stream, 11u, &pf_blk);
+        if (st != A830_OK) return st;
+        emit_fs_initial_tex_prefetch_fast(&pf_blk.p, fs, NULL, ij_persp_pixel, any_ij_valid);
+        a830_pm4_end_block(stream, &pf_blk);
+    }
 
     st = a830_pm4_emit_reg(stream, A830_REG_A7XX_SP_LB_PARAM_LIMIT, 0x7u);
     if (st != A830_OK) return st;

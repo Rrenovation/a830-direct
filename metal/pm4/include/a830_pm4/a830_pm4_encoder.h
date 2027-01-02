@@ -439,7 +439,9 @@ typedef struct a830_pso_draw_template {
     uint8_t  vs_pvtmem_per_wave;
     uint8_t  fs_pvtmem_per_wave;
     uint8_t  fs_uses_uav_store;
-    uint8_t  reserved_flags[5];
+    uint8_t  fs_prefetch_count;
+    uint8_t  reserved_flags[4];
+    a830_fs_prefetch_cmd_t fs_prefetch[A830_MAX_SAMPLER_PREFETCH];
 } a830_pso_draw_template_t;
 
 /* Compact bindless-only 3D draw descriptor (<= 512 B, drops 4224 B dead arrays). */

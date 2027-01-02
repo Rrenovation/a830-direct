@@ -898,6 +898,8 @@ bool AirToNirLowerer::finalize_dynamic_threadgroup_layout() {
             nir_def *tbl = make_bindless_handle(stage_desc_set(), 31u);
             nir_def *off = nir_imm_int(&b_, static_cast<int>(256u + k * 4u));
             struct _nir_load_ubo_indices idx{};
+            idx.access = static_cast<enum gl_access_qualifier>(
+                ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER | ACCESS_CAN_SPECULATE);
             idx.align_mul = 4u;
             idx.align_offset = 0u;
             idx.range_base = 0u;
@@ -1193,6 +1195,8 @@ nir_def *AirToNirLowerer::materialize_buffer_va(const PointerRef &p) {
         nir_def *tbl = make_bindless_handle(stage_desc_set(), 31u);
         nir_def *off = nir_imm_int(&b_, static_cast<int>(p.metal_index * 8u));
         struct _nir_load_ubo_indices idx{};
+        idx.access = static_cast<enum gl_access_qualifier>(
+            ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER | ACCESS_CAN_SPECULATE);
         idx.align_mul = 8u;
         idx.align_offset = 0u;
         idx.range_base = 0u;

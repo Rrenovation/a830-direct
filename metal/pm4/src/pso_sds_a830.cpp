@@ -65,7 +65,7 @@ void a830_pso_fill_draw_template(
     out_vs->double_threadsize = false; /* A830: supports_double_threadsize = false */
     out_vs->subgroup_size = 64u;
     out_vs->merged_regs = true; /* A8xx mergedregs=true always (bit 0 of vs_flags is earlypreamble) */
-    out_vs->early_preamble = false;
+    out_vs->early_preamble = ((pl->vs_flags & 1u) != 0u);
     out_vs->writes_pos = true;
     out_vs->uses_bindless = true;
     out_vs->output_count = std::min<uint32_t>(pl->vs_out_count + 1u, A830_MAX_IO);
@@ -104,7 +104,7 @@ void a830_pso_fill_draw_template(
     out_fs->double_threadsize = false; /* Force THREAD64 per A830 trace */
     out_fs->subgroup_size = 64u;
     out_fs->merged_regs = true;
-    out_fs->early_preamble = false;
+    out_fs->early_preamble = ((pl->fs_flags & 1u) != 0u);
     out_fs->uses_bindless = true;
     out_fs->fb_fetch_mask = static_cast<uint8_t>((pl->fs_flags >> 8u) & 0xFFu);
     out_fs->uses_fb_fetch = (out_fs->fb_fetch_mask != 0u);
@@ -344,11 +344,59 @@ void a830_pso_fill_shaders_and_draw_state(
     out_state->fs_uses_uav_store       = tpl.fs_uses_uav_store;
 }
 
-A830EmitStatus a830_pm4_compile_pso_draw_state(
+A830EmitStatus a830_pso_apply_fs_prefetch(
+    a830_ir3_shader_t *fs,
+    a830_pso_draw_template_t *pso,
+    const A830FsPrefetchPayload *pf) {
+    if (fs) {
+        fs->fs_prefetch_count = 0u;
+        fs->fs_prefetch_end_of_quad = 0u;
+    }
+    if (pso) {
+        pso->fs_prefetch_count = 0u;
+        pso->prefetch_eoq = 0u;
+    }
+    if (!pf || pf->count == 0u) return A830_EMIT_OK;
+    if (pf->count > A830_MAX_SAMPLER_PREFETCH) return A830_EMIT_ERR_INVALID_ARGUMENT;
+    const uint8_t n = static_cast<uint8_t>(pf->count);
+    const uint8_t eoq = pf->end_of_quad ? 1u : 0u;
+    for (uint8_t i = 0u; i < n; ++i) {
+        const A830FsPrefetchCmd &src = pf->cmds[i];
+        if (src.dst > 0x3Fu || src.samp_id > 7u || src.tex_id > 7u ||
+            (src.cmd != 0u && src.cmd != A830_TEX_PREFETCH_SAM)) {
+            return A830_EMIT_ERR_UNSUPPORTED_FEATURE;
+        }
+        a830_fs_prefetch_cmd_t dst{};
+        dst.src = src.src;
+        dst.bindless = src.bindless ? 1u : 0u;
+        dst.samp_id = src.samp_id;
+        dst.tex_id = src.tex_id;
+        dst.samp_bindless_id = src.samp_bindless_id;
+        dst.tex_bindless_id = src.tex_bindless_id;
+        dst.dst = src.dst;
+        dst.wrmask = src.wrmask;
+        dst.half_precision = src.half_precision ? 1u : 0u;
+        dst.tex_opc = src.cmd;
+        if (fs) fs->fs_prefetch[i] = dst;
+        if (pso) pso->fs_prefetch[i] = dst;
+    }
+    if (fs) {
+        fs->fs_prefetch_count = n;
+        fs->fs_prefetch_end_of_quad = eoq;
+    }
+    if (pso) {
+        pso->fs_prefetch_count = n;
+        pso->prefetch_eoq = eoq;
+    }
+    return A830_EMIT_OK;
+}
+
+A830EmitStatus a830_pm4_compile_pso_draw_state_ex(
     const A830RenderPipelinePayload *pl,
     const A830RenderPipelineMrtExtPayload *mrt_ext,
     const A830RenderPipelineLinkageExtPayload *link_ext,
     const A830RenderPipelineExt2Payload *ext2,
+    const A830FsPrefetchPayload *pf,
     uint32_t *out_words,
     uint32_t out_capacity_words,
     uint32_t *out_word_count) {
@@ -360,6 +408,10 @@ A830EmitStatus a830_pm4_compile_pso_draw_state(
     a830_ir3_shader_t vs{}, fs{};
     a830_pso_draw_template_t tpl{};
     a830_pso_fill_draw_template(pl, mrt_ext, link_ext, ext2, &vs, &fs, &tpl);
+    if (pf) {
+        const A830EmitStatus pst = a830_pso_apply_fs_prefetch(&fs, &tpl, pf);
+        if (pst != A830_EMIT_OK) return pst;
+    }
 
     uint32_t tmp[256]{};
     a830_bo_t bo{1ULL, UINT64_C(0x20000000), 1024u, nullptr, 0u, 0u, 0ULL};
@@ -372,6 +424,18 @@ A830EmitStatus a830_pm4_compile_pso_draw_state(
     if (st_s.word_count > out_capacity_words) return A830_EMIT_ERR_OUT_OF_CAPACITY;
     std::memcpy(out_words, tmp, static_cast<size_t>(st_s.word_count) * sizeof(uint32_t));
     return A830_EMIT_OK;
+}
+
+A830EmitStatus a830_pm4_compile_pso_draw_state(
+    const A830RenderPipelinePayload *pl,
+    const A830RenderPipelineMrtExtPayload *mrt_ext,
+    const A830RenderPipelineLinkageExtPayload *link_ext,
+    const A830RenderPipelineExt2Payload *ext2,
+    uint32_t *out_words,
+    uint32_t out_capacity_words,
+    uint32_t *out_word_count) {
+    return a830_pm4_compile_pso_draw_state_ex(
+        pl, mrt_ext, link_ext, ext2, nullptr, out_words, out_capacity_words, out_word_count);
 }
 
 uint32_t a830_map_vertex_format_vfd_ex(uint32_t vfmt,

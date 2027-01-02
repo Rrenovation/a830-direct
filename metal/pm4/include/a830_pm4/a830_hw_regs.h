@@ -782,6 +782,8 @@ enum a830_a6xx_ztest_mode {
 #define A830_REG_A6XX_SP_PS_OUTPUT_REG(i)                (0x0000A98Eu + (uint32_t)(i))
 #define A830_REG_A6XX_SP_PS_MRT_REG(i)                   (0x0000A996u + (uint32_t)(i))
 #define A830_REG_A6XX_SP_PS_INITIAL_TEX_LOAD_CNTL        0x0000A99Eu
+#define A830_REG_A7XX_SP_PS_INITIAL_TEX_LOAD_CMD(i)      (0x0000A99Fu + (uint32_t)(i))
+#define A830_REG_A7XX_SP_PS_INITIAL_TEX_INDEX_CMD(i)     (0x0000A9A3u + (uint32_t)(i))
 #define A830_REG_A6XX_SP_PS_TSIZE                        0x0000A9A7u
 #define A830_REG_A6XX_SP_UNKNOWN_A9A8                    0x0000A9A8u
 #define A830_REG_A6XX_SP_PS_PVT_MEM_STACK_OFFSET         0x0000A9A9u
@@ -1447,6 +1449,16 @@ static inline uint32_t a830_gen8_cp_exec_cs_indirect_3(uint32_t local_x_minus_1,
 
 /* A8XX FS Input / Interpolation / Wave / LRZ Bitfield Helpers */
 
+/* A8XX FS texture prefetch command codes (Mesa adreno_common.xml a6xx_tex_prefetch_cmd). */
+enum a830_tex_prefetch_cmd {
+    A830_TEX_PREFETCH_UNK0     = 0u,
+    A830_TEX_PREFETCH_SAM      = 1u,
+    A830_TEX_PREFETCH_GATHER4R = 2u,
+    A830_TEX_PREFETCH_GATHER4G = 3u,
+    A830_TEX_PREFETCH_GATHER4B = 4u,
+    A830_TEX_PREFETCH_GATHER4A = 5u,
+};
+
 static inline uint32_t a830_gen8_sp_ps_initial_tex_load_cntl(uint32_t count,
                                                                uint32_t ij_write_disable,
                                                                uint32_t end_of_quad) {
@@ -1455,6 +1467,32 @@ static inline uint32_t a830_gen8_sp_ps_initial_tex_load_cntl(uint32_t count,
            (end_of_quad ? (1u << 4) : 0u) |
            (0x1FFu << 6) |
            (0x1FFu << 16);
+}
+
+/* A7XX-/A8XX SP_PS_INITIAL_TEX_LOAD_CMD(i) (Mesa a6xx.xml:4082-4092). */
+static inline uint32_t a830_gen8_sp_ps_initial_tex_load_cmd(uint32_t src,
+                                                              uint32_t samp_id,
+                                                              uint32_t tex_id,
+                                                              uint32_t dst,
+                                                              uint32_t wrmask,
+                                                              uint32_t half_prec,
+                                                              uint32_t bindless,
+                                                              uint32_t cmd) {
+    return (src & 0x7Fu) |
+           ((samp_id & 0x7u) << 7) |
+           ((tex_id & 0x7u) << 10) |
+           ((dst & 0x3Fu) << 13) |
+           ((wrmask & 0xFu) << 19) |
+           (half_prec ? (1u << 23) : 0u) |
+           (bindless ? (1u << 25) : 0u) |
+           ((cmd & 0xFu) << 26);
+}
+
+/* SP_PS_INITIAL_TEX_INDEX_CMD(i) (Mesa a6xx.xml:4094-4098). */
+static inline uint32_t a830_gen8_sp_ps_initial_tex_index_cmd(uint32_t samp_bindless_id,
+                                                               uint32_t tex_bindless_id) {
+    return (samp_bindless_id & 0xFFFFu) |
+           ((tex_bindless_id & 0xFFFFu) << 16);
 }
 
 static inline uint32_t a830_gen8_sp_ps_cntl_1(uint32_t sysval_regs_count,

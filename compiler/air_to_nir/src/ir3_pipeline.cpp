@@ -2327,8 +2327,24 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
         refl.num_sampler_prefetch = std::min<uint32_t>(v->num_sampler_prefetch, A830_AIR_MAX_SAMPLER_PREFETCH);
         refl.prefetch_bary_type = static_cast<uint32_t>(v->prefetch_bary_type);
         refl.prefetch_end_of_quad = (v->prefetch_end_of_quad && !used_shfl_deriv) ? 1u : 0u;
+        if (refl.num_sampler_prefetch > 0u) {
+            if (refl.prefetch_bary_type >= 7u ||
+                (VALIDREG(refl.fs_ij_regid[refl.prefetch_bary_type]) &&
+                 refl.fs_ij_regid[refl.prefetch_bary_type] != regid(0, 0))) {
+                ir3_shader_destroy(shader);
+                res.status = A830_AIR_ERR_IR3_COMPILE_FAILED;
+                res.error_detail = "internal compiler error: FS sampler prefetch requires barycentric IJ in r0.x or unused";
+                return res;
+            }
+        }
         for (uint32_t i = 0; i < refl.num_sampler_prefetch; ++i) {
             const struct ir3_sampler_prefetch &sp = v->sampler_prefetch[i];
+            if (sp.tex_opc != OPC_SAM || sp.dst > 0x3Fu || sp.samp_id > 7u || sp.tex_id > 7u) {
+                ir3_shader_destroy(shader);
+                res.status = A830_AIR_ERR_IR3_COMPILE_FAILED;
+                res.error_detail = "internal compiler error: FS sampler prefetch exceeds A8XX SP_PS_INITIAL_TEX_LOAD_CMD encoding";
+                return res;
+            }
             A830AirSamplerPrefetch &dst = refl.sampler_prefetch[i];
             dst.src = sp.src;
             dst.bindless = sp.bindless ? 1u : 0u;
@@ -2339,7 +2355,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
             dst.dst = sp.dst;
             dst.wrmask = sp.wrmask;
             dst.half_precision = sp.half_precision;
-            dst.tex_opc = (sp.tex_opc == OPC_SAM) ? 0u : static_cast<uint8_t>(sp.tex_opc);
+            dst.tex_opc = 0u; /* OPC_SAM -> mapped to TEX_PREFETCH_SAM (1) at PM4 emission */
         }
 
         // Hard compile-time safety invariant (B1-P0.1 / #353 & v8 / #403): verify no FS varying slot
@@ -2366,7 +2382,7 @@ LoweringResult compile_air_entry_to_ir3(void *mesa_ir3_compiler,
                 has_nonflat_bary = true;
             }
         }
-        if (has_nonflat_bary) {
+        if (has_nonflat_bary && refl.num_sampler_prefetch == 0u) {
             bool any_ij = false;
             for (unsigned i = 0; i < 7u; ++i) {
                 if (VALIDREG(refl.fs_ij_regid[i])) {

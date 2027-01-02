@@ -29,7 +29,7 @@ void test_gen8_compiler_create() {
     assert(a830_air_compiler_has_mesa_backend(c) == 1);
     const char *rev = a830_air_compiler_revision();
     assert(rev != nullptr && rev[0] != '\0');
-    assert(std::strstr(rev, "air-to-nir-v38-") != nullptr);
+    assert(std::strstr(rev, "air-to-nir-v39-") != nullptr);
     a830_air_compiler_destroy(c);
 
     // Unsupported chip id must be rejected cleanly
@@ -164,8 +164,13 @@ void test_format_v3_atomic_disk_cache() {
     in.reflection.cs_wgid_constid     = 0xC0u;
     in.reflection.cs_wgsize_constid   = A830_AIR_INVALID_REGID;
     in.reflection.cs_num_workgroups_constid = A830_AIR_INVALID_REGID;
-    in.reflection.bindings            = &bind;
-    in.reflection.binding_count       = 1u;
+    in.reflection.num_sampler_prefetch      = 2u;
+    in.reflection.prefetch_bary_type        = 0u;
+    in.reflection.prefetch_end_of_quad      = 1u;
+    in.reflection.sampler_prefetch[0]       = {0u, 1u, 1u, 1u, 160u, 32u, 4u, 0xFu, 1u, 0u};
+    in.reflection.sampler_prefetch[1]       = {2u, 1u, 1u, 1u, 161u, 33u, 8u, 0xFu, 0u, 0u};
+    in.reflection.bindings                  = &bind;
+    in.reflection.binding_count             = 1u;
 
     assert(a830_air_cache_store(dir, &key, &in) == A830_AIR_CACHE_STORED);
 
@@ -176,6 +181,11 @@ void test_format_v3_atomic_disk_cache() {
     assert(out.reflection.chip_id == A830_AIR_CHIP_ADRENO_830);
     assert(out.reflection.constlen_vec4s == 8u);
     assert(out.reflection.cs_wgid_constid == 0xC0u);
+    assert(out.reflection.num_sampler_prefetch == 2u);
+    assert(out.reflection.prefetch_bary_type == 0u);
+    assert(out.reflection.prefetch_end_of_quad == 1u);
+    assert(std::memcmp(out.reflection.sampler_prefetch, in.reflection.sampler_prefetch,
+                       sizeof(in.reflection.sampler_prefetch)) == 0);
     assert(out.reflection.binding_count == 1u);
     assert(out.reflection.bindings[0].kind == A830_AIR_BIND_BUFFER_DEVICE);
     a830_air_shader_free(&out);
@@ -194,6 +204,9 @@ void test_format_v3_atomic_disk_cache() {
     assert(blobOut.ir3_byte_count == sizeof(fakeIr3));
     assert(std::memcmp(blobOut.ir3_bytes, fakeIr3, sizeof(fakeIr3)) == 0);
     assert(blobOut.reflection.cs_wgid_constid == 0xC0u);
+    assert(blobOut.reflection.num_sampler_prefetch == 2u);
+    assert(std::memcmp(blobOut.reflection.sampler_prefetch, in.reflection.sampler_prefetch,
+                       sizeof(in.reflection.sampler_prefetch)) == 0);
     assert(blobOut.reflection.binding_count == 1u);
     a830_air_shader_free(&blobOut);
     // Wrong chip_id and single-bit corruption must be rejected
@@ -1197,6 +1210,258 @@ entry:
     std::printf("  [PASS] test_is_null_texture_lowering (static true, runtime t0/t1 GETSIZE/GETBUF, Selected+null, FC-pruned, CS/VS/FS desc_set)\n");
 }
 
+const char *kFsPrefetchTestLl = R"LL(
+target datalayout = "e-p:64:64:64-i32:32:32-f32:32:32-n8:16:32"
+target triple = "air64-apple-ios18.0.0"
+
+declare <4 x float> @air.sample_texture_2d.v4f32(ptr addrspace(1), ptr addrspace(2), <2 x float>, i1, <2 x i32>, i1, float, float, i32)
+
+define <4 x float> @fs_pf(<2 x float> %uv, ptr addrspace(1) %tex, ptr addrspace(2) %smp, ptr addrspace(2) %cb) {
+entry:
+  %t = call <4 x float> @air.sample_texture_2d.v4f32(ptr addrspace(1) %tex, ptr addrspace(2) %smp, <2 x float> %uv, i1 false, <2 x i32> zeroinitializer, i1 false, float 0.0, float 0.0, i32 0)
+  %k = load <4 x float>, ptr addrspace(2) %cb, align 16
+  %r = fmul <4 x float> %t, %k
+  ret <4 x float> %r
+}
+
+!air.fragment = !{!0}
+!0 = !{ptr @fs_pf, !1, !2}
+!1 = !{!6}
+!2 = !{!3, !4, !5, !7}
+!3 = !{i32 0, !"air.fragment_input", !"user(locn0)", !"air.arg_type_name", !"float2", !"air.arg_name", !"uv"}
+!4 = !{i32 1, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.sample", !"air.arg_type_name", !"texture2d<float, access::sample>", !"air.arg_name", !"tex"}
+!5 = !{i32 2, !"air.sampler", !"air.location_index", i32 0, i32 1, !"air.arg_type_name", !"sampler", !"air.arg_name", !"smp"}
+!6 = !{!"air.render_target", i32 0, i32 0}
+!7 = !{i32 3, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.address_space", i32 2, !"air.read", !"air.buffer_size", i32 16, !"air.arg_type_name", !"float4*", !"air.arg_name", !"cb"}
+)LL";
+
+void check_no_early_preamble_child() {
+    const char *rev = a830_air_compiler_revision();
+    assert(rev != nullptr && std::strstr(rev, "-noep") != nullptr);
+    A830AirCompiler *c = nullptr;
+    assert(a830_air_compiler_create(A830_AIR_CHIP_ADRENO_830, &c) == A830_AIR_OK);
+    std::vector<uint8_t> bc;
+    assert(assembleLlToBc(kFsPrefetchTestLl, bc));
+    A830AirCompileRequest req{};
+    req.bitcode_bytes = bc.data();
+    req.bitcode_size  = bc.size();
+    req.function_name = "fs_pf";
+    req.flags         = A830_AIR_FLAG_ALLOW_FP16 | A830_AIR_FLAG_BINDLESS | A830_AIR_FLAG_FS_DESC_SET_1;
+    A830AirCompiledShader out{};
+    assert(a830_air_compile(c, &req, &out) == A830_AIR_OK);
+    assert((out.reflection.flags & A830_AIR_REFL_EARLY_PREAMBLE) == 0u);
+    a830_air_shader_free(&out);
+    a830_air_compiler_destroy(c);
+}
+
+void check_no_tex_prefetch_child() {
+    const char *rev = a830_air_compiler_revision();
+    assert(rev != nullptr && std::strstr(rev, "-noprefetch") != nullptr);
+    A830AirCompiler *c = nullptr;
+    assert(a830_air_compiler_create(A830_AIR_CHIP_ADRENO_830, &c) == A830_AIR_OK);
+    std::vector<uint8_t> bc;
+    assert(assembleLlToBc(kFsPrefetchTestLl, bc));
+    A830AirCompileRequest req{};
+    req.bitcode_bytes = bc.data();
+    req.bitcode_size  = bc.size();
+    req.function_name = "fs_pf";
+    req.flags         = A830_AIR_FLAG_ALLOW_FP16 | A830_AIR_FLAG_BINDLESS | A830_AIR_FLAG_FS_DESC_SET_1;
+    A830AirCompiledShader out{};
+    assert(a830_air_compile(c, &req, &out) == A830_AIR_OK);
+    assert(out.reflection.num_sampler_prefetch == 0u);
+    a830_air_shader_free(&out);
+    a830_air_compiler_destroy(c);
+}
+
+void test_pillar_a_ep_fp16_unroll_prefetch(const char *self_argv0) {
+    const char *rev = a830_air_compiler_revision();
+    assert(std::strstr(rev, "air-to-nir-v39-") != nullptr);
+    assert(std::strstr(rev, "-noep") == nullptr);
+    assert(std::strstr(rev, "-noprefetch") == nullptr);
+
+    A830AirCompiler *c = nullptr;
+    assert(a830_air_compiler_create(A830_AIR_CHIP_ADRENO_830, &c) == A830_AIR_OK);
+
+    // A1 + A3: FS with UBO load (early preamble) + direct UV sample (prefetch)
+    {
+        std::vector<uint8_t> bc;
+        assert(assembleLlToBc(kFsPrefetchTestLl, bc));
+        A830AirCompileRequest req{};
+        req.bitcode_bytes = bc.data();
+        req.bitcode_size  = bc.size();
+        req.function_name = "fs_pf";
+        req.flags         = A830_AIR_FLAG_ALLOW_FP16 | A830_AIR_FLAG_BINDLESS |
+                            A830_AIR_FLAG_FS_DESC_SET_1 | A830_AIR_FLAG_CAPTURE_DISASM;
+        A830AirCompiledShader out{};
+        assert(a830_air_compile(c, &req, &out) == A830_AIR_OK);
+        assert((out.reflection.flags & A830_AIR_REFL_EARLY_PREAMBLE) != 0u);
+        assert(out.disasm_utf8 && to_lower_ascii(out.disasm_utf8).find("shps") != std::string::npos);
+        assert(out.reflection.num_sampler_prefetch >= 1u);
+        const auto &pf0 = out.reflection.sampler_prefetch[0];
+        assert(pf0.bindless == 1u && pf0.tex_opc == 0u);
+        assert(pf0.dst <= 0x3Fu && pf0.samp_id <= 7u && pf0.tex_id <= 7u);
+        a830_air_shader_free(&out);
+    }
+
+    // A2a: native 16-bit half pow/powr (hlog2/hexp2, no f2f32/f2f16 widening)
+    {
+        const std::string fp16_pow_ll = R"LL(
+target datalayout = "e-p:64:64:64-i32:32:32-f32:32:32-n8:16:32"
+target triple = "air64-apple-ios18.0.0"
+
+declare half @air.powr.f16(half, half)
+declare half @air.pow.f16(half, half)
+
+define void @k_hpow(ptr addrspace(1) %in, ptr addrspace(1) %out, i32 %gid) {
+entry:
+  %p0 = getelementptr inbounds half, ptr addrspace(1) %in, i32 %gid
+  %p1 = getelementptr inbounds half, ptr addrspace(1) %p0, i32 1
+  %a = load half, ptr addrspace(1) %p0, align 2
+  %b = load half, ptr addrspace(1) %p1, align 2
+  %r0 = call half @air.powr.f16(half %a, half %b)
+  %r1 = call half @air.pow.f16(half %a, half %b)
+  %s = fadd half %r0, %r1
+  %o = getelementptr inbounds half, ptr addrspace(1) %out, i32 %gid
+  store half %s, ptr addrspace(1) %o, align 2
+  ret void
+}
+
+!air.kernel = !{!0}
+!0 = !{ptr @k_hpow, !1, !2}
+!1 = !{}
+!2 = !{!3, !4, !5}
+!3 = !{i32 0, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.address_space", i32 1, !"air.read", !"air.arg_type_name", !"half*", !"air.arg_name", !"in"}
+!4 = !{i32 1, !"air.buffer", !"air.location_index", i32 1, i32 1, !"air.address_space", i32 1, !"air.write", !"air.arg_type_name", !"half*", !"air.arg_name", !"out"}
+!5 = !{i32 2, !"air.thread_position_in_grid", !"air.arg_type_name", !"uint", !"air.arg_name", !"gid"}
+)LL";
+        const CompiledProbe p = compile_ll_probe(c, fp16_pow_ll, "k_hpow");
+        assert(p.status == A830_AIR_OK);
+        const std::string dl = to_lower_ascii(p.disasm);
+        assert(p.nir.find("flog2") != std::string::npos);
+        assert(p.nir.find("fexp2") != std::string::npos);
+        assert(p.nir.find("f2f32") == std::string::npos);
+        assert(p.nir.find("f2f16") == std::string::npos);
+        assert(dl.find("hlog2") != std::string::npos);
+        assert(dl.find("hexp2") != std::string::npos);
+    }
+
+    // A2b: FS read-only texture sample loop partial 4x unroll with 0 spill
+    {
+        const std::string fs_blur_ll = R"LL(
+target datalayout = "e-p:64:64:64-i32:32:32-f32:32:32-n8:16:32"
+target triple = "air64-apple-ios18.0.0"
+
+declare <4 x float> @air.sample_texture_2d.v4f32(ptr addrspace(1), ptr addrspace(2), <2 x float>, i1, <2 x i32>, i1, float, float, i32)
+
+define <4 x float> @fs_blur(<2 x float> %uv, ptr addrspace(1) %tex, ptr addrspace(2) %smp, ptr addrspace(2) %cb) {
+entry:
+  %n = load i32, ptr addrspace(2) %cb, align 4
+  br label %loop
+
+loop:
+  %i = phi i32 [ 0, %entry ], [ %next, %loop ]
+  %acc = phi <4 x float> [ zeroinitializer, %entry ], [ %acc2, %loop ]
+  %fi = sitofp i32 %i to float
+  %du = fmul float %fi, 0.0078125
+  %u0 = extractelement <2 x float> %uv, i32 0
+  %u1 = fadd float %u0, %du
+  %c = insertelement <2 x float> %uv, float %u1, i32 0
+  %s = call <4 x float> @air.sample_texture_2d.v4f32(ptr addrspace(1) %tex, ptr addrspace(2) %smp, <2 x float> %c, i1 false, <2 x i32> zeroinitializer, i1 true, float 0.0, float 0.0, i32 0)
+  %acc2 = fadd <4 x float> %acc, %s
+  %next = add i32 %i, 1
+  %done = icmp eq i32 %next, %n
+  br i1 %done, label %exit, label %loop
+
+exit:
+  ret <4 x float> %acc2
+}
+
+!air.fragment = !{!0}
+!0 = !{ptr @fs_blur, !1, !2}
+!1 = !{!6}
+!2 = !{!3, !4, !5, !7}
+!3 = !{i32 0, !"air.fragment_input", !"user(locn0)", !"air.arg_type_name", !"float2", !"air.arg_name", !"uv"}
+!4 = !{i32 1, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.sample", !"air.arg_type_name", !"texture2d<float, access::sample>", !"air.arg_name", !"tex"}
+!5 = !{i32 2, !"air.sampler", !"air.location_index", i32 0, i32 1, !"air.arg_type_name", !"sampler", !"air.arg_name", !"smp"}
+!6 = !{!"air.render_target", i32 0, i32 0}
+!7 = !{i32 3, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.address_space", i32 2, !"air.read", !"air.buffer_size", i32 4, !"air.arg_type_name", !"int*", !"air.arg_name", !"cb"}
+)LL";
+        std::vector<uint8_t> bc;
+        assert(assembleLlToBc(fs_blur_ll, bc));
+        A830AirCompileRequest req{};
+        req.bitcode_bytes = bc.data();
+        req.bitcode_size  = bc.size();
+        req.function_name = "fs_blur";
+        req.flags         = A830_AIR_FLAG_ALLOW_FP16 | A830_AIR_FLAG_BINDLESS |
+                            A830_AIR_FLAG_FS_DESC_SET_1 | A830_AIR_FLAG_CAPTURE_NIR |
+                            A830_AIR_FLAG_CAPTURE_DISASM;
+        A830AirCompiledShader out{};
+        assert(a830_air_compile(c, &req, &out) == A830_AIR_OK);
+        assert(out.reflection.pvtmem_size_bytes == 0u);
+        assert(out.nir_utf8 && count_substr(out.nir_utf8, "txl ") >= 4u);
+        a830_air_shader_free(&out);
+
+        // Negative guard: implicit-LOD FS texture loop (is_lod=false -> nir_texop_tex) must NOT unroll.
+        const std::string fs_blur_implicit_ll = R"LL(
+target datalayout = "e-p:64:64:64-i32:32:32-f32:32:32-n8:16:32"
+target triple = "air64-apple-ios18.0.0"
+
+declare <4 x float> @air.sample_texture_2d.v4f32(ptr addrspace(1), ptr addrspace(2), <2 x float>, i1, <2 x i32>, i1, float, float, i32)
+
+define <4 x float> @fs_blur_imp(<2 x float> %uv, ptr addrspace(1) %img, ptr addrspace(2) %smp, ptr addrspace(2) %cb) {
+entry:
+  %n = load i32, ptr addrspace(2) %cb, align 4
+  br label %loop
+
+loop:
+  %i = phi i32 [ 0, %entry ], [ %next, %loop ]
+  %acc = phi <4 x float> [ zeroinitializer, %entry ], [ %acc2, %loop ]
+  %fi = sitofp i32 %i to float
+  %du = fmul float %fi, 0.0078125
+  %u0 = extractelement <2 x float> %uv, i32 0
+  %u1 = fadd float %u0, %du
+  %c = insertelement <2 x float> %uv, float %u1, i32 0
+  %s = call <4 x float> @air.sample_texture_2d.v4f32(ptr addrspace(1) %img, ptr addrspace(2) %smp, <2 x float> %c, i1 false, <2 x i32> zeroinitializer, i1 false, float 0.0, float 0.0, i32 0)
+  %acc2 = fadd <4 x float> %acc, %s
+  %next = add i32 %i, 1
+  %done = icmp eq i32 %next, %n
+  br i1 %done, label %exit, label %loop
+
+exit:
+  ret <4 x float> %acc2
+}
+
+!air.fragment = !{!0}
+!0 = !{ptr @fs_blur_imp, !1, !2}
+!1 = !{!6}
+!2 = !{!3, !4, !5, !7}
+!3 = !{i32 0, !"air.fragment_input", !"user(locn0)", !"air.arg_type_name", !"float2", !"air.arg_name", !"uv"}
+!4 = !{i32 1, !"air.texture", !"air.location_index", i32 0, i32 1, !"air.sample", !"air.arg_type_name", !"texture2d<float, access::sample>", !"air.arg_name", !"img"}
+!5 = !{i32 2, !"air.sampler", !"air.location_index", i32 0, i32 1, !"air.arg_type_name", !"sampler", !"air.arg_name", !"smp"}
+!6 = !{!"air.render_target", i32 0, i32 0}
+!7 = !{i32 3, !"air.buffer", !"air.location_index", i32 0, i32 1, !"air.address_space", i32 2, !"air.read", !"air.buffer_size", i32 4, !"air.arg_type_name", !"int*", !"air.arg_name", !"cb"}
+)LL";
+        std::vector<uint8_t> bcImp;
+        assert(assembleLlToBc(fs_blur_implicit_ll, bcImp));
+        A830AirCompileRequest reqImp{};
+        reqImp.bitcode_bytes = bcImp.data();
+        reqImp.bitcode_size  = bcImp.size();
+        reqImp.function_name = "fs_blur_imp";
+        reqImp.flags         = A830_AIR_FLAG_ALLOW_FP16 | A830_AIR_FLAG_BINDLESS |
+                               A830_AIR_FLAG_FS_DESC_SET_1 | A830_AIR_FLAG_CAPTURE_NIR;
+        A830AirCompiledShader outImp{};
+        assert(a830_air_compile(c, &reqImp, &outImp) == A830_AIR_OK);
+        assert(outImp.nir_utf8 && count_substr(outImp.nir_utf8, "tex ") < 4u);
+        a830_air_shader_free(&outImp);
+    }
+
+    a830_air_compiler_destroy(c);
+
+    run_fresh_process_with_env(self_argv0, "--no-ep-child", "A830_AIR_NO_EARLY_PREAMBLE", "1");
+    run_fresh_process_with_env(self_argv0, "--no-prefetch-child", "A830_AIR_NO_TEX_PREFETCH", "1");
+    std::printf("  [PASS] test_pillar_a_ep_fp16_unroll_prefetch (A1 ep+noep, A2 hpow+fs_unroll4 0 spill, A3 prefetch+noprefetch)\n");
+}
+
 } // namespace
 
 int main(int argc, char **argv) {
@@ -1208,6 +1473,14 @@ int main(int argc, char **argv) {
         check_fs_deriv_shfl_opt_in_child();
         return 0;
     }
+    if (argc > 1 && std::strcmp(argv[1], "--no-ep-child") == 0) {
+        check_no_early_preamble_child();
+        return 0;
+    }
+    if (argc > 1 && std::strcmp(argv[1], "--no-prefetch-child") == 0) {
+        check_no_tex_prefetch_child();
+        return 0;
+    }
     std::printf("Running Phase 2/9 Gen8 nm_air + Errata + Format-v3 Cache + imgBlk tests...\n");
     test_gen8_compiler_create();
     test_gen8_errata_guardrails();
@@ -1216,6 +1489,7 @@ int main(int argc, char **argv) {
     test_v59_and_deriv_compiler_invariants(argv[0]);
     test_stib_nonzero_lod_mip_table();
     test_is_null_texture_lowering();
+    test_pillar_a_ep_fp16_unroll_prefetch(argv[0]);
     std::printf("ALL PHASE 2/9 NM_AIR GEN8 HOST TESTS PASSED!\n");
     return 0;
 }

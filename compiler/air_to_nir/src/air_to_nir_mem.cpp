@@ -1003,6 +1003,10 @@ bool AirToNirLowerer::lower_load(const PointerRef &ptr, uint32_t res_tid, uint32
                                ? make_bindless_handle(stage_desc_set(), ptr.desc_slot)
                                : nir_imm_int(&b_, static_cast<int>(ptr.metal_index));
             struct _nir_load_ubo_indices idx{};
+            idx.access = (ptr.desc_slot < 256u)
+                             ? static_cast<enum gl_access_qualifier>(
+                                   ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER | ACCESS_CAN_SPECULATE)
+                             : static_cast<enum gl_access_qualifier>(ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
             idx.align_mul = std::max(4u, align);
             idx.align_offset = 0;
             idx.range_base = 0;
@@ -1100,6 +1104,10 @@ bool AirToNirLowerer::lower_load(const PointerRef &ptr, uint32_t res_tid, uint32
                            ? make_bindless_handle(stage_desc_set(), ptr.desc_slot)
                            : nir_imm_int(&b_, static_cast<int>(ptr.metal_index));
         struct _nir_load_ubo_indices idx{};
+        idx.access = (ptr.desc_slot < 256u)
+                         ? static_cast<enum gl_access_qualifier>(
+                               ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER | ACCESS_CAN_SPECULATE)
+                         : static_cast<enum gl_access_qualifier>(ACCESS_NON_WRITEABLE | ACCESS_CAN_REORDER);
         idx.align_mul = eff_align;
         idx.align_offset = 0;
         idx.range_base = 0;

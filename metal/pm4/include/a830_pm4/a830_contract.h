@@ -427,6 +427,21 @@ typedef struct a830_ir3_io_reg {
     bool half_precision;
 } a830_ir3_io_reg_t;
 
+#define A830_MAX_SAMPLER_PREFETCH 4u
+
+typedef struct a830_fs_prefetch_cmd {
+    uint8_t  src;
+    uint8_t  bindless;
+    uint8_t  samp_id;
+    uint8_t  tex_id;
+    uint16_t samp_bindless_id;
+    uint16_t tex_bindless_id;
+    uint8_t  dst;
+    uint8_t  wrmask;
+    uint8_t  half_precision;
+    uint8_t  tex_opc; /* 0 = OPC_SAM -> A830_TEX_PREFETCH_SAM (1) */
+} a830_fs_prefetch_cmd_t;
+
 typedef struct a830_ir3_shader {
     uint64_t chip_id;
     uint32_t gen;
@@ -478,6 +493,9 @@ typedef struct a830_ir3_shader {
     bool uses_bindless;
     bool uses_fb_fetch;      /* Stage C-C3: framebuffer fetch consumer (ir3) */
     uint8_t fb_fetch_mask;   /* Stage C-C3: bit n = color(n) fb-read */
+    uint8_t fs_prefetch_count;
+    uint8_t fs_prefetch_end_of_quad;
+    a830_fs_prefetch_cmd_t fs_prefetch[A830_MAX_SAMPLER_PREFETCH];
     bool per_sample_shading; /* Stage C-C3: set when uses_fb_fetch && MSAA (air2ir3 library.cpp:330-337) */
     uint32_t cs_const_local_size_vec4;
     uint32_t cs_const_num_workgroups_vec4;

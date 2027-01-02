@@ -304,6 +304,9 @@ if [ "$SKIP_HOST" = 0 ]; then
   clang++ -std=c++20 -O2 -Wall -Wextra -Werror \
     -Iabi -Imetal/pm4 -I"$A830_PM4_DIR/include" \
     -c tools/a830-emit-replay/replay_emit_dump.cpp -o "$OUT_DIR/replay_emit_dump_host.o"
+  clang++ -std=c++20 -O2 -Wall -Wextra -Werror \
+    -I"$A830_AIR_DIR/include" \
+    -c tools/a830-air-stats/main.cpp -o "$OUT_DIR/a830_air_stats_host.o"
 
   clang++ -O2 -fuse-ld=lld \
     "$OUT_DIR/a830_ir3_mesa_bridge_host.o" \
@@ -335,6 +338,12 @@ if [ "$SKIP_HOST" = 0 ]; then
     "$REPO_ROOT/build/a830-pm4-host/liba830_pm4_static.a" \
     -lm -lpthread \
     -o "$OUT_DIR/a830-emit-replay-host"
+  clang++ -O2 -fuse-ld=lld \
+    "$OUT_DIR/a830_air_stats_host.o" \
+    "$REPO_ROOT/build/a830-air-host/liba830_air_static.a" \
+    "$REPO_ROOT/build/mesa-ir3-host/lib/liba830_ir3_static.a" \
+    -lz -lm -lpthread \
+    -o "$OUT_DIR/a830-air-stats-host"
   rm -f "$OUT_DIR"/*_host.o
 
   "$OUT_DIR/a830-ir3-smoke-host" | tee "$OUT_DIR/a830-smoke-disasm.txt"

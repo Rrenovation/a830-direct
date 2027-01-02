@@ -1086,6 +1086,83 @@ void test12_sysmem_10_clear_single_ensure() {
                 ib1.segs[0].used, ib1.lastEnsureMinDw);
 }
 
+void test13_early_preamble_and_fs_prefetch_pm4() {
+    A830RenderPipelinePayload pl{};
+    A830RenderPipelineMrtExtPayload mrt{};
+    A830RenderPipelineLinkageExtPayload link{};
+    A830RenderPipelineExt2Payload ext2{};
+    makeDummyPsoQuartet(pl, mrt, link, ext2);
+
+    // 1. Default flags = 0: early_preamble bits off, prefetch count = 0
+    pl.vs_flags = 0u;
+    pl.fs_flags = 0u;
+    uint32_t sds[256]{};
+    uint32_t sdsWords = 0u;
+    CHECK(a830_pm4_compile_pso_draw_state(&pl, &mrt, &link, &ext2, sds, 256u, &sdsWords) == A830_EMIT_OK);
+    uint32_t pkts = 0u;
+    CHECK(a830_pm4_validate(sds, sdsWords, &pkts) == A830_OK);
+    std::vector<RegWrite> regs;
+    walkPackets(sds, sdsWords, &regs, nullptr);
+    bool sawVs0 = false, sawPs0 = false, sawPfCntl = false;
+    for (const auto &rw : regs) {
+        if (rw.reg == A830_REG_A6XX_SP_VS_CNTL_0) { CHECK((rw.val & (1u << 21)) == 0u); sawVs0 = true; }
+        if (rw.reg == A830_REG_A6XX_SP_PS_CNTL_0) { CHECK((rw.val & (1u << 28)) == 0u); sawPs0 = true; }
+        if (rw.reg == A830_REG_A6XX_SP_PS_INITIAL_TEX_LOAD_CNTL) { CHECK((rw.val & 0x7u) == 0u); sawPfCntl = true; }
+    }
+    CHECK(sawVs0 && sawPs0 && sawPfCntl);
+
+    // 2. early_preamble enabled + 2 bindless OPC_SAM FS prefetches
+    pl.vs_flags = 1u;
+    pl.fs_flags = 1u;
+    link.fs_ij_regid[0] = 0u; // r0.x
+    a830_ir3_shader_t vs{}, fs{};
+    a830_pso_draw_template_t tpl{};
+    a830_pso_fill_draw_template(&pl, &mrt, &link, &ext2, &vs, &fs, &tpl);
+    CHECK(vs.early_preamble && fs.early_preamble);
+
+    A830FsPrefetchPayload pf{};
+    pf.count = 2u;
+    pf.end_of_quad = 1u;
+    pf.cmds[0] = {160u, 32u, 0u, 1u, 1u, 4u, 0xFu, 1u, 1u, 0u, 0u};
+    pf.cmds[1] = {161u, 33u, 2u, 2u, 3u, 8u, 0x7u, 0u, 1u, 0u, 0u};
+    CHECK(a830_pso_apply_fs_prefetch(&fs, &tpl, &pf) == A830_EMIT_OK);
+    CHECK(fs.fs_prefetch_count == 2u && tpl.fs_prefetch_count == 2u);
+
+    // Fail-Fast on out-of-range prefetch count or A7XX-/A8XX 3-bit bindless base
+    A830FsPrefetchPayload badPf = pf;
+    badPf.count = 5u;
+    CHECK(a830_pso_apply_fs_prefetch(&fs, &tpl, &badPf) != A830_EMIT_OK);
+    badPf = pf;
+    badPf.cmds[0].tex_id = 8u;
+    CHECK(a830_pso_apply_fs_prefetch(&fs, &tpl, &badPf) != A830_EMIT_OK);
+
+    sdsWords = 0u;
+    CHECK(a830_pm4_compile_pso_draw_state_ex(&pl, &mrt, &link, &ext2, &pf,
+                                             sds, 256u, &sdsWords) == A830_EMIT_OK);
+    CHECK(a830_pm4_validate(sds, sdsWords, &pkts) == A830_OK);
+    regs.clear();
+    walkPackets(sds, sdsWords, &regs, nullptr);
+    const uint32_t wantCntl = a830_gen8_sp_ps_initial_tex_load_cntl(2u, 0u, 1u);
+    const uint32_t wantLoad0 = a830_gen8_sp_ps_initial_tex_load_cmd(
+        0u, 1u, 1u, 4u, 0xFu, 1u, 1u, A830_TEX_PREFETCH_SAM);
+    const uint32_t wantLoad1 = a830_gen8_sp_ps_initial_tex_load_cmd(
+        2u, 2u, 3u, 8u, 0x7u, 0u, 1u, A830_TEX_PREFETCH_SAM);
+    const uint32_t wantIdx0 = a830_gen8_sp_ps_initial_tex_index_cmd(160u, 32u);
+    const uint32_t wantIdx1 = a830_gen8_sp_ps_initial_tex_index_cmd(161u, 33u);
+    int matched = 0;
+    for (const auto &rw : regs) {
+        if (rw.reg == A830_REG_A6XX_SP_VS_CNTL_0) { CHECK((rw.val & (1u << 21)) != 0u); ++matched; }
+        if (rw.reg == A830_REG_A6XX_SP_PS_CNTL_0) { CHECK((rw.val & (1u << 28)) != 0u); ++matched; }
+        if (rw.reg == A830_REG_A6XX_SP_PS_INITIAL_TEX_LOAD_CNTL) { CHECK(rw.val == wantCntl); ++matched; }
+        if (rw.reg == A830_REG_A7XX_SP_PS_INITIAL_TEX_LOAD_CMD(0)) { CHECK(rw.val == wantLoad0); ++matched; }
+        if (rw.reg == A830_REG_A7XX_SP_PS_INITIAL_TEX_LOAD_CMD(1)) { CHECK(rw.val == wantLoad1); ++matched; }
+        if (rw.reg == A830_REG_A7XX_SP_PS_INITIAL_TEX_INDEX_CMD(0)) { CHECK(rw.val == wantIdx0); ++matched; }
+        if (rw.reg == A830_REG_A7XX_SP_PS_INITIAL_TEX_INDEX_CMD(1)) { CHECK(rw.val == wantIdx1); ++matched; }
+    }
+    CHECK(matched == 7);
+    std::printf("  [PASS] test13_early_preamble_and_fs_prefetch_pm4 (sds=%u dw, matched=7)\n", sdsWords);
+}
+
 } // namespace
 
 static_assert(sizeof(a830_draw_fast_t) <= 512, "a830_draw_fast_t > 512 B");
@@ -1113,6 +1190,7 @@ int main() {
     test10_64draw_fbfetch_single_indirect_and_8dw_barriers();
     test11_direct_draw_vs_driver_params();
     test12_sysmem_10_clear_single_ensure();
-    std::printf("[ALL PASS] test_a830_direct_1pass (12/12, NO pm4_a830_cabi.cpp)\n");
+    test13_early_preamble_and_fs_prefetch_pm4();
+    std::printf("[ALL PASS] test_a830_direct_1pass (13/13, NO pm4_a830_cabi.cpp)\n");
     return 0;
 }

@@ -426,6 +426,11 @@ private:
     nir_def *make_bindless_handle(uint32_t desc_set, uint32_t desc_slot) {
         struct _nir_bindless_resource_ir3_indices idx{};
         idx.desc_set = desc_set;
+        // Direct descriptor-table slots (< 256) are always backed by zero-initialized valid
+        // hardware descriptors (fault-free under culled-draw speculation, matching Mesa tu_shader.cc).
+        idx.access = (desc_slot < 256u)
+                         ? ACCESS_CAN_SPECULATE
+                         : static_cast<enum gl_access_qualifier>(0);
         return _nir_build_bindless_resource_ir3(&b_, 32, nir_imm_int(&b_, static_cast<int>(desc_slot)), idx);
     }
 

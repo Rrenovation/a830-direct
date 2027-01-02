@@ -37,8 +37,26 @@ void a830_pso_fill_shaders_and_draw_state(
     a830_ir3_shader_t *out_fs,
     a830_pm4_cabi_draw_state_t *out_state);
 
+/* Applies optional FS initial texture prefetch metadata (reusing A830FsPrefetchPayload
+ * without altering the 64-byte A830RenderPipelineExt2Payload ABI). */
+A830EmitStatus a830_pso_apply_fs_prefetch(
+    a830_ir3_shader_t *fs,
+    a830_pso_draw_template_t *pso,
+    const A830FsPrefetchPayload *pf);
+
 /* Bakes the full immutable PSO register block (SP VS/FS shaders + PVT_MEM +
- * VPC/SP/PC/GRAS/RB linkage + MRT output mapping) for CP_SET_DRAW_STATE group 0. */
+ * VPC/SP/PC/GRAS/RB linkage + SP_PS_INITIAL_TEX prefetch + MRT output mapping)
+ * for CP_SET_DRAW_STATE group 0. */
+A830EmitStatus a830_pm4_compile_pso_draw_state_ex(
+    const A830RenderPipelinePayload *pl,
+    const A830RenderPipelineMrtExtPayload *mrt_ext,
+    const A830RenderPipelineLinkageExtPayload *link_ext,
+    const A830RenderPipelineExt2Payload *ext2,
+    const A830FsPrefetchPayload *pf,
+    uint32_t *out_words,
+    uint32_t out_capacity_words,
+    uint32_t *out_word_count);
+
 A830EmitStatus a830_pm4_compile_pso_draw_state(
     const A830RenderPipelinePayload *pl,
     const A830RenderPipelineMrtExtPayload *mrt_ext,

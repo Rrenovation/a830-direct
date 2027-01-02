@@ -364,13 +364,16 @@ static bool cf_list_has_only_simple_alu_or_const(nir_block *blk) {
 
 static bool check_unroll_loop_safety(nir_loop *loop, nir_if *&out_exit_if,
                                      bool &out_break_in_then, bool &out_bottom_tested,
-                                     bool ro_only, unsigned max_inner_ifs, unsigned max_loads) {
+                                     bool ro_only, unsigned max_inner_ifs, unsigned max_loads,
+                                     unsigned max_instr_override = 0u,
+                                     unsigned *out_tex_loads = nullptr) {
     out_exit_if = nullptr;
     out_break_in_then = false;
     out_bottom_tested = false;
 
     unsigned instr_cnt = 0;
     unsigned load_cnt = 0;
+    unsigned tex_load_cnt = 0;
     unsigned inner_if_cnt = 0;
     std::vector<nir_if *> top_exits;
 
@@ -416,7 +419,10 @@ static bool check_unroll_loop_safety(nir_loop *loop, nir_if *&out_exit_if,
             nir_foreach_instr(ins, b) {
                 if (ins->type == nir_instr_type_jump) return false;
                 if (ins->type == nir_instr_type_call) return false;
-                if (ins->type == nir_instr_type_tex) ++load_cnt;
+                if (ins->type == nir_instr_type_tex) {
+                    ++load_cnt;
+                    ++tex_load_cnt;
+                }
                 if (ins->type == nir_instr_type_intrinsic) {
                     const nir_intrinsic_op op = nir_instr_as_intrinsic(ins)->intrinsic;
                     if (op == nir_intrinsic_barrier ||
@@ -433,7 +439,30 @@ static bool check_unroll_loop_safety(nir_loop *loop, nir_if *&out_exit_if,
                         op == nir_intrinsic_image_atomic ||
                         op == nir_intrinsic_image_atomic_swap ||
                         op == nir_intrinsic_bindless_image_atomic ||
-                        op == nir_intrinsic_bindless_image_atomic_swap) {
+                        op == nir_intrinsic_bindless_image_atomic_swap ||
+                        op == nir_intrinsic_ddx ||
+                        op == nir_intrinsic_ddy ||
+                        op == nir_intrinsic_ddx_fine ||
+                        op == nir_intrinsic_ddy_fine ||
+                        op == nir_intrinsic_ddx_coarse ||
+                        op == nir_intrinsic_ddy_coarse ||
+                        op == nir_intrinsic_quad_broadcast ||
+                        op == nir_intrinsic_quad_swap_horizontal ||
+                        op == nir_intrinsic_quad_swap_vertical ||
+                        op == nir_intrinsic_quad_swap_diagonal ||
+                        op == nir_intrinsic_quad_swizzle_amd ||
+                        op == nir_intrinsic_shuffle ||
+                        op == nir_intrinsic_shuffle_xor ||
+                        op == nir_intrinsic_shuffle_up ||
+                        op == nir_intrinsic_shuffle_down ||
+                        op == nir_intrinsic_read_invocation ||
+                        op == nir_intrinsic_read_first_invocation ||
+                        op == nir_intrinsic_elect ||
+                        op == nir_intrinsic_vote_any ||
+                        op == nir_intrinsic_vote_all ||
+                        op == nir_intrinsic_vote_feq ||
+                        op == nir_intrinsic_vote_ieq ||
+                        op == nir_intrinsic_ballot) {
                         return false;
                     }
                     if (ro_only &&
@@ -465,9 +494,10 @@ static bool check_unroll_loop_safety(nir_loop *loop, nir_if *&out_exit_if,
     };
 
     if (!inspect(&loop->body, true)) return false;
-    const unsigned max_instr = ro_only ? 36u : 48u;
+    const unsigned max_instr = max_instr_override ? max_instr_override : (ro_only ? 36u : 48u);
     if (top_exits.size() != 1 || load_cnt == 0u || load_cnt > max_loads ||
         instr_cnt < 3u || instr_cnt > max_instr) return false;
+    if (out_tex_loads) *out_tex_loads = tex_load_cnt;
     out_exit_if = top_exits[0];
 
     nir_cf_node *next_after_if = nir_cf_node_next(&out_exit_if->cf_node);
@@ -787,11 +817,16 @@ bool opt_partial_unroll_4x(nir_shader *nir) {
         const char *e = std::getenv("NM_AIR_UNROLL4_RO_TEX");
         return !e || !e[0] || e[0] != '0';
     }();
-    if ((!s_enable_all && !s_enable_ro && !s_enable_ro_noif) || nir->info.stage != MESA_SHADER_COMPUTE) return false;
-    const bool ro_only = !s_enable_all;
-    const unsigned max_inner_ifs = s_enable_all ? 8u : (s_enable_ro ? s_max_inner_ifs : 0u);
-    const bool gate_ro_noif = (ro_only && !s_enable_ro && !s_allow_strided);
-    const unsigned max_loads = s_enable_all ? 32u : (gate_ro_noif ? std::max(s_contig_max_loads, s_allow_ro_tex ? 3u : 2u) : 2u);
+    const bool is_fs = (nir->info.stage == MESA_SHADER_FRAGMENT);
+    if ((!s_enable_all && !s_enable_ro && !s_enable_ro_noif) ||
+        (nir->info.stage != MESA_SHADER_COMPUTE && !is_fs)) return false;
+    const bool ro_only = is_fs ? true : !s_enable_all;
+    const unsigned max_inner_ifs = is_fs ? 0u : (s_enable_all ? 8u : (s_enable_ro ? s_max_inner_ifs : 0u));
+    const bool gate_ro_noif = is_fs ? true : (ro_only && !s_enable_ro && !s_allow_strided);
+    const unsigned max_loads = is_fs ? (s_allow_ro_tex ? 2u : 0u)
+                                     : (s_enable_all ? 32u : (gate_ro_noif ? std::max(s_contig_max_loads, s_allow_ro_tex ? 3u : 2u) : 2u));
+    const unsigned fs_max_instr = is_fs ? 24u : 0u;
+    if (is_fs && max_loads == 0u) return false;
 
     auto loop_eligible_for_ro_noif_unroll = [&](nir_loop *loop, nir_phi_instr *iv_phi) -> bool {
         nir_block *header_blk = nir_loop_first_block(loop);
@@ -871,7 +906,8 @@ bool opt_partial_unroll_4x(nir_shader *nir) {
                             return;
                         }
                         nir_tex_instr *tex = nir_instr_as_tex(ins);
-                        if (tex->op != nir_texop_txf && tex->op != nir_texop_tex && tex->op != nir_texop_txl) {
+                        if (tex->op != nir_texop_txf && tex->op != nir_texop_txl &&
+                            (is_fs || tex->op != nir_texop_tex)) {
                             bad = true;
                             return;
                         }
@@ -933,8 +969,10 @@ bool opt_partial_unroll_4x(nir_shader *nir) {
             nir_if *exit_if = nullptr;
             bool break_in_then = false;
             bool bottom_tested = false;
+            unsigned loop_tex_loads = 0u;
             if (!check_unroll_loop_safety(loop, exit_if, break_in_then, bottom_tested,
-                                          ro_only, max_inner_ifs, max_loads)) continue;
+                                          ro_only, max_inner_ifs, max_loads,
+                                          fs_max_instr, &loop_tex_loads)) continue;
 
             // Decode condition (peel optional inot)
             nir_def *cond_def = exit_if->condition.ssa;
@@ -1049,7 +1087,8 @@ bool opt_partial_unroll_4x(nir_shader *nir) {
                     }
                 };
                 count_wide(&loop->body);
-                if (has_wide_ro_load && loop_nonconst_cnt >= 14u && s_wide_factor == 2u) {
+                if ((has_wide_ro_load && loop_nonconst_cnt >= 14u && s_wide_factor == 2u) ||
+                    (is_fs && loop_tex_loads >= 2u && loop_nonconst_cnt >= 12u)) {
                     unroll_k = 2u;
                 }
             }
