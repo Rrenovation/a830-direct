@@ -65,8 +65,14 @@ A830_AIR_DIR="$REPO_ROOT/compiler/air_to_nir"
 A830_AIR_UNITS=(
   air_cache.cpp
   air_metadata.cpp
-  air_to_nir.cpp
   air_to_nir_cabi.cpp
+  air_to_nir_cf.cpp
+  air_to_nir_core.cpp
+  air_to_nir_inst_inline.cpp
+  air_to_nir_intrinsics.cpp
+  air_to_nir_mem.cpp
+  air_to_nir_prepass.cpp
+  air_to_nir_tex.cpp
   bitcode_reader.cpp
   ir3_pipeline.cpp
   mtlb_parser.cpp
@@ -92,7 +98,9 @@ build_a830_air_archive() {
     done
     if [ "$A830_AIR_DIR/gen8/src/air_to_nir_gen8_errata.cpp" -nt "$archive" ] || \
        [ "$A830_AIR_DIR/src/A830AirDigest.hpp" -nt "$archive" ] || \
-       [ "$A830_AIR_DIR/src/a830_ir3_opt.inc" -nt "$archive" ]; then
+       [ "$A830_AIR_DIR/src/a830_ir3_opt.inc" -nt "$archive" ] || \
+       [ "$A830_AIR_DIR/src/air_to_nir_internal.hpp" -nt "$archive" ] || \
+       [ "$A830_AIR_DIR/include/air_to_nir/air_to_nir.hpp" -nt "$archive" ]; then
       need_rebuild=1
     fi
   fi
@@ -103,19 +111,27 @@ build_a830_air_archive() {
   fi
 
   echo "    Compiling pure C++20 Gen8 a830_air (${mode}, JOBS=${JOBS})..."
-  local mesa_flags
-  mesa_flags="$(tr '\n' ' ' < "$cflags_file")"
+  local mesa_flags=()
+  local tok
+  while IFS= read -r tok || [ -n "$tok" ]; do
+    [ -n "$tok" ] || continue
+    case "$tok" in
+      -I?*) mesa_flags+=(-isystem "${tok#-I}") ;;
+      *)    mesa_flags+=("$tok") ;;
+    esac
+  done < "$cflags_file"
   local pids=()
   local objs=()
   for u in "${A830_AIR_UNITS[@]}"; do
     local obj="$out_dir/${u%.cpp}.o"
     objs+=("$obj")
     "$cxx" "${extra_flags[@]}" -std=c++20 -O2 -fPIC \
+      -Wall -Wextra -Wno-unused-parameter -Werror \
       -DA830_AIR_HAS_MESA=1 -DNDEBUG -DBUILDING_MESA -DMESA_SYSTEM_HAS_KMS_DRM=0 \
       -DHAVE_FUNC_ATTRIBUTE_PACKED=1 -DUTIL_ARCH_LITTLE_ENDIAN=1 -DUTIL_ARCH_BIG_ENDIAN=0 \
       -DHAVE_PTHREAD=1 -DHAVE_TIMESPEC_GET=1 -DHAVE_STRUCT_TIMESPEC=1 \
       -I"$A830_AIR_DIR/include" -I"$A830_AIR_DIR/src" -I"$A830_AIR_DIR/gen8/include" \
-      $mesa_flags \
+      "${mesa_flags[@]}" \
       -c "$A830_AIR_DIR/src/$u" -o "$obj" &
     pids+=("$!")
   done

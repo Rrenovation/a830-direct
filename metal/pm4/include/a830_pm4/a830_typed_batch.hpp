@@ -246,6 +246,19 @@ public:
     }
 
     bool empty() const { return cmds_.empty(); }
+    bool withinPoolCap() const noexcept {
+        return cmds_.capacity() <= 4096u &&
+               passes_.capacity() <= 128u &&
+               constWords_.capacity() <= 16384u &&
+               viewports_.capacity() <= 512u &&
+               vertexInputs_.capacity() <= 512u &&
+               depthStencils_.capacity() <= 512u &&
+               texClears_.capacity() <= 256u &&
+               texCopies_.capacity() <= 256u &&
+               bufTexCopies_.capacity() <= 256u &&
+               mipGens_.capacity() <= 256u &&
+               primRestarts_.capacity() <= 256u;
+    }
     size_t commandCount() const { return cmds_.size(); }
     const A830TypedCmd *commandsData() const { return cmds_.data(); }
     const A830TypedCmd &command(uint32_t i) const { return cmds_[i]; }

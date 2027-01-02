@@ -6621,6 +6621,10 @@ static A830EmitStatus emit_batch_core_tpl(const CmdSource &src,
                             cmd.inline_args[3],
                         };
                     }
+                } else {
+#if defined(A830_PM4_HOST_TEST)
+                    assert(false && "unexpected gfx const/ubo outside pass in kTyped");
+#endif
                 }
                 break;
             }
