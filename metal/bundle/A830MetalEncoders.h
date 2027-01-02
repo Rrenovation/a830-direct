@@ -6,27 +6,77 @@
 #include "pm4_a830.hpp"
 #include "a830_pm4/render_pass_a830.h"
 
+struct A830ComputeEncoderState {
+    A830DirectMetalComputePipeline *__unsafe_unretained pipeline = nullptr;
+    uint64_t                        bufferBaseIovas[32]{};
+    uint64_t                        bufferBaseSizes[32]{};
+    const uint8_t                  *bufferBaseCpu[32]{};
+    uint64_t                        bufferIovas[32]{};
+    uint64_t                        bufferSizes[32]{};
+    const uint8_t                  *bufferCpu[32]{};
+    A830DirectMetalTexture         *__unsafe_unretained csTextures[32]{};
+    A830DirectMetalSampler         *__unsafe_unretained csSamplers[16]{};
+    uint32_t                        tgMemLengths[32]{};
+    uint32_t                        tgMemMask = 0u;
+    uint32_t                        imageblockSize[2]{};
+    uint32_t                        emittedSharedBytes = UINT32_MAX;
+    uint32_t                        boundBufMask = 0u;
+    uint32_t                        csTexMask = 0u;
+    uint32_t                        csSmpMask = 0u;
+    uint32_t                        dispatchCount = 0u;
+    uint32_t                        csTexWriteMask = 0u;
+    BOOL                            ctxInited = NO;
+    BOOL                            pipeEmitted = NO;
+
+    inline void resetForReuse() {
+        uint32_t m = boundBufMask;
+        while (m) {
+            const uint32_t i = static_cast<uint32_t>(__builtin_ctz(m));
+            m &= (m - 1u);
+            bufferBaseIovas[i] = 0ULL;
+            bufferBaseSizes[i] = 0ULL;
+            bufferBaseCpu[i]   = nullptr;
+            bufferIovas[i]     = 0ULL;
+            bufferSizes[i]     = 0ULL;
+            bufferCpu[i]       = nullptr;
+        }
+        m = csTexMask;
+        while (m) {
+            const uint32_t i = static_cast<uint32_t>(__builtin_ctz(m));
+            m &= (m - 1u);
+            csTextures[i] = nullptr;
+        }
+        m = csSmpMask;
+        while (m) {
+            const uint32_t i = static_cast<uint32_t>(__builtin_ctz(m));
+            m &= (m - 1u);
+            csSamplers[i] = nullptr;
+        }
+        m = tgMemMask;
+        while (m) {
+            const uint32_t i = static_cast<uint32_t>(__builtin_ctz(m));
+            m &= (m - 1u);
+            tgMemLengths[i] = 0u;
+        }
+        pipeline           = nullptr;
+        tgMemMask          = 0u;
+        imageblockSize[0]  = 0u;
+        imageblockSize[1]  = 0u;
+        emittedSharedBytes = UINT32_MAX;
+        boundBufMask       = 0u;
+        csTexMask          = 0u;
+        csSmpMask          = 0u;
+        dispatchCount      = 0u;
+        csTexWriteMask     = 0u;
+        ctxInited          = NO;
+        pipeEmitted        = NO;
+    }
+};
+
 @interface A830DirectMetalComputeEncoder : _MTLCommandEncoder {
 @public
     A830DirectMetalCommandBuffer   *_cmdBuf;
-    A830DirectMetalComputePipeline *_pipeline;
-    uint64_t                        _bufferBaseIovas[32];
-    uint64_t                        _bufferBaseSizes[32];
-    const uint8_t                  *_bufferBaseCpu[32];
-    uint64_t                        _bufferIovas[32];
-    uint64_t                        _bufferSizes[32];
-    const uint8_t                  *_bufferCpu[32];
-    A830DirectMetalTexture         *_csTextures[32];
-    A830DirectMetalSampler         *_csSamplers[16];
-    uint32_t                        _tgMemLengths[32];
-    uint32_t                        _tgMemMask;
-    uint32_t                        _imageblockSize[2];
-    uint32_t                        _emittedSharedBytes;
-    uint32_t                        _boundBufMask;
-    uint32_t                        _dispatchCount;
-    uint32_t                        _csTexWriteMask;
-    BOOL                            _ctxInited;
-    BOOL                            _pipeEmitted;
+    A830ComputeEncoderState        *_st;
     BOOL                            _ended;
 }
 - (instancetype)initWithA830CommandBuffer:(A830DirectMetalCommandBuffer *)cmdBuf;
@@ -91,119 +141,267 @@
 - (void)endEncoding;
 @end
 
-@interface A830DirectMetalRenderEncoder : _MTLCommandEncoder {
-@public
-    A830DirectMetalCommandBuffer      *_cmdBuf;
-    A830DirectMetalRenderPipeline     *_pipeline;
-    A830RenderPassBeginPayload           _rp;
-    A830RenderPassAttachmentDesc         _sepStencil;
-    BOOL                               _hasSepStencil;
-    BOOL                               _hasRenderPass;
-    uint32_t                           _rtWidth;
-    uint32_t                           _rtHeight;
-    A830ViewportScissorPayload           _vpScissor;
-    BOOL                               _vpDirty;
-    BOOL                               _hasSubpassScissor;
-    BOOL                               _pipeBound;
-    BOOL                               _vsBindlessDirty;
-    BOOL                               _fsBindlessDirty;
-    BOOL                               _vfdDirty;
-    BOOL                               _hasDraws;
-    uint32_t                           _cullMode;
-    BOOL                               _frontCw;
-    float                              _depthBias;
-    float                              _depthSlopeScale;
-    float                              _depthBiasClamp;
-    BOOL                               _depthClamp;
-    BOOL                               _vpXformDisable;
-    uint32_t                           _primitiveRestartMode; /* 0=Metal default, 1=explicit OFF, 2=explicit ON */
-    BOOL                               _primitiveRestartHasCustomIndex;
-    uint32_t                           _primitiveRestartCustomIndex;
-    A830DepthStencilPayload              _dsPayload;
-    BOOL                               _hasDsState;
-    uint32_t                           _stencilRefFront;
-    uint32_t                           _stencilRefBack;
-    float                              _blendR;
-    float                              _blendG;
-    float                              _blendB;
-    float                              _blendA;
-    BOOL                               _hasBlendColor;
-    uint64_t                           _vsBufBaseIovas[32];
-    uint64_t                           _vsBufBaseSizes[32];
-    const uint8_t                     *_vsBufBaseCpu[32];
-    uint64_t                           _vsBufIovas[32];
-    uint64_t                           _vsBufSizes[32];
-    const uint8_t                     *_vsBufCpu[32];
-    uint64_t                           _fsBufBaseIovas[32];
-    uint64_t                           _fsBufBaseSizes[32];
-    const uint8_t                     *_fsBufBaseCpu[32];
-    uint64_t                           _fsBufIovas[32];
-    uint64_t                           _fsBufSizes[32];
-    const uint8_t                     *_fsBufCpu[32];
-    A830DirectMetalTexture            *_vsTextures[32];
-    A830DirectMetalTexture            *_fsTextures[32];
-    A830DirectMetalSampler            *_vsSamplers[16];
-    A830DirectMetalSampler            *_fsSamplers[16];
+struct A830RenderEncoderState {
+    A830DirectMetalRenderPipeline *__unsafe_unretained pipeline = nullptr;
+    A830RenderPassBeginPayload         rp{};
+    A830RenderPassAttachmentDesc       sepStencil{};
+    BOOL                               hasSepStencil = NO;
+    BOOL                               hasRenderPass = NO;
+    uint32_t                           rtWidth = 0u;
+    uint32_t                           rtHeight = 0u;
+    A830ViewportScissorPayload         vpScissor{};
+    BOOL                               vpDirty = NO;
+    BOOL                               hasSubpassScissor = NO;
+    BOOL                               pipeBound = NO;
+    BOOL                               vsBindlessDirty = NO;
+    BOOL                               fsBindlessDirty = NO;
+    BOOL                               vfdDirty = NO;
+    BOOL                               hasDraws = NO;
+    uint32_t                           cullMode = A830_CB_CULL_NONE;
+    BOOL                               frontCw = YES;
+    float                              depthBias = 0.0f;
+    float                              depthSlopeScale = 0.0f;
+    float                              depthBiasClamp = 0.0f;
+    BOOL                               depthClamp = NO;
+    BOOL                               vpXformDisable = NO;
+    uint32_t                           primitiveRestartMode = 0u; /* 0=Metal default, 1=explicit OFF, 2=explicit ON */
+    BOOL                               primitiveRestartHasCustomIndex = NO;
+    uint32_t                           primitiveRestartCustomIndex = 0u;
+    A830DepthStencilPayload            dsPayload{};
+    BOOL                               hasDsState = NO;
+    uint32_t                           stencilRefFront = 0u;
+    uint32_t                           stencilRefBack = 0u;
+    float                              blendR = 0.0f;
+    float                              blendG = 0.0f;
+    float                              blendB = 0.0f;
+    float                              blendA = 0.0f;
+    BOOL                               hasBlendColor = NO;
+    uint32_t                           vsBufMask = 0u;
+    uint32_t                           fsBufMask = 0u;
+    uint32_t                           vsTexMask = 0u;
+    uint32_t                           fsTexMask = 0u;
+    uint32_t                           vsSmpMask = 0u;
+    uint32_t                           fsSmpMask = 0u;
+    uint64_t                           vsBufBaseIovas[32]{};
+    uint64_t                           vsBufBaseSizes[32]{};
+    const uint8_t                     *vsBufBaseCpu[32]{};
+    uint64_t                           vsBufIovas[32]{};
+    uint64_t                           vsBufSizes[32]{};
+    const uint8_t                     *vsBufCpu[32]{};
+    uint64_t                           fsBufBaseIovas[32]{};
+    uint64_t                           fsBufBaseSizes[32]{};
+    const uint8_t                     *fsBufBaseCpu[32]{};
+    uint64_t                           fsBufIovas[32]{};
+    uint64_t                           fsBufSizes[32]{};
+    const uint8_t                     *fsBufCpu[32]{};
+    A830DirectMetalTexture            *__unsafe_unretained vsTextures[32]{};
+    A830DirectMetalTexture            *__unsafe_unretained fsTextures[32]{};
+    A830DirectMetalSampler            *__unsafe_unretained vsSamplers[16]{};
+    A830DirectMetalSampler            *__unsafe_unretained fsSamplers[16]{};
     // Misaligned-UBO staging cache (scratch bump allocator lives on _cmdBuf across all passes)
     struct {
         uint64_t origVa;
         uint64_t size;
         uint64_t stagedVa;
-    }                                  _stagedUbos[16];
-    uint32_t                           _stagedUboCount;
+    }                                  stagedUbos[16]{};
+    uint32_t                           stagedUboCount = 0u;
     // 1-Pass Direct-to-IB render state (zero _batch dependency)
-    a830_draw_fast_t                   _drawFast;
-    uint32_t                           _dirtyMask;
-    uint64_t                           _desiredSdsVa;
-    uint32_t                           _desiredSdsDwords;
-    uint64_t                           _activeSdsVa;
-    uint32_t                           _activeSdsDwords;
-    uint8_t                            _usedSds;
-    uint8_t                            _emittedSinglePrimCat;
-    uint8_t                            _emittedPrEn;
-    uint32_t                           _emittedPrIdx;
-    A830DirectMetalRenderPipeline     *_emittedPso;
-    uint64_t                           _gfxBlVa[8];
-    uint8_t                            _gfxBlDirtyMask;
-    uint8_t                            _gfxBlUcheWriteMask;
-    uint32_t                           _pendingBarrierMask;
-    BOOL                               _needPrePassBarrier;
-    BOOL                               _prePassBarrierHasDepth;
-    uint32_t                           _passDrawCount;
-    uint32_t                           _drawnColorMask;
-    uint32_t                           _fbFetchMask;
-    BOOL                               _passUsesFbFetch;
-    BOOL                               _passUsesBlend;
-    a830_vfd_state_t                   _vfd;
-    uint32_t                          *_drawCsCpu;
-    uint64_t                           _drawCsIova;
-    uint32_t                           _drawCsCapDw;
-    uint32_t                           _drawCsWords;
-    BOOL                               _drawCsFromBump;
-    a830_pm4_stream_t                  _drawCsStream;
-    uint32_t                          *_fbSlabCpu;
-    uint64_t                           _fbSlabIova;
-    uint8_t                            _emittedFbNtex;
-    uint32_t                           _scCntlPatchInline[8];
-    uint32_t                           _scCntlPatchCount;
-    std::vector<uint32_t>              _scCntlPatchOverflow;
-    A830MidPassBarrierPatch            _barrierPatchInline[16];
-    uint32_t                           _barrierPatchCount;
-    std::vector<A830MidPassBarrierPatch> _barrierPatchOverflow;
-    A830RenderPassAttachmentDesc         _rpResolveDescs[8];
-    uint32_t                           _rpResolveCount;
-    uint32_t                           _dbgRt0Sid; // Cached color0 IOSurface ID for opt-in A830_DEBUG hook
-    uint32_t                           _dbgDsSid;  // Cached depth/stencil IOSurface ID (zero objc boxing)
-    uint64_t                           _ownRtIovas[8];
-    BOOL                               _ownRtStore[8];
-    uint32_t                           _ownRtCount;
-    uint64_t                           _resolveRtIovas[8];
-    uint32_t                           _resolveRtCount;
-    uint64_t                           _stibWriteIovas[4];
-    uint32_t                           _stibWriteCount;
-    A830TextureBacking                *_rotStoreBackings[16];
-    uint32_t                           _rotStoreCount;
-    uint64_t                           _depthRtRootIova;
+    a830_draw_fast_t                   drawFast{};
+    uint32_t                           dirtyMask = A830_DRAW_DIRTY_ALL;
+    uint64_t                           desiredSdsVa = 0ULL;
+    uint32_t                           desiredSdsDwords = 0u;
+    uint64_t                           activeSdsVa = 0ULL;
+    uint32_t                           activeSdsDwords = 0u;
+    uint8_t                            usedSds = 0u;
+    uint8_t                            emittedSinglePrimCat = 0u;
+    uint8_t                            emittedPrEn = 0u;
+    uint32_t                           emittedPrIdx = 0u;
+    A830DirectMetalRenderPipeline     *__unsafe_unretained emittedPso = nullptr;
+    uint64_t                           gfxBlVa[8]{};
+    uint8_t                            gfxBlDirtyMask = 0u;
+    uint8_t                            gfxBlUcheWriteMask = 0u;
+    uint32_t                           pendingBarrierMask = 0u;
+    BOOL                               needPrePassBarrier = NO;
+    BOOL                               prePassBarrierHasDepth = NO;
+    uint32_t                           passDrawCount = 0u;
+    uint32_t                           drawnColorMask = 0u;
+    uint32_t                           fbFetchMask = 0u;
+    BOOL                               passUsesFbFetch = NO;
+    BOOL                               passUsesBlend = NO;
+    a830_vfd_state_t                   vfd{};
+    uint32_t                          *drawCsCpu = nullptr;
+    uint64_t                           drawCsIova = 0ULL;
+    uint32_t                           drawCsCapDw = 0u;
+    uint32_t                           drawCsWords = 0u;
+    BOOL                               drawCsFromBump = NO;
+    a830_pm4_stream_t                  drawCsStream{};
+    uint32_t                          *fbSlabCpu = nullptr;
+    uint64_t                           fbSlabIova = 0ULL;
+    uint8_t                            emittedFbNtex = 0u;
+    uint32_t                           scCntlPatchInline[8]{};
+    uint32_t                           scCntlPatchCount = 0u;
+    std::vector<uint32_t>              scCntlPatchOverflow;
+    A830MidPassBarrierPatch            barrierPatchInline[16]{};
+    uint32_t                           barrierPatchCount = 0u;
+    std::vector<A830MidPassBarrierPatch> barrierPatchOverflow;
+    A830RenderPassAttachmentDesc       rpResolveDescs[8]{};
+    uint32_t                           rpResolveCount = 0u;
+    uint32_t                           dbgRt0Sid = 0u;
+    uint32_t                           dbgDsSid = 0u;
+    uint64_t                           ownRtIovas[8]{};
+    BOOL                               ownRtStore[8]{};
+    uint32_t                           ownRtCount = 0u;
+    uint64_t                           resolveRtIovas[8]{};
+    uint32_t                           resolveRtCount = 0u;
+    uint64_t                           stibWriteIovas[4]{};
+    uint32_t                           stibWriteCount = 0u;
+    A830TextureBacking                *__unsafe_unretained rotStoreBackings[16]{};
+    uint32_t                           rotStoreCount = 0u;
+    uint64_t                           depthRtRootIova = 0ULL;
+
+    inline void resetDrawState() {
+        drawCsCpu              = nullptr;
+        drawCsIova             = 0ULL;
+        drawCsCapDw            = 0u;
+        drawCsWords            = 0u;
+        drawCsFromBump         = NO;
+        drawCsStream           = a830_pm4_stream_t{};
+        fbSlabCpu              = nullptr;
+        fbSlabIova             = 0ULL;
+        emittedFbNtex          = 0u;
+        scCntlPatchCount       = 0u;
+        barrierPatchCount      = 0u;
+        scCntlPatchOverflow.clear();
+        barrierPatchOverflow.clear();
+        dirtyMask              = A830_DRAW_DIRTY_ALL;
+        activeSdsVa            = 0ULL;
+        activeSdsDwords        = 0u;
+        usedSds                = 0u;
+        emittedPso             = nullptr;
+        emittedSinglePrimCat   = 0u;
+        emittedPrEn            = 0u;
+        emittedPrIdx           = 0u;
+        passDrawCount          = 0u;
+        drawnColorMask         = 0u;
+        fbFetchMask            = 0u;
+        passUsesFbFetch        = NO;
+        passUsesBlend          = NO;
+        needPrePassBarrier     = NO;
+        prePassBarrierHasDepth = NO;
+        pendingBarrierMask     = 0u;
+        gfxBlDirtyMask         = 0u;
+        gfxBlUcheWriteMask     = 0u;
+    }
+
+    inline void resetForReuse() {
+        resetDrawState();
+        uint32_t m = vsBufMask;
+        while (m) {
+            const uint32_t i = static_cast<uint32_t>(__builtin_ctz(m));
+            m &= (m - 1u);
+            vsBufBaseIovas[i] = 0ULL;
+            vsBufBaseSizes[i] = 0ULL;
+            vsBufBaseCpu[i]   = nullptr;
+            vsBufIovas[i]     = 0ULL;
+            vsBufSizes[i]     = 0ULL;
+            vsBufCpu[i]       = nullptr;
+        }
+        m = fsBufMask;
+        while (m) {
+            const uint32_t i = static_cast<uint32_t>(__builtin_ctz(m));
+            m &= (m - 1u);
+            fsBufBaseIovas[i] = 0ULL;
+            fsBufBaseSizes[i] = 0ULL;
+            fsBufBaseCpu[i]   = nullptr;
+            fsBufIovas[i]     = 0ULL;
+            fsBufSizes[i]     = 0ULL;
+            fsBufCpu[i]       = nullptr;
+        }
+        m = vsTexMask;
+        while (m) {
+            const uint32_t i = static_cast<uint32_t>(__builtin_ctz(m));
+            m &= (m - 1u);
+            vsTextures[i] = nullptr;
+        }
+        m = fsTexMask;
+        while (m) {
+            const uint32_t i = static_cast<uint32_t>(__builtin_ctz(m));
+            m &= (m - 1u);
+            fsTextures[i] = nullptr;
+        }
+        m = vsSmpMask;
+        while (m) {
+            const uint32_t i = static_cast<uint32_t>(__builtin_ctz(m));
+            m &= (m - 1u);
+            vsSamplers[i] = nullptr;
+        }
+        m = fsSmpMask;
+        while (m) {
+            const uint32_t i = static_cast<uint32_t>(__builtin_ctz(m));
+            m &= (m - 1u);
+            fsSamplers[i] = nullptr;
+        }
+        for (uint32_t i = 0u; i < rotStoreCount; ++i) rotStoreBackings[i] = nullptr;
+        vsBufMask                      = 0u;
+        fsBufMask                      = 0u;
+        vsTexMask                      = 0u;
+        fsTexMask                      = 0u;
+        vsSmpMask                      = 0u;
+        fsSmpMask                      = 0u;
+        pipeline                       = nullptr;
+        hasSepStencil                  = NO;
+        hasRenderPass                  = NO;
+        rtWidth                        = 0u;
+        rtHeight                       = 0u;
+        vpDirty                        = NO;
+        hasSubpassScissor              = NO;
+        pipeBound                      = NO;
+        vsBindlessDirty                = NO;
+        fsBindlessDirty                = NO;
+        vfdDirty                       = NO;
+        hasDraws                       = NO;
+        cullMode                       = A830_CB_CULL_NONE;
+        frontCw                        = YES;
+        depthBias                      = 0.0f;
+        depthSlopeScale                = 0.0f;
+        depthBiasClamp                 = 0.0f;
+        depthClamp                     = NO;
+        vpXformDisable                 = NO;
+        primitiveRestartMode           = 0u;
+        primitiveRestartHasCustomIndex = NO;
+        primitiveRestartCustomIndex    = 0u;
+        hasDsState                     = NO;
+        stencilRefFront                = 0u;
+        stencilRefBack                 = 0u;
+        blendR                         = 0.0f;
+        blendG                         = 0.0f;
+        blendB                         = 0.0f;
+        blendA                         = 0.0f;
+        hasBlendColor                  = NO;
+        stagedUboCount                 = 0u;
+        desiredSdsVa                   = 0ULL;
+        desiredSdsDwords               = 0u;
+        vfd.binding_count              = 0u;
+        vfd.attr_count                 = 0u;
+        rpResolveCount                 = 0u;
+        dbgRt0Sid                      = 0u;
+        dbgDsSid                       = 0u;
+        ownRtCount                     = 0u;
+        resolveRtCount                 = 0u;
+        stibWriteCount                 = 0u;
+        rotStoreCount                  = 0u;
+        depthRtRootIova                = 0ULL;
+        rp.color_count                 = 0u;
+        rp.has_depth_stencil           = 0u;
+        drawFast                       = a830_draw_fast_t{};
+        drawFast.instance_count        = 1u;
+    }
+};
+
+@interface A830DirectMetalRenderEncoder : _MTLCommandEncoder {
+@public
+    A830DirectMetalCommandBuffer      *_cmdBuf;
+    A830RenderEncoderState            *_st;
     BOOL                               _ended;
 }
 - (instancetype)initWithA830CommandBuffer:(A830DirectMetalCommandBuffer *)cmdBuf

@@ -129,16 +129,13 @@ struct A830PendingEventSignal {
 struct A830ProfCounters {
     std::atomic<uint64_t> passes{0};
     std::atomic<uint64_t> draws{0};
-    std::atomic<uint64_t> batchBuildNs{0};
     std::atomic<uint64_t> pm4EmitNs{0};
-    std::atomic<uint64_t> ibCopyNs{0};
     std::atomic<uint64_t> bindlessNs{0};
     std::atomic<uint64_t> commitNs{0};
     std::atomic<uint64_t> waitFenceNs{0};
     std::atomic<uint64_t> waitFenceCalls{0};
     std::atomic<uint64_t> ib1Dwords{0};
     std::atomic<uint64_t> ib2Dwords{0};
-    std::atomic<uint64_t> segs{0};
     std::atomic<uint64_t> stagedUboHits{0};
     std::atomic<uint64_t> stagedUboMisses{0};
     std::atomic<uint64_t> commits{0};

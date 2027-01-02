@@ -182,19 +182,16 @@ A830_INTERNAL void a830ProfDumpAndReset(const char *tag) {
     if (!a830ProfEnabled()) return;
     const uint64_t p = gA830Prof.passes.exchange(0, std::memory_order_relaxed);
     const uint64_t d = gA830Prof.draws.exchange(0, std::memory_order_relaxed);
-    const uint64_t bb = gA830Prof.batchBuildNs.exchange(0, std::memory_order_relaxed);
     const uint64_t pe = gA830Prof.pm4EmitNs.exchange(0, std::memory_order_relaxed);
-    const uint64_t ic = gA830Prof.ibCopyNs.exchange(0, std::memory_order_relaxed);
     const uint64_t bl = gA830Prof.bindlessNs.exchange(0, std::memory_order_relaxed);
     const uint64_t cm = gA830Prof.commitNs.exchange(0, std::memory_order_relaxed);
     const uint64_t wf = gA830Prof.waitFenceNs.exchange(0, std::memory_order_relaxed);
     const uint64_t wfc = gA830Prof.waitFenceCalls.exchange(0, std::memory_order_relaxed);
     const uint64_t dw1 = gA830Prof.ib1Dwords.exchange(0, std::memory_order_relaxed);
     const uint64_t dw2 = gA830Prof.ib2Dwords.exchange(0, std::memory_order_relaxed);
-    const uint64_t sg = gA830Prof.segs.exchange(0, std::memory_order_relaxed);
     const uint64_t uh = gA830Prof.stagedUboHits.exchange(0, std::memory_order_relaxed);
     const uint64_t um = gA830Prof.stagedUboMisses.exchange(0, std::memory_order_relaxed);
-    (void)sg; (void)uh; (void)um;
+    (void)uh; (void)um;
     const uint64_t cbs = gA830Prof.commits.exchange(0, std::memory_order_relaxed);
     const uint64_t dwc = gA830Prof.directWaitCompCalls.exchange(0, std::memory_order_relaxed);
     const uint64_t dwcn = gA830Prof.directWaitCompNs.exchange(0, std::memory_order_relaxed);
@@ -233,13 +230,13 @@ A830_INTERNAL void a830ProfDumpAndReset(const char *tag) {
             (sbn / 1000.0) / div, sbc / div,
             (retn / 1000.0) / div, retc / div);
     std::snprintf(profBuf2, sizeof(profBuf2),
-            "[A830Prof2 %s %s] reap=%.0f pm4=%.0f copy=%.0f cm=%.0f scLk=%.1f "
+            "[A830Prof2 %s %s] reap=%.0f pm4=%.0f cm=%.0f scLk=%.1f "
             "bo=%.0f(h=%llu,a=%llu) sw=%.0f(%llu)",
             tag, prog,
-            (reapn / 1000.0) / div, (pe / 1000.0) / div, (ic / 1000.0) / div, (cm / 1000.0) / div,
+            (reapn / 1000.0) / div, (pe / 1000.0) / div, (cm / 1000.0) / div,
             slk / div, (ban / 1000.0) / div, (unsigned long long)bph, (unsigned long long)bac,
             (swn / 1000.0) / div, (unsigned long long)swc);
-    (void)p; (void)bb; (void)ibs; (void)wf; (void)wfc; (void)dwc; (void)dwcn;
+    (void)p; (void)ibs; (void)wf; (void)wfc; (void)dwc; (void)dwcn;
     (void)dws; (void)dwsn; (void)t63; (void)lrt; (void)hsc; (void)hcc; (void)pwc; (void)pwn;
     os_log_error(OS_LOG_DEFAULT, "%{public}s | %{public}s", profBuf1, profBuf2);
     fprintf(stderr, "%s\n%s\n", profBuf1, profBuf2);

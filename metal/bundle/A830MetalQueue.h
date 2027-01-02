@@ -13,6 +13,15 @@
 #include "a830_pm4/a830_blit_ops.h"
 #include "a830_pm4/a830_pm4_encoder.h"
 
+struct A830RenderEncoderState;
+struct A830ComputeEncoderState;
+struct A830DeferredSync;
+
+struct A830RetiredEventSlot {
+    uint64_t fence;
+    uint32_t slotId;
+};
+
 struct A830CmdBufBumpAllocs {
     uint64_t  scratchIova = 0ULL;
     uint8_t  *scratchCpu  = nullptr;
@@ -64,9 +73,15 @@ struct A830CmdBufBumpAllocs {
     std::vector<const void *>     _reapScratch; // Reused reap batch buffer (protected by _retireLock)
     std::unique_ptr<a830::runtime::EpochReclaimPool<const void *, 8192u>> _epochPool;
     std::deque<A830EpochOverflowEntry> _epochOverflow;
+    std::vector<A830RetiredEventSlot> _retiredEventSlots; // Protected by _retireLock
     uint64_t                      _epochLastFence;
     std::mutex                    _retVecPoolLock;
     std::vector<std::vector<const void *>> _retVecPool;
+    os_unfair_lock                _encPoolLock;
+    A830RenderEncoderState       *_renderStatePool[8];
+    uint32_t                      _renderStatePoolCount;
+    A830ComputeEncoderState      *_computeStatePool[4];
+    uint32_t                      _computeStatePoolCount;
     dispatch_queue_t              _fenceWaitQueue; // Private driver serial queue for GPU EOP waits (NEVER caller's queue!)
     dispatch_queue_t              _handlerQueue;   // Caller's setCompletionQueue: (or private serial); NEVER blocks on GPU!
     NSUInteger                    _gpuPriority;
@@ -82,9 +97,18 @@ struct A830CmdBufBumpAllocs {
 - (A830DirectMetalCommandQueue *)canonicalPrimaryQueue;
 - (void)retainResources:(NSArray *)resources untilFence:(uint64_t)fence;
 - (void)deferRetainedPtrs:(std::vector<const void *> &)ptrs untilFence:(uint64_t)fence;
+- (void)deferRetainedInline:(const void *const *)ptrs
+                      count:(uint32_t)count
+                   overflow:(std::vector<const void *> &)ov
+                 untilFence:(uint64_t)fence;
 - (uint32_t)reapRetiredResources;
+- (void)a830RetireEventSlot:(uint32_t)slotId afterFence:(uint64_t)fence;
 - (void)borrowRetVec:(std::vector<const void *> &)outRet;
 - (void)returnRetVec:(std::vector<const void *> &)ret;
+- (A830RenderEncoderState *)borrowRenderEncoderState;
+- (void)returnRenderEncoderState:(A830RenderEncoderState *)state;
+- (A830ComputeEncoderState *)borrowComputeEncoderState;
+- (void)returnComputeEncoderState:(A830ComputeEncoderState *)state;
 - (void)finishCommandBufferSlices:(A830DirectMetalCommandBuffer *)cb fence:(uint64_t)fence;
 - (a830::runtime::IbSlice)allocIbSlice:(uint32_t)dwords forCmdBuf:(A830DirectMetalCommandBuffer *)cb;
 - (a830::runtime::IbSlice)allocIbSlice:(uint32_t)dwords;
@@ -129,11 +153,16 @@ struct A830CmdBufBumpAllocs {
 @interface A830DirectMetalCommandBuffer : _MTLCommandBuffer {
 @package
     A830DirectMetalCommandQueue   *_queue;
-    std::vector<A830RecordedIb>    _ibs;
+    A830RecordedIb                 _ibsInline[4];
+    uint32_t                       _ibCount;
+    std::vector<A830RecordedIb>   *_ibsOverflow;
     std::vector<A830PendingEventSignal> _pendingWaits;
     std::vector<A830PendingEventSignal> _pendingSignals;
+    id<MTLDrawable>                _singleDrawable;
     NSMutableArray<id<MTLDrawable>> *_presentDrawables;
+    MTLCommandBufferHandler        _singleSchedHandler;
     NSMutableArray<MTLCommandBufferHandler> *_scheduledHandlers;
+    MTLCommandBufferHandler        _singleCompHandler;
     NSMutableArray<MTLCommandBufferHandler> *_completedHandlers;
     os_unfair_lock                 _cbLock;
     MTLCommandBufferStatus         _status;
@@ -148,6 +177,8 @@ struct A830CmdBufBumpAllocs {
     uint64_t                      *_gpuTsCpuPtr;
     uint64_t                       _gpuTsGpuVa;
     uint32_t                       _gpuTsSlotId;
+    uint8_t                        _gpuTsStartEmitted;
+    uint8_t                        _gpuTsEndEmitted;
     BOOL                           _hasGpuBufferWrites;
     uint32_t                       _writeIOSurfaces[A830_SLOT_MAX_WRITE_SURFS];
     uint8_t                        _writeIOSurfaceLayout[A830_SLOT_MAX_WRITE_SURFS]; // 0=none, 1=UBWC5, 2=LINEAR
@@ -175,12 +206,17 @@ struct A830CmdBufBumpAllocs {
     uint16_t                       _dirtyRtCount;
     bool                           _dirtyRtOverflow;
     bool                           _dirtyRtHasDepth;
-    // Per-CB zero-ObjC resource retention filter (128-slot open-addressing + epoch) + deferred vector
+    // Per-CB zero-ObjC resource retention filter (128-slot open-addressing + epoch) + inline/overflow retention
+    const void                    *_retInline[32];
+    uint32_t                       _retInlineCount;
     std::vector<const void *>      _retainedPtrs;
     void                          *_retFilterKeys[128];
     uint32_t                       _retFilterGen[128];
     uint32_t                       _retFilterEpoch;
     uint16_t                       _retFilterCount;
+    // Per-CB single-owner idle encoder state cache (0 lock / 0 calloc across Pass 2..N)
+    A830RenderEncoderState        *_cachedRenderState;
+    A830ComputeEncoderState       *_cachedComputeState;
     // Per-CB lock-free bump sub-allocators (scratch + direct-to-IB1/IB2, zero intermediate copy)
     A830CmdBufBumpAllocs           _bump;
     // Shared 1-Pass direct IB1 stream & coherence tracking (sole submission path).
@@ -199,13 +235,18 @@ struct A830CmdBufBumpAllocs {
     std::atomic<bool>              _schedDispatched;
     std::atomic<bool>              _schedFinished;
     std::atomic<bool>              _compDispatched;
+    std::atomic<bool>              _compClaimed;
     std::atomic<bool>              _compFinished;
-    std::atomic<bool>              _submitReady;
-    std::mutex                     _submitLock;
-    std::condition_variable        _submitCond;
+    std::atomic<bool>              _submitDone;
+    std::atomic<A830DeferredSync *> _deferredSync;
 }
 - (instancetype)initWithA830Queue:(A830DirectMetalCommandQueue *)queue
                retainedReferences:(BOOL)retained;
+- (A830RenderEncoderState *)a830AcquireRenderEncoderState;
+- (void)a830ReleaseRenderEncoderState:(A830RenderEncoderState *)state;
+- (A830ComputeEncoderState *)a830AcquireComputeEncoderState;
+- (void)a830ReleaseComputeEncoderState:(A830ComputeEncoderState *)state;
+- (void)a830ReturnEncoderStatesToQueue;
 - (void)retainResourceIfNeeded:(id)res;
 - (void)noteWriteIOSurface:(IOSurfaceRef)surf;
 - (void)noteWriteIOSurface:(IOSurfaceRef)surf trackLayout:(BOOL)trackLayout isUbwc5Now:(BOOL)isUbwc5Now;
@@ -251,7 +292,7 @@ struct A830CmdBufBumpAllocs {
 - (void)commitWithOptions:(NSDictionary *)options;
 - (void)addPurgedResource:(id<MTLResource>)resource;
 - (void)addPurgedHeap:(id<MTLHeap>)heap;
-- (void)a830FinishOnFenceThread:(dispatch_queue_t)handlerQ;
+- (void)a830FinishOnFenceThread:(dispatch_queue_t)handlerQ reapAfter:(BOOL)reapAfter;
 - (void)waitUntilScheduled;
 - (void)waitUntilCompleted;
 @end
@@ -276,9 +317,41 @@ static inline BOOL a830CmdBufHasGpuWrites(A830DirectMetalCommandBuffer *cb) { re
 static inline bool a830CmdBufDirtyRtAny(A830DirectMetalCommandBuffer *cb) { return cb->_dirtyRtCount != 0u || cb->_dirtyRtOverflow; }
 static inline bool a830CmdBufDirtyRtHasDepth(A830DirectMetalCommandBuffer *cb) { return cb->_dirtyRtHasDepth; }
 static inline void a830CmdBufSetDirtyRtOverflow(A830DirectMetalCommandBuffer *cb) { cb->_dirtyRtOverflow = true; }
-static inline bool a830CmdBufIbsEmpty(A830DirectMetalCommandBuffer *cb) { return cb->_ibs.empty(); }
+static inline uint32_t a830CmdBufIbCount(const A830DirectMetalCommandBuffer *cb) { return cb->_ibCount; }
+static inline bool a830CmdBufIbsEmpty(const A830DirectMetalCommandBuffer *cb) { return cb->_ibCount == 0u; }
+static inline A830RecordedIb &a830CmdBufIbAt(A830DirectMetalCommandBuffer *cb, size_t idx) {
+    return cb->_ibsOverflow ? (*cb->_ibsOverflow)[idx] : cb->_ibsInline[idx];
+}
+static inline void a830CmdBufPushIb(A830DirectMetalCommandBuffer *cb, const A830RecordedIb &rec) {
+    if (!cb->_ibsOverflow && cb->_ibCount < 4u) {
+        cb->_ibsInline[cb->_ibCount++] = rec;
+        return;
+    }
+    if (!cb->_ibsOverflow) {
+        cb->_ibsOverflow = new std::vector<A830RecordedIb>();
+        cb->_ibsOverflow->assign(cb->_ibsInline, cb->_ibsInline + cb->_ibCount);
+    }
+    cb->_ibsOverflow->push_back(rec);
+    cb->_ibCount++;
+}
+static inline void a830CmdBufPrependIb(A830DirectMetalCommandBuffer *cb, const A830RecordedIb &rec) {
+    if (!cb->_ibsOverflow && cb->_ibCount < 4u) {
+        if (cb->_ibCount > 0u) {
+            std::memmove(cb->_ibsInline + 1, cb->_ibsInline, cb->_ibCount * sizeof(A830RecordedIb));
+        }
+        cb->_ibsInline[0] = rec;
+        cb->_ibCount++;
+        return;
+    }
+    if (!cb->_ibsOverflow) {
+        cb->_ibsOverflow = new std::vector<A830RecordedIb>();
+        cb->_ibsOverflow->assign(cb->_ibsInline, cb->_ibsInline + cb->_ibCount);
+    }
+    cb->_ibsOverflow->insert(cb->_ibsOverflow->begin(), rec);
+    cb->_ibCount++;
+}
 static inline bool a830CmdBufIsCleanForCpuCopy(A830DirectMetalCommandBuffer *cb) {
-    return cb->_ibs.empty() && cb->_directIb1SegIova == 0ULL &&
+    return cb->_ibCount == 0u && cb->_directIb1SegIova == 0ULL &&
            !cb->_hasGpuBufferWrites && cb->_dirtyRtCount == 0u && !cb->_dirtyRtOverflow &&
            cb->_pendingWaits.empty() && cb->_pendingSignals.empty();
 }
@@ -328,7 +401,7 @@ A830_INTERNAL BOOL a830CmdBufEnsureDirectIb1(A830DirectMetalCommandBuffer *cb,
                                              uint32_t minDwords,
                                              a830_pm4_stream_t **outStream);
 A830_INTERNAL void a830CmdBufCommitDirectIb1(A830DirectMetalCommandBuffer *cb);
-A830_INTERNAL void a830CmdBufSealDirectIb1(A830DirectMetalCommandBuffer *cb);
+A830_INTERNAL void a830CmdBufSealDirectIb1(A830DirectMetalCommandBuffer *cb, BOOL emitGpuTsEnd = NO);
 A830_INTERNAL A830DirectIb1Ops a830CmdBufDirectIb1Ops(A830DirectMetalCommandBuffer *cb);
 A830_INTERNAL BOOL a830CmdBufAllocIb2(A830DirectMetalCommandBuffer *cb,
                                       uint32_t minDwords,
@@ -364,7 +437,15 @@ inline void a830RetainResourceFast(A830DirectMetalCommandBuffer *cb, id res) {
             return; // Already retained in this CB epoch
         }
     }
-    cb->_retainedPtrs.push_back(CFRetain((__bridge CFTypeRef)res));
+    const void *cfRef = CFRetain((__bridge CFTypeRef)res);
+    if (cb->_retInlineCount < 32u) {
+        cb->_retInline[cb->_retInlineCount++] = cfRef;
+    } else {
+        if (cb->_retainedPtrs.capacity() == 0u) {
+            [cb->_queue borrowRetVec:cb->_retainedPtrs];
+        }
+        cb->_retainedPtrs.push_back(cfRef);
+    }
     if (rt0) {
         gA830Prof.retainCalls.fetch_add(1ULL, std::memory_order_relaxed);
         gA830Prof.retainNs.fetch_add(nowNs() - rt0, std::memory_order_relaxed);

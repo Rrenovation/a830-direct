@@ -3,6 +3,7 @@
 #include "A830MetalDeviceClass.h"
 #include "A830MetalResources.h"
 #include "A830MetalQueue.h"
+#include "A830MetalEncoders.h"
 
 @interface A830RetiredBoHolder : NSObject {
 @public
@@ -38,6 +39,7 @@
         return nil;
     }
     _device = dev;
+    _encPoolLock = OS_UNFAIR_LOCK_INIT;
     _nextFence.store(1ULL, std::memory_order_relaxed);
     _lastSubmittedFence.store(0ULL, std::memory_order_relaxed);
     _totalDoorbells.store(0ULL, std::memory_order_relaxed);
@@ -202,6 +204,7 @@
     }
     {
         std::vector<const void *> drain;
+        std::vector<uint32_t> drainSlots;
         {
             std::lock_guard<std::mutex> rg(_retireLock);
             if (_epochPool) {
@@ -211,8 +214,25 @@
                 if (_epochOverflow.front().cfRef) drain.push_back(_epochOverflow.front().cfRef);
                 _epochOverflow.pop_front();
             }
+            for (const auto &es : _retiredEventSlots) drainSlots.push_back(es.slotId);
+            _retiredEventSlots.clear();
         }
         for (const void *p : drain) CFRelease(p);
+        for (uint32_t slotId : drainSlots) [_device a830FreeEventSlot:slotId];
+    }
+    {
+        os_unfair_lock_lock(&_encPoolLock);
+        for (uint32_t i = 0u; i < _renderStatePoolCount; ++i) {
+            delete _renderStatePool[i];
+            _renderStatePool[i] = nullptr;
+        }
+        _renderStatePoolCount = 0u;
+        for (uint32_t i = 0u; i < _computeStatePoolCount; ++i) {
+            delete _computeStatePool[i];
+            _computeStatePool[i] = nullptr;
+        }
+        _computeStatePoolCount = 0u;
+        os_unfair_lock_unlock(&_encPoolLock);
     }
     auto &io = a830::iokit::api();
     if (_conn && _ctxHandle && io.loaded()) {
@@ -308,6 +328,19 @@
     ptrs.clear();
 }
 
+- (void)a830RetireEventSlot:(uint32_t)slotId afterFence:(uint64_t)fence {
+    if (_sharedTarget) {
+        [_sharedTarget a830RetireEventSlot:slotId afterFence:fence];
+        return;
+    }
+    if (fence == 0ULL || (_stat && __atomic_load_n(&_stat->done_fence, __ATOMIC_ACQUIRE) >= fence)) {
+        [_device a830FreeEventSlot:slotId];
+        return;
+    }
+    std::lock_guard<std::mutex> rg(_retireLock);
+    _retiredEventSlots.push_back(A830RetiredEventSlot{ fence, slotId });
+}
+
 - (uint32_t)reapRetiredResources {
     if (_sharedTarget) {
         return [_sharedTarget reapRetiredResources];
@@ -315,6 +348,9 @@
     if (!_stat) return 0u;
     const uint64_t done = __atomic_load_n(&_stat->done_fence, __ATOMIC_ACQUIRE);
     std::vector<const void *> toRelease;
+    uint32_t freeSlotsInline[8];
+    uint32_t freeSlotCount = 0u;
+    std::vector<uint32_t> freeSlotsOverflow;
     {
         std::lock_guard<std::mutex> rg(_retireLock);
         _reapScratch.clear(); // Retains heap capacity from prior reaps.
@@ -327,9 +363,36 @@
             if (_epochOverflow.front().cfRef) _reapScratch.push_back(_epochOverflow.front().cfRef);
             _epochOverflow.pop_front();
         }
+        if (!_retiredEventSlots.empty()) {
+            size_t i = 0u;
+            while (i < _retiredEventSlots.size()) {
+                if (_retiredEventSlots[i].fence <= done) {
+                    const uint32_t sid = _retiredEventSlots[i].slotId;
+                    if (freeSlotCount < 8u && freeSlotsOverflow.empty()) {
+                        freeSlotsInline[freeSlotCount++] = sid;
+                    } else {
+                        if (freeSlotsOverflow.empty()) {
+                            freeSlotsOverflow.assign(freeSlotsInline, freeSlotsInline + freeSlotCount);
+                        }
+                        freeSlotsOverflow.push_back(sid);
+                    }
+                    _retiredEventSlots[i] = _retiredEventSlots.back();
+                    _retiredEventSlots.pop_back();
+                } else {
+                    ++i;
+                }
+            }
+        }
         toRelease.swap(_reapScratch); // O(1) pointer swap inside lock; release outside lock
     }
-    // Release outside `_retireLock` so BO pool returns never nest `_boPoolLock` under `_retireLock`.
+    // Release outside `_retireLock` so BO/event pool returns never nest locks under `_retireLock`.
+    if (freeSlotCount > 0u || !freeSlotsOverflow.empty()) {
+        if (freeSlotsOverflow.empty()) {
+            for (uint32_t k = 0u; k < freeSlotCount; ++k) [_device a830FreeEventSlot:freeSlotsInline[k]];
+        } else {
+            for (uint32_t sid : freeSlotsOverflow) [_device a830FreeEventSlot:sid];
+        }
+    }
     for (const void *p : toRelease) {
         CFRelease(p);
     }
@@ -343,6 +406,83 @@
         }
     }
     return releasedCount;
+}
+
+- (void)deferRetainedInline:(const void *const *)ptrs
+                      count:(uint32_t)count
+                   overflow:(std::vector<const void *> &)ov
+                 untilFence:(uint64_t)fence {
+    if (_sharedTarget) {
+        [_sharedTarget deferRetainedInline:ptrs count:count overflow:ov untilFence:fence];
+        return;
+    }
+    if ((count == 0u && ov.empty()) || fence == 0ULL) {
+        for (uint32_t i = 0u; i < count; ++i) { if (ptrs[i]) CFRelease(ptrs[i]); }
+        for (const void *p : ov) { if (p) CFRelease(p); }
+        ov.clear();
+        return;
+    }
+    std::lock_guard<std::mutex> rg(_retireLock);
+    const uint64_t effFence = (fence > _epochLastFence) ? fence : _epochLastFence;
+    _epochLastFence = effFence;
+    for (uint32_t i = 0u; i < count; ++i) {
+        const void *p = ptrs[i];
+        if (!p) continue;
+        if (_epochPool && _epochOverflow.empty() && _epochPool->defer(effFence, p)) continue;
+        _epochOverflow.push_back(A830EpochOverflowEntry{ effFence, p });
+    }
+    for (const void *p : ov) {
+        if (!p) continue;
+        if (_epochPool && _epochOverflow.empty() && _epochPool->defer(effFence, p)) continue;
+        _epochOverflow.push_back(A830EpochOverflowEntry{ effFence, p });
+    }
+    ov.clear();
+}
+
+- (A830RenderEncoderState *)borrowRenderEncoderState {
+    if (_sharedTarget) return [_sharedTarget borrowRenderEncoderState];
+    os_unfair_lock_lock(&_encPoolLock);
+    A830RenderEncoderState *s = (_renderStatePoolCount > 0u)
+        ? _renderStatePool[--_renderStatePoolCount]
+        : nullptr;
+    os_unfair_lock_unlock(&_encPoolLock);
+    return s ? s : new A830RenderEncoderState{};
+}
+
+- (void)returnRenderEncoderState:(A830RenderEncoderState *)state {
+    if (_sharedTarget) {
+        [_sharedTarget returnRenderEncoderState:state];
+        return;
+    }
+    if (!state) return;
+    os_unfair_lock_lock(&_encPoolLock);
+    const bool keep = (_renderStatePoolCount < 8u);
+    if (keep) _renderStatePool[_renderStatePoolCount++] = state;
+    os_unfair_lock_unlock(&_encPoolLock);
+    if (!keep) delete state;
+}
+
+- (A830ComputeEncoderState *)borrowComputeEncoderState {
+    if (_sharedTarget) return [_sharedTarget borrowComputeEncoderState];
+    os_unfair_lock_lock(&_encPoolLock);
+    A830ComputeEncoderState *s = (_computeStatePoolCount > 0u)
+        ? _computeStatePool[--_computeStatePoolCount]
+        : nullptr;
+    os_unfair_lock_unlock(&_encPoolLock);
+    return s ? s : new A830ComputeEncoderState{};
+}
+
+- (void)returnComputeEncoderState:(A830ComputeEncoderState *)state {
+    if (_sharedTarget) {
+        [_sharedTarget returnComputeEncoderState:state];
+        return;
+    }
+    if (!state) return;
+    os_unfair_lock_lock(&_encPoolLock);
+    const bool keep = (_computeStatePoolCount < 4u);
+    if (keep) _computeStatePool[_computeStatePoolCount++] = state;
+    os_unfair_lock_unlock(&_encPoolLock);
+    if (!keep) delete state;
 }
 
 - (void)borrowRetVec:(std::vector<const void *> &)outRet {
@@ -803,18 +943,12 @@
     const uint64_t startNs = nowNs();
     uint64_t lastWakeNs = 0ULL;
     uint32_t spins = 0u;
-    while (true) {
-        const uint64_t done = __atomic_load_n(&_stat->done_fence, __ATOMIC_ACQUIRE);
-        if (done >= fenceSeq) break;
-        if (scheduledOnly) {
-            const uint64_t sched = __atomic_load_n(&_stat->scheduled_fence, __ATOMIC_ACQUIRE);
-            if (sched >= fenceSeq) break;
-        }
+    auto checkTimeoutAndWake = [&]() -> uint64_t {
         const uint64_t now = nowNs();
-        if ((now - startNs) > 5000000000ULL) break; // 5s safety cap
-        // If KMD feeder entered its 50ms sleep window after 5ms of ring-empty while
-        // GPU work is still retiring, ring the doorbell once so it wakes immediately
-        // and retires done_fence within microseconds (zero 50ms stalls!).
+        const uint64_t elapsed = now - startNs;
+        if (elapsed > 5000000000ULL) return UINT64_MAX; // 5s safety cap
+        // If KMD feeder entered its sleep window while GPU work is still retiring,
+        // ring the doorbell once so it wakes immediately and retires done_fence.
         if (__atomic_load_n(&_stat->kmd_state, __ATOMIC_ACQUIRE) == A830_KMD_SLEEPING &&
             (now - lastWakeNs) >= 250000ULL) {
             auto &io = a830::iokit::api();
@@ -825,9 +959,30 @@
             _totalDoorbells.fetch_add(1ULL, std::memory_order_relaxed);
             lastWakeNs = now;
         }
-        if (++spins > 256u) {
-            sched_yield();
+        return elapsed;
+    };
+    while (true) {
+        const uint64_t done = __atomic_load_n(&_stat->done_fence, __ATOMIC_ACQUIRE);
+        if (done >= fenceSeq) break;
+        if (scheduledOnly) {
+            const uint64_t sched = __atomic_load_n(&_stat->scheduled_fence, __ATOMIC_ACQUIRE);
+            if (sched >= fenceSeq) break;
         }
+        if (spins < 4096u) {
+            if ((spins & 63u) == 0u && checkTimeoutAndWake() == UINT64_MAX) break;
+#if defined(__aarch64__)
+            __asm__ volatile("yield");
+#endif
+        } else {
+            const uint64_t elapsed = checkTimeoutAndWake();
+            if (elapsed == UINT64_MAX) break;
+            if (elapsed > 1000000ULL) {
+                usleep(20);
+            } else if ((spins & 15u) == 0u) {
+                sched_yield();
+            }
+        }
+        ++spins;
     }
     if (a830ProfEnabled()) {
         gA830Prof.waitFenceNs.fetch_add(nowNs() - startNs, std::memory_order_relaxed);

@@ -397,6 +397,44 @@ static inline NSUInteger a830TexHeight(A830DirectMetalTexture *t) { return t->_h
 static inline A830BoAllocation &a830BackingBo(A830TextureBacking *bk) { return bk->_bo; }
 static inline const a830_surface_layout &a830BackingLayout(A830TextureBacking *bk) { return bk->_layout; }
 static inline IOSurfaceRef a830BackingIOSurface(A830TextureBacking *bk) { return bk->_iosurface; }
+static inline uint16_t a830BackingEffectiveNmLayout(const A830TextureBacking *bk) {
+    if (bk->_layout.ubwc) return A830_LAYOUT_UBWC_4;
+    return (bk->_layout.tile_mode == A830_TILE_6_3) ? A830_LAYOUT_TILED_6_3 : A830_LAYOUT_LINEAR;
+}
+static inline bool a830BackingIsGpuRotated(const A830TextureBacking *bk) {
+    return bk->_adapterKind == A830TextureAdapterGpuRotate &&
+           bk->_rotation != 0u && bk->_physBo.iova != 0ULL && bk->_bo.iova != 0ULL;
+}
+static inline bool a830TexIsGpuRotated(const A830DirectMetalTexture *t) {
+    return a830BackingIsGpuRotated(t->_backing);
+}
+static inline uint64_t a830TexBaseIova(const A830DirectMetalTexture *t) {
+    const uint64_t base = t->_backing->_bo.iova;
+    return base ? (base + t->_viewByteOffset) : 0ULL;
+}
+static inline uint64_t a830TexBaseSize(const A830DirectMetalTexture *t) {
+    const uint64_t sz = t->_backing->_bo.sizeBytes;
+    return (sz > t->_viewByteOffset) ? (sz - t->_viewByteOffset) : 0ULL;
+}
+static inline uint32_t a830TexBasePitch(const A830DirectMetalTexture *t) {
+    const A830TextureBacking *bk = t->_backing;
+    if (__builtin_expect(t->_parentRelativeLevel == 0u, 1)) {
+        return static_cast<uint32_t>(bk->_bytesPerRow);
+    }
+    if (bk->_layout.tile_mode == A830_TILE_6_3) {
+        return bk->_layout.pitch;
+    }
+    if (bk->_hasMipLayout && t->_parentRelativeLevel < bk->_mipLayout.mip_levels) {
+        return bk->_mipLayout.level_pitch[t->_parentRelativeLevel];
+    }
+    return bk->_layout.pitch ? bk->_layout.pitch : static_cast<uint32_t>(bk->_bytesPerRow);
+}
+static inline uint16_t a830TexEffectiveLayout(const A830DirectMetalTexture *t) {
+    const A830TextureBacking *bk = t->_backing;
+    if (bk->_layout.ubwc && t->_mipmapLevelCount == 1 && t->_arrayLength == 1) return A830_LAYOUT_UBWC_4;
+    if (bk->_layout.tile_mode == A830_TILE_6_3 && t->_mipmapLevelCount == 1) return A830_LAYOUT_TILED_6_3;
+    return A830_LAYOUT_LINEAR;
+}
 
 // Hot-path inline texture format & layout helpers.
 inline uint32_t pixelFormatBytesPerPixel(MTLPixelFormat fmt) {

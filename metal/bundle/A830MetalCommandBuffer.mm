@@ -7,6 +7,12 @@
 #include "a830_pm4/a830_hw_regs.h"
 #include "a830_pm4/a830_pm4_encoder.h"
 
+struct A830DeferredSync {
+    std::mutex              lock;
+    std::condition_variable cond;
+    bool                    ready = false;
+};
+
 static dispatch_semaphore_t a830QueueSemaphore(id queue) {
     static Ivar ivar = nullptr;
     static std::atomic<bool> looked{false};
@@ -143,20 +149,20 @@ A830_INTERNAL void a830CmdBufCommitDirectIb1(A830DirectMetalCommandBuffer *cb) {
     if (cb->_directIb1SegIova == 0ULL) return;
     const uint32_t newWords = cb->_directIb1Stream.word_count;
     if (newWords <= cb->_directIb1BaseWord) return;
-    if (cb->_directIb1IbIndex != SIZE_MAX && cb->_directIb1IbIndex + 1u == cb->_ibs.size()) {
-        cb->_ibs[cb->_directIb1IbIndex].ib1Dwords = newWords;
+    if (cb->_directIb1IbIndex != SIZE_MAX && cb->_directIb1IbIndex + 1u == cb->_ibCount) {
+        a830CmdBufIbAt(cb, cb->_directIb1IbIndex).ib1Dwords = newWords;
     } else {
         A830RecordedIb rec{};
         rec.ib1Iova   = cb->_directIb1SegIova;
         rec.ib1Dwords = newWords;
         // Keep rec.flags == 0u (A830_IB_SEG_* bits collide with A830_SUBMIT_* ring flags).
-        cb->_ibs.push_back(rec);
-        cb->_directIb1IbIndex = cb->_ibs.size() - 1u;
+        a830CmdBufPushIb(cb, rec);
+        cb->_directIb1IbIndex = static_cast<size_t>(cb->_ibCount - 1u);
     }
     cb->_directIb1BaseWord = newWords;
 }
 
-A830_INTERNAL void a830CmdBufSealDirectIb1(A830DirectMetalCommandBuffer *cb) {
+A830_INTERNAL void a830CmdBufSealDirectIb1(A830DirectMetalCommandBuffer *cb, BOOL emitGpuTsEnd) {
     if (cb->_directIb1SegIova == 0ULL) return;
     if (cb->_directSysmemEndDeferred != 0u) {
         A830DirectIb1Ops sealOps = a830CmdBufDirectIb1Ops(cb);
@@ -170,6 +176,20 @@ A830_INTERNAL void a830CmdBufSealDirectIb1(A830DirectMetalCommandBuffer *cb) {
         cb->_directIb1IbIndex != SIZE_MAX &&
         cb->_directIb1Stream.word_count + 24u <= cb->_directIb1SegWordCap) {
         (void)a830_pm4_emit_segment_end_clean(&cb->_directIb1Stream, cleanC, cleanD, cleanU);
+    }
+    if (emitGpuTsEnd && cb->_gpuTsStartEmitted && !cb->_gpuTsEndEmitted &&
+        cb->_gpuTsCpuPtr != nullptr &&
+        cb->_directIb1Stream.word_count + 5u <= cb->_directIb1SegWordCap) {
+        a830_pm4_stream_t *s = &cb->_directIb1Stream;
+        const uint32_t regToMemCfg =
+            (PM4_A830_REG_CP_ALWAYS_ON_COUNTER & 0x3FFFFu) | (2u << 18u) | (1u << 30u);
+        const uint64_t endTsVa = cb->_gpuTsGpuVa + 8ULL;
+        s->words[s->word_count++] = a830::pm4::pkt7Header(a830::pm4::kCpWaitForIdle, 0u);
+        s->words[s->word_count++] = a830::pm4::pkt7Header(a830::pm4::kCpRegToMem, 3u);
+        s->words[s->word_count++] = regToMemCfg;
+        s->words[s->word_count++] = static_cast<uint32_t>(endTsVa & 0xFFFFFFFFULL);
+        s->words[s->word_count++] = static_cast<uint32_t>(endTsVa >> 32u);
+        cb->_gpuTsEndEmitted = 1u;
     }
     a830CmdBufCommitDirectIb1(cb);
     A830CmdBufBumpAllocs &bump = a830CmdBufBump(cb);
@@ -195,16 +215,16 @@ A830_INTERNAL void a830CmdBufSealDirectIb1(A830DirectMetalCommandBuffer *cb) {
 A830_INTERNAL BOOL a830CmdBufEnsureDirectIb1(A830DirectMetalCommandBuffer *cb,
                                              uint32_t minDwords,
                                              a830_pm4_stream_t **outStream) {
-    // Reserve 24u for deferred sysmem end settle + 24u for segment_end_clean so sealing never recurses.
-    constexpr uint32_t kTailReserveDw = 48u;
-    constexpr uint32_t kPreambleReserveDw = 200u; // 176u preamble + 18u invariants + slack
+    // Reserve 24u deferred sysmem settle + 24u segment_end_clean + 5u inline GPU tsEnd (+ slack).
+    constexpr uint32_t kTailReserveDw = 56u;
+    constexpr uint32_t kPreambleReserveDw = 204u; // 176u preamble + 18u invariants + 4u tsStart + slack
     if (cb->_directIb1SegIova != 0ULL &&
         cb->_directIb1Stream.word_count + minDwords + kTailReserveDw <= cb->_directIb1SegWordCap) {
         cb->_directIb1BaseWord = cb->_directIb1Stream.word_count;
         *outStream = &cb->_directIb1Stream;
         return YES;
     }
-    a830CmdBufSealDirectIb1(cb);
+    a830CmdBufSealDirectIb1(cb, NO);
     const uint32_t reqDw = minDwords + kPreambleReserveDw + kTailReserveDw;
     A830CmdBufBumpAllocs &bump = a830CmdBufBump(cb);
     if (bump.ib1RemDw < reqDw) {
@@ -224,6 +244,24 @@ A830_INTERNAL BOOL a830CmdBufEnsureDirectIb1(A830DirectMetalCommandBuffer *cb,
         cb->_directIb1Stream = a830_pm4_stream_t{};
         *outStream = nullptr;
         return NO;
+    }
+    if (!cb->_gpuTsStartEmitted && cb->_ibCount == 0u) {
+        A830DirectMetalCommandQueue *pq = [cb->_queue canonicalPrimaryQueue];
+        if ((a830RuntimeCtrlFlags(a830QueueStat(pq)) & A830_CTRL_GPU_TIMESTAMPS) != 0u) {
+            A830DirectMetalDevice *dev = a830QueueDevice(pq);
+            if (dev && [dev a830AllocEventSlotOutIova:&cb->_gpuTsGpuVa outCpuPtr:&cb->_gpuTsCpuPtr outSlotId:&cb->_gpuTsSlotId]) {
+                __atomic_store_n(&cb->_gpuTsCpuPtr[0], 0ULL, __ATOMIC_RELEASE);
+                __atomic_store_n(&cb->_gpuTsCpuPtr[1], 0ULL, __ATOMIC_RELEASE);
+                const uint32_t regToMemCfg =
+                    (PM4_A830_REG_CP_ALWAYS_ON_COUNTER & 0x3FFFFu) | (2u << 18u) | (1u << 30u);
+                a830_pm4_stream_t *s = &cb->_directIb1Stream;
+                s->words[s->word_count++] = a830::pm4::pkt7Header(a830::pm4::kCpRegToMem, 3u);
+                s->words[s->word_count++] = regToMemCfg;
+                s->words[s->word_count++] = static_cast<uint32_t>(cb->_gpuTsGpuVa & 0xFFFFFFFFULL);
+                s->words[s->word_count++] = static_cast<uint32_t>(cb->_gpuTsGpuVa >> 32u);
+                cb->_gpuTsStartEmitted = 1u;
+            }
+        }
     }
     cb->_directIb1SegIova         = bump.ib1Iova;
     cb->_directIb1SegWordCap      = bump.ib1RemDw;
@@ -249,60 +287,62 @@ A830_INTERNAL BOOL a830CmdBufEnsureDirectIb1(A830DirectMetalCommandBuffer *cb,
              retainedReferences:retained
            synchronousDebugMode:NO];
     if (!self) return nil;
+    // ObjC alloc zero-initializes all ivars via calloc; write only non-zero defaults.
     _queue              = queue;
-    [queue borrowRetVec:_retainedPtrs];
-    _retainedPtrs.clear();
-    _cbLock                 = OS_UNFAIR_LOCK_INIT;
-    _status                 = MTLCommandBufferStatusNotEnqueued;
-    _encodingErrorCode      = 0;
-    _encodingErrorDetail    = nil;
-    _submittedFence         = 0ULL;
-    _commitNs               = 0ULL;
-    _completeNs             = 0ULL;
-    _gpuStartTime           = 0.0;
-    _gpuEndTime             = 0.0;
-    _gpuTsCpuPtr            = nullptr;
-    _gpuTsGpuVa             = 0ULL;
-    _gpuTsSlotId            = UINT32_MAX;
-    _writeIOSurfaceCount    = 0u;
-    _readIOSurfaceCount     = 0u;
-    _readIOSurfaceOverflow  = NO;
-    _writeUbwc5             = NO;
-    _writeLinear            = NO;
-    _scratchSliceMask       = 0u;
-    _ibSliceMask        = 0u;
-    _bump                     = A830CmdBufBumpAllocs{};
-    _directIb1Stream          = a830_pm4_stream_t{};
-    _directIb1SegIova         = 0ULL;
-    _directIb1SegWordCap      = 0u;
-    _directIb1BaseWord        = 0u;
-    _directIb1IbIndex         = SIZE_MAX;
-    _directIb1PreambleEmitted = 0u;
-    _directCcuColorDirty      = 0u;
-    _directCcuDepthDirty      = 0u;
-    _directUcheDirty          = 0u;
-    _directInComputeMode      = 0u;
-    _directSysmemEndDeferred  = 0u;
-    _cpuWritebackBackings = nil;
+    _cbLock             = OS_UNFAIR_LOCK_INIT;
+    _gpuTsSlotId        = UINT32_MAX;
+    _directIb1IbIndex   = SIZE_MAX;
     _retainedReferences = retained;
     _owesSlot.store(true, std::memory_order_release);
-    _schedDispatched.store(false, std::memory_order_relaxed);
-    _schedFinished.store(false, std::memory_order_relaxed);
-    _compDispatched.store(false, std::memory_order_relaxed);
-    _compFinished.store(false, std::memory_order_relaxed);
-    _submitReady.store(false, std::memory_order_relaxed);
-    _presentDrawables   = nil;
-    _scheduledHandlers  = nil;
-    _completedHandlers  = nil;
-    _dirtyRtCount       = 0u;
     _dirtyRtEpoch       = 1u;
-    std::memset(_dirtyRtGen, 0, sizeof(_dirtyRtGen));
-    _dirtyRtOverflow    = false;
-    _dirtyRtHasDepth    = false;
     _retFilterEpoch     = 1u;
-    _retFilterCount     = 0u;
-    std::memset(_retFilterGen, 0, sizeof(_retFilterGen));
     return self;
+}
+
+// Single-owner state handoff: queue pool <-> CB idle slot <-> active encoder._st (zero race, zero lock).
+- (A830RenderEncoderState *)a830AcquireRenderEncoderState {
+    if (A830RenderEncoderState *s = _cachedRenderState) {
+        _cachedRenderState = nullptr;
+        return s;
+    }
+    return [_queue borrowRenderEncoderState];
+}
+
+- (void)a830ReleaseRenderEncoderState:(A830RenderEncoderState *)state {
+    state->resetForReuse();
+    if (!_cachedRenderState) {
+        _cachedRenderState = state;
+    } else {
+        [_queue returnRenderEncoderState:state];
+    }
+}
+
+- (A830ComputeEncoderState *)a830AcquireComputeEncoderState {
+    if (A830ComputeEncoderState *s = _cachedComputeState) {
+        _cachedComputeState = nullptr;
+        return s;
+    }
+    return [_queue borrowComputeEncoderState];
+}
+
+- (void)a830ReleaseComputeEncoderState:(A830ComputeEncoderState *)state {
+    state->resetForReuse();
+    if (!_cachedComputeState) {
+        _cachedComputeState = state;
+    } else {
+        [_queue returnComputeEncoderState:state];
+    }
+}
+
+- (void)a830ReturnEncoderStatesToQueue {
+    if (_cachedRenderState) {
+        [_queue returnRenderEncoderState:_cachedRenderState];
+        _cachedRenderState = nullptr;
+    }
+    if (_cachedComputeState) {
+        [_queue returnComputeEncoderState:_cachedComputeState];
+        _cachedComputeState = nullptr;
+    }
 }
 
 - (void)a830ReturnQueueSlot {
@@ -313,17 +353,25 @@ A830_INTERNAL BOOL a830CmdBufEnsureDirectIb1(A830DirectMetalCommandBuffer *cb,
 }
 
 - (void)dealloc {
+    [self a830ReturnEncoderStatesToQueue];
+    delete _ibsOverflow;
+    _ibsOverflow = nullptr;
+    _ibCount = 0u;
     for (auto &w : _pendingWaits) { if (w.event) { CFRelease((__bridge CFTypeRef)w.event); w.event = nullptr; } }
     for (auto &sig : _pendingSignals) { if (sig.event) { CFRelease((__bridge CFTypeRef)sig.event); sig.event = nullptr; } }
     _pendingWaits.clear();
     _pendingSignals.clear();
+    for (uint32_t i = 0u; i < _retInlineCount; ++i) {
+        if (_retInline[i]) { CFRelease(_retInline[i]); _retInline[i] = nullptr; }
+    }
+    _retInlineCount = 0u;
     if (!_retainedPtrs.empty()) {
         for (const void *p : _retainedPtrs) {
             if (p) CFRelease(p);
         }
         _retainedPtrs.clear();
     }
-    if (_queue) {
+    if (_queue && _retainedPtrs.capacity() > 0u) {
         [_queue returnRetVec:_retainedPtrs];
     }
     a830ResetCmdBufBumpCursors(self);
@@ -331,14 +379,42 @@ A830_INTERNAL BOOL a830CmdBufEnsureDirectIb1(A830DirectMetalCommandBuffer *cb,
         [_queue finishCommandBufferSlices:self fence:0ULL];
     }
     if (_gpuTsSlotId != UINT32_MAX) {
-        if (A830DirectMetalDevice *dev = _queue ? a830QueueDevice(_queue) : nil) {
+        if (_submittedFence > 0ULL) {
+            [_queue a830RetireEventSlot:_gpuTsSlotId afterFence:_submittedFence];
+        } else if (A830DirectMetalDevice *dev = a830QueueDevice([_queue canonicalPrimaryQueue])) {
             [dev a830FreeEventSlot:_gpuTsSlotId];
         }
         _gpuTsSlotId = UINT32_MAX;
         _gpuTsCpuPtr = nullptr;
         _gpuTsGpuVa  = 0ULL;
     }
+    delete _deferredSync.load(std::memory_order_relaxed);
+    _deferredSync.store(nullptr, std::memory_order_relaxed);
     [self a830ReturnQueueSlot];
+}
+
+- (void)a830TryHarvestGpuTimestamps {
+    if (!_gpuTsCpuPtr || _submittedFence == 0ULL) return;
+    const A830StatPage *st = a830QueueStat([_queue canonicalPrimaryQueue]);
+    if (!st || __atomic_load_n(&st->done_fence, __ATOMIC_ACQUIRE) < _submittedFence) return;
+    os_unfair_lock_lock(&_cbLock);
+    if (_gpuTsCpuPtr != nullptr) {
+        const uint64_t startTicks = __atomic_load_n(&_gpuTsCpuPtr[0], __ATOMIC_ACQUIRE);
+        const uint64_t endTicks   = __atomic_load_n(&_gpuTsCpuPtr[1], __ATOMIC_ACQUIRE);
+        if (startTicks != 0ULL && endTicks >= startTicks) {
+            _gpuStartTime = static_cast<double>(startTicks) / 19200000.0;
+            _gpuEndTime   = static_cast<double>(endTicks) / 19200000.0;
+        }
+        if (_gpuTsSlotId != UINT32_MAX) {
+            if (A830DirectMetalDevice *dev = a830QueueDevice([_queue canonicalPrimaryQueue])) {
+                [dev a830FreeEventSlot:_gpuTsSlotId];
+            }
+            _gpuTsSlotId = UINT32_MAX;
+        }
+        _gpuTsCpuPtr = nullptr;
+        _gpuTsGpuVa  = 0ULL;
+    }
+    os_unfair_lock_unlock(&_cbLock);
 }
 
 - (id<MTLDevice>)device { return [_queue device]; }
@@ -348,8 +424,8 @@ A830_INTERNAL BOOL a830CmdBufEnsureDirectIb1(A830DirectMetalCommandBuffer *cb,
 - (BOOL)retainedReferences { return _retainedReferences; }
 - (CFTimeInterval)kernelStartTime { return static_cast<double>(_commitNs) * 1e-9; }
 - (CFTimeInterval)kernelEndTime   { return static_cast<double>(_commitNs) * 1e-9; }
-- (CFTimeInterval)GPUStartTime    { return _gpuStartTime; }
-- (CFTimeInterval)GPUEndTime      { return _gpuEndTime; }
+- (CFTimeInterval)GPUStartTime    { [self a830TryHarvestGpuTimestamps]; return _gpuStartTime; }
+- (CFTimeInterval)GPUEndTime      { [self a830TryHarvestGpuTimestamps]; return _gpuEndTime; }
 - (void)setResponsibleTaskIDs:(const unsigned int *)taskIDs count:(unsigned int)count { (void)taskIDs; (void)count; }
 - (void)setProtectionOptions:(NSUInteger)options { _protectionOptions = options; }
 - (NSUInteger)protectionOptions { return _protectionOptions; }
@@ -522,7 +598,14 @@ A830_INTERNAL BOOL a830CmdBufEnsureDirectIb1(A830DirectMetalCommandBuffer *cb,
 
 - (void)presentDrawable:(id<MTLDrawable>)drawable {
     if (!drawable) return;
-    if (!_presentDrawables) _presentDrawables = [NSMutableArray array];
+    if (!_singleDrawable && !_presentDrawables) {
+        _singleDrawable = drawable;
+        return;
+    }
+    if (!_presentDrawables) {
+        _presentDrawables = [NSMutableArray arrayWithObject:_singleDrawable];
+        _singleDrawable = nil;
+    }
     [_presentDrawables addObject:drawable];
 }
 - (void)presentDrawable:(id<MTLDrawable>)drawable atTime:(CFTimeInterval)presentationTime {
@@ -541,8 +624,13 @@ A830_INTERNAL BOOL a830CmdBufEnsureDirectIb1(A830DirectMetalCommandBuffer *cb,
     }
     // Unconditional strong reference even for unretainedReferences command buffers:
     // deferRetainedPtrs:untilFence: moves these into EpochReclaimPool until GPU lastFence retires.
-    CFRetain((__bridge CFTypeRef)ev);
-    _retainedPtrs.push_back((__bridge const void *)ev);
+    const void *cfRef = CFRetain((__bridge CFTypeRef)ev);
+    if (_retInlineCount < 32u) {
+        _retInline[_retInlineCount++] = cfRef;
+    } else {
+        if (_retainedPtrs.capacity() == 0u) [_queue borrowRetVec:_retainedPtrs];
+        _retainedPtrs.push_back(cfRef);
+    }
 }
 
 - (void)encodeSignalEvent:(id<MTLEvent>)event value:(uint64_t)value {
@@ -676,7 +764,7 @@ A830_INTERNAL BOOL a830CmdBufEnsureDirectIb1(A830DirectMetalCommandBuffer *cb,
     if (!sawReadyWait && unreadyCount == 0u) return YES;
 
     // Reserve exact 40 dwords for a830_pm4_emit_gmem_sysmem_barrier (begin_block(stream, 40u)).
-    a830CmdBufSealDirectIb1(self);
+    a830CmdBufSealDirectIb1(self, NO);
     const uint32_t totalDw = unreadyCount * 7u + 40u;
     uint64_t ibIova = 0ULL;
     uint32_t *ibCpu = a830AllocCmdBufIb1(self, totalDw, &ibIova);
@@ -703,9 +791,19 @@ A830_INTERNAL BOOL a830CmdBufEnsureDirectIb1(A830DirectMetalCommandBuffer *cb,
     A830RecordedIb rec{};
     rec.ib1Iova   = ibIova;
     rec.ib1Dwords = s.word_count;
-    _ibs.insert(_ibs.begin(), rec);
+    a830CmdBufPrependIb(self, rec);
     a830ReleaseEventSignals(_pendingWaits);
     return YES;
+}
+
+static inline void a830SignalDeferredSync(A830DirectMetalCommandBuffer *cb) {
+    if (A830DeferredSync *ds = cb->_deferredSync.load(std::memory_order_acquire)) {
+        {
+            std::lock_guard<std::mutex> slk(ds->lock);
+            ds->ready = true;
+        }
+        ds->cond.notify_all();
+    }
 }
 
 - (void)a830FailCommitWithCode:(MTLCommandBufferError)code {
@@ -717,7 +815,9 @@ A830_INTERNAL BOOL a830CmdBufEnsureDirectIb1(A830DirectMetalCommandBuffer *cb,
     NSError *err = [NSError errorWithDomain:MTLCommandBufferErrorDomain
                                        code:code
                                    userInfo:@{ NSLocalizedDescriptionKey: desc }];
+    MTLCommandBufferHandler singleSched = nil;
     NSArray<MTLCommandBufferHandler> *schedCopy = nil;
+    MTLCommandBufferHandler singleComp = nil;
     NSArray<MTLCommandBufferHandler> *compCopy = nil;
     os_unfair_lock_lock(&_cbLock);
     _status = MTLCommandBufferStatusError;
@@ -726,134 +826,103 @@ A830_INTERNAL BOOL a830CmdBufEnsureDirectIb1(A830DirectMetalCommandBuffer *cb,
     _submittedFence = 0ULL;
     a830ReleaseEventSignals(_pendingWaits);
     a830ReleaseEventSignals(_pendingSignals);
-    // Return retained object refs ourselves because returnBatch:retVec: clears without releasing.
+    for (uint32_t i = 0u; i < _retInlineCount; ++i) {
+        if (_retInline[i]) { CFRelease(_retInline[i]); _retInline[i] = nullptr; }
+    }
+    _retInlineCount = 0u;
     for (const void *p : _retainedPtrs) { if (p) CFRelease(p); }
     _retainedPtrs.clear();
-    if (_scheduledHandlers.count > 0) {
-        schedCopy = _scheduledHandlers;
-        _scheduledHandlers = nil;
-        _schedDispatched.store(true, std::memory_order_release);
-    } else {
-        _schedFinished.store(true, std::memory_order_release);
+    if (_gpuTsSlotId != UINT32_MAX) {
+        if (A830DirectMetalDevice *dev = _queue ? a830QueueDevice([_queue canonicalPrimaryQueue]) : nil) {
+            [dev a830FreeEventSlot:_gpuTsSlotId];
+        }
+        _gpuTsSlotId = UINT32_MAX;
+        _gpuTsCpuPtr = nullptr;
+        _gpuTsGpuVa  = 0ULL;
     }
-    if (_completedHandlers.count > 0) {
-        compCopy = _completedHandlers;
-        _completedHandlers = nil;
-    }
-    _compDispatched.store(true, std::memory_order_release);
-    os_unfair_lock_unlock(&_cbLock);
-    {
-        std::lock_guard<std::mutex> slk(_submitLock);
-        _submitReady.store(true, std::memory_order_release);
-    }
-    _submitCond.notify_all();
+    singleSched = _singleSchedHandler;
+    _singleSchedHandler = nil;
+    schedCopy = _scheduledHandlers;
+    _scheduledHandlers = nil;
+    const bool hasSched = (singleSched != nil || schedCopy.count > 0);
+    if (hasSched) _schedDispatched.store(true, std::memory_order_release);
+    else          _schedFinished.store(true, std::memory_order_release);
 
-    // Return retained vector and slices and release the caller's semaphore debt so submission threads never block.
+    singleComp = _singleCompHandler;
+    _singleCompHandler = nil;
+    compCopy = _completedHandlers;
+    _completedHandlers = nil;
+    const bool hasComp = (singleComp != nil || compCopy.count > 0);
+    _compClaimed.store(true, std::memory_order_release);
+    if (hasComp) _compDispatched.store(true, std::memory_order_release);
+    else         _compFinished.store(true, std::memory_order_release);
+    os_unfair_lock_unlock(&_cbLock);
+
+    _submitDone.store(true, std::memory_order_release);
+    a830SignalDeferredSync(self);
+
     a830ResetCmdBufBumpCursors(self);
     if (_queue) {
-        [_queue returnRetVec:_retainedPtrs];
+        if (_retainedPtrs.capacity() > 0u) [_queue returnRetVec:_retainedPtrs];
         [_queue finishCommandBufferSlices:self fence:0ULL];
     }
     [self a830ReturnQueueSlot];
 
     dispatch_queue_t handlerQ = _queue ? a830QueueHandlerQueue(_queue) : dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0);
     A830DirectMetalCommandBuffer *strongSelf = self;
-    if (schedCopy && schedCopy.count > 0) {
+    if (hasSched) {
         dispatch_async(handlerQ, ^{
             const void *prev = sA830DeliveringCb;
             sA830DeliveringCb = (__bridge const void *)strongSelf;
-            for (MTLCommandBufferHandler h in schedCopy) {
-                h(reinterpret_cast<id<MTLCommandBuffer>>(strongSelf));
-            }
+            if (singleSched) singleSched(reinterpret_cast<id<MTLCommandBuffer>>(strongSelf));
+            else for (MTLCommandBufferHandler h in schedCopy) h(reinterpret_cast<id<MTLCommandBuffer>>(strongSelf));
             sA830DeliveringCb = prev;
             strongSelf->_schedFinished.store(true, std::memory_order_release);
         });
     }
-    dispatch_async(handlerQ, ^{
-        const void *prev = sA830DeliveringCb;
-        sA830DeliveringCb = (__bridge const void *)strongSelf;
-        for (MTLCommandBufferHandler h in compCopy) {
-            h(reinterpret_cast<id<MTLCommandBuffer>>(strongSelf));
-        }
-        sA830DeliveringCb = prev;
-        strongSelf->_compFinished.store(true, std::memory_order_release);
-    });
+    if (hasComp) {
+        dispatch_async(handlerQ, ^{
+            const void *prev = sA830DeliveringCb;
+            sA830DeliveringCb = (__bridge const void *)strongSelf;
+            if (singleComp) singleComp(reinterpret_cast<id<MTLCommandBuffer>>(strongSelf));
+            else for (MTLCommandBufferHandler h in compCopy) h(reinterpret_cast<id<MTLCommandBuffer>>(strongSelf));
+            sA830DeliveringCb = prev;
+            strongSelf->_compFinished.store(true, std::memory_order_release);
+        });
+    }
 }
 
 - (void)a830PerformInlineCommit {
-    const uint64_t reap0 = a830ProfEnabled() ? nowNs() : 0ULL;
-    [_queue reapRetiredResources];
-    if (reap0) gA830Prof.reapNs.fetch_add(nowNs() - reap0, std::memory_order_relaxed);
-    // Seal the CB's single direct IB1 stream (settles deferred SYSMEM flush + segment end clean).
-    a830CmdBufSealDirectIb1(self);
+    // Seal the CB's single direct IB1 stream (settles deferred SYSMEM flush + segment end clean + inline tsEnd).
+    a830CmdBufSealDirectIb1(self, YES);
+    // Rollover/prepend fallback: if tsStart was emitted in an earlier sealed segment and tsEnd did not fit.
+    if (_gpuTsStartEmitted && !_gpuTsEndEmitted && _gpuTsCpuPtr != nullptr && _ibCount > 0u) {
+        uint64_t tsEndIova = 0ULL;
+        uint32_t *tsEndCpu = a830AllocCmdBufIb1(self, 5u, &tsEndIova);
+        if (tsEndCpu != nullptr) {
+            const uint32_t regToMemCfg =
+                (PM4_A830_REG_CP_ALWAYS_ON_COUNTER & 0x3FFFFu) | (2u << 18u) | (1u << 30u);
+            const uint64_t endTsVa = _gpuTsGpuVa + 8ULL;
+            tsEndCpu[0] = a830::pm4::pkt7Header(a830::pm4::kCpWaitForIdle, 0u);
+            tsEndCpu[1] = a830::pm4::pkt7Header(a830::pm4::kCpRegToMem, 3u);
+            tsEndCpu[2] = regToMemCfg;
+            tsEndCpu[3] = static_cast<uint32_t>(endTsVa & 0xFFFFFFFFULL);
+            tsEndCpu[4] = static_cast<uint32_t>(endTsVa >> 32u);
+            A830RecordedIb tsRec{};
+            tsRec.ib1Iova   = tsEndIova;
+            tsRec.ib1Dwords = 5u;
+            a830CmdBufPushIb(self, tsRec);
+            _gpuTsEndEmitted = 1u;
+        }
+    }
     [self clearDirtyRts];
     _commitNs = nowNs();
 
     __atomic_thread_fence(__ATOMIC_RELEASE);
     uint64_t lastFence = 0ULL;
-    const size_t ibCount = _ibs.size();
+    const uint32_t ibCount = _ibCount;
     if (a830ProfEnabled()) {
         gA830Prof.ibsSubmitted.fetch_add(static_cast<uint64_t>(ibCount), std::memory_order_relaxed);
-    }
-
-    // Opt-in hardware 19.2 MHz CP_ALWAYS_ON_COUNTER timestamps (0 overhead when disabled).
-    // Uses an exclusively owned 64B event slot (same A830_BO_CPU_MAP WC/coherent slab as
-    // MTLSharedEvent CP_MEM_WRITE) so concurrent scratch-slice reuse can never clobber ticks.
-    bool tsBracketActive = false;
-    bool tsStartSubmitted = false;
-    uint64_t tsEndIova = 0ULL;
-    if (ibCount > 0u && (a830RuntimeCtrlFlags(a830QueueStat(_queue)) & A830_CTRL_GPU_TIMESTAMPS) != 0u) {
-        A830DirectMetalDevice *dev = a830QueueDevice(_queue);
-        if (dev && [dev a830AllocEventSlotOutIova:&_gpuTsGpuVa outCpuPtr:&_gpuTsCpuPtr outSlotId:&_gpuTsSlotId]) {
-            __atomic_store_n(&_gpuTsCpuPtr[0], 0ULL, __ATOMIC_RELEASE);
-            __atomic_store_n(&_gpuTsCpuPtr[1], 0ULL, __ATOMIC_RELEASE);
-            uint64_t tsIbIova = 0ULL;
-            uint32_t *tsIbCpu = a830AllocCmdBufIb1(self, 9u, &tsIbIova);
-            if (tsIbCpu != nullptr) {
-                const uint32_t regToMemCfg =
-                    (PM4_A830_REG_CP_ALWAYS_ON_COUNTER & 0x3FFFFu) | (2u << 18u) | (1u << 30u);
-                const uint64_t endTsVa = _gpuTsGpuVa + 8ULL;
-                // tsStartIb (4 dwords): CP_REG_TO_MEM(ALWAYS_ON -> tsVa)
-                tsIbCpu[0] = a830::pm4::pkt7Header(a830::pm4::kCpRegToMem, 3u);
-                tsIbCpu[1] = regToMemCfg;
-                tsIbCpu[2] = static_cast<uint32_t>(_gpuTsGpuVa & 0xFFFFFFFFULL);
-                tsIbCpu[3] = static_cast<uint32_t>(_gpuTsGpuVa >> 32u);
-                // tsEndIb (5 dwords): CP_WAIT_FOR_IDLE + CP_REG_TO_MEM(ALWAYS_ON -> tsVa + 8)
-                tsIbCpu[4] = a830::pm4::pkt7Header(a830::pm4::kCpWaitForIdle, 0u);
-                tsIbCpu[5] = a830::pm4::pkt7Header(a830::pm4::kCpRegToMem, 3u);
-                tsIbCpu[6] = regToMemCfg;
-                tsIbCpu[7] = static_cast<uint32_t>(endTsVa & 0xFFFFFFFFULL);
-                tsIbCpu[8] = static_cast<uint32_t>(endTsVa >> 32u);
-                tsEndIova = tsIbIova + 16ULL;
-                __atomic_thread_fence(__ATOMIC_RELEASE);
-
-                A830SlotSurfaces waitSurfs{};
-                uint32_t waitFlags = 0u;
-                waitSurfs.wait_count = _readIOSurfaceCount;
-                for (uint8_t k = 0u; k < _readIOSurfaceCount; ++k) {
-                    waitSurfs.wait_sids[k] = _readIOSurfaces[k];
-                }
-                if (_readIOSurfaceOverflow) waitFlags |= A830_SUBMIT_WAIT_ALL_READS;
-                auto tsStartRes = [_queue submitIb1:tsIbIova dwords:4u
-                                            ib2Iova:0ULL ib2Dwords:0u
-                                              flags:waitFlags surfaces:&waitSurfs];
-                if (tsStartRes.ok) {
-                    lastFence = tsStartRes.fenceSeq;
-                    tsStartSubmitted = true;
-                    tsBracketActive = true;
-                } else {
-                    [dev a830FreeEventSlot:_gpuTsSlotId];
-                    _gpuTsSlotId = UINT32_MAX;
-                    _gpuTsCpuPtr = nullptr;
-                    _gpuTsGpuVa  = 0ULL;
-                }
-            } else {
-                [dev a830FreeEventSlot:_gpuTsSlotId];
-                _gpuTsSlotId = UINT32_MAX;
-                _gpuTsCpuPtr = nullptr;
-                _gpuTsGpuVa  = 0ULL;
-            }
-        }
     }
 
     auto fillWriteSurfs = [&](A830SlotSurfaces &surfs, uint32_t &sFlags) {
@@ -877,11 +946,11 @@ A830_INTERNAL BOOL a830CmdBufEnsureDirectIb1(A830DirectMetalCommandBuffer *cb,
         }
     };
 
-    for (size_t idx = 0; idx < ibCount; ++idx) {
-        const auto &ib = _ibs[idx];
+    for (uint32_t idx = 0u; idx < ibCount; ++idx) {
+        const auto &ib = a830CmdBufIbAt(self, idx);
         A830SlotSurfaces surfs{};
         uint32_t sFlags = ib.flags;
-        if (idx == 0u && !tsStartSubmitted) {
+        if (idx == 0u) {
             surfs.wait_count = _readIOSurfaceCount;
             for (uint8_t k = 0u; k < _readIOSurfaceCount; ++k) {
                 surfs.wait_sids[k] = _readIOSurfaces[k];
@@ -890,7 +959,7 @@ A830_INTERNAL BOOL a830CmdBufEnsureDirectIb1(A830DirectMetalCommandBuffer *cb,
                 sFlags |= A830_SUBMIT_WAIT_ALL_READS;
             }
         }
-        if (!tsBracketActive && _writeOverflowSurfs.empty() && idx + 1u == ibCount) {
+        if (_writeOverflowSurfs.empty() && idx + 1u == ibCount) {
             fillWriteSurfs(surfs, sFlags);
         }
         auto res = [_queue submitIb1:ib.ib1Iova dwords:ib.ib1Dwords
@@ -899,37 +968,11 @@ A830_INTERNAL BOOL a830CmdBufEnsureDirectIb1(A830DirectMetalCommandBuffer *cb,
         if (res.ok) lastFence = res.fenceSeq;
     }
 
-    bool pendingEndSurfsFallback = false;
-    A830SlotSurfaces endSurfs{};
-    uint32_t endFlags = 0u;
-    if (tsBracketActive) {
-        if (_writeOverflowSurfs.empty()) {
-            fillWriteSurfs(endSurfs, endFlags);
-        }
-        auto tsEndRes = [_queue submitIb1:tsEndIova dwords:5u
-                                  ib2Iova:0ULL ib2Dwords:0u
-                                    flags:endFlags surfaces:&endSurfs];
-        if (tsEndRes.ok) {
-            lastFence = tsEndRes.fenceSeq;
-        } else if (_writeOverflowSurfs.empty() &&
-                   (endSurfs.write_count > 0u || endFlags != 0u)) {
-            // Retain _gpuTsSlotId/_gpuTsCpuPtr until lastFence retires in a830FinishOnFenceThread:
-            // (in-flight tsStartIb may still write slot[0]; endTicks==0 skips GPUStart/EndTime).
-            pendingEndSurfsFallback = true;
-        }
-    }
-
-    // Overflow write surfaces (or failed tsEndIb fallback): reuse queue's static read-only
-    // 1-dword Type-7 CP_NOP (0x70108000) BO (0 allocation, 0 WC memset).
-    if (ibCount == 0u || !_writeOverflowSurfs.empty() || pendingEndSurfsFallback) {
+    // Overflow write surfaces (or empty CB with tracked surfaces): reuse queue's static
+    // read-only 1-dword Type-7 CP_NOP (0x70108000) BO (0 allocation, 0 WC memset).
+    if (ibCount == 0u || !_writeOverflowSurfs.empty()) {
         const uint64_t nopIova = a830QueueStaticNopIova(_queue);
         if (nopIova != 0ULL) {
-            if (pendingEndSurfsFallback) {
-                auto res = [_queue submitIb1:nopIova dwords:1u
-                                     ib2Iova:0ULL ib2Dwords:0u
-                                       flags:endFlags surfaces:&endSurfs];
-                if (res.ok) lastFence = res.fenceSeq;
-            }
             if (ibCount == 0u && (_writeIOSurfaceCount > 0u || _readIOSurfaceCount > 0u)) {
                 A830SlotSurfaces surfs{};
                 if (_readIOSurfaceCount > 0u) {
@@ -992,14 +1035,14 @@ A830_INTERNAL BOOL a830CmdBufEnsureDirectIb1(A830DirectMetalCommandBuffer *cb,
     a830ResetCmdBufBumpCursors(self);
     [_queue finishCommandBufferSlices:self fence:lastFence];
 
-    if (ibCount > 0 && lastFence > 0ULL && !_retainedPtrs.empty()) {
+    if (ibCount > 0u && lastFence > 0ULL && (_retInlineCount > 0u || !_retainedPtrs.empty())) {
         const uint64_t rc0 = a830ProfEnabled() ? nowNs() : 0ULL;
-        [_queue deferRetainedPtrs:_retainedPtrs untilFence:lastFence];
+        [_queue deferRetainedInline:_retInline count:_retInlineCount overflow:_retainedPtrs untilFence:lastFence];
+        _retInlineCount = 0u;
         if (rc0) gA830Prof.retainNs.fetch_add(nowNs() - rc0, std::memory_order_relaxed);
     }
 
     // Publish _submittedGpuSignalValue ONLY AFTER CP_MEM_WRITE IBs have been pushed into the canonical ring!
-    // This is what makes it legal for a later CB on the same canonical queue to use hardware CP_WAIT_REG_MEM.
     const uintptr_t pqKey = reinterpret_cast<uintptr_t>([_queue canonicalPrimaryQueue]);
     for (const auto &sig : _pendingSignals) {
         if (sig.event) {
@@ -1013,43 +1056,45 @@ A830_INTERNAL BOOL a830CmdBufEnsureDirectIb1(A830DirectMetalCommandBuffer *cb,
         [_queue waitForFenceSeq:lastFence scheduledOnly:YES];
     }
 
+    MTLCommandBufferHandler singleSched = nil;
     NSArray<MTLCommandBufferHandler> *schedCopy = nil;
+    bool hasSched = false;
     bool needsComplete = false;
     os_unfair_lock_lock(&_cbLock);
     if (_status < MTLCommandBufferStatusScheduled) {
         _status = MTLCommandBufferStatusScheduled;
     }
-    if (_scheduledHandlers.count > 0) {
-        schedCopy = _scheduledHandlers;
-        _scheduledHandlers = nil;
+    singleSched = _singleSchedHandler;
+    _singleSchedHandler = nil;
+    schedCopy = _scheduledHandlers;
+    _scheduledHandlers = nil;
+    hasSched = (singleSched != nil || schedCopy.count > 0);
+    if (hasSched) {
         _schedDispatched.store(true, std::memory_order_release);
     } else {
         _schedFinished.store(true, std::memory_order_release);
     }
-    needsComplete = (_completedHandlers.count > 0 ||
-                     _presentDrawables.count > 0 || !_pendingSignals.empty() ||
-                     (_cpuWritebackBackings && _cpuWritebackBackings.count > 0) ||
-                     (_gpuTsCpuPtr != nullptr));
+    needsComplete = (_singleCompHandler != nil || _completedHandlers.count > 0 ||
+                     _singleDrawable != nil || _presentDrawables.count > 0 ||
+                     !_pendingSignals.empty() ||
+                     (_cpuWritebackBackings && _cpuWritebackBackings.count > 0));
     if (needsComplete) {
         _compDispatched.store(true, std::memory_order_release);
     }
     os_unfair_lock_unlock(&_cbLock);
-    {
-        std::lock_guard<std::mutex> slk(_submitLock);
-        _submitReady.store(true, std::memory_order_release);
-    }
-    _submitCond.notify_all();
+
+    _submitDone.store(true, std::memory_order_release);
+    a830SignalDeferredSync(self);
 
     dispatch_queue_t handlerQ = a830QueueHandlerQueue(_queue);
-    if (schedCopy && schedCopy.count > 0) {
+    if (hasSched) {
         if (a830ProfEnabled()) gA830Prof.hasSchedCb.fetch_add(1ULL, std::memory_order_relaxed);
         A830DirectMetalCommandBuffer *strongSelf = self;
         dispatch_async(handlerQ, ^{
             const void *prev = sA830DeliveringCb;
             sA830DeliveringCb = (__bridge const void *)strongSelf;
-            for (MTLCommandBufferHandler h in schedCopy) {
-                h(reinterpret_cast<id<MTLCommandBuffer>>(strongSelf));
-            }
+            if (singleSched) singleSched(reinterpret_cast<id<MTLCommandBuffer>>(strongSelf));
+            else for (MTLCommandBufferHandler h in schedCopy) h(reinterpret_cast<id<MTLCommandBuffer>>(strongSelf));
             sA830DeliveringCb = prev;
             strongSelf->_schedFinished.store(true, std::memory_order_release);
         });
@@ -1058,9 +1103,15 @@ A830_INTERNAL BOOL a830CmdBufEnsureDirectIb1(A830DirectMetalCommandBuffer *cb,
         if (a830ProfEnabled()) gA830Prof.hasCompCb.fetch_add(1ULL, std::memory_order_relaxed);
         A830DirectMetalCommandBuffer *strongSelf = self;
         dispatch_async(a830QueueFenceWaitQueue(_queue), ^{
-            [strongSelf a830FinishOnFenceThread:handlerQ];
+            [strongSelf a830FinishOnFenceThread:handlerQ reapAfter:YES];
         });
     }
+
+    // Reap retired resources AFTER submitIb1 + doorbell so CPU CFRelease overlaps 100% with the running GPU.
+    const uint64_t reap0 = a830ProfEnabled() ? nowNs() : 0ULL;
+    [_queue reapRetiredResources];
+    if (reap0) gA830Prof.reapNs.fetch_add(nowNs() - reap0, std::memory_order_relaxed);
+
     if (a830ProfEnabled()) {
         gA830Prof.commitNs.fetch_add(nowNs() - _commitNs, std::memory_order_relaxed);
         const uint64_t n = gA830Prof.commits.fetch_add(1ULL, std::memory_order_relaxed) + 1ULL;
@@ -1090,8 +1141,13 @@ static inline void a830ReleaseEventSignals(std::vector<A830PendingEventSignal> &
     os_unfair_lock_lock(&_cbLock);
     if (_status >= MTLCommandBufferStatusScheduled) {
         alreadyScheduled = true;
+    } else if (!_singleSchedHandler && !_scheduledHandlers) {
+        _singleSchedHandler = copied;
     } else {
-        if (!_scheduledHandlers) _scheduledHandlers = [NSMutableArray array];
+        if (!_scheduledHandlers) {
+            _scheduledHandlers = [NSMutableArray arrayWithObject:_singleSchedHandler];
+            _singleSchedHandler = nil;
+        }
         [_scheduledHandlers addObject:copied];
     }
     os_unfair_lock_unlock(&_cbLock);
@@ -1113,8 +1169,13 @@ static inline void a830ReleaseEventSignals(std::vector<A830PendingEventSignal> &
     os_unfair_lock_lock(&_cbLock);
     if (_status >= MTLCommandBufferStatusCompleted) {
         alreadyCompleted = true;
+    } else if (!_singleCompHandler && !_completedHandlers) {
+        _singleCompHandler = copied;
     } else {
-        if (!_completedHandlers) _completedHandlers = [NSMutableArray array];
+        if (!_completedHandlers) {
+            _completedHandlers = [NSMutableArray arrayWithObject:_singleCompHandler];
+            _singleCompHandler = nil;
+        }
         [_completedHandlers addObject:copied];
     }
     os_unfair_lock_unlock(&_cbLock);
@@ -1144,8 +1205,32 @@ static inline void a830ReleaseEventSignals(std::vector<A830PendingEventSignal> &
         return;
     }
     const NSInteger encErrCode = _encodingErrorCode;
+    bool needDefer = false;
+    bool allReady = true;
+    const uintptr_t pqKey = reinterpret_cast<uintptr_t>([_queue canonicalPrimaryQueue]);
+    if (encErrCode == 0) {
+        const bool defInFlight = (a830QueueDeferredInFlight(_queue).load(std::memory_order_acquire) != 0u);
+        needDefer = !_pendingWaits.empty() || defInFlight;
+        if (needDefer) {
+            allReady = !defInFlight;
+            if (allReady) {
+                for (const auto &w : _pendingWaits) {
+                    if (!w.event) continue;
+                    if ([w.event signaledValue] >= w.value) continue;
+                    if (w.value <= UINT32_MAX && [w.event a830CanGpuWaitOnPrimaryQueue:pqKey value:w.value]) continue;
+                    allReady = false;
+                    break;
+                }
+            }
+            if (!allReady) {
+                _deferredSync.store(new A830DeferredSync(), std::memory_order_release);
+            }
+        }
+    }
     _status = MTLCommandBufferStatusCommitted;
     os_unfair_lock_unlock(&_cbLock);
+
+    [self a830ReturnEncoderStatesToQueue];
 
     if (encErrCode != 0) {
         // Encoding failed earlier: never submit partial commands; run unified failure cleanup.
@@ -1153,28 +1238,10 @@ static inline void a830ReleaseEventSignals(std::vector<A830PendingEventSignal> &
         return;
     }
 
-    A830DirectMetalCommandQueue *pq = [_queue canonicalPrimaryQueue];
-    const uintptr_t pqKey = reinterpret_cast<uintptr_t>(pq);
-    (void)pqKey;
-
     // Fast path: no unresolved external waits and no earlier deferred commits on this queue -> 100% inline.
-    bool needDefer = !_pendingWaits.empty() || a830QueueDeferredInFlight(_queue).load(std::memory_order_acquire) != 0u;
     if (!needDefer) {
         [self a830PerformInlineCommit];
         return;
-    }
-
-    // All pending waits already satisfied at commit time (or producer already submitted on canonical ring,
-    // and value fits in 32-bit CP_WAIT_REG_MEM)? Emit small pre-wait IB1(s) before _ibs and submit inline!
-    bool allReady = (a830QueueDeferredInFlight(_queue).load(std::memory_order_acquire) == 0u);
-    if (allReady) {
-        for (const auto &w : _pendingWaits) {
-            if (!w.event) continue;
-            if ([w.event signaledValue] >= w.value) continue;
-            if (w.value <= UINT32_MAX && [w.event a830CanGpuWaitOnPrimaryQueue:pqKey value:w.value]) continue;
-            allReady = false;
-            break;
-        }
     }
 
     if (allReady) {
@@ -1193,8 +1260,6 @@ static inline void a830ReleaseEventSignals(std::vector<A830PendingEventSignal> &
     A830DirectMetalCommandQueue *queue = _queue;
     dispatch_async(a830QueueDeferredQueue(queue), ^{
         @autoreleasepool {
-            // 1. Resolve every pending external wait on CPU (condition variable, zero busy-wait).
-            // Only mark useGpuWait when producer's CP_MEM_WRITE is already in canonical primary ring (and <= UINT32_MAX).
             A830DirectMetalCommandQueue *cpq = [queue canonicalPrimaryQueue];
             const uintptr_t cpqKey = reinterpret_cast<uintptr_t>(cpq);
             BOOL timedOut = NO;
@@ -1214,13 +1279,11 @@ static inline void a830ReleaseEventSignals(std::vector<A830PendingEventSignal> &
             }
 
             if (timedOut) {
-                // Bug #2 fail-fast: NEVER submit _ibs or trigger _pendingSignals on timeout!
                 [strongSelf a830FailCommitWithCode:MTLCommandBufferErrorTimeout];
                 a830QueueDeferredInFlight(queue).fetch_sub(1u, std::memory_order_acq_rel);
                 return;
             }
 
-            // 2. Emit hardware CP_WAIT_REG_MEM IB1s for all producer-submitted waits before _ibs.
             if (![strongSelf a830PrependReadyWaitsIb]) {
                 [strongSelf a830FailCommitWithCode:MTLCommandBufferErrorInternal];
                 a830QueueDeferredInFlight(queue).fetch_sub(1u, std::memory_order_acq_rel);
@@ -1233,10 +1296,18 @@ static inline void a830ReleaseEventSignals(std::vector<A830PendingEventSignal> &
 }
 
 - (void)a830WaitForDeferredSubmitIfNeeded {
-    if (_submitReady.load(std::memory_order_acquire)) return;
-    std::unique_lock<std::mutex> lk(_submitLock);
-    if (!_submitReady.load(std::memory_order_relaxed)) {
-        _submitCond.wait(lk, [&]() -> bool { return _submitReady.load(std::memory_order_relaxed); });
+    if (A830DeferredSync *ds = _deferredSync.load(std::memory_order_acquire)) {
+        std::unique_lock<std::mutex> lk(ds->lock);
+        if (!ds->ready) {
+            ds->cond.wait(lk, [&]() -> bool { return ds->ready; });
+        }
+    }
+    while (!_submitDone.load(std::memory_order_acquire)) {
+#if defined(__aarch64__)
+        __asm__ volatile("yield" ::: "memory");
+#else
+        sched_yield();
+#endif
     }
 }
 
@@ -1246,10 +1317,10 @@ static inline void a830ReleaseEventSignals(std::vector<A830PendingEventSignal> &
 - (void)addPurgedResource:(id<MTLResource>)resource { (void)resource; }
 - (void)addPurgedHeap:(id<MTLHeap>)heap { (void)heap; }
 
-- (void)a830FinishOnFenceThread:(dispatch_queue_t)handlerQ {
+- (void)a830FinishOnFenceThread:(dispatch_queue_t)handlerQ reapAfter:(BOOL)reapAfter {
+    if (_compClaimed.load(std::memory_order_acquire)) return;
     os_unfair_lock_lock(&_cbLock);
     if (_status == MTLCommandBufferStatusError) {
-        // Never run writeback / signal / present on a failed command buffer.
         _compFinished.store(true, std::memory_order_release);
         os_unfair_lock_unlock(&_cbLock);
         return;
@@ -1271,9 +1342,14 @@ static inline void a830ReleaseEventSignals(std::vector<A830PendingEventSignal> &
         }
     }
 
-    NSArray<MTLCommandBufferHandler> *compCopy    = nil;
-    NSArray<id<MTLDrawable>> *drawablesCopy       = nil;
-    NSArray<A830TextureBacking *> *writebackCopy  = nil;
+    // Race-free single winner between caller thread (waitUntilCompleted) and _fenceWaitQueue.
+    if (_compClaimed.exchange(true, std::memory_order_acq_rel)) return;
+
+    MTLCommandBufferHandler singleComp           = nil;
+    NSArray<MTLCommandBufferHandler> *compCopy   = nil;
+    id<MTLDrawable> singleDrawable               = nil;
+    NSArray<id<MTLDrawable>> *drawablesCopy      = nil;
+    NSArray<A830TextureBacking *> *writebackCopy = nil;
     std::vector<A830PendingEventSignal> sigsCopy;
 
     os_unfair_lock_lock(&_cbLock);
@@ -1291,7 +1367,7 @@ static inline void a830ReleaseEventSignals(std::vector<A830PendingEventSignal> &
                 _gpuEndTime   = static_cast<double>(endTicks) / 19200000.0;
             }
             if (_gpuTsSlotId != UINT32_MAX) {
-                if (A830DirectMetalDevice *dev = a830QueueDevice(_queue)) {
+                if (A830DirectMetalDevice *dev = a830QueueDevice([_queue canonicalPrimaryQueue])) {
                     [dev a830FreeEventSlot:_gpuTsSlotId];
                 }
                 _gpuTsSlotId = UINT32_MAX;
@@ -1306,10 +1382,14 @@ static inline void a830ReleaseEventSignals(std::vector<A830PendingEventSignal> &
             writebackCopy = _cpuWritebackBackings;
             _cpuWritebackBackings = nil;
         }
+        singleDrawable = _singleDrawable;
+        _singleDrawable = nil;
         if (_presentDrawables.count > 0) {
             drawablesCopy = _presentDrawables;
             _presentDrawables = nil;
         }
+        singleComp = _singleCompHandler;
+        _singleCompHandler = nil;
         if (_completedHandlers.count > 0) {
             compCopy = _completedHandlers;
             _completedHandlers = nil;
@@ -1327,26 +1407,32 @@ static inline void a830ReleaseEventSignals(std::vector<A830PendingEventSignal> &
             sig.event = nullptr;
         }
     }
-    for (id<MTLDrawable> d in drawablesCopy) {
-        [d present];
+    if (singleDrawable) {
+        [singleDrawable present];
+    } else {
+        for (id<MTLDrawable> d in drawablesCopy) {
+            [d present];
+        }
     }
-    const uint64_t reap0 = a830ProfEnabled() ? nowNs() : 0ULL;
-    [_queue reapRetiredResources];
-    if (reap0) gA830Prof.reapNs.fetch_add(nowNs() - reap0, std::memory_order_relaxed);
 
-    if (compCopy && compCopy.count > 0) {
+    if (singleComp != nil || (compCopy && compCopy.count > 0)) {
         A830DirectMetalCommandBuffer *strongSelf = self;
         dispatch_async(handlerQ, ^{
             const void *prev = sA830DeliveringCb;
             sA830DeliveringCb = (__bridge const void *)strongSelf;
-            for (MTLCommandBufferHandler h in compCopy) {
-                h(reinterpret_cast<id<MTLCommandBuffer>>(strongSelf));
-            }
+            if (singleComp) singleComp(reinterpret_cast<id<MTLCommandBuffer>>(strongSelf));
+            else for (MTLCommandBufferHandler h in compCopy) h(reinterpret_cast<id<MTLCommandBuffer>>(strongSelf));
             sA830DeliveringCb = prev;
             strongSelf->_compFinished.store(true, std::memory_order_release);
         });
     } else {
         _compFinished.store(true, std::memory_order_release);
+    }
+
+    if (reapAfter) {
+        const uint64_t reap0 = a830ProfEnabled() ? nowNs() : 0ULL;
+        [_queue reapRetiredResources];
+        if (reap0) gA830Prof.reapNs.fetch_add(nowNs() - reap0, std::memory_order_relaxed);
     }
 }
 
@@ -1359,7 +1445,7 @@ static inline void a830ReleaseEventSignals(std::vector<A830PendingEventSignal> &
     }
     os_unfair_lock_unlock(&_cbLock);
 
-    // If committed but deferred submit hasn't landed yet, wait on _submitCond until actually submitted (or Error).
+    // If committed but deferred submit hasn't landed yet, wait on lazy _deferredSync until submitted (or Error).
     [self a830WaitForDeferredSubmitIfNeeded];
 
     os_unfair_lock_lock(&_cbLock);
@@ -1379,7 +1465,11 @@ static inline void a830ReleaseEventSignals(std::vector<A830PendingEventSignal> &
     }
     if (_schedDispatched.load(std::memory_order_acquire)) {
         while (!_schedFinished.load(std::memory_order_acquire)) {
+#if defined(__aarch64__)
+            __asm__ volatile("yield");
+#else
             sched_yield();
+#endif
         }
     }
 }
@@ -1402,7 +1492,6 @@ static inline void a830ReleaseEventSignals(std::vector<A830PendingEventSignal> &
     os_unfair_lock_unlock(&_cbLock);
 
     if (st == MTLCommandBufferStatusError) {
-        // Error path already dispatched completed handlers asynchronously; wait until delivery completes.
         while (!_compFinished.load(std::memory_order_acquire)) {
             sched_yield();
         }
@@ -1410,10 +1499,12 @@ static inline void a830ReleaseEventSignals(std::vector<A830PendingEventSignal> &
     }
 
     if (alreadyDone) {
-        if (_compDispatched.load(std::memory_order_acquire)) {
-            while (!_compFinished.load(std::memory_order_acquire)) {
-                sched_yield();
-            }
+        while (!_compFinished.load(std::memory_order_acquire)) {
+#if defined(__aarch64__)
+            __asm__ volatile("yield" ::: "memory");
+#else
+            sched_yield();
+#endif
         }
         return;
     }
@@ -1426,14 +1517,17 @@ static inline void a830ReleaseEventSignals(std::vector<A830PendingEventSignal> &
             gA830Prof.directWaitCompNs.fetch_add(nowNs() - wt0, std::memory_order_relaxed);
         }
     }
-    if (_compDispatched.load(std::memory_order_acquire)) {
-        while (!_compFinished.load(std::memory_order_acquire)) {
-            sched_yield();
-        }
-        return;
+    // Race to finalize inline right after fence retires (avoids waiting for a cold GCD wake).
+    if (!_compClaimed.load(std::memory_order_acquire)) {
+        [self a830FinishOnFenceThread:a830QueueHandlerQueue(_queue) reapAfter:NO];
     }
-    // Synchronous commit with no async completion handlers dispatched: finalize inline.
-    [self a830FinishOnFenceThread:a830QueueHandlerQueue(_queue)];
+    while (!_compFinished.load(std::memory_order_acquire)) {
+#if defined(__aarch64__)
+        __asm__ volatile("yield" ::: "memory");
+#else
+        sched_yield();
+#endif
+    }
 }
 
 @end
