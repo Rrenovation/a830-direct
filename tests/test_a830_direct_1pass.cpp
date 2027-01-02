@@ -1357,21 +1357,41 @@ void test14_dual_sds_and_vsc_hw_binning() {
         CHECK(countRegWrites(dRegs, A830_REG_A6XX_VFD_CNTL_1) == 0u);
     }
 
-    // 4. VSC layout (64 KiB prim + 2x dynamic growth) & K90 1206x2622 HW-Binning IB1
+    // 4. VSC layout (512 KiB prim, pipe_cap=16/32, 2x dynamic growth) & K90 1206x2622 HW-Binning IB1
+    CHECK(A830_VSC_DRAW_STRM_PITCH == (0x8000u + 0x40u));
+    CHECK(A830_VSC_PRIM_STRM_PITCH == (0x80000u + 0x40u));
+    CHECK(A830_VSC_MAX_DRAW_STRM_PITCH == (0x40000u + 0x40u));
+    CHECK(A830_VSC_MAX_PRIM_STRM_PITCH == (0x200000u + 0x40u));
+
     A830VscLayout lay{};
     a830_vsc_compute_layout(&lay);
+    CHECK(lay.pipe_cap == 32u);
     CHECK(lay.draw_pitch == A830_VSC_DRAW_STRM_PITCH);
-    CHECK(lay.prim_pitch == A830_VSC_PRIM_STRM_PITCH && A830_VSC_PRIM_STRM_PITCH == (0x10000u + 0x40u));
-    CHECK((lay.total_bytes & 4095u) == 0u && lay.total_bytes > (2u << 20));
+    CHECK(lay.prim_pitch == A830_VSC_PRIM_STRM_PITCH);
+    CHECK((lay.total_bytes & 4095u) == 0u && lay.total_bytes > (16u << 20));
     CHECK(lay.prim_strm_offset == 0u &&
           lay.draw_strm_offset == 32u * A830_VSC_PRIM_STRM_PITCH &&
-          lay.draw_overflow_offset >= lay.state_buf_offset + 128u);
+          lay.size_buf_offset == lay.draw_strm_offset + 32u * A830_VSC_DRAW_STRM_PITCH &&
+          lay.state_buf_offset == lay.size_buf_offset + 128u &&
+          lay.draw_overflow_offset == lay.state_buf_offset + 128u);
 
-    const uint32_t dp2 = (0x2000u + A830_VSC_PAD);
-    const uint32_t pp2 = (0x20000u + A830_VSC_PAD);
+    A830VscLayout lay16{};
+    a830_vsc_compute_layout_ex(0u, 0u, 16u, &lay16);
+    CHECK(lay16.pipe_cap == 16u);
+    CHECK(lay16.draw_pitch == A830_VSC_DRAW_STRM_PITCH);
+    CHECK(lay16.prim_pitch == A830_VSC_PRIM_STRM_PITCH);
+    CHECK((lay16.total_bytes & 4095u) == 0u && lay16.total_bytes > (8u << 20) &&
+          lay16.total_bytes < (10u << 20));
+    CHECK(lay16.draw_strm_offset == 16u * A830_VSC_PRIM_STRM_PITCH &&
+          lay16.size_buf_offset == lay16.draw_strm_offset + 16u * A830_VSC_DRAW_STRM_PITCH &&
+          lay16.state_buf_offset == lay16.size_buf_offset + 128u &&
+          lay16.draw_overflow_offset == lay16.state_buf_offset + 128u);
+
+    const uint32_t dp2 = (0x10000u + A830_VSC_PAD);
+    const uint32_t pp2 = (0x100000u + A830_VSC_PAD);
     A830VscLayout lay2x{};
-    a830_vsc_compute_layout_ex(dp2, pp2, &lay2x);
-    CHECK(lay2x.draw_pitch == dp2 && lay2x.prim_pitch == pp2);
+    a830_vsc_compute_layout_ex(dp2, pp2, 32u, &lay2x);
+    CHECK(lay2x.pipe_cap == 32u && lay2x.draw_pitch == dp2 && lay2x.prim_pitch == pp2);
     CHECK(lay2x.draw_strm_offset == 32u * pp2);
     CHECK(lay2x.size_buf_offset == lay2x.draw_strm_offset + 32u * dp2);
     CHECK((lay2x.total_bytes & 4095u) == 0u && lay2x.total_bytes > lay.total_bytes);
@@ -1600,7 +1620,7 @@ void test14_dual_sds_and_vsc_hw_binning() {
         CHECK(sawDrawStr && sawPrimStr);
     }
 
-    // 5. Fallback gates: disable_hw_binning=1 and total_verts < 1024 skip binning cleanly
+    // 5. Fallback gates: disable_hw_binning=1, total_verts < 1024, and used_pipes > pipe_cap
     for (int mode = 0; mode < 2; ++mode) {
         A830RpBinningInput offIn = bin;
         if (mode == 0) offIn.disable_hw_binning = 1u;
@@ -1617,8 +1637,51 @@ void test14_dual_sds_and_vsc_hw_binning() {
             CHECK(!(pk.isType7 && pk.op == A830_CP_SET_PSEUDO_REG));
         }
     }
-    std::printf("  [PASS] test14_dual_sds_and_vsc_hw_binning (tiles=%u, pipes=%u, bs=%u dw, vsc=%u B, vsc2x=%u B)\n",
-                plan.num_tiles, vscCfg.used_pipes, bsWords, lay.total_bytes, lay2x.total_bytes);
+
+    // 5c. used_pipes (20+) > vsc_pipe_cap (16) safely skips HW binning
+    {
+        A830RenderPassBeginPayload rpBig{};
+        rpBig.render_width = 2048u;
+        rpBig.render_height = 2048u;
+        rpBig.sample_count = 1u;
+        rpBig.render_mode = A830_RENDER_MODE_GMEM;
+        rpBig.color_count = 4u;
+        for (uint32_t i = 0u; i < 4u; ++i) {
+            rpBig.colors[i] = makeLinearColorAtt(
+                UINT64_C(0x70000000) + static_cast<uint64_t>(i) * UINT64_C(0x04000000),
+                2048u, 2048u, A830_CB_FMT_RGBA32_FLOAT,
+                A830_LOAD_CLEAR, A830_STORE_STORE);
+            rpBig.colors[i].stride_bytes = 2048u * 16u;
+            rpBig.colors[i].size_bytes = static_cast<uint64_t>(rpBig.colors[i].stride_bytes) * 2048u;
+        }
+        A830RpPassMeta metaBig = metaBin;
+        metaBig.pass_draws = 16u;
+        metaBig.drawn_color_mask = 0xFu;
+        A830RpPlanResult planBig{};
+        CHECK(a830_rp_build_and_plan(&rpBig, nullptr, 0u, nullptr, &metaBig, 16384u, &planBig) == A830_EMIT_OK);
+        A830VscConfig vscBig{};
+        const uint32_t btx = (rpBig.render_width + planBig.gplan.tile_w - 1u) / planBig.gplan.tile_w;
+        const uint32_t bty = (rpBig.render_height + planBig.gplan.tile_h - 1u) / planBig.gplan.tile_h;
+        CHECK(planBig.use_gmem == 1u &&
+              a830_vsc_plan_pipes(btx, bty, planBig.gplan.tile_w, planBig.gplan.tile_h, &vscBig) &&
+              vscBig.used_pipes > 16u);
+        A830RpBinningInput binCap16 = bin;
+        binCap16.vsc_bo_size = lay16.total_bytes;
+        binCap16.vsc_pipe_cap = 16u;
+        ib1.reset();
+        ops = ib1.ops();
+        CHECK(a830_rp_stitch_ib1_with_draw_cs_ex(&ops, &planBig, &metaBig,
+                                                 UINT64_C(0x90000000), 16u, 16384u, &binCap16) == A830_EMIT_OK);
+        ib1.validateAll();
+        std::vector<PktView> fp;
+        walkPackets(ib1.segs[0].words.data(), ib1.segs[0].used, nullptr, &fp);
+        for (const auto &pk : fp) {
+            CHECK(!(pk.isType7 && pk.op == A830_CP_SET_BIN_DATA5_OFFSET));
+            CHECK(!(pk.isType7 && pk.op == A830_CP_SET_PSEUDO_REG));
+        }
+    }
+    std::printf("  [PASS] test14_dual_sds_and_vsc_hw_binning (tiles=%u, pipes=%u, bs=%u dw, vsc16=%u B, vsc32=%u B, vsc2x=%u B)\n",
+                plan.num_tiles, vscCfg.used_pipes, bsWords, lay16.total_bytes, lay.total_bytes, lay2x.total_bytes);
 }
 
 } // namespace

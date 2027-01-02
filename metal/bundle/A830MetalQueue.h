@@ -56,6 +56,7 @@ struct A830CmdBufBumpAllocs {
     A830VscLayout                 _vscLayout;
     uint32_t                      _vscDrawPitch;
     uint32_t                      _vscPrimPitch;
+    uint32_t                      _vscPipeCap;
     std::mutex                    _vscBoLock;
     uint64_t                      _ibArenaMaxBytes;
     uint64_t                      _scratchArenaMaxBytes;
@@ -112,6 +113,8 @@ struct A830CmdBufBumpAllocs {
                        size:(uint32_t *)outSize
                   drawPitch:(uint32_t *)outDrawPitch
                   primPitch:(uint32_t *)outPrimPitch
+                    pipeCap:(uint32_t *)outPipeCap
+                 minPipeCap:(uint32_t)minPipeCap
                   forCmdBuf:(A830DirectMetalCommandBuffer *)cb;
 - (void)a830RetireEventSlot:(uint32_t)slotId afterFence:(uint64_t)fence;
 - (void)borrowRetVec:(std::vector<const void *> &)outRet;

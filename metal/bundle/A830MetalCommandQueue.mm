@@ -191,6 +191,7 @@
     std::memset(_scratchSliceActive, 0, sizeof(_scratchSliceActive));
     _vscDrawPitch = A830_VSC_DRAW_STRM_PITCH;
     _vscPrimPitch = A830_VSC_PRIM_STRM_PITCH;
+    _vscPipeCap   = 16u;
     return self;
 }
 
@@ -267,10 +268,13 @@
                        size:(uint32_t *)outSize
                   drawPitch:(uint32_t *)outDrawPitch
                   primPitch:(uint32_t *)outPrimPitch
+                    pipeCap:(uint32_t *)outPipeCap
+                 minPipeCap:(uint32_t)minPipeCap
                   forCmdBuf:(A830DirectMetalCommandBuffer *)cb {
     if (_sharedTarget) {
         return [_sharedTarget a830EnsureVscBoIova:outIova size:outSize
                                         drawPitch:outDrawPitch primPitch:outPrimPitch
+                                          pipeCap:outPipeCap minPipeCap:minPipeCap
                                         forCmdBuf:cb];
     }
     A830RetiredBoHolder *oldHolder = nil;
@@ -279,21 +283,25 @@
         std::lock_guard<std::mutex> lg(_vscBoLock);
         A830RetiredBoHolder *cur = _vscBoHolder;
         if (!cur) {
-            a830_vsc_compute_layout_ex(_vscDrawPitch, _vscPrimPitch, &_vscLayout);
+            const uint32_t reqCap = (minPipeCap <= 16u) ? 16u : 32u;
+            A830VscLayout initLayout{};
+            a830_vsc_compute_layout_ex(_vscDrawPitch, _vscPrimPitch, reqCap, &initLayout);
             A830BoAllocation bo{};
-            if (!a830AllocBo(_conn, _ctxHandle, _vscLayout.total_bytes,
+            if (!a830AllocBo(_conn, _ctxHandle, initLayout.total_bytes,
                              A830_BO_CPU_MAP | A830_BO_NO_EXEC, bo)) {
                 a830NoteErrorOnce("vsc-bo", -3, "CommandQueue VSC binning BO alloc failed (%u bytes)",
-                                  _vscLayout.total_bytes);
+                                  initLayout.total_bytes);
                 ok = NO;
             } else {
-                std::memset(bo.cpuPtr, 0, _vscLayout.total_bytes);
+                std::memset(bo.cpuPtr, 0, initLayout.total_bytes);
                 __atomic_thread_fence(__ATOMIC_RELEASE);
                 cur = [A830RetiredBoHolder new];
                 cur->_conn      = _conn;
                 cur->_ctxHandle = _ctxHandle;
                 cur->_bo        = bo;
                 _vscBoHolder    = cur;
+                _vscLayout      = initLayout;
+                _vscPipeCap     = reqCap;
             }
         } else {
             uint8_t *base = reinterpret_cast<uint8_t *>(cur->_bo.cpuPtr);
@@ -305,9 +313,11 @@
             const bool primHit = (primOv >= _vscPrimPitch - A830_VSC_PAD);
             const bool canGrowDraw = drawHit && (_vscDrawPitch < A830_VSC_MAX_DRAW_STRM_PITCH);
             const bool canGrowPrim = primHit && (_vscPrimPitch < A830_VSC_MAX_PRIM_STRM_PITCH);
-            if (canGrowDraw || canGrowPrim) {
+            const bool needGrowPipes = (minPipeCap > _vscPipeCap);
+            if (canGrowDraw || canGrowPrim || needGrowPipes) {
                 uint32_t nextDraw = _vscDrawPitch;
                 uint32_t nextPrim = _vscPrimPitch;
+                const uint32_t nextPipeCap = needGrowPipes ? 32u : _vscPipeCap;
                 if (canGrowDraw) {
                     const uint64_t doubled =
                         static_cast<uint64_t>(_vscDrawPitch - A830_VSC_PAD) * 2ULL + A830_VSC_PAD;
@@ -321,12 +331,15 @@
                         ? A830_VSC_MAX_PRIM_STRM_PITCH : static_cast<uint32_t>(doubled);
                 }
                 A830VscLayout nextLayout{};
-                a830_vsc_compute_layout_ex(nextDraw, nextPrim, &nextLayout);
+                a830_vsc_compute_layout_ex(nextDraw, nextPrim, nextPipeCap, &nextLayout);
                 A830BoAllocation nextBo{};
                 if (a830AllocBo(_conn, _ctxHandle, nextLayout.total_bytes,
                                 A830_BO_CPU_MAP | A830_BO_NO_EXEC, nextBo)) {
                     std::memset(nextBo.cpuPtr, 0, nextLayout.total_bytes);
                     __atomic_thread_fence(__ATOMIC_RELEASE);
+                    a830LogDiag("[A830-VSC] resize: draw=%u->%u prim=%u->%u pipes=%u->%u bytes=%u",
+                                _vscDrawPitch, nextDraw, _vscPrimPitch, nextPrim,
+                                _vscPipeCap, nextPipeCap, nextLayout.total_bytes);
                     A830RetiredBoHolder *nextHolder = [A830RetiredBoHolder new];
                     nextHolder->_conn      = _conn;
                     nextHolder->_ctxHandle = _ctxHandle;
@@ -337,6 +350,7 @@
                     _vscLayout    = nextLayout;
                     _vscDrawPitch = nextDraw;
                     _vscPrimPitch = nextPrim;
+                    _vscPipeCap   = nextPipeCap;
                 } else {
                     if (drawHit) __atomic_store_n(ovDrawPtr, 0u, __ATOMIC_RELEASE);
                     if (primHit) __atomic_store_n(ovPrimPtr, 0u, __ATOMIC_RELEASE);
@@ -352,6 +366,7 @@
             *outSize      = _vscLayout.total_bytes;
             *outDrawPitch = _vscDrawPitch;
             *outPrimPitch = _vscPrimPitch;
+            *outPipeCap   = _vscPipeCap;
         }
     }
     // Release outside _vscBoLock; every CB that encoded with oldHolder keeps it retained until GPU fence retires.

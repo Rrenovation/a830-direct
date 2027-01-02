@@ -1196,11 +1196,19 @@ static inline void a830MapRenderBarrier(MTLBarrierScope scope,
         es->passDrawCount >= A830_HW_BINNING_MIN_DRAWS &&
         es->totalVerts >= A830_HW_BINNING_MIN_VERTS &&
         bin.all_psos_binnable != 0u && bin.disable_hw_binning == 0u) {
-        [a830CmdBufQueue(_cmdBuf) a830EnsureVscBoIova:&bin.vsc_bo_iova
-                                                 size:&bin.vsc_bo_size
-                                            drawPitch:&bin.vsc_draw_pitch
-                                            primPitch:&bin.vsc_prim_pitch
-                                            forCmdBuf:_cmdBuf];
+        const uint32_t fullTilesX = (plan.rp.render_width + plan.gplan.tile_w - 1u) / plan.gplan.tile_w;
+        const uint32_t fullTilesY = (plan.rp.render_height + plan.gplan.tile_h - 1u) / plan.gplan.tile_h;
+        A830VscConfig vscCfg{};
+        if (a830_vsc_plan_pipes(fullTilesX, fullTilesY, plan.gplan.tile_w, plan.gplan.tile_h, &vscCfg)) {
+            const uint32_t minCap = (vscCfg.used_pipes <= 16u) ? 16u : 32u;
+            [a830CmdBufQueue(_cmdBuf) a830EnsureVscBoIova:&bin.vsc_bo_iova
+                                                     size:&bin.vsc_bo_size
+                                                drawPitch:&bin.vsc_draw_pitch
+                                                primPitch:&bin.vsc_prim_pitch
+                                                  pipeCap:&bin.vsc_pipe_cap
+                                               minPipeCap:minCap
+                                                forCmdBuf:_cmdBuf];
+        }
     }
     st = a830_rp_stitch_ib1_with_draw_cs_ex(&ops, &plan, &meta,
                                             es->drawCsIova, es->drawCsWords,

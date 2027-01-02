@@ -901,6 +901,7 @@ A830EmitStatus a830_rp_stitch_ib1_with_draw_cs_ex(
         A830VscLayout vsc_lay{};
         a830_vsc_compute_layout_ex(bin ? bin->vsc_draw_pitch : 0u,
                                    bin ? bin->vsc_prim_pitch : 0u,
+                                   bin ? bin->vsc_pipe_cap : 0u,
                                    &vsc_lay);
         A830VscConfig vsc_cfg{};
         const uint32_t full_tiles_x = (rp.render_width + gplan.tile_w - 1u) / gplan.tile_w;
@@ -915,7 +916,8 @@ A830EmitStatus a830_rp_stitch_ib1_with_draw_cs_ex(
             (meta->pass_draws >= A830_HW_BINNING_MIN_DRAWS) &&
             (bin->total_verts >= A830_HW_BINNING_MIN_VERTS) &&
             (total_tiles >= A830_HW_BINNING_MIN_TILES) &&
-            a830_vsc_plan_pipes(full_tiles_x, full_tiles_y, gplan.tile_w, gplan.tile_h, &vsc_cfg);
+            a830_vsc_plan_pipes(full_tiles_x, full_tiles_y, gplan.tile_w, gplan.tile_h, &vsc_cfg) &&
+            (vsc_cfg.used_pipes <= vsc_lay.pipe_cap);
 
         const uint32_t bin_pass_need = use_hw_binning ? (200u + vsc_cfg.used_pipes * 18u + 4u) : 0u;
         const uint32_t bin_rebind_need = use_hw_binning ? 40u : 0u;
