@@ -161,7 +161,12 @@ build_nm_pm4_archive() {
       "$A830_PM4_DIR/include/a830_pm4/pm4_a830_regs_ext.h" \
       "$A830_PM4_DIR/include/a830_pm4/pm4_a830_cabi.h" \
       "$A830_PM4_DIR/include/a830_pm4/a830_emit_dump.h" \
-      "$A830_PM4_DIR/src/a830_pm4_encoder.c" \
+      "$A830_PM4_DIR/src/a830_pm4_encoder_internal.h" \
+      "$A830_PM4_DIR/src/a830_pm4_core.c" \
+      "$A830_PM4_DIR/src/a830_pm4_a2d.c" \
+      "$A830_PM4_DIR/src/a830_pm4_gmem.c" \
+      "$A830_PM4_DIR/src/a830_pm4_3d.c" \
+      "$A830_PM4_DIR/src/a830_pm4_compute.c" \
       "$A830_PM4_DIR/include/a830_pm4/layout_a830.h" \
       "$A830_PM4_DIR/src/descriptors_a830.cpp" \
       "$A830_PM4_DIR/src/gmem_a830.cpp" \
@@ -183,7 +188,11 @@ build_nm_pm4_archive() {
     -I"$A830_PM4_DIR/include")
 
   local pids=()
-  "$cc"  "${c_flags[@]}"   -c "$A830_PM4_DIR/src/a830_pm4_encoder.c"   -o "$out_dir/a830_pm4_encoder.o" & pids+=("$!")
+  "$cc"  "${c_flags[@]}"   -c "$A830_PM4_DIR/src/a830_pm4_core.c"    -o "$out_dir/a830_pm4_core.o" & pids+=("$!")
+  "$cc"  "${c_flags[@]}"   -c "$A830_PM4_DIR/src/a830_pm4_a2d.c"     -o "$out_dir/a830_pm4_a2d.o" & pids+=("$!")
+  "$cc"  "${c_flags[@]}"   -c "$A830_PM4_DIR/src/a830_pm4_gmem.c"    -o "$out_dir/a830_pm4_gmem.o" & pids+=("$!")
+  "$cc"  "${c_flags[@]}"   -c "$A830_PM4_DIR/src/a830_pm4_3d.c"      -o "$out_dir/a830_pm4_3d.o" & pids+=("$!")
+  "$cc"  "${c_flags[@]}"   -c "$A830_PM4_DIR/src/a830_pm4_compute.c" -o "$out_dir/a830_pm4_compute.o" & pids+=("$!")
   "$cxx" "${cxx_flags[@]}" -c "$A830_PM4_DIR/src/descriptors_a830.cpp"             -o "$out_dir/descriptors_a830.o" & pids+=("$!")
   "$cxx" "${cxx_flags[@]}" -c "$A830_PM4_DIR/src/gmem_a830.cpp"                    -o "$out_dir/gmem_a830.o" & pids+=("$!")
   "$cxx" "${cxx_flags[@]}" -c "$A830_PM4_DIR/src/pm4_a830_cabi.cpp"                -o "$out_dir/pm4_a830_cabi.o" & pids+=("$!")
@@ -194,7 +203,9 @@ build_nm_pm4_archive() {
 
   rm -f "$archive"
   "$ar" rcs "$archive" \
-    "$out_dir/a830_pm4_encoder.o" \
+    "$out_dir/a830_pm4_core.o" "$out_dir/a830_pm4_a2d.o" \
+    "$out_dir/a830_pm4_gmem.o" "$out_dir/a830_pm4_3d.o" \
+    "$out_dir/a830_pm4_compute.o" \
     "$out_dir/descriptors_a830.o" "$out_dir/gmem_a830.o" "$out_dir/pm4_a830_cabi.o"
   ls -lh "$archive"
 }
